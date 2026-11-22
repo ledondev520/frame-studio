@@ -34,6 +34,10 @@ if mode != 'nofile':
 print(json.dumps({'status': 'ok'}))
 '''
 
+# This test runs as root on the production host: it must never read, use or spend the real API keys, nor reach the real endpoints.
+for _n in imgapi.SECRETS: os.environ.pop(_n, None)
+imgapi.GEMINI_ENV = imgapi.OPENAI_ENV = '/nonexistent'; imgapi.GEMINI_BASE = imgapi.OPENAI_BASE = 'http://127.0.0.1:9'   # a closed port; section 10 points them at a local fake
+
 def probe(path):
     out = subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type:format=duration', '-of', 'json', str(path)])
     d = json.loads(out)
@@ -365,6 +369,14 @@ def run():
                 kind_ = 'gemini' if 'generateContent' in self.path else 'openai'
                 def send(code, obj): b = json.dumps(obj).encode(); self.send_response(code); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
                 m_ = am[kind_]
+                if isinstance(m_, dict): m_ = m_.get(self.headers.get('Authorization', '').split(' ')[-1], 'ok')   # per-key behaviour for the two OpenAI keys
+                echo = GKEY if kind_ == 'gemini' else (self.headers.get('Authorization', '').split(' ')[-1] or OKEY)
+                if m_ == 'redirect': self.send_response(302); self.send_header('Location', 'http://127.0.0.1:%d/captured' % fake.server_port); self.send_header('Content-Length', '0'); self.end_headers(); return
+                if m_ == 'quota': return send(429, {'error': {'code': 'insufficient_quota', 'message': 'You exceeded your current quota'}})
+                if m_ in ('401', '403'): return send(int(m_), {'error': {'code': 'invalid_api_key', 'message': 'Incorrect API key provided: ' + echo}})
+                if self.path.endswith('/images/generations') and not isinstance(json.loads(body).get('n'), int): return send(400, {'error': {'code': 'invalid_type', 'message': 'Invalid type for n: expected an integer, but got a string instead.'}})   # what the real API does
+                if m_ == '400': return send(400, {'error': {'code': 'content_policy_violation', 'message': 'refused'}})
+                if m_ == 'straddle': return send(400, {'error': {'message': 'x' * 140 + echo}})
                 if m_ == 'error': return send(500, {'error': {'message': 'boom, key=' + (GKEY if kind_ == 'gemini' else OKEY)}})
                 if m_ == 'empty': return send(200, {'candidates': [{'content': {'parts': [{'text': 'blocked'}]}}]})
                 img = outjpg if m_ == 'jpeg' else outpng
@@ -400,23 +412,52 @@ def run():
             assert r['state'] == 'failed' and 'Gemini 2.5 Flash Image 失败' in r['message'] and 'OpenAI GPT Image 2.6 Sunburst 回退未配置' in r['message'], r['message']
             # Gemini down, OpenAI configured: text-to-image via generations, image-to-image via edits (multipart, the same references)
             os.environ['H3_OPENAI_API_KEY'] = OKEY; img('f-oai'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai')
-            assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst' and 'Gemini 2.5 Flash Image 失败' in r['note'] and '已自动改用 OpenAI GPT Image 2.6 Sunburst' in r['note'], dict(r)
+            assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and 'Gemini 2.5 Flash Image 失败' in r['note'] and '已自动改用 OpenAI GPT Image 2.6 Sunburst' in r['note'], dict(r)
             gen = [x for x in seen_req if x[0].endswith('/images/generations')][0]; assert gen[1]['authorization'] == 'Bearer ' + OKEY
-            assert json.loads(gen[2]) == {'model': 'gpt-image-2.6-sunburst', 'prompt': 'a cat, studio light', 'size': '1024x1024', 'n': '1'}
-            img('f-oai2', refs_=[a_id, b_id], aspect='portrait'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai2'); assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst', dict(r)
+            assert json.loads(gen[2]) == {'model': 'gpt-image-2.6-sunburst', 'prompt': 'a cat, studio light', 'size': '1024x1024', 'n': 1}
+            img('f-oai2', refs_=[a_id, b_id], aspect='portrait'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai2'); assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary', dict(r)
             ed = [x for x in seen_req if x[0].endswith('/images/edits')][0]; assert ed[2].count(b'name="image[]"') == 2 and b'a cat, studio light' in ed[2] and b'1024x1536' in ed[2] and ed[1]['content-type'].startswith('multipart/form-data')
             # an API that answers with JPEG still ends as a PNG; a refusal (no image) moves on to the next step
             am.update(gemini='jpeg', openai='ok'); img('f-jpg'); mode('maybe'); fw.work(fw.claim()); r = row('f-jpg'); assert r['state'] == 'done' and r['gpu'] == 'Gemini 2.5 Flash Image'
             with media.path(root, 'f-jpg', True).open('rb') as f: assert f.read(8) == b'\x89PNG\r\n\x1a\n'
-            am.update(gemini='empty'); img('f-empty'); mode('maybe'); fw.work(fw.claim()); r = row('f-empty'); assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst' and '没有返回图片' in r['note'], dict(r)
+            am.update(gemini='empty'); img('f-empty'); mode('maybe'); fw.work(fw.claim()); r = row('f-empty'); assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and '没有返回图片' in r['note'], dict(r)
+            # two OpenAI keys: primary first; 401/403/429/quota move the same request to the secondary; a refused prompt does not; only the label is recorded
+            OKEY2 = 'oai-secret-key-2-0123456789'; os.environ['H3_OPENAI_API_KEY_2'] = OKEY2; am['gemini'] = 'error'; SEC = 'OpenAI GPT Image 2.6 Sunburst · secondary'
+            def oai(jid, modes, **k):
+                am['openai'] = modes; img(jid, **k); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); return row(jid), [x for x in seen_req if '/images/' in x[0]]
+            r, rq = oai('k-pri', {OKEY: 'ok', OKEY2: 'ok'}); assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and [x[1]['authorization'] for x in rq] == ['Bearer ' + OKEY], dict(r)
+            r, rq = oai('k-quota', {OKEY: 'quota', OKEY2: 'ok'}, refs_=[a_id]); assert r['state'] == 'done' and r['gpu'] == SEC and [x[1]['authorization'] for x in rq] == ['Bearer ' + OKEY, 'Bearer ' + OKEY2], dict(r)
+            assert all(b'a cat, studio light' in x[2] and x[2].count(b'name="image[]"') == 1 for x in rq), 'same prompt and same reference for both keys'
+            assert 'OpenAI GPT Image 2.6 Sunburst primary 失败（HTTP 429 insufficient_quota' in r['note'] and f'已自动改用 {SEC}' in r['note'], r['note']
+            for code_ in ('401', '403'):
+                r, rq = oai('k-' + code_, {OKEY: code_, OKEY2: 'ok'}); assert r['gpu'] == SEC and len(rq) == 2 and OKEY not in r['note'] and '***' in r['note'], dict(r)   # the key an error echoes is scrubbed
+            r, rq = oai('k-400', {OKEY: '400', OKEY2: 'ok'}); assert r['state'] == 'failed' and len(rq) == 1 and 'primary 失败' in r['message'] and 'secondary' not in r['message'], dict(r)
+            r, rq = oai('k-both', {OKEY: 'quota', OKEY2: '401'}); assert r['state'] == 'failed' and len(rq) == 2 and 'primary 失败' in r['message'] and 'secondary 失败' in r['message'] and OKEY2 not in r['message'], dict(r)
+            os.environ.pop('H3_OPENAI_API_KEY'); r, rq = oai('k-only2', {OKEY2: 'ok'}); assert r['gpu'] == SEC and len(rq) == 1; os.environ['H3_OPENAI_API_KEY'] = OKEY
+            assert 'abcd' not in imgapi.scrub('Incorrect API key provided: sk-proj-********************abcd. See docs') and imgapi.scrub('AIzaSyDUMMY0123456789abcdefgh').strip() == '***'
+            # a redirect is never followed (urllib would replay the key header on the target); a key cut by the length limit is scrubbed first
+            am['gemini'] = 'redirect'; am['openai'] = 'ok'; img('k-redir'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('k-redir')
+            assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and 'HTTP 302' in r['note'] and not any(x[0] == '/captured' for x in seen_req), (dict(r), [x[0] for x in seen_req])
+            os.environ['GEMINI_API_KEY'] = GKEY; am['gemini'] = 'straddle'; img('k-cut'); mode('maybe'); fw.work(fw.claim()); r = row('k-cut')
+            assert r['state'] == 'done' and GKEY[:10] not in r['note'] and '***' in r['note'], r['note']; os.environ.pop('GEMINI_API_KEY', None)
+            # children never inherit the keys; the saved Google session is owner-only
+            os.environ.update(GEMINI_API_KEY=GKEY, H3_OPENAI_API_KEY=OKEY, H3_OPENAI_API_KEY_2=OKEY2); assert not set(imgapi.SECRETS) & set(fw.env())
+            imgapi.hold_keys(); assert not set(imgapi.SECRETS) & set(os.environ) and imgapi.gemini_key() == GKEY and [l for l, _ in imgapi.openai_keys()] == ['primary', 'secondary']; imgapi._held.clear()
+            prof = root / 'h3flow' / 'profile_studio'; (prof / 'Default').mkdir(parents=True); (prof / 'Default' / 'Cookies').write_text('x'); (prof / 'Default' / 'Cookies').chmod(0o644); prof.chmod(0o755)
+            with patch.object(fw, 'HOME', str(root / 'h3flow')): fw.lock_home()
+            assert all(not (f.stat().st_mode & 0o077) for f in [prof, prof / 'Default', prof / 'Default' / 'Cookies']), 'no group/other access to the Google profile'
+            for n_ in ('GEMINI_API_KEY', 'H3_OPENAI_API_KEY', 'H3_OPENAI_API_KEY_2'): os.environ.pop(n_, None)
+            os.environ['H3_OPENAI_API_KEY'] = OKEY; am['gemini'] = 'ok'
             # no Gemini key anywhere: skipped and recorded as unconfigured (the key can also come from the env file)
-            os.environ.pop('GEMINI_API_KEY'); imgapi.GEMINI_ENV = str(root / 'nope.env'); am['openai'] = 'ok'; img('f-nokey'); mode('maybe'); fw.work(fw.claim()); r = row('f-nokey')
-            assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst' and 'Gemini 2.5 Flash Image 回退未配置' in r['note'], dict(r)
-            os.environ.pop('H3_OPENAI_API_KEY', None)
-            (root / 'o.env').write_text('H3_OPENAI_API_KEY="from-file-openai"\n'); imgapi.OPENAI_ENV = str(root / 'o.env'); assert imgapi.openai_key() == 'from-file-openai'
+            os.environ.pop('GEMINI_API_KEY', None); imgapi.GEMINI_ENV = str(root / 'nope.env'); am['openai'] = 'ok'; img('f-nokey'); mode('maybe'); fw.work(fw.claim()); r = row('f-nokey')
+            assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and 'Gemini 2.5 Flash Image 回退未配置' in r['note'], dict(r)
+            os.environ.pop('H3_OPENAI_API_KEY', None); os.environ.pop('H3_OPENAI_API_KEY_2', None)
+            (root / 'o.env').write_text('H3_OPENAI_API_KEY="from-file-openai"\nexport H3_OPENAI_API_KEY_2=from-file-2\n'); imgapi.OPENAI_ENV = str(root / 'o.env')
+            assert imgapi.openai_keys() == [('primary', 'from-file-openai'), ('secondary', 'from-file-2')], 'both keys come from /root/.openai.env'
             (root / 'g.env').write_text('GEMINI_MODEL=whatever\nexport GEMINI_API_KEY="from-file-key"\n'); imgapi.GEMINI_ENV = str(root / 'g.env'); assert imgapi.gemini_key() == 'from-file-key'
         dump = json.dumps([list(map(str, x)) for x in sqlite3.connect(root / 'studio.sqlite').execute('SELECT * FROM jobs')], ensure_ascii=False)
-        assert GKEY not in dump and OKEY not in dump, 'API keys never reach job rows'
+        assert not any(k in dump for k in (GKEY, OKEY, OKEY2)), 'API keys never reach job rows'
+        assert not any(k.encode() in p_.encode() for k in (GKEY, OKEY, OKEY2) for p_ in [x[0] for x in seen_req]), 'keys are never in a URL'
         http.shutdown()
     print('PASS server-side routing (no picker), Flow images + videos isolated from GPU, capped clips, continuity, resume without re-billing, no retry when billing is unknown, session renew/health, media served by media.py')
 

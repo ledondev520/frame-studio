@@ -15,7 +15,8 @@ Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/h3-studio/flow-browsers
 # Models and the per-clip credit ceiling are configuration, not user choices. Override with a drop-in, e.g.
 #   Environment=H3_FLOW_MODEL=omni-1.2-flash  H3_FLOW_IMAGE_MODEL=nano2.1  H3_FLOW_MAX_CREDITS_PER_CLIP=100
 # Image fallback keys, read by systemd as root (the service user never opens them, nothing logs them): Gemini from its existing env
-# file, and OpenAI from /root/.openai.env (H3_OPENAI_API_KEY=...; absent = the OpenAI step is skipped and the job says so).
+# file, and OpenAI from /root/.openai.env (H3_OPENAI_API_KEY= primary, H3_OPENAI_API_KEY_2= secondary; absent = the OpenAI step is skipped
+# and the job says so). The worker moves the keys out of its environment at start, so gflow/Chromium/ffmpeg never inherit them.
 EnvironmentFile=-/root/.gemini.env
 EnvironmentFile=-/root/.openai.env
 ExecStart=/usr/bin/xvfb-run -a /usr/bin/python3 -B /opt/h3-studio/current/flow_worker.py
