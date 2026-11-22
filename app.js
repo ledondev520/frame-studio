@@ -28,11 +28,12 @@ let requestId = null;
 let activeJob = '';
 let watchToken = 0;
 const modelMode = 'quantized';
-const ALLOWED_SECONDS = [15, 30, 45, 60, 75];
+const ALLOWED_SECONDS = Array.from({ length: 23 }, (_, i) => 10 + 5 * i);   // 10 s .. 2 min, 5 s steps (mirrors director.ALLOWED_SECONDS)
 let creationKind = 'video';
 let imageAspect = 'landscape';
 let videoQuality = 'hd_fast';
 let onlineModes = null;
+let refs = [];   // uploaded reference images {id, url}: owner + Flow only, used as a first frame / reference ingredients / an image to edit
 let flowInfo = null;   // {online, video, image}: display names only, the server decides who renders what
 let serverClockOffset = 0;
 let previewJob = '';
@@ -183,6 +184,11 @@ function paintMode() {
   $('videoDuration').hidden = image;
   if ($('videoQuality')) $('videoQuality').hidden = image || !!flowVideo;
   $('imageCanvas').hidden = !image;
+  $('refBox').hidden = !(role === 'owner' && !parentId && (image || flowInfo?.online));
+  $('refUse').hidden = image || !refs.length;
+  $('refHint').textContent = image
+    ? (refs.length ? '已上传参考图：下方文字作为修改要求，例如“把背景换成雨夜”（最多 4 张）。' : '可选：上传参考图，再用文字写修改要求（图生图）。')
+    : (refs.length ? (refUse() === 'frame' ? '第一段从这张图开始，之后逐段无缝衔接。' : '第一段按参考图保持人物、物体与风格一致（最多 7 张）。') : '可选：上传首帧图或人物/物体/风格参考图。');
 
   for (const el of document.querySelectorAll('[name=creationKind]')) {
     el.checked = el.value === creationKind;
@@ -205,9 +211,43 @@ function paintMode() {
     hint.textContent = image
       ? (flowInfo?.image ? flowInfo.image + ' · ' : '') + '写下简短画面想法即可，系统会自动补全构图与光影细节。'
       : flowVideo
-        ? flowVideo + ' · 可写明「竖屏」。'
+        ? flowVideo + ' · 10–120 秒，按 10/15 秒分段，段间无缝衔接 · 可写明「竖屏」。'
         : qNote + ' · 可写明「竖屏」或「保留原声」。' + wake;
   }
+}
+
+const refUse = () => document.querySelector('[name=refUse]:checked')?.value || 'frame';
+
+function paintRefs() {
+  const box = $('refThumbs');
+  box.replaceChildren(...refs.map((r, i) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'refThumb'; b.title = '点击移除';
+    const im = document.createElement('img'); im.src = r.url; im.alt = '参考图 ' + (i + 1);
+    b.append(im);
+    b.onclick = () => { URL.revokeObjectURL(r.url); refs.splice(i, 1); paintRefs(); paintMode(); };
+    return b;
+  }));
+}
+
+function dropRefs() {
+  for (const r of refs) URL.revokeObjectURL(r.url);
+  refs = []; paintRefs();
+}
+
+async function addRefs(files) {
+  try {
+    for (const f of files) {
+      if (refs.length >= (creationKind === 'image' ? 4 : 7)) throw new Error('参考图已达上限');
+      const res = await fetch('api/upload', { method: 'POST', credentials: 'same-origin', body: f });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '上传失败');
+      refs.push({ id: data.id, url: URL.createObjectURL(f) });
+    }
+  } catch (e) {
+    showFormMsg(e.message);
+  }
+  paintRefs(); paintMode();
 }
 
 function durations() {
@@ -895,6 +935,17 @@ function buildJobCard(j) {
   };
   card.append(promptEl);
 
+  // 3b. What Flow will cost (known once the director has split the video) and anything worth knowing: a fallback to the GPU, the seam check
+  const segs = (j.shots || []).map(x => x.seconds).filter(n => n > 0);
+  if (j.renderer === 'flow' && !isImage && j.credits > 0 && (j.state === 'queued' || j.state === 'running')) {
+    const n10 = segs.filter(n => n <= 10).length;
+    card.append(tx('p', `预计消耗约 ${j.credits} 积分 · ${segs.length} 段（${[n10 ? n10 + '×10 秒' : '', segs.length - n10 ? segs.length - n10 + '×15 秒' : ''].filter(Boolean).join(' + ')}）`, 'statusLine'));
+  }
+  if (j.frame || j.refs) card.append(tx('p', (isImage ? `图生图 · ${j.refs} 张参考图` : j.frame ? '图生视频 · 首帧图' : `参考图生视频 · ${j.refs} 张参考图`), 'statusLine'));
+  for (const line of String(j.note || '').split('\n').filter(Boolean)) {
+    card.append(tx('p', line, 'statusLine' + (/回退|改用|跳变|未能/.test(line) ? ' statusWarn' : '')));
+  }
+
   // 4. Clean live progress / GPU preparation / status block
   if (j.preparation?.length && !j.sampling?.length && j.state !== 'planning') {
     preparationDetail(j.preparation, card);
@@ -1190,9 +1241,13 @@ async function refresh(first = false) {
   }
 }
 
+$('refInput').onchange = e => { addRefs([...e.target.files]); e.target.value = ''; };
+document.querySelectorAll('[name=refUse]').forEach(el => { el.onchange = () => { if (refUse() === 'frame' && refs.length > 1) { refs.splice(1).forEach(r => URL.revokeObjectURL(r.url)); paintRefs(); } paintMode(); }; });
+
 document.querySelectorAll('[name=creationKind]').forEach(el => {
   el.onchange = () => {
     creationKind = el.value;
+    dropRefs();
     if (creationKind === 'image') parentId = '';
     setWorkKind(creationKind, true);
     paintMode();
@@ -1291,6 +1346,7 @@ $('submit').onclick = async () => {
       aspect: imageAspect,
       precision: modelMode,
       ...(creationKind === 'image' ? {} : { quality: videoQuality }),
+      ...(!refs.length ? {} : creationKind === 'video' && refUse() === 'frame' ? { frame: refs[0].id } : { refs: refs.map(r => r.id) }),
       seconds: snapDuration(duration),
       parent: parentId,
       request_id: requestId
@@ -1302,6 +1358,7 @@ $('submit').onclick = async () => {
     if (v === version) {
       clearComposer('已提交', false);
     }
+    dropRefs();
 
     setWorkKind(jobKind(r.job), true);
     if (filters[workKind] === 'done') filters[workKind] = 'all';

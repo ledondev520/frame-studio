@@ -1775,3 +1775,11 @@ footer {
   overflow: visible;
   text-overflow: clip;
 }
+
+#refBox { margin: 12px 0 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+#refBox .sub { flex-basis: 100%; margin: 0; }
+#refBox #refUse { flex-basis: 100%; margin: 0; }
+.refAdd { cursor: pointer; padding: 6px 12px; border: 1px dashed currentColor; border-radius: 8px; font-size: 13.5px; }
+.refThumbs { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.refThumb { padding: 0; border: 1px solid rgba(128, 128, 128, .5); border-radius: 6px; background: none; cursor: pointer; line-height: 0; }
+.refThumb img { width: 44px; height: 44px; object-fit: cover; border-radius: 5px; }

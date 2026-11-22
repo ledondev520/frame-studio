@@ -10,15 +10,16 @@ prompt) and reports it in flow_status / GET /api/health. Flow jobs are only clai
 verified session exists. The one human step is the Google sign-in:  python3 flow_worker.py login
 
 Service:      xvfb-run -a python3 flow_worker.py      (deploy/h3-flow.service)
-Quote only:   python3 flow_worker.py quote [seconds]   (free: cap 0 refuses before anything is submitted)
+Quote only:   python3 flow_worker.py quote [seconds] [t2v|i2v|r2v]   (free: cap 0 refuses before anything is submitted)
 """
 import hashlib, json, os, re, secrets, shutil, signal, subprocess, sys, time
 from pathlib import Path
-import checkpoints, media, server
+import checkpoints, imgapi, media, refs, server
 
 _venv = Path('/opt/h3-studio/flow-venv/bin/gflow')
 BIN = os.environ.get('H3_FLOW_BIN') or (str(_venv) if _venv.is_file() else 'gflow')   # deploy/install-flow.sh puts it in the venv
 MODEL = os.environ.get('H3_FLOW_MODEL', 'omni-1.2-flash')           # video, fixed by config, never a user choice
+RESOLUTION = os.environ.get('H3_FLOW_RESOLUTION', '720p')             # the credit estimate (director.flow_credits) is for 720p
 IMAGE_MODEL = os.environ.get('H3_FLOW_IMAGE_MODEL', 'nano2.1')     # Nano Banana 2.1
 BROWSERS = os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '/opt/h3-studio/flow-browsers')   # bundled Chromium, installed by deploy/install-flow.sh
 HOME = os.environ.get('H3_FLOW_HOME', '/var/lib/h3-flow')          # GFLOW_CLI_HOME: the persistent Google session lives here
@@ -89,13 +90,19 @@ def envelope(out):
     e = d.get('error') if isinstance(d, dict) and isinstance(d.get('error'), dict) else d
     return e if isinstance(e, dict) else {}
 
-def clip_args(sec, aspect, out, cap, frame=None):
-    a = ['video', 'i2v' if frame else 't2v']
+def clip_args(sec, aspect, out, cap, frame=None, refs=()):
+    """t2v by default; i2v from a first frame; r2v from reference images ('ingredients', up to 7). A frame wins over refs."""
+    a = ['video', 'i2v' if frame else 'r2v' if refs else 't2v']
     if frame: a += ['--initial-frame', str(frame)]
-    return a + ['--model', MODEL, '--duration', str(clip_len(sec)), '--aspect', aspect, '--max-credits', str(cap), '--out-file', str(out), '--json', '--profile', PROFILE]
+    else:
+        for r in refs: a += ['--ref', str(r)]
+    return a + ['--model', MODEL, '--duration', str(clip_len(sec)), '--resolution', RESOLUTION, '--aspect', aspect, '--max-credits', str(cap), '--out-file', str(out), '--json', '--profile', PROFILE]
 
-def image_args(aspect, out):
-    return ['image', 't2i', '--model', IMAGE_MODEL, '--aspect', aspect, '-n', '1', '--out-file', str(out), '--json', '--profile', PROFILE]
+def image_args(aspect, out, refs=()):
+    """t2i from text; i2i when reference images are given (each --ref is a local path, uploaded by gflow)."""
+    a = ['image', 'i2i' if refs else 't2i']
+    for r in refs: a += ['--ref', str(r)]
+    return a + ['--model', IMAGE_MODEL, '--aspect', aspect, '-n', '1', '--out-file', str(out), '--json', '--profile', PROFILE]
 
 def render(job, args, out, what):
     for attempt in range(3):
@@ -112,9 +119,17 @@ def render(job, args, out, what):
         # Never re-run a paid generation that might already be billed.
         raise ClipError(f'Flow {what}失败（退出码 {code}，扣费状态 {charged}）：{why}')
 
+def ref_files(ids):
+    """Uploaded reference ids -> files. A purged or missing file is an error, never a silent fall back to text-only."""
+    out = [refs.path(server.DATA, i) for i in ids or []]
+    if not all(out): raise ClipError('参考图文件已过期，请重新上传后再提交')
+    return out
+
 def render_clip(job, shot, out, aspect, frame=None):
     if CAP < 1: raise ClipError('未配置 H3_FLOW_MAX_CREDITS_PER_CLIP，拒绝生成')
-    render(job, clip_args(shot['seconds'], aspect, out, CAP, frame) + ['--', shot['prompt']], out, '视频生成')   # '--': a prompt can never be read as an option
+    if frame is None and shot.get('frame'): frame = ref_files([shot['frame']])[0]
+    r = [] if frame else ref_files(shot.get('refs'))
+    render(job, clip_args(shot['seconds'], aspect, out, CAP, frame, r) + ['--', shot['prompt']], out, '视频生成')   # '--': a prompt can never be read as an option
 
 def keep(job, ix, src):
     n = src.stat().st_size
@@ -132,33 +147,43 @@ def have(job, ix, clip):
 def last_frame(clip, png):
     subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-sseof', '-0.5', '-i', str(clip), '-update', '1', '-q:v', '1', str(png)], check=True, capture_output=True)
 
-def finish(job, tmp, sha, image=False):
+def finish(job, tmp, sha, image=False, note='', by='Google Flow', name=None):
     """Publish a finished file to media.py and mark the job done in one transaction."""
     t = server.now()
     with server.db() as c:
-        if not c.execute("UPDATE jobs SET state='done',progress=100,message=?,media_sha=?,deadline=NULL,updated=? WHERE id=? AND lease=? AND state='running'",
-                         ('已完成（Google Flow）', sha, t, job['id'], job['lease'])).rowcount: raise LeaseLost()
+        if not c.execute("UPDATE jobs SET state='done',progress=100,message=?,gpu=COALESCE(?,gpu),media_sha=?,deadline=NULL,updated=?,note=CASE WHEN ?='' THEN note ELSE COALESCE(note||char(10),'')||? END WHERE id=? AND lease=? AND state='running'",
+                         (f'已完成（{by}）', name, sha, t, note, note, job['id'], job['lease'])).rowcount: raise LeaseLost()
         os.replace(tmp, media.path(server.DATA, job['id'], image))
         if not image: media.PREVIEW_WAKE.set()
 
 def sha_of(f):
     f.seek(0); return hashlib.file_digest(f, 'sha256').hexdigest()
 
-def stitch(job, fp, n, scratch):
+def seam_note(report):
+    j = report['joins']; worst = max(x['diff'] for x in j)
+    if report['ok']: return f"衔接检查：{len(j)} 处接缝平滑（最大差异 {worst}，常态 {report['baseline']}）"
+    return f"衔接检查：第 {'、'.join(map(str, report['jumps']))} 处接缝检测到明显跳变（最大差异 {worst}，常态 {report['baseline']}）"
+
+def stitch(job, fp, shots):
     jid = job['id']
-    listing = scratch / 'list.txt'
-    listing.write_text(''.join(f"file '{checkpoints.path(server.DATA, jid, i, fp)}'\n" for i in range(n)))
+    clips = [checkpoints.path(server.DATA, jid, i, fp) for i in range(len(shots))]
     tmp = server.DATA / 'media' / ('put-flow-' + jid + '.part')   # media.initialize() sweeps stale put-*.part
     try:
-        subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', str(listing),
-                        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
-                        '-movflags', '+faststart', '-f', 'mp4', str(tmp)], check=True, capture_output=True)
+        times = media.stitch(clips, tmp, [continues(job, shots, i) for i in range(len(shots))])
         with tmp.open('rb') as f:
             if not media.video_file(f, tmp.stat().st_size): raise ClipError('拼接结果不是有效 MP4')
             sha = sha_of(f)
-        finish(job, tmp, sha)
+        note = ''
+        if times:   # every join of the final video is checked for a visible jump; a failed check never costs the delivered video
+            try: note = seam_note(media.join_report(tmp, times))
+            except Exception as e: note = '衔接检查未能完成'; print('join check failed:', type(e).__name__, e, flush=True)
+        finish(job, tmp, sha, note=note)
     finally:
         tmp.unlink(missing_ok=True)
+
+def continues(job, shots, ix):
+    """Same continuity rule as the GPU worker: a shot that is not a cut continues from the previous shot's last frame."""
+    return ix > 0 and not (shots[ix].get('cut') is True and job['route'] != 'continuous')
 
 def process_video(job, scratch):
     jid, shots, fp = job['id'], json.loads(job['shots']), checkpoints.spec(job)
@@ -170,29 +195,50 @@ def process_video(job, scratch):
             continue
         beat(job, int(4 + 85 * ix / len(shots)), f'Flow 正在生成第 {ix + 1}/{len(shots)} 镜')
         frame = None
-        # Same continuity rule as the GPU worker: a shot that is not a cut continues from the previous shot's last frame.
-        if ix and not (shot.get('cut') is True and job['route'] != 'continuous'):
+        if continues(job, shots, ix):
             frame = scratch / f'{ix}.png'; last_frame(checkpoints.path(server.DATA, jid, ix - 1, fp), frame)
         out = scratch / f'{ix}.mp4'
         render_clip(job, shot, out, aspect, frame)
         keep(job, ix, out)
     beat(job, 95, '正在拼接成片')
-    stitch(job, fp, len(shots), scratch)
+    stitch(job, fp, shots)
+
+def signed_in():
+    with server.db() as c:
+        r = c.execute('SELECT auth FROM flow_status WHERE id=1').fetchone()
+    return bool(r and r['auth'])
 
 def process_image(job, scratch):
     shot = json.loads(job['shots'])[0]
     out = scratch / 'image.png'
-    beat(job, 10, 'Flow 正在生成图片')
-    # The director's English visual prompt is the one written for a text-to-image model; fall back to the Chinese description.
-    render(job, image_args(RATIOS.get(job['aspect'] or 'landscape', '4:3'), out) + ['--', shot.get('h3_prompt') or shot['prompt']], out, '图片生成')
+    prompt = shot.get('h3_prompt') or shot['prompt']   # the director's English visual prompt, or the edit instruction; every renderer gets this same text
+    files = ref_files(json.loads(job['refs'] or '[]'))
+    aspect = RATIOS.get(job['aspect'] or 'landscape', '4:3')
+    by, name, note = 'Google Flow', None, ''
+    try:
+        if not signed_in(): raise ClipError('Flow 未登录')
+        beat(job, 10, 'Flow 正在生成图片')
+        render(job, image_args(aspect, out, files) + ['--', prompt], out, '图片生成')
+    except LeaseLost: raise
+    except Exception as e:
+        # Flow Nano Banana is first. If it fails, the owner's image goes to the API renderers with the same prompt and references,
+        # and the job says which one made it. Anonymous visitors never spend the owner's API keys.
+        if job['visitor']: raise
+        why = str(e) if isinstance(e, ClipError) else f'渲染出错 {type(e).__name__}'
+        if isinstance(e, ClipError) and e.requeue: set_auth(False, why)
+        out.unlink(missing_ok=True)
+        beat(job, 30, 'Flow 不可用，改用图像 API 生成')
+        try: name, trail = imgapi.render(prompt, aspect, files, out)
+        except imgapi.Failed as f: raise ClipError(f'Flow 失败（{why[:100]}）；{f}'[:340])
+        by, note = name, '；'.join([f'Flow 不可用（{why[:140]}），已自动改用 {name}（同一提示词与参考图）', *trail])
     beat(job, 92, '图片已生成，正在保存')
     tmp = server.DATA / 'media' / ('put-flow-' + job['id'] + '.part')
     try:
         shutil.copyfile(out, tmp)
         with tmp.open('rb') as f:
-            if not media.png_file(f, tmp.stat().st_size): raise ClipError('Flow 返回的文件不是有效 PNG')
+            if not media.png_file(f, tmp.stat().st_size): raise ClipError('生成的文件不是有效 PNG')
             sha = sha_of(f)
-        finish(job, tmp, sha, image=True)
+        finish(job, tmp, sha, image=True, note=note, by=by, name=name)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -204,21 +250,35 @@ def process(job):
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
+TO_GPU = "UPDATE jobs SET renderer='h3',state='queued',tries=0,progress=0,gpu=NULL,wid=NULL,lease=NULL,deadline=NULL,message=?,note=COALESCE(note||char(10),'')||?,updated=? "
+
+def fall_back(job, why):
+    """This one job is rendered by the H3 GPU instead. That can never bill Flow again, so it is safe after any failure, and it is
+    recorded on the job. Flow stays the default for every other job; images have no other renderer."""
+    n = f'Flow 不可用（{why[:140]}），已自动回退 H3 GPU'
+    with server.db() as c:
+        c.execute(TO_GPU + "WHERE id=? AND lease=? AND state='running'", (n, n, server.now(), job['id'], job['lease']))
+
 def release(job, state, msg):
     with server.db() as c:
-        c.execute("UPDATE jobs SET state=?,message=?,lease=NULL,wid=NULL,deadline=NULL,updated=? WHERE id=? AND lease=? AND state='running'", (state, msg[:360], server.now(), job['id'], job['lease']))
+        c.execute("UPDATE jobs SET state=?,message=?,lease=NULL,wid=NULL,deadline=NULL,updated=?,tries=CASE WHEN ?='queued' THEN MAX(COALESCE(tries,0)-1,0) ELSE tries END WHERE id=? AND lease=? AND state='running'",
+                  (state, msg[:360], server.now(), state, job['id'], job['lease']))
 
-def claim():
+def claim(owner_images_only=False):
     t = server.now()
     with server.db() as c:
         # Images are quick and cost nothing, so they go first; gflow's profile lock allows one generation at a time.
-        r = c.execute("SELECT * FROM jobs WHERE state='queued' AND renderer='flow' ORDER BY precision='image-bf16' DESC,created,id LIMIT 1").fetchone()
+        only = " AND precision='image-bf16' AND visitor IS NULL" if owner_images_only else ''   # signed out: only what the API renderers can finish
+        r = c.execute("SELECT * FROM jobs WHERE state='queued' AND renderer='flow'" + only + " ORDER BY precision='image-bf16' DESC,created,id LIMIT 1").fetchone()
         if not r: return None
         if (r['tries'] or 0) >= MAX_TRIES:
-            c.execute("UPDATE jobs SET state='failed',message=?,updated=? WHERE id=?", ('Flow 任务多次中断，已停止以免重复扣除积分；请到 Flow 项目核对后重新提交。', t, r['id']))
+            n = 'Flow 任务多次中断，已停止以免重复扣除积分'
+            if not gpu_ok(r): c.execute("UPDATE jobs SET state='failed',message=?,updated=? WHERE id=?", (n + '；请重新提交。', t, r['id']))
+            else: c.execute(TO_GPU + 'WHERE id=?', (n + '，已自动回退 H3 GPU', n + '，已自动回退 H3 GPU', t, r['id']))
             return None
-        c.execute("UPDATE jobs SET state='running',message='Flow 已领取任务',progress=0,wid=?,gpu=?,lease=?,deadline=?,updated=?,tries=tries+1 WHERE id=?",
+        c.execute("UPDATE jobs SET state='running',message='Flow 已领取任务',progress=0,wid=?,gpu=?,lease=?,deadline=?,updated=?,tries=tries+1 WHERE id=? AND state='queued' AND renderer='flow'",
                   (WID, IMAGE_NAME if r['precision'] == 'image-bf16' else VIDEO_NAME, secrets.token_urlsafe(24), t + 900, t, r['id']))
+        if not c.execute('SELECT 1 FROM jobs WHERE id=? AND lease IS NOT NULL AND wid=?', (r['id'], WID)).fetchone(): return None
         return c.execute('SELECT * FROM jobs WHERE id=?', (r['id'],)).fetchone()
 
 def probe():
@@ -245,17 +305,29 @@ def check_auth():
     set_auth(ok, why)
     return ok
 
+def gpu_ok(job):
+    """Only a plain video can be rendered by the GPU path instead: it cannot see reference images, and an image has no other renderer."""
+    return job['precision'] != 'image-bf16' and not job['frame'] and not job['refs']
+
 def work(job):
+    video = gpu_ok(job)
     try:
         process(job)
     except LeaseLost:
         print('lease lost', job['id'], flush=True)
     except ClipError as e:
         if e.requeue: set_auth(False, str(e))
-        release(job, 'queued' if e.requeue else 'failed', str(e))
+        if video: fall_back(job, str(e))
+        else: release(job, 'queued' if e.requeue else 'failed', str(e))
+    except SystemExit:   # SIGTERM mid-job: a clip may be billed but undelivered, so Flow never re-runs it; a video goes to the GPU
+        if video: fall_back(job, 'Flow 服务重启')
+        elif job['precision'] == 'image-bf16': release(job, 'queued', 'Flow 服务重启，稍后自动重试')
+        else: release(job, 'failed', 'Flow 服务重启，参考图视频不会自动重跑以免重复扣积分，请重新提交。')
+        raise
     except Exception as e:
         print('flow job failed:', type(e).__name__, e, flush=True)
-        release(job, 'failed', 'Flow 渲染失败，已停止。已生成的镜头会保留；请核对 Flow 项目后重新提交。')
+        if video: fall_back(job, f'渲染出错 {type(e).__name__}')
+        else: release(job, 'failed', 'Flow 渲染失败，请稍后重新提交。')
 
 def main():
     if 'DISPLAY' not in os.environ and not os.environ.get('H3_FLOW_BIN'): sys.exit('需要显示环境：xvfb-run -a python3 flow_worker.py')
@@ -270,16 +342,19 @@ def main():
             next_auth = time.monotonic() + (AUTH_EVERY if signed_in else SIGNED_OUT_EVERY)
         with server.db() as c:
             row = c.execute('SELECT auth FROM flow_status WHERE id=1').fetchone()
-        job = claim() if row and row['auth'] else None   # never claim (and never spend) without a verified session
+        job = claim(owner_images_only=not (row and row['auth']))   # never claim video (never spend credits) without a verified session
         if job: work(job)
         else:
             if Path(sys.argv[0]).resolve().parent != RELEASE: sys.exit(0)   # a new release was deployed: systemd restarts us into it
             time.sleep(5)
 
-def quote(seconds=8):
-    """Free: cap 0 makes gflow refuse right after reading Flow's own quote, before anything is submitted."""
+def quote(seconds=8, kind='t2v'):
+    """Free: cap 0 makes gflow refuse right after reading Flow's own quote, before anything is submitted.
+    i2v / r2v quote with a small generated image, so the reference paths can be checked too."""
     scratch = server.DATA / 'flow-scratch'; scratch.mkdir(parents=True, mode=0o700, exist_ok=True)
-    code, o, err = run(clip_args(seconds, '16:9', scratch / 'quote.mp4', 0) + ['--', 'quote only'], limit=300)
+    png = scratch / 'quote.png'
+    if kind != 't2v': subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x240', '-frames:v', '1', str(png)], check=True)
+    code, o, err = run(clip_args(seconds, '16:9', scratch / 'quote.mp4', 0, png if kind == 'i2v' else None, [png] if kind == 'r2v' else ()) + ['--', 'quote only'], limit=300)
     e = envelope(o)
     if code == 45: print(f"quote: {e.get('quoted')} credits for {MODEL} {clip_len(seconds)}s; refused before submit, charged: {e.get('charged')}")
     else: print(f'UNEXPECTED exit {code}; charged={e.get("charged", "?")}: {(o or err)[-300:]}'); sys.exit(1)
@@ -298,6 +373,6 @@ def login():
 
 if __name__ == '__main__':
     cmd = sys.argv[1:2]
-    if cmd == ['quote']: quote(int(sys.argv[2]) if sys.argv[2:3] else 8)
+    if cmd == ['quote']: quote(int(sys.argv[2]) if sys.argv[2:3] else 8, sys.argv[3] if sys.argv[3:4] in (['t2v'], ['i2v'], ['r2v']) else 't2v')
     elif cmd == ['login']: login()
     else: main()

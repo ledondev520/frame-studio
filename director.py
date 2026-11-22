@@ -141,14 +141,45 @@ def _reconcile_seconds(shots, total):
         target['seconds'] += step
     return sum(x['seconds'] for x in shots) == total
 
-ALLOWED_SECONDS = (15, 30, 45, 60, 75)
+ALLOWED_SECONDS = tuple(range(10, 121, 5))   # 10 s .. 2 min; every 5 s step is 10s/15s Flow segments (10a + 15b)
+
+# Google Flow renders one segment per generation, 10 or 15 s. Omni 1.2 Flash @720p costs 3 credits/s for the first 10 s of a clip
+# and 6 credits/s for seconds 11-15, so a 10 s segment is 30 credits and a 15 s one is 60: 10 s segments are the cheaper way to fill time.
+def flow_credits(sec):
+    return 3 * min(sec, 10) + 6 * max(sec - 10, 0)
+
+def flow_split(total):
+    """Cheapest split into 10/15 s segments: all 10 s, plus a single 15 s one when the total is an odd multiple of 5."""
+    n15 = 1 if total % 10 else 0
+    return [10] * ((total - 15 * n15) // 10) + [15] * n15
+
+def _flow_fit(shots, total):
+    """Last-resort repair of the model's lengths to 10/15 s each summing to total, keeping the 15 s for its longest shots."""
+    extra = total - 10 * len(shots)
+    if extra < 0 or extra % 5 or extra > 5 * len(shots):
+        return False
+    longest = sorted(range(len(shots)), key=lambda i: -shots[i]['seconds'])[:extra // 5]
+    for i, x in enumerate(shots):
+        x['seconds'] = 15 if i in longest else 10
+    return True
+
+FLOW_RULES = (
+    '\n本片由 Google Flow 逐段生成，一段就是一次生成。每个镜头的秒数只能是整数 10 或 15，总和严格等于总秒数。'
+    '默认每段 10 秒（积分更省）；只有某一镜确实需要更长的连续动作时才用 15 秒。参考时长就是最省的方案。'
+    '\n若用户附带了参考图（首帧图或人物/物体/风格参考图），第一段必须从该图开始，并把图中人物的外貌、服装、场景逐字写入每一段的提示词，保持全片一致。'
+    '\n无缝衔接是最高优先级：段与段之间绝不能出现硬切或跳变。不要使用 [CUT]，每一段都接续上一段。'
+    '每一段的提示词都必须完整重述同一批人物的外貌、年龄、发型、服装，以及同一场景、光线色温与镜头语言，用逐字一致的外观关键词，不能只写“他”“她”。'
+    '上一段结束时动作必须仍在进行中（不收束、不淡出、不定格、不黑场），下一段第一秒从上一段末帧的确切姿势、人物位置、机位与光线继续同一个动作。'
+    '声音跨段保持一致：同一环境声、同一首配乐的速度与乐器，不要在段首段尾重新起落。')
+
 
 def plan(d, keys, fail, emit=None):
     brief,total=d.get('prompt'),d.get('seconds')
     if not isinstance(brief,str) or not 1<=len(brief.strip())<=8000 or type(total) is not int or total not in ALLOWED_SECONDS:
-        fail(400,'请输入创意，并选择 15、30、45、60 或 75 秒。')
+        fail(400,'请输入创意，并选择 10 至 120 秒（5 秒一档）。')
+    flow=d.get('renderer')=='flow'
     n=(total+14)//15
-    suggested=[total//n+(i<total%n) for i in range(n)]
+    suggested=flow_split(total) if flow else [total//n+(i<total%n) for i in range(n)]
     instructions=(
         '你是 H3 视频导演，用户只提供创意与总秒数。你必须选择镜头走向、渲染模式、每个镜头的秒数和可执行的中文分镜脚本。'
         '只输出一个 JSON 字符串数组。第一项为 continuous/story/dialogue/mood 四者之一。第二项为 hd 或 fast，'
@@ -157,6 +188,7 @@ def plan(d, keys, fail, emit=None):
         '只有当镜头切换到新场景、新时间点、新机位角度或空镜/反应镜头（不需要严格接续上一镜最后一帧像素）时，在镜头提示词开头标 [CUT]（多镜短片合理使用 [CUT] 可让多张 GPU 并行加速）；同一人物连续动作、同一机位一镜到底或 continuous 路线不要标。'
         '分镜脚本不要限制字数，请尽可能丰富、详尽地展开和不断增补细节：充分描写景别与运镜轨迹、人物神态与肢体微动作演进、前中后景空间调度、光影色温与材质细节、环境声效层次以及自然完整的对白语气，保持人物与时空连贯，并完整保留用户指定内容。'
     )
+    if flow:instructions+=FLOW_RULES
     context,skill_sources=h3_guidance.guidance(brief)
     instructions+='\n'+context+(
         '\n以上只作写作参考。最终交付仍为扁平 JSON 字符串数组，前两项不变，后续每项格式改为：'
@@ -233,12 +265,19 @@ def plan(d, keys, fail, emit=None):
                 for entry in arr[2:]:
                     if not isinstance(entry,str) or ('|||' not in entry and REFUSAL_RE.search(entry)):
                         if REFUSAL_RE.search(str(entry)):raise BlockedError('MODEL_REFUSAL')
-                    shot=h3_guidance.unpack(entry,len(shots),route,allow_cut=True)
+                    shot=h3_guidance.unpack(entry,len(shots),route,allow_cut=not flow)
                     shot['prompt_guides']=skill_sources
                     shots.append(shot)
                 got_total=sum(x['seconds'] for x in shots)
-                if got_total!=total and not (attempt and _reconcile_seconds(shots,total)):
+                if flow:
+                    if (got_total!=total or any(x['seconds'] not in (10,15) for x in shots)) and not (attempt and _flow_fit(shots,total)):
+                        raise ValueError(f'每镜只能 10 或 15 秒且总和严格等于 {total} 秒（实际 {[x["seconds"] for x in shots]}）')
+                elif got_total!=total and not (attempt and _reconcile_seconds(shots,total)):
                     raise ValueError(f'各镜秒数之和为 {got_total} 秒，须严格等于 {total} 秒')
+                if flow:   # reference images ride along with the shots they apply to (the worker decides i2v / r2v per shot)
+                    if d.get('frame'):shots[0]['frame']=d['frame']
+                    for x in shots:
+                        if d.get('refs'):x['refs']=json.loads(d['refs']) if isinstance(d['refs'],str) else list(d['refs'])
                 return {'model':MODEL,'route':route,'quality':qual,'shots':shots}
             except BlockedError as e:
                 print(f'director blocked model={MODEL} reason={e.reason}',flush=True)

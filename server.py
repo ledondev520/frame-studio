@@ -2,6 +2,7 @@
 import shutil
 import threading
 import media
+import refs
 import model_cache
 import checkpoints
 import director
@@ -65,7 +66,7 @@ def setup():
   fleet.setup(c);shot_relay.setup(c)
   cols={r[1] for r in c.execute('PRAGMA table_info(jobs)')}
   if 'total_seconds' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN total_seconds INTEGER')
-  for k in ('visitor','parent','brief','media_sha','quality','route','director_model','audio_mode','precision','aspect','renderer'):
+  for k in ('visitor','parent','brief','media_sha','quality','route','director_model','audio_mode','precision','aspect','renderer','note','frame','refs'):
    if k not in cols:c.execute('ALTER TABLE jobs ADD COLUMN '+k+' TEXT')
   # The GPU image path is gone: unfinished image jobs from it are rendered by Flow now.
   c.execute("UPDATE jobs SET renderer='flow' WHERE precision='image-bf16' AND renderer IS NULL AND state IN ('planning','queued','running')")
@@ -91,12 +92,25 @@ def flow_health():
    r=c.execute('SELECT seen,auth FROM flow_status WHERE id=1').fetchone()
   return 'off' if not r else 'offline' if now()-r[0]>=120 else 'ok' if r[1] else 'signed-out'
  except Exception:return 'unknown'
+FLOW_WAIT=180   # a Flow video queued this long while Flow is down is moved to the H3 GPU instead of waiting for a sign-in
+def flow_reason(c):
+ # Why Flow cannot take a job right now; '' while it is online. Shown to the owner on every job that falls back.
+ r=c.execute('SELECT seen,auth FROM flow_status WHERE id=1').fetchone()
+ return '' if r and r['auth'] and now()-r['seen']<120 else 'Flow 未启用' if not r else 'Flow 未响应' if now()-r['seen']>=120 else 'Flow 未登录'
+def flow_fallback(c):
+ # Per job, never the whole system: queued Flow videos go to the H3 GPU once Flow has been unavailable for FLOW_WAIT seconds.
+ why=flow_reason(c);t=now()
+ if why:
+  n='%s，已自动改用 H3 GPU 生成'%why
+  c.execute("UPDATE jobs SET renderer='h3',tries=0,gpu=NULL,message=?,note=COALESCE(note||char(10),'')||?,updated=? WHERE state='queued' AND renderer='flow' AND COALESCE(precision,'quantized')!='image-bf16' AND frame IS NULL AND refs IS NULL AND updated<?",(n,n,t,t-FLOW_WAIT))
 def pick_renderer(c,kind,visitor,parent):
- # Nobody chooses a renderer. Images only exist on Flow; the owner's new videos use Flow while its worker is signed in
- # (visitors never spend the owner's credits, continuations need the GPU worker's source clip); all else stays on the GPU path.
+ # Nobody chooses a renderer. Images are made by the Flow worker: by Nano Banana while it is signed in, and for the owner by the
+ # API renderers when it is not (visitors never spend the owner's credits or API keys). The owner's new videos use Flow while it is
+ # signed in (continuations need the GPU worker's source clip); all else stays on the GPU path.
  online=flow_state(c)['online']
  if kind=='image':
-  if not online:fail(503,'图片服务暂时不可用，请稍后重试。')
+  r=c.execute('SELECT seen FROM flow_status WHERE id=1').fetchone()
+  if not (online if visitor else bool(r and now()-r['seen']<120)):fail(503,'图片服务暂时不可用，请稍后重试。')
   return 'flow'
  return 'flow' if online and not visitor and not parent else 'h3'
 def jobrow(r,internal=False,c=None):
@@ -109,6 +123,9 @@ def jobrow(r,internal=False,c=None):
  x['total_seconds']=(r['total_seconds'] if 'total_seconds' in r.keys() else None) or r['seconds']
  x['append_source']=bool(x['parent'] and x['total_seconds']>x['seconds'])
  x['route']=r['route'];x['model']=r['director_model'];x['renderer']='flow' if r['renderer']=='flow' or x['kind']=='image' else 'h3'
+ x['note']=r['note'] or '';x['frame']=bool(r['frame']);x['refs']=len(json.loads(r['refs'] or '[]'))
+ # Estimated Flow credits for the whole video, known as soon as the director has split it (before it runs).
+ x['credits']=sum(director.flow_credits(sh.get('seconds') or 0) for sh in x['shots'] if isinstance(sh,dict)) if x['renderer']=='flow' and x['kind']=='video' else 0
  if not internal:x['watch_token']=watch_token(r['id'])
  if not internal and c is not None and x['renderer']=='h3':
   if r['state'] in ('planning','queued','running'):
@@ -133,13 +150,15 @@ def worker_status(wr,c=None):
  out={'online':bool(wr and now()-wr['seen']<100),'gpu':wr['gpu'] if wr else None,'seen':wr['seen'] if wr else None}
  if c is not None:out.update(fleet.cluster_summary(c,now()))
  return out
+_purged=[0]
 def cleanup(c):
- fleet.requeue_expired(c,now())
+ fleet.requeue_expired(c,now());flow_fallback(c)
+ if now()-_purged[0]>3600:_purged[0]=now();refs.purge(DATA)
 plan_wake=threading.Event()
 def run_planner(images=False):
  while True:
   with db() as c:
-   r=c.execute("SELECT id,visitor,brief,prompt,seconds,precision,quality,audio_mode,aspect,renderer FROM jobs WHERE state='planning' AND (COALESCE(precision,'quantized')='image-bf16')=? ORDER BY created,rowid LIMIT 1",(images,)).fetchone()
+   r=c.execute("SELECT id,visitor,brief,prompt,seconds,precision,quality,audio_mode,aspect,renderer,frame,refs FROM jobs WHERE state='planning' AND (COALESCE(precision,'quantized')='image-bf16')=? ORDER BY created,rowid LIMIT 1",(images,)).fetchone()
    avoid=[]
    if r:
     for pr in c.execute("SELECT shots FROM jobs WHERE state='done' AND id!=? AND COALESCE(brief,prompt)=? AND (COALESCE(precision,'quantized')='image-bf16')=? AND ((? IS NULL AND visitor IS NULL) OR visitor=?) ORDER BY created DESC LIMIT 2",(r['id'],r['brief'] or r['prompt'],images,r['visitor'],r['visitor'])):
@@ -194,7 +213,7 @@ class Handler(BaseHTTPRequestHandler):
  def send(self,code,obj,ctype='application/json; charset=utf-8',hdr=None):
   blob=obj if isinstance(obj,bytes) else pack(obj).encode()
   self.send_response(code);self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(blob)))
-  for k,v in {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; media-src 'self'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",**(hdr or {})}.items():self.send_header(k,v)
+  for k,v in {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",**(hdr or {})}.items():self.send_header(k,v)
   self.end_headers()
   if self.command!='HEAD': self.wfile.write(blob)
  def session(self,c):
@@ -237,6 +256,10 @@ class Handler(BaseHTTPRequestHandler):
    name='index.html' if p in ('/','/index.html') else p[1:]
    return self.send(200,(ROOT/name).read_bytes(),{'html':'text/html; charset=utf-8','js':'application/javascript; charset=utf-8','css':'text/css; charset=utf-8','svg':'image/svg+xml'}[name.split('.')[-1]])
   if p=='/api/health' and self.command in ('GET','HEAD'):return self.send(200,{'ok':True,'service':'minimax-h3-studio','flow':flow_health()})
+  if p=='/api/upload' and self.command=='POST':
+   if self.headers.get('Origin')!=ORIGIN:fail(403,'来源不匹配')
+   with db() as c:self.session(c)   # owner only: references are used on the owner's Flow session
+   return self.send(200,refs.save(self,DATA,fail))
   if self.command=='POST':
    length=int(self.headers.get('Content-Length') or '0')
    if not 0<=length<=512000:fail(413,'内容过长')
@@ -426,7 +449,7 @@ class Handler(BaseHTTPRequestHandler):
     if raw_am is not None and raw_am not in ('auto','original','continuous'):fail(400,'无效的声音设置')
     if raw_q is not None and raw_q not in ('auto','standard','fast','hd','hd_fast'):fail(400,'无效生成模式')
     explicit_q=None if raw_q in (None,'auto') else raw_q
-    if not brief or type(sec) is not int or not (sec==0 if kind=='image' else sec in director.ALLOWED_SECONDS) or not re.fullmatch(r'[a-zA-Z0-9-]{16,100}',req):fail(400,'请输入创意，并选择 15、30、45、60 或 75 秒。')
+    if not brief or type(sec) is not int or not (sec==0 if kind=='image' else sec in director.ALLOWED_SECONDS) or not re.fullmatch(r'[a-zA-Z0-9-]{16,100}',req):fail(400,'请输入创意，并选择 10 至 120 秒（5 秒一档）。')
     r=c.execute('SELECT * FROM jobs WHERE request=?',(req,)).fetchone()
     if r and visitor and r['visitor']!=visitor:fail(409,'请求编号不可用。')
     if r and ((r['precision'] or 'quantized')!=mode or r['brief']!=brief or r['seconds']!=sec or r['parent']!=parent or (kind=='image' and r['aspect']!=aspect) or (raw_am is not None and (r['audio_mode'] or 'auto')!=raw_am) or (explicit_q is not None and r['state']=='planning' and r['quality']!=explicit_q)):fail(409,'同一请求编号的内容不同')
@@ -438,7 +461,15 @@ class Handler(BaseHTTPRequestHandler):
       if limit and limit['minute']==bucket and limit['n']>=MAX_IP_SUBMISSIONS:fail(429,'本小时提交较多，请稍后再试。')
       if c.execute("SELECT COUNT(*) FROM jobs WHERE visitor=? AND state IN ('planning','queued','running')",(visitor,)).fetchone()[0]>=MAX_VISITOR_PENDING:fail(429,f'已有 {MAX_VISITOR_PENDING} 个任务等待或生成，请等任务完成后再提交。')
       c.execute('INSERT INTO throttles VALUES(?,?,1) ON CONFLICT(ip) DO UPDATE SET minute=excluded.minute,n=CASE WHEN minute=excluded.minute THEN n+1 ELSE 1 END',(ip,bucket))
+     frame=s(d.get('frame'),32) or None;rl=[s(x,32) for x in d['refs'][:9]] if isinstance(d.get('refs'),list) else []
+     if frame or rl:
+      if visitor:fail(403,'参考图仅站主可用')
+      if parent:fail(400,'续拍暂不支持参考图')
+      if frame and (kind=='image' or rl):fail(400,'首帧图只用于视频，且不能与参考图同时使用')
+      if len(rl)>(7 if kind=='video' else 4) or not all(refs.path(DATA,x) for x in [frame,*rl] if x):fail(400,'参考图无效或已过期，请重新上传')
      rd=pick_renderer(c,kind,visitor,parent)
+     if (frame or rl) and rd!='flow':fail(503,'参考图需要 Flow 服务，当前不可用，请稍后重试。')
+     note=(flow_reason(c)+'，已自动改用 H3 GPU 生成') if kind=='video' and rd=='h3' and not visitor and not parent and flow_reason(c) else None   # the owner's video is on the GPU only because Flow is unavailable
      prompt=brief;total=sec
      if parent:
       prior=c.execute('SELECT * FROM jobs WHERE id=? AND (? IS NULL OR visitor=?)',(parent,visitor,visitor)).fetchone()
@@ -449,7 +480,8 @@ class Handler(BaseHTTPRequestHandler):
       prompt='仅编排原片之后新增的 '+str(sec)+' 秒。第一镜从原片最后一帧继续，保持角色、机位和画幅。原片背景：'+prior['prompt'][-3000:]+'。接下来发生：'+brief
      jid=uuid.uuid4().hex
      c.execute("INSERT INTO jobs(precision,visitor,id,request,parent,brief,prompt,seconds,state,progress,shots,message,created,updated) VALUES(?,?,?,?,?,?,?,?,'planning',0,'[]','已收到创意，等待编排',?,?)",(mode,visitor,jid,req,parent,brief,prompt,sec,now(),now()))
-     c.execute('UPDATE jobs SET total_seconds=?,audio_mode=?,quality=?,aspect=?,renderer=? WHERE id=?',(total,raw_am,explicit_q,aspect,rd,jid))
+     c.execute('UPDATE jobs SET total_seconds=?,audio_mode=?,quality=?,aspect=?,renderer=?,note=?,frame=?,refs=? WHERE id=?',(total,raw_am,explicit_q,aspect,rd,note,frame,pack(rl) if rl else None,jid))
+     if kind=='image' and rl:c.execute("UPDATE jobs SET state='queued',route='image',shots=?,message='等待 Flow 生成' WHERE id=?",(pack([{'prompt':brief,'h3_prompt':brief,'seconds':0}]),jid))   # an edit instruction is sent as written, no storyboard
      r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
     out={'job':jobrow(r,c=c)};plan_wake.set()
    elif p=='/api/jobs' and self.command=='POST':

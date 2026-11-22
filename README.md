@@ -14,6 +14,7 @@
 | `sampling.py` | 采样设置 |
 | `colab-worker.py`、`h3_bf16.py` | GPU 渲染、精度、声音和拼接 |
 | `shot_tasks.py`、`shot_relay.py`、`fleet.py` | 分镜分发、片段传输、工作端池 |
+| `flow_worker.py`、`imgapi.py`、`refs.py` | Google Flow 渲染进程、图片 API 回退（Gemini / OpenAI）、参考图上传 |
 | `autowake/` | 可选的 Colab 自动唤醒控制器 |
 | `route.conf`、`h3-studio.service` | 现有 Nginx 路由和 systemd 示例 |
 
@@ -115,9 +116,12 @@ MCP 返回 JSON 或 SSE；失败时使用原 REST 请求恢复，创建保持相
 `/api/preview/<id>` 与原片接口共享鉴权、Range 和 HEAD；仅私有缓存且每次复验权限。准备中或失败会显示状态，并始终提供高清原片下载。`validate_previews.py` 验证真实转码、新上传与旧片补齐、失败重试、原片完整性和权限隔离。
 
 ## 图片创作与 Google Flow
-创作台可切换视频和图片。图片由 Gemini 4 Hydrogen（LOW）扩写中文画面设计及英文提示词（保留原语言可见文字；视频导演仍使用 Argon），再交给 **Google Flow · Nano Banana 2.1** 生成 PNG（`gflow image t2i`）。默认横图 4:3，另有竖图 3:4 与方幅 1:1。图片不再使用 GPU：没有 Flow 时图片创建返回 503，不会静默回退。
-视频：站主（非访客、非续拍）的新视频在 Flow 在线时由 **Google Flow · Omni 1.2 Flash** 渲染，其余仍走 H3 Colab GPU。渲染端由服务器按规则选择，页面不提供任何模型或渲染器选项，只显示正在使用的模型名。
-Flow 通过独立进程 `flow_worker.py`（systemd 单元 `deploy/h3-flow.service`）调用非官方 CLI `gflow-cli` 驱动 Flow 网页，消耗站主自己的 Flow 额度；不使用 Gemini API / Vertex 生成视频或图片。每镜用 `--max-credits` 设上限（默认 100，超过即拒绝且不扣费），每镜完成即写入断点，进程崩溃后不会重复计费。
+创作台可切换视频和图片。页面不提供任何模型或渲染器选项，只显示正在使用的模型名；由服务器按规则选择渲染端。
+**图片**：Gemini 4 Hydrogen（LOW）扩写中文画面设计及英文提示词（保留原语言可见文字；视频导演仍使用 Argon），再依次尝试（同一提示词、同一参考图，用户无感）：① **Google Flow · Nano Banana 2.1**（`gflow image t2i`；带参考图时 `gflow image i2i`，0 积分）→ ② **Gemini API 图像**（`gemini-2.5-flash-image`，密钥取自 `/root/.gemini.env` 的 `GEMINI_API_KEY`，由 systemd `EnvironmentFile` 读入，服务用户不接触文件、不写日志、不进任务记录）→ ③ **OpenAI GPT Image**（读取 `H3_OPENAI_API_KEY`，可写入 `/etc/h3-studio/flow.env`；未设置则跳过，任务里记录“OpenAI 回退未配置”）。任务状态（`message`/`gpu`/`note`）记录实际出图的渲染端。API 回退只服务站主；访客图片只走 Flow（不花站主的 API 额度）。默认横图 4:3，另有竖图 3:4 与方幅 1:1。图片不再使用 GPU。
+**视频**：站主（非访客、非续拍）的新视频在 Flow 在线时由 **Google Flow · Omni 1.2 Flash** 渲染（常设首选），Flow 不可用（未登录、额度不足、重试后仍失败）时**按单个任务**回退 H3 Colab GPU，并在任务状态里写明；其余（访客、续拍）仍走 GPU。总时长 10–120 秒（5 秒一档），导演按 10/15 秒分段（一段一次 Flow 生成），默认优先 10 秒（前 10 秒 3 积分/秒，11–15 秒 6 积分/秒；10 秒=30、15 秒=60，120 秒最省 12×10=360 积分），提交后任务卡显示预计积分。`H3_FLOW_RESOLUTION`（默认 `720p`）是积分估算的前提。
+**无缝衔接**：Flow 计划不使用硬切，每段逐字重述同一批人物外貌、场景、光线与声音，并以上一段末帧作为下一段首帧（图生视频）；`media.stitch` 去掉重复首帧、统一尺寸/帧率/音轨并做 10 ms 音频淡入淡出；`media.join_report` 逐个接缝比较前后帧与全片自身运动基线，发现跳变会写入任务状态。
+**参考图（仅站主）**：视频可上传首帧图（`i2v`）或最多 7 张人物/物体/风格参考图（`r2v`，第一段用参考图，之后各段仍以上一段末帧衔接以保证无缝）；图片可上传最多 4 张参考图并用文字写修改要求（`i2i`，无参考图仍为 `t2i`）。带参考图的任务不回退 GPU（GPU 看不到参考图）：Flow 不可用时视频任务返回 503，图片由 Gemini/OpenAI 接力。上传文件存于 `/var/lib/h3-studio/refs`（0600，30 天清理）。
+Flow 通过独立进程 `flow_worker.py`（systemd 单元 `deploy/h3-flow.service`）调用非官方 CLI `gflow-cli` 驱动 Flow 网页，消耗站主自己的 Flow 额度；视频不使用 Gemini / Vertex 生成。每镜用 `--max-credits` 设上限（默认 100，超过即拒绝且不扣费），每镜完成即写入断点，进程崩溃后不会重复计费。
 配置（环境变量，不是用户选项）：`H3_FLOW_MODEL`（默认 `omni-1.2-flash`）、`H3_FLOW_IMAGE_MODEL`（默认 `nano2.1`）、`H3_FLOW_MAX_CREDITS_PER_CLIP`、`H3_FLOW_PROFILE`（默认 `studio`）、`H3_FLOW_HOME`（持久登录目录，默认 `/var/lib/h3-flow`）。
 **一次性安装与登录**（只需真人登录一次；页面没有任何登录步骤）：
 1. 服务器安装（幂等，不动网页服务）：`/opt/h3-studio/current/deploy/install-flow.sh`。它会装 gflow-cli、Playwright 自带的 Chromium（`/opt/h3-studio/flow-browsers`）和 `h3-flow` 服务；登录前 Flow 不会被页面使用，视频照常走 GPU。
@@ -133,7 +137,7 @@ Flow 通过独立进程 `flow_worker.py`（systemd 单元 `deploy/h3-flow.servic
    ```
 4. 在服务器上验证（以服务用户运行，期望 `cookies_present: True`）：`cd / && runuser -u h3-studio -- env GFLOW_CLI_HOME=/var/lib/h3-flow /opt/h3-studio/flow-venv/bin/gflow auth status --profile studio`。约 30 秒内 `/api/health` 的 `flow` 变为 `ok`，Flow 自动启用；之后会话由服务端用 `gflow auth renew` 保活。
    gflow 文档提示：跨机器复用 profile 可能因设备指纹不一致被 Google 判为可疑；若出现，改在服务器上直接登录（备选，需要 X11 转发）：`ssh -X root@<服务器> 'cd /opt/h3-studio/current && python3 flow_worker.py login'`，它同样使用 `--browser internal`。
-健康：`/api/health` 的 `flow` 字段为 `off`（无 Flow 进程）、`offline`、`signed-out`、`ok`，仅供运维。免费报价检查：`python3 flow_worker.py quote 8`（`--max-credits 0`，不生成、不扣费）。验证：`python3 validate_flow.py`（假 gflow）与 `python3 validate_images.py`。
+健康：`/api/health` 的 `flow` 字段为 `off`（无 Flow 进程）、`offline`、`signed-out`、`ok`，仅供运维。免费报价检查：`python3 flow_worker.py quote 8 [t2v|i2v|r2v]`（`--max-credits 0`，不生成、不扣费）。验证：`python3 validate_flow.py`（假 gflow）与 `python3 validate_images.py`。
 
 ## 冷启动与模型缓存
 

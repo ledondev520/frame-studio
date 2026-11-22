@@ -8,7 +8,7 @@
   <title>映室 · 影像创作工作台</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23dff49c'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%231f2d11' stroke-width='2.4'/%3E%3Ccircle cx='16' cy='16' r='3.4' fill='%231f2d11'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css?v=fastgpu2">
-  <script src="app.js?v=flow1" defer></script>
+  <script src="app.js?v=flow3" defer></script>
 </head>
 <body>
   <header class="top">
@@ -71,6 +71,20 @@
             <span id="count">0 / 4000</span>
           </div>
 
+          <div id="refBox" hidden>
+            <label class="refAdd" for="refInput">＋ 参考图</label>
+            <input id="refInput" type="file" accept="image/png,image/jpeg" multiple hidden>
+            <span id="refThumbs" class="refThumbs"></span>
+            <fieldset id="refUse" class="modelPick" hidden>
+              <legend>参考图用途</legend>
+              <div class="modelOptions">
+                <label><input type="radio" name="refUse" value="frame" checked><span>作为首帧（图生视频）</span></label>
+                <label><input type="radio" name="refUse" value="refs"><span>作为人物/物体/风格参考</span></label>
+              </div>
+            </fieldset>
+            <p class="sub" id="refHint"></p>
+          </div>
+
           <fieldset id="imageCanvas" class="modelPick" hidden>
             <legend>图片画幅</legend>
             <div class="modelOptions threeCols">
@@ -85,20 +99,22 @@
               <span id="lengthLabel">成片时长</span>
               <output id="durationText" for="duration">15 秒</output>
             </label>
-            <input type="range" id="duration" min="15" max="75" step="15" value="15" list="durationTicks">
+            <input type="range" id="duration" min="10" max="120" step="5" value="15" list="durationTicks">
             <datalist id="durationTicks">
+              <option value="10"></option>
               <option value="15"></option>
               <option value="30"></option>
-              <option value="45"></option>
               <option value="60"></option>
-              <option value="75"></option>
+              <option value="90"></option>
+              <option value="120"></option>
             </datalist>
             <div id="durationStops" class="rangeStops" role="group" aria-label="可选时长">
+              <button type="button" data-sec="10" aria-pressed="false">10秒</button>
               <button type="button" data-sec="15" aria-pressed="true">15秒</button>
               <button type="button" data-sec="30" aria-pressed="false">30秒</button>
-              <button type="button" data-sec="45" aria-pressed="false">45秒</button>
               <button type="button" data-sec="60" aria-pressed="false">60秒</button>
-              <button type="button" data-sec="75" aria-pressed="false">75秒</button>
+              <button type="button" data-sec="90" aria-pressed="false">90秒</button>
+              <button type="button" data-sec="120" aria-pressed="false">120秒</button>
             </div>
           </div>
 

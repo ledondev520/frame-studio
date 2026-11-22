@@ -213,3 +213,57 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False):
     if not chunk:break
     h.wfile.write(chunk);left-=len(chunk)
   except (BrokenPipeError,ConnectionResetError):pass
+
+# ---- Segment stitching and the seam check (Flow renders one clip per segment; the GPU path stitches on its worker) ----
+FPS=24
+EDGE_FADE=0.01   # seconds of audio fade at each join, enough to avoid a click without audibly dipping continuous music
+
+def _probe(path,entries,stream):
+ o=subprocess.run(['ffprobe','-v','error','-select_streams',stream,'-show_entries',entries,'-of','default=nw=1:nk=1',str(path)],capture_output=True,text=True,check=True).stdout.split()
+ return o
+
+def stitch(clips,dest,continued):
+ """Join clips in order into one MP4 with no visible seam. A clip that continues from the previous clip's last frame (continued[i])
+ opens with a copy of that frame, so its first frame is dropped; every clip is normalised to one size, frame rate and stereo 48 kHz
+ audio (a clip without audio gets silence, never a failed stitch) and its audio edges get a short fade. Returns the join times (s)."""
+ w,h=[int(x) for x in _probe(clips[0],'stream=width,height','v:0')[:2]]
+ cmd=['ffmpeg','-y','-nostdin','-loglevel','error'];parts=[];times=[];total=0.0;extra=len(clips)
+ for p in clips:cmd+=['-i',str(p)]
+ for i,p in enumerate(clips):
+  trim=1/FPS if continued[i] else 0.0
+  vdur=float((_probe(p,'stream=duration','v:0') or _probe(p,'format=duration','v:0') or ['0'])[0])-trim
+  has_audio=bool(_probe(p,'stream=codec_type','a:0'))
+  if not has_audio:cmd+=['-f','lavfi','-t',f'{vdur+trim:.3f}','-i','anullsrc=r=48000:cl=stereo'];asrc=extra;extra+=1
+  else:asrc=i
+  parts.append(f'[{i}:v]'+(f'trim=start_frame=1,' if trim else '')+f'setpts=PTS-STARTPTS,fps={FPS},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{i}]')
+  parts.append(f'[{asrc}:a]'+(f'atrim=start={trim:.5f},' if trim else '')+f'asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,atrim=end={vdur:.5f},afade=t=in:d={EDGE_FADE},afade=t=out:st={max(vdur-EDGE_FADE,0):.5f}:d={EDGE_FADE}[a{i}]')
+  total+=vdur
+  if i<len(clips)-1:times.append(total)
+ parts.append(''.join(f'[v{i}][a{i}]' for i in range(len(clips)))+f'concat=n={len(clips)}:v=1:a=1[v][a]')
+ cmd+=['-filter_complex',';'.join(parts),'-map','[v]','-map','[a]','-c:v','libx264','-preset','veryfast','-crf','18','-c:a','aac','-b:a','192k','-movflags','+faststart','-f','mp4',str(dest)]
+ subprocess.run(cmd,check=True,capture_output=True)
+ return times
+
+def _frames(path,start,n,size=(64,36)):
+ o=subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-ss',f'{max(start,0):.4f}','-i',str(path),'-frames:v',str(n),'-vf',f'scale={size[0]}:{size[1]},format=gray','-f','rawvideo','-'],capture_output=True,check=True).stdout
+ k=size[0]*size[1];return [o[i:i+k] for i in range(0,len(o)-k+1,k)]
+
+def _diff(a,b):return sum(abs(x-y) for x,y in zip(a,b))/len(a)
+
+JUMP_MIN=14.0    # mean grey-level change (0-255) between neighbouring frames that is never just motion
+JUMP_RATIO=4.0   # ... and it must also stand out from the video's own frame-to-frame change
+
+def join_report(path,times):
+ """Check every join of the final video for a visible jump. Compares each pair of neighbouring frames around the join with the
+ video's own typical frame-to-frame change. Returns {'joins':[{'t','diff'}],'baseline','jumps':[join numbers],'ok'}."""
+ end=float(_probe(path,'format=duration','v:0')[0])
+ mids=[(a+b)/2 for a,b in zip([0.0]+times,times+[end])]   # middle of every segment: motion with no join nearby
+ base=[]
+ for m in mids:
+  f=_frames(path,m,5);base+=[_diff(a,b) for a,b in zip(f,f[1:])]
+ baseline=sorted(base)[len(base)//2] if base else 0.0
+ joins=[]
+ for t in times:
+  f=_frames(path,t-3/FPS,7);joins.append({'t':round(t,2),'diff':round(max((_diff(a,b) for a,b in zip(f,f[1:])),default=0.0),2)})
+ jumps=[i+1 for i,j in enumerate(joins) if j['diff']>max(JUMP_MIN,JUMP_RATIO*baseline)]
+ return {'joins':joins,'baseline':round(baseline,2),'jumps':jumps,'ok':not jumps}

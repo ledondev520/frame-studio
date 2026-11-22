@@ -74,7 +74,7 @@ def need(c,t):
 def device_compatible_with_pending(c,dev,t):
     workers=[wr for wid,wr in _live_workers(c,t).items() if device(wid)==dev]
     if not workers:return True
-    jobs=list(c.execute("select * from jobs where state in ('planning','queued')"))
+    jobs=list(c.execute("select * from jobs where state in ('planning','queued') and "+GPU))
     if any(_compatible(wr,j) for wr in workers for j in jobs):return True
     open_jobs=list(c.execute("select distinct j.* from jobs j join shot_tasks s on s.job_id=j.id and s.epoch=j.lease where j.state='running' and s.state='open'"))
     return any(_compatible(wr,j) for wr in workers for j in open_jobs)
