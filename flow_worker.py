@@ -44,6 +44,9 @@ class ClipError(Exception):
     def __init__(self, msg, requeue=False):
         super().__init__(msg); self.requeue = requeue
 
+class ClipDeliveryError(ClipError):
+    """A generated clip exists in Flow; do not submit another render."""
+
 def clip_len(sec):
     return min(LENGTHS.get(MODEL, (4, 6, 8)), key=lambda x: (abs(x - sec), -x))
 
@@ -96,13 +99,28 @@ def clip_args(sec, aspect, out, cap, frame=None, refs=()):
     if frame: a += ['--initial-frame', str(frame)]
     else:
         for r in refs: a += ['--ref', str(r)]
-    return a + ['--model', MODEL, '--duration', str(clip_len(sec)), '--resolution', RESOLUTION, '--aspect', aspect, '--max-credits', str(cap), '--out-file', str(out), '--json', '--profile', PROFILE]
+    return a + ['--model', MODEL, '--duration', str(clip_len(sec)), '--resolution', RESOLUTION, '--aspect', aspect, '--max-credits', str(cap), '--out-dir', str(out.parent), '--out-file', str(out), '--json', '--profile', PROFILE]
 
 def image_args(aspect, out, refs=()):
     """t2i from text; i2i when reference images are given (each --ref is a local path, uploaded by gflow)."""
     a = ['image', 'i2i' if refs else 't2i']
     for r in refs: a += ['--ref', str(r)]
     return a + ['--model', IMAGE_MODEL, '--aspect', aspect, '-n', '1', '--out-file', str(out), '--json', '--profile', PROFILE]
+
+def recover_clip(job, media_id, out):
+    if not isinstance(media_id, str) or not re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', media_id):
+        raise ClipDeliveryError('Flow 已生成视频，但没有返回可用于取回原片的媒体编号')
+    try:
+        rc, _, _ = run(['data', 'download', media_id, '--out', str(out.parent), '--profile', PROFILE, '--json'], job)
+        recovered = out.parent / (media_id + '.mp4')
+        if rc == 0:
+            with recovered.open('rb') as stream:
+                if media.video_file(stream, recovered.stat().st_size):
+                    recovered.replace(out)
+                    return out
+    except (OSError, ClipError) as exc:
+        raise ClipDeliveryError(f'Flow 已生成视频，原片取回失败；媒体编号 {media_id}') from exc
+    raise ClipDeliveryError(f'Flow 已生成视频，原片取回失败；媒体编号 {media_id}')
 
 def render(job, args, out, what):
     # gflow changes the requested image extension to the format returned by Flow.
@@ -120,6 +138,8 @@ def render(job, args, out, what):
         e = envelope(o)
         charged, nxt = e.get('charged', 'maybe'), e.get('next_action', 'none')
         why = imgapi.scrub(str(e.get('detail') or e.get('title') or err.strip()[-160:] or '未知错误'))[:200]
+        if args[0] == 'video' and e.get('type') == 'https://gflow-cli.dev/errors/media-download' and charged == 'yes':
+            return recover_clip(job, e.get('operation_id'), out)
         if code == 45: raise ClipError(f"单镜报价 {e.get('quoted')} 积分，超过上限 {CAP}，未扣积分：{why}")
         if code in (3, 8, 12, 14) or nxt == 'reauth':
             if charged == 'no': raise ClipError('Google Flow 登录已失效，服务端正在恢复，稍后自动重试', requeue=True)
@@ -326,6 +346,8 @@ def work(job):
         process(job)
     except LeaseLost:
         print('lease lost', job['id'], flush=True)
+    except ClipDeliveryError as e:
+        release(job, 'failed', str(e))
     except ClipError as e:
         if e.requeue: set_auth(False, str(e))
         if video: fall_back(job, str(e))
