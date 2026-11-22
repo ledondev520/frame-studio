@@ -6,6 +6,7 @@ from pathlib import Path
 GEMINI_MODEL = 'gemini-2.5-flash-image'
 GEMINI_BASE = os.environ.get('H3_GEMINI_BASE', 'https://generativelanguage.googleapis.com/v1beta')
 GEMINI_ENV = os.environ.get('H3_GEMINI_ENV', '/root/.gemini.env')   # systemd also loads it into the unit (EnvironmentFile), the service user cannot open /root
+OPENAI_ENV = os.environ.get('H3_OPENAI_ENV', '/root/.openai.env')   # same for H3_OPENAI_API_KEY (root 600)
 OPENAI_MODEL = os.environ.get('H3_OPENAI_IMAGE_MODEL', 'gpt-image-2.6-sunburst')   # id from OpenAI's model page; images.generations and images.edits
 OPENAI_BASE = os.environ.get('H3_OPENAI_BASE', 'https://api.openai.com/v1')
 OPENAI_SIZE = {'1:1': '1024x1024', '4:3': '1536x1024', '3:4': '1024x1536'}
@@ -15,16 +16,18 @@ TIMEOUT = 120
 class Unavailable(Exception): pass   # not configured: the step is skipped
 class Failed(Exception): pass
 
-def gemini_key():
-    if os.environ.get('GEMINI_API_KEY', '').strip(): return os.environ['GEMINI_API_KEY'].strip()
+def secret(name, path):
+    """A key from the environment, else from its env file (systemd loads the same file into the unit). Never logged."""
+    if os.environ.get(name, '').strip(): return os.environ[name].strip()
     try:
-        for line in Path(GEMINI_ENV).read_text().splitlines():
-            m = re.fullmatch(r'\s*(?:export\s+)?GEMINI_API_KEY\s*=\s*(.*?)\s*', line)
+        for line in Path(path).read_text().splitlines():
+            m = re.fullmatch(r'\s*(?:export\s+)?' + name + r'\s*=\s*(.*?)\s*', line)
             if m: return m[1].strip('\'"')
     except OSError: pass
     return ''
 
-def openai_key(): return os.environ.get('H3_OPENAI_API_KEY', '').strip()
+def gemini_key(): return secret('GEMINI_API_KEY', GEMINI_ENV)
+def openai_key(): return secret('H3_OPENAI_API_KEY', OPENAI_ENV)
 
 def scrub(text):
     for k in (gemini_key(), openai_key()):
