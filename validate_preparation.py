@@ -16,10 +16,10 @@ def run():
         try:r=urllib.request.urlopen(req,timeout=5)
         except urllib.error.HTTPError as e:r=e
         assert r.code==status,(r.code,r.read())
-    base=dict(worker_id='images',gpu='NVIDIA A100-SXM4-80GB',memory_mib=81920,precision='image-bf16')
+    base=dict(worker_id='images',gpu='NVIDIA A100-SXM4-80GB',memory_mib=81920,precision='bf16')
     try:
         with patch.object(threading.Thread,'start'):
-            client=Preparation(url,{'worker_id':'images','worker_key':'prep-test-only'},'image-bf16',base['gpu'],81920)
+            client=Preparation(url,{'worker_id':'images','worker_key':'prep-test-only'},'bf16',base['gpu'],81920)
         (root/'one.safetensors').write_bytes(b'a'*7)
         (root/'two.safetensors.incomplete').write_bytes(b'b'*11)
         client.weights(root,{'one.safetensors':7,'two.safetensors':11,'config.json':9})
@@ -28,7 +28,7 @@ def run():
         post({**base,**snapshot,'bytes_done':19},status=400)
         post({**base,**snapshot,'stage':'fake'},status=400)
         with server.db() as c:
-            for mode,device in [('image-bf16','images'),('quantized','videos')]:
+            for mode,device in [('bf16','images'),('quantized','videos')]:
                 c.execute('insert into pool_signal values(?,?,?,?)',(device,mode,'loading',t+600))
                 c.execute("insert into jobs(id,state,shots,precision,created,updated,tries) values(?,'queued','[]',?,?,?,0)",(device,mode,t,t))
         client.report(snapshot)
@@ -41,16 +41,16 @@ def run():
             assert video['preparation'][0]['stage']=='environment'
             assert len(server.fleet.cluster_summary(c,t)['preparation'])==2
             c.execute('update pool_preparation set seen=? where device=?',(t-100,'images'))
-            assert preparation.visible(c,t,'image-bf16')[0]['stale']
+            assert preparation.visible(c,t,'bf16')[0]['stale']
         (root/'two.safetensors').write_bytes(b'b'*11);assert client.snapshot()['bytes_done']==18
         client.weights(root,{'one.safetensors':7,'two.safetensors':11});assert client.snapshot()['stage']=='cache' and client.snapshot()['reused_bytes']==18
         client.stage('loading');client.report(client.snapshot())
         with server.db() as c:
-            p=preparation.visible(c,t,'image-bf16')[0];assert p['stage']=='loading' and p['bytes_total']==0
+            p=preparation.visible(c,t,'bf16')[0];assert p['stage']=='loading' and p['bytes_total']==0
         client.stage('ready');client.report(client.snapshot())
-        with server.db() as c:assert not preparation.visible(c,t,'image-bf16')
+        with server.db() as c:assert not preparation.visible(c,t,'bf16')
         close_all(failed=True)
-        with server.db() as c:assert preparation.visible(c,t,'image-bf16')[0]['stage']=='failed'
+        with server.db() as c:assert preparation.visible(c,t,'bf16')[0]['stage']=='failed'
         assert client.stop.is_set(),'A failed startup must stop its progress heartbeat'
         print('PASS cached bytes, partial-file exclusion, phase transitions, auth, mode isolation, stale feedback, no premature readiness')
     finally:http.shutdown();http.server_close()

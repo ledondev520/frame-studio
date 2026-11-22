@@ -14,6 +14,7 @@ def initialize(data):
 def driveid(r):
  m=re.fullmatch(r'https://drive\.google\.com/file/d/([A-Za-z0-9_-]{10,160})/view(?:\?usp=(?:sharing|drive_link))?',r['result'] or '')
  return m.group(1) if m and r['state']=='done' else None
+def local(r):return 'renderer' in r.keys() and r['renderer']=='flow' and r['state']=='done'  # rendered on the VPS itself: no Drive copy to sync
 def image_job(r):return 'precision' in r.keys() and r['precision']=='image-bf16'
 def path(data,id,image=False):return data/'media'/(hashlib.sha256(id.encode()).hexdigest()+('.png' if image else '.mp4'))
 def ready(data,r):return bool(r['media_sha'] and path(data,r['id'],image_job(r)).is_file())
@@ -176,7 +177,7 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False):
  with db() as c:
   visitor=None if watch_ok else h.visitor(c)
   r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
-  if not r or (visitor and r['visitor']!=visitor) or not driveid(r) or not ready(data,r):fail(404,'此成片尚未同步站内预览')
+  if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r):fail(404,'此成片尚未同步站内预览')
   etag='"'+r['media_sha']+'"'
  target=path(data,jid,image_job(r))
  if preview:

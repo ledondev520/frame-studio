@@ -1,4 +1,4 @@
-"""Hydrogen expands a brief into one native H3-Image prompt."""
+"""Hydrogen expands a brief into one detailed text-to-image prompt (rendered by Flow Nano Banana)."""
 import json, time, urllib.error
 import director
 
@@ -22,7 +22,7 @@ def plan(d,keys,fail,emit=None):
     gen_cfg={'responseMimeType':'application/json','responseSchema':{'type':'ARRAY','items':{'type':'STRING'},'minItems':2,'maxItems':2},'thinkingConfig':{'thinkingLevel':'LOW'},'maxOutputTokens':16384}
     if d.get('avoid'):gen_cfg['temperature']=0.95
     body={'systemInstruction':{'parts':[{'text':
-        'You are an art director writing one precise prompt for MiniMax H3-Image, a text-to-image model. '
+        'You are an art director writing one precise prompt for a text-to-image model (Nano Banana). '
         'Return exactly one JSON array with two strings: first a rich, detailed readable Chinese description without character count limits, then a thorough, richly elaborated coherent English visual prompt without word count limits. '
         'Preserve the user’s subject, count, relationships, style, setting and constraints. Elaborate subject appearance and action, '
         'spatial arrangement, foreground/background, composition, viewpoint, lighting, color palette, material texture and atmosphere. '

@@ -220,13 +220,13 @@ def preempt_and_orphan_reclaim():
     cl.get.side_effect=lambda ep:SimpleNamespace(endpoint=ep,accelerator=SimpleNamespace(value='H100'))
     with patch.object(m,'StateStore'),patch.object(m,'creds'),patch.object(m,'PublicColab',return_value=cl),patch.object(m.Slot,'initialize') as start,patch.object(m.Slot,'register'),patch.object(m.Slot,'attach'):
         s_busy=m.Slot(0);s_busy.cache.update(endpoint=busy_ep,mode='quantized',born=t-100,last=t);s_busy.persist()
-        s_idle_img=m.Slot(1);s_idle_img.cache.update(endpoint='runtimes/h3-'+'c'*24,mode='image-bf16',born=t-20,last=t-5);s_idle_img.persist()
+        s_idle_img=m.Slot(1);s_idle_img.cache.update(endpoint='runtimes/h3-'+'c'*24,mode='bf16',born=t-20,last=t-5);s_idle_img.persist()
         s_new=m.Slot(2)
         with m.database() as c:
             m.setup(c)
             c.execute("insert into workers values(?,'H100',?)",(s_busy.device+'/gpu',t))
             c.execute("insert into workers values(?,'A100',?)",(s_idle_img.device+'/gpu',t))
-            c.execute("insert into worker_modes values(?,'image-bf16')",(s_idle_img.device+'/gpu',))
+            c.execute("insert into worker_modes values(?,'bf16')",(s_idle_img.device+'/gpu',))
             c.execute("insert into jobs(id,shots,seconds,state,route,prompt,wid,lease,deadline) values('run1','[]',15,'running','continuous','t',?,'l1',?)",(s_busy.device+'/gpu',t+600))
             c.execute("insert into jobs(id,shots,seconds,state,route,prompt) values('q1','[]',15,'queued','continuous','t')")
             c.execute("insert into jobs(id,shots,seconds,state,route,prompt) values('q2','[]',15,'queued','continuous','t')")
@@ -237,7 +237,7 @@ def preempt_and_orphan_reclaim():
         start.assert_called_once()
         # 2) q2 still needs a quantized GPU -> s_idle_img (idle only 5s ago, well below IDLE=300s!) immediately preempts itself!
         s_idle_img.step()
-        assert 'runtimes/h3-'+'c'*24 in freed,'Idle image-bf16 slot must immediately release for queued video job'
+        assert 'runtimes/h3-'+'c'*24 in freed,'Idle bf16 slot must immediately release for queued quantized job'
         assert not s_idle_img.cache.get('endpoint')
         # 3) Busy Slot 0 still sweeps newly discovered orphan h3-* VMs periodically without touching its own busy VM or user notebooks!
         orphan2='runtimes/h3-'+'d'*24

@@ -40,7 +40,7 @@ jobs:
           python3 validate_worker_loop.py
           python3 validate_comfy_workflow.py
           python3 validate_images.py
-          python3 validate_image_worker.py
+          python3 validate_flow.py
           python3 validate_planning.py
           python3 validate_model_cache.py
           python3 - <<'PY'

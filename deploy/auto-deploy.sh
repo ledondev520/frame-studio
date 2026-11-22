@@ -100,7 +100,7 @@ echo "[h3-deploy] Running pre-deploy validation checks..."
   python3 validate_worker_loop.py >/dev/null
   python3 validate_comfy_workflow.py >/dev/null
   python3 validate_images.py >/dev/null
-  python3 validate_image_worker.py >/dev/null
+  python3 validate_flow.py >/dev/null
   python3 validate_planning.py >/dev/null
   python3 validate_model_cache.py >/dev/null
   if command -v node >/dev/null 2>&1; then
