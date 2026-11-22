@@ -54,13 +54,13 @@ _open = urllib.request.build_opener(_NoRedirect).open
 
 def mime(p): return 'image/png' if str(p).lower().endswith('.png') else 'image/jpeg'
 
-def post(url, headers, body, ctype='application/json'):
-    for attempt in (0, 1):
+def post(url, headers, body, ctype='application/json', *, attempts=2, timeout=TIMEOUT):
+    for attempt in range(attempts):
         try:
             req = urllib.request.Request(url, data=body, headers={'Content-Type': ctype, **headers})
-            return json.load(_open(req, timeout=TIMEOUT))
+            return json.load(_open(req, timeout=timeout))
         except urllib.error.HTTPError as e:
-            if e.code in (500, 502, 503, 504) and not attempt: time.sleep(3); continue   # a 429 is a quota verdict (next key), not worth a retry
+            if e.code in (500, 502, 503, 504) and attempt + 1 < attempts: time.sleep(3); continue   # a 429 is a quota verdict (next key), not worth a retry
             try: err = json.loads(e.read()).get('error') or {}
             except Exception: err = {}
             reason = str(err.get('code') or err.get('type') or err.get('status') or '')

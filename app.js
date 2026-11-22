@@ -180,15 +180,16 @@ function paintMode() {
   const image = creationKind === 'image';
   $('promptMeta').textContent = image ? '主体 · 构图 · 光线 · 风格' : '画面 · 动作 · 声音 · 对白';
   // The owner's new videos (not continuations) are rendered by Flow while it is up; images always are. Display only, never a choice.
-  const flowVideo = !image && role === 'owner' && flowInfo?.online && !parentId ? flowInfo.video : '';
+  const videoModel = flowInfo?.online ? flowInfo.video : (flowInfo?.video_api ? 'Gemini API · Omni 1.2 Flash' : '');
+  const flowVideo = !image && role === 'owner' && !parentId ? videoModel : '';
   $('videoDuration').hidden = image;
   if ($('videoQuality')) $('videoQuality').hidden = image || !!flowVideo;
   $('imageCanvas').hidden = !image;
-  $('refBox').hidden = !(role === 'owner' && !parentId && (image || flowInfo?.online));
+  $('refBox').hidden = !(role === 'owner' && !parentId && (image || flowVideo));
   $('refUse').hidden = image || !refs.length;
   $('refHint').textContent = image
     ? (refs.length ? '已上传参考图：下方文字作为修改要求，例如“把背景换成雨夜”（最多 4 张）。' : '可选：上传参考图，再用文字写修改要求（图生图）。')
-    : (refs.length ? (refUse() === 'frame' ? '第一段从这张图开始，之后逐段无缝衔接。' : '第一段按参考图保持人物、物体与风格一致（最多 7 张）。') : '可选：上传首帧图或人物/物体/风格参考图。');
+    : (refs.length ? (refUse() === 'frame' ? '第一段从这张图开始，之后逐段无缝衔接。' : `第一段按参考图保持人物、物体与风格一致（最多 ${flowInfo?.online ? 7 : 6} 张）。`) : '可选：上传首帧图或人物/物体/风格参考图。');
 
   for (const el of document.querySelectorAll('[name=creationKind]')) {
     el.checked = el.value === creationKind;
@@ -238,7 +239,7 @@ function dropRefs() {
 async function addRefs(files) {
   try {
     for (const f of files) {
-      if (refs.length >= (creationKind === 'image' ? 4 : 7)) throw new Error('参考图已达上限');
+      if (refs.length >= (creationKind === 'image' ? 4 : (flowInfo?.online ? 7 : 6))) throw new Error('参考图已达上限');
       const res = await fetch('api/upload', { method: 'POST', credentials: 'same-origin', body: f });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || '上传失败');
@@ -937,7 +938,7 @@ function buildJobCard(j) {
 
   // 3b. What Flow will cost (known once the director has split the video) and anything worth knowing: a fallback to the GPU, the seam check
   const segs = (j.shots || []).map(x => x.seconds).filter(n => n > 0);
-  if (j.renderer === 'flow' && !isImage && j.credits > 0 && (j.state === 'queued' || j.state === 'running')) {
+  if (j.renderer === 'flow' && flowInfo?.online && !j.gpu?.startsWith('Gemini API') && !isImage && j.credits > 0 && (j.state === 'queued' || j.state === 'running')) {
     const n10 = segs.filter(n => n <= 10).length;
     card.append(tx('p', `预计消耗约 ${j.credits} 积分 · ${segs.length} 段（${[n10 ? n10 + '×10 秒' : '', segs.length - n10 ? segs.length - n10 + '×15 秒' : ''].filter(Boolean).join(' + ')}）`, 'statusLine'));
   }

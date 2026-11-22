@@ -21,7 +21,7 @@ def run():
   try:
    cookie=req('state')[1]['Set-Cookie'].split(';')[0];other=req('state')[1]['Set-Cookie'].split(';')[0]
    req('create',{'kind':'image','prompt':'x','request_id':uuid.uuid4().hex},cookie,status=503)   # no GPU fallback: Flow offline means unavailable
-   with server.db() as c:c.execute("INSERT INTO flow_status VALUES(1,?,1,'Flow Omni 1.2 Flash','Flow Nano Banana 2.1',100,'')",(server.now(),))
+   with server.db() as c:c.execute("INSERT INTO flow_status(id,seen,auth,model,image_model,cap,message) VALUES(1,?,1,'Flow Omni 1.2 Flash','Flow Nano Banana 2.1',100,'')",(server.now(),))
    data={'kind':'image','prompt':'清晨山间的茶馆，招牌写“山间茶事”','request_id':uuid.uuid4().hex}
    j=req('create',data,cookie)[0]['job'];assert j['kind']=='image' and j['seconds']==0 and j['aspect']=='landscape' and j['renderer']=='flow'
    assert req('create',data,cookie)[0]['job']['id']==j['id']

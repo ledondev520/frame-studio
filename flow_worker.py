@@ -13,8 +13,9 @@ Service:      xvfb-run -a python3 flow_worker.py      (deploy/h3-flow.service)
 Quote only:   python3 flow_worker.py quote [seconds] [t2v|i2v|r2v]   (free: cap 0 refuses before anything is submitted)
 """
 import hashlib, json, os, re, secrets, shutil, signal, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
-import checkpoints, imgapi, media, refs, server
+import checkpoints, imgapi, media, refs, server, videoapi
 
 _venv = Path('/opt/h3-studio/flow-venv/bin/gflow')
 BIN = os.environ.get('H3_FLOW_BIN') or (str(_venv) if _venv.is_file() else 'gflow')   # deploy/install-flow.sh puts it in the venv
@@ -44,6 +45,9 @@ class ClipError(Exception):
     def __init__(self, msg, requeue=False):
         super().__init__(msg); self.requeue = requeue
 
+class FlowUnavailable(ClipError):
+    """Flow confirmed a service failure before charging this shot."""
+
 class ClipDeliveryError(ClipError):
     """A generated clip exists in Flow; do not submit another render."""
 
@@ -54,8 +58,8 @@ def beat(job=None, pct=None, msg=None):
     """Heartbeat for the site and, while a job runs, its lease. Raises LeaseLost if the web service re-queued the job."""
     t = server.now()
     with server.db() as c:
-        c.execute("INSERT INTO flow_status(id,seen,auth,model,image_model,cap) VALUES(1,?,0,?,?,?) ON CONFLICT(id) DO UPDATE SET seen=excluded.seen,model=excluded.model,image_model=excluded.image_model,cap=excluded.cap",
-                  (t, VIDEO_NAME, IMAGE_NAME, CAP))
+        c.execute("INSERT INTO flow_status(id,seen,auth,model,image_model,cap,video_api) VALUES(1,?,0,?,?,?,?) ON CONFLICT(id) DO UPDATE SET seen=excluded.seen,model=excluded.model,image_model=excluded.image_model,cap=excluded.cap,video_api=excluded.video_api",
+                  (t, VIDEO_NAME, IMAGE_NAME, CAP, int(bool(imgapi.gemini_key()))))
         if job and not c.execute("UPDATE jobs SET deadline=?,updated=?,progress=COALESCE(?,progress),message=COALESCE(?,message) WHERE id=? AND lease=? AND state='running'",
                                  (t + 900, t, pct, msg, job['id'], job['lease'])).rowcount:
             raise LeaseLost()
@@ -79,7 +83,7 @@ def run(args, job=None, limit=CLIP_TIMEOUT):
             except subprocess.TimeoutExpired:
                 beat(job)
                 if time.monotonic() > end:
-                    raise ClipError('Flow 调用超时；可能已扣除积分，请先到 Flow 项目中核对再重新提交')
+                    raise ClipDeliveryError('Flow 调用超时；可能已扣除积分，请先到 Flow 项目中核对再重新提交')
     finally:
         if p.poll() is None:
             os.killpg(p.pid, signal.SIGKILL); p.communicate()
@@ -134,17 +138,33 @@ def render(job, args, out, what):
             for candidate in outputs:
                 if candidate.is_file():
                     return candidate
+            if args[0] == 'video': raise ClipDeliveryError('Flow 已结束但没有交付视频文件，请核对原片')
             raise ClipError(f'Flow {what}已结束，但没有找到输出文件')
         e = envelope(o)
         charged, nxt = e.get('charged', 'maybe'), e.get('next_action', 'none')
         why = imgapi.scrub(str(e.get('detail') or e.get('title') or err.strip()[-160:] or '未知错误'))[:200]
         if args[0] == 'video' and e.get('type') == 'https://gflow-cli.dev/errors/media-download' and charged == 'yes':
             return recover_clip(job, e.get('operation_id'), out)
+        if args[0] == 'video' and e.get('type') == 'https://gflow-cli.dev/errors/content-policy':
+            raise ClipDeliveryError(f'Flow 拒绝了这段内容：{why}')
+        if args[0] == 'video' and e.get('generation_status') == 'MEDIA_GENERATION_STATUS_FAILED':
+            # Only technical terminal failures qualify. Policy or unspecified refusals stay on the job.
+            reasons = e.get('failure_reasons') or [e.get('error_message') or '']
+            if all(re.fullmatch(r'(?:PUBLIC_ERROR_)?(?:INTERNAL(?:_ERROR)?|BACKEND_ERROR|SERVICE_UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED)', str(r), re.I) for r in reasons):
+                raise FlowUnavailable('Flow 已确认生成失败：' + ', '.join(reasons))
+            raise ClipDeliveryError('Flow 未能生成这个镜头，请核对生成记录')
         if code == 45: raise ClipError(f"单镜报价 {e.get('quoted')} 积分，超过上限 {CAP}，未扣积分：{why}")
         if code in (3, 8, 12, 14) or nxt == 'reauth':
-            if charged == 'no': raise ClipError('Google Flow 登录已失效，服务端正在恢复，稍后自动重试', requeue=True)
+            if charged == 'no': raise FlowUnavailable('Google Flow 登录已失效，服务端正在恢复，稍后自动重试', requeue=True)
         elif charged == 'no' and nxt in ('retry', 'retry_after') and attempt < 2:
             time.sleep(RETRY_DELAY * (attempt + 1)); continue
+        if args[0] == 'video':
+            if charged != 'no':
+                raise ClipDeliveryError(f'Flow 结果待核对（扣费状态 {charged}）：{why}')
+            if nxt in ('retry', 'retry_after') or code == 31 or e.get('class') in (
+                'BrowserEngineUnavailableError', 'VideoModelSelectionError', 'ProfileAccessError', 'ConfigurationError',
+            ):
+                raise FlowUnavailable(f'Flow 未能生成视频：{why}')
         # Never re-run a paid generation that might already be billed.
         raise ClipError(f'Flow {what}失败（退出码 {code}，扣费状态 {charged}）：{why}')
 
@@ -154,11 +174,47 @@ def ref_files(ids):
     if not all(out): raise ClipError('参考图文件已过期，请重新上传后再提交')
     return out
 
-def render_clip(job, shot, out, aspect, frame=None):
+def api_shots(c, jid, spec):
+    return {r[0] for r in c.execute('SELECT shot FROM video_api_attempts WHERE job=? AND spec=?', (jid, spec))}
+
+def render_clip(job, ix, spec, shot, out, aspect, frame=None):
     if CAP < 1: raise ClipError('未配置 H3_FLOW_MAX_CREDITS_PER_CLIP，拒绝生成')
     if frame is None and shot.get('frame'): frame = ref_files([shot['frame']])[0]
-    r = [] if frame else ref_files(shot.get('refs'))
-    render(job, clip_args(shot['seconds'], aspect, out, CAP, frame, r) + ['--', shot['prompt']], out, '视频生成')   # '--': a prompt can never be read as an option
+    references = [] if frame else ref_files(shot.get('refs'))
+    with server.db() as c:
+        if ix in api_shots(c, job['id'], spec):
+            raise ClipDeliveryError('此镜已有 Gemini API 提交记录，请核对结果后再生成')
+    try:
+        if not signed_in() and imgapi.gemini_key():
+            raise FlowUnavailable('Flow 未登录')
+        render(job, clip_args(shot['seconds'], aspect, out, CAP, frame, references) + ['--', shot['prompt']], out, '视频生成')
+        return
+    except FlowUnavailable as exc:
+        if exc.requeue: set_auth(False, str(exc))
+        if job['visitor'] or job['parent'] or not imgapi.gemini_key(): raise
+    # Commit the reservation under the current lease before the single billed POST.
+    with server.db() as c:
+        if not c.execute("UPDATE jobs SET gpu=?,message=? WHERE id=? AND lease=? AND state='running'",
+                         (videoapi.NAME, 'Flow 不可用，正在通过 Gemini API 生成', job['id'], job['lease'])).rowcount:
+            raise LeaseLost()
+        if not c.execute('INSERT OR IGNORE INTO video_api_attempts(job,spec,shot) VALUES(?,?,?)',
+                         (job['id'], spec, ix)).rowcount:
+            raise ClipDeliveryError('此镜已有 Gemini API 提交记录，请核对结果后再生成')
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(videoapi.render, shot['prompt'], clip_len(shot['seconds']), aspect, RESOLUTION, frame, references, out)
+            while not wait([future], timeout=15).done: beat(job)
+            future.result()
+    except imgapi.Failed as exc:
+        if exc.code in (401, 404, 429):
+            raise ClipError(f'Gemini 视频 API 未受理请求：{exc}') from exc
+        raise ClipDeliveryError(f'Gemini 视频 API 未交付成片，请核对结果：{exc}') from exc
+    except imgapi.Unavailable as exc:
+        raise ClipError(str(exc)) from exc
+    except LeaseLost:
+        raise
+    except Exception as exc:
+        raise ClipDeliveryError('Gemini 视频 API 提交后中断，请核对结果') from exc
 
 def keep(job, ix, src):
     n = src.stat().st_size
@@ -206,7 +262,11 @@ def stitch(job, fp, shots):
         if times:   # every join of the final video is checked for a visible jump; a failed check never costs the delivered video
             try: note = seam_note(media.join_report(tmp, times))
             except Exception as e: note = '衔接检查未能完成'; print('join check failed:', type(e).__name__, imgapi.scrub(e), flush=True)
-        finish(job, tmp, sha, note=note)
+        with server.db() as c: api_count = len(api_shots(c, jid, fp))
+        name = VIDEO_NAME
+        if api_count:
+            name = videoapi.NAME if api_count == len(shots) else f'{VIDEO_NAME} + {videoapi.NAME}'
+        finish(job, tmp, sha, note=note, name=name, by=name if api_count else 'Google Flow')
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -227,7 +287,7 @@ def process_video(job, scratch):
         if continues(job, shots, ix):
             frame = scratch / f'{ix}.png'; last_frame(checkpoints.path(server.DATA, jid, ix - 1, fp), frame)
         out = scratch / f'{ix}.mp4'
-        render_clip(job, shot, out, aspect, frame)
+        render_clip(job, ix, fp, shot, out, aspect, frame)
         keep(job, ix, out)
     beat(job, 95, '正在拼接成片')
     stitch(job, fp, shots)
@@ -300,6 +360,8 @@ def claim(owner_images_only=False):
     with server.db() as c:
         # Images are quick and cost nothing, so they go first; gflow's profile lock allows one generation at a time.
         only = " AND precision='image-bf16' AND visitor IS NULL" if owner_images_only else ''   # signed out: only what the API renderers can finish
+        if owner_images_only and imgapi.gemini_key():
+            only = " AND visitor IS NULL AND parent IS NULL"
         r = c.execute("SELECT * FROM jobs WHERE state='queued' AND renderer='flow'" + only + " ORDER BY precision='image-bf16' DESC,created,id LIMIT 1").fetchone()
         if not r: return None
         if (r['tries'] or 0) >= MAX_TRIES:
@@ -353,13 +415,17 @@ def work(job):
         if video: fall_back(job, str(e))
         else: release(job, 'queued' if e.requeue else 'failed', str(e))
     except SystemExit:   # SIGTERM mid-job: a clip may be billed but undelivered, so Flow never re-runs it; a video goes to the GPU
-        if video: fall_back(job, 'Flow 服务重启')
+        with server.db() as c: submitted = api_shots(c, job['id'], checkpoints.spec(job))
+        if submitted: release(job, 'failed', 'Gemini API 提交后服务重启，请核对结果')
+        elif video: fall_back(job, 'Flow 服务重启')
         elif job['precision'] == 'image-bf16': release(job, 'queued', 'Flow 服务重启，稍后自动重试')
         else: release(job, 'failed', 'Flow 服务重启，参考图视频不会自动重跑以免重复扣积分，请重新提交。')
         raise
     except Exception as e:
         print('flow job failed:', type(e).__name__, imgapi.scrub(e), flush=True)
-        if video: fall_back(job, f'渲染出错 {type(e).__name__}')
+        with server.db() as c: submitted = api_shots(c, job['id'], checkpoints.spec(job))
+        if video and submitted: release(job, 'failed', 'Gemini API 提交后处理失败，请核对原片')
+        elif video: fall_back(job, f'渲染出错 {type(e).__name__}')
         else: release(job, 'failed', 'Flow 渲染失败，请稍后重新提交。')
 
 def lock_home():

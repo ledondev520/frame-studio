@@ -52,6 +52,7 @@ def setup():
   c.executescript("""CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, request TEXT UNIQUE, prompt TEXT, shots TEXT, seconds INTEGER, state TEXT, progress INTEGER, message TEXT, created INTEGER, updated INTEGER, wid TEXT, gpu TEXT, lease TEXT, deadline INTEGER, tries INTEGER DEFAULT 0, result TEXT);
   CREATE TABLE IF NOT EXISTS worker_modes(id TEXT PRIMARY KEY,precision TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS flow_status(id INTEGER PRIMARY KEY CHECK(id=1),seen INTEGER,auth INTEGER,model TEXT,image_model TEXT,cap INTEGER,message TEXT);
+  CREATE TABLE IF NOT EXISTS video_api_attempts(job TEXT NOT NULL,spec TEXT NOT NULL,shot INTEGER NOT NULL,PRIMARY KEY(job,spec,shot));
   CREATE TABLE IF NOT EXISTS pairs(verifier TEXT PRIMARY KEY, device TEXT, gpu TEXT, code TEXT UNIQUE, expiry INTEGER, approved INTEGER DEFAULT 0);
   CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY,gpu TEXT,seen INTEGER);
   CREATE TABLE IF NOT EXISTS drafts(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT,updated INTEGER);
@@ -60,6 +61,9 @@ def setup():
   CREATE TABLE IF NOT EXISTS throttles(ip TEXT PRIMARY KEY,minute INTEGER,n INTEGER);
   CREATE INDEX IF NOT EXISTS job_queue ON jobs(state,created);
   """)
+  c.execute('BEGIN IMMEDIATE')
+  if 'video_api' not in {r[1] for r in c.execute('PRAGMA table_info(flow_status)')}:
+   c.execute('ALTER TABLE flow_status ADD COLUMN video_api INTEGER NOT NULL DEFAULT 0')
   c.execute(sampling.TABLE)
   c.execute(preparation.TABLE)
   c.execute(shot_tasks.TABLE)
@@ -84,7 +88,7 @@ def online_modes(c):
 def flow_state(c):
  # Written by flow_worker.py. It is the only thing that switches Flow on: no fresh signed-in heartbeat, no Flow jobs.
  r=c.execute('SELECT * FROM flow_status WHERE id=1').fetchone()
- return {'online':bool(r and r['auth'] and now()-r['seen']<120),'video':r['model'] if r else None,'image':r['image_model'] if r else None}
+ return {'online':bool(r and r['auth'] and now()-r['seen']<120),'video_api':bool(r and r['video_api'] and now()-r['seen']<120),'video':r['model'] if r else None,'image':r['image_model'] if r else None}
 def flow_health():
  # Internal only (/api/health): never raises, so it cannot fail a deploy health check.
  try:
@@ -97,12 +101,15 @@ def flow_reason(c):
  # Why Flow cannot take a job right now; '' while it is online. Shown to the owner on every job that falls back.
  r=c.execute('SELECT seen,auth FROM flow_status WHERE id=1').fetchone()
  return '' if r and r['auth'] and now()-r['seen']<120 else 'Flow 未启用' if not r else 'Flow 未响应' if now()-r['seen']>=120 else 'Flow 未登录'
+def video_api_online(c):
+ r=c.execute('SELECT seen,video_api FROM flow_status WHERE id=1').fetchone()
+ return bool(r and r['video_api'] and now()-r['seen']<120)
 def flow_fallback(c):
  # Per job, never the whole system: queued Flow videos go to the H3 GPU once Flow has been unavailable for FLOW_WAIT seconds.
  why=flow_reason(c);t=now()
- if why:
+ if why and not video_api_online(c):
   n='%s，已自动改用 H3 GPU 生成'%why
-  c.execute("UPDATE jobs SET renderer='h3',tries=0,gpu=NULL,message=?,note=COALESCE(note||char(10),'')||?,updated=? WHERE state='queued' AND renderer='flow' AND COALESCE(precision,'quantized')!='image-bf16' AND frame IS NULL AND refs IS NULL AND updated<?",(n,n,t,t-FLOW_WAIT))
+  c.execute("UPDATE jobs SET renderer='h3',tries=0,gpu=NULL,message=?,note=COALESCE(note||char(10),'')||?,updated=? WHERE state='queued' AND renderer='flow' AND COALESCE(precision,'quantized')!='image-bf16' AND frame IS NULL AND refs IS NULL AND NOT EXISTS (SELECT 1 FROM video_api_attempts a WHERE a.job=jobs.id) AND updated<?",(n,n,t,t-FLOW_WAIT))
 def pick_renderer(c,kind,visitor,parent):
  # Nobody chooses a renderer. Images are made by the Flow worker: by Nano Banana while it is signed in, and for the owner by the
  # API renderers when it is not (visitors never spend the owner's credits or API keys). The owner's new videos use Flow while it is
@@ -112,7 +119,7 @@ def pick_renderer(c,kind,visitor,parent):
   r=c.execute('SELECT seen FROM flow_status WHERE id=1').fetchone()
   if not (online if visitor else bool(r and now()-r['seen']<120)):fail(503,'图片服务暂时不可用，请稍后重试。')
   return 'flow'
- return 'flow' if online and not visitor and not parent else 'h3'
+ return 'flow' if not visitor and not parent and (online or video_api_online(c)) else 'h3'
 def jobrow(r,internal=False,c=None):
  x={k:r[k] for k in ('id','prompt','seconds','state','progress','message','created','updated','gpu')}
  x['precision']=r['precision'] or 'quantized'
@@ -471,6 +478,7 @@ class Handler(BaseHTTPRequestHandler):
       if frame and (kind=='image' or rl):fail(400,'首帧图只用于视频，且不能与参考图同时使用')
       if len(rl)>(7 if kind=='video' else 4) or not all(refs.path(DATA,x) for x in [frame,*rl] if x):fail(400,'参考图无效或已过期，请重新上传')
      rd=pick_renderer(c,kind,visitor,parent)
+     if kind=='video' and len(rl)>6 and rd=='flow' and not flow_state(c)['online']:fail(400,'Gemini 视频 API 最多支持 6 张参考图')
      if (frame or rl) and rd!='flow':fail(503,'参考图需要 Flow 服务，当前不可用，请稍后重试。')
      note=(flow_reason(c)+'，已自动改用 H3 GPU 生成') if kind=='video' and rd=='h3' and not visitor and not parent and flow_reason(c) else None   # the owner's video is on the GPU only because Flow is unavailable
      prompt=brief;total=sec

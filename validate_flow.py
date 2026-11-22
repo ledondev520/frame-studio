@@ -34,6 +34,9 @@ if a[:2] == ['data', 'download']:
     subprocess.run(['ffmpeg','-y','-nostdin','-loglevel','error','-f','lavfi','-i','color=size=320x240:rate=24','-t','5','-c:v','libx264',target],check=True)
     sys.exit(0)
 if a[0] == 'video' and (mode == 'cap' or opt('--max-credits') == '0'): fail(45, charged='no', next_action='fix_input', quoted=80, max_credits=int(opt('--max-credits')))
+if mode == 'terminal':
+    print(json.dumps(dict(status='fail', succeeded=False, generation_status='MEDIA_GENERATION_STATUS_FAILED',failure_reasons=['INTERNAL_ERROR'],charged='maybe', next_action='reconcile')));sys.exit(1)
+if mode == 'policy': fail(4, type='https://gflow-cli.dev/errors/content-policy', charged='maybe', next_action='fix_input')
 if mode == 'maybe': fail(9, charged='maybe', next_action='reconcile', detail='poll timed out')
 if mode == 'auth': fail(3, charged='no', next_action='reauth', detail='session expired')
 if mode == 'garbage': print('boom'); sys.exit(1)
@@ -88,7 +91,7 @@ def run():
             data = r.read(); assert r.code == status, (path, r.code, status, data[:200]); return data
         req = lambda n, **k: {'prompt': '海边的猫', 'seconds': 15, 'request_id': 'flow-req-%014d' % n, **k}
         health = lambda: json.loads(urllib.request.urlopen(base + 'health', timeout=10).read())
-        assert json.loads(api('state'))['flow'] == {'online': False, 'video': None, 'image': None} and health()['flow'] == 'off'
+        assert json.loads(api('state'))['flow'] == {'online': False, 'video_api': False, 'video': None, 'image': None} and health()['flow'] == 'off'
         j1 = json.loads(api('create', req(1)))['job']
         assert j1['renderer'] == 'h3' and 'Flow 未启用' in j1['note'] and '改用 H3 GPU' in j1['note'], j1   # no Flow worker: the GPU path, and the job says why
         for bad in (5, 12, 125, 0): api('create', req(20 + bad, seconds=bad), status=400)  # 10..120 s in 5 s steps only
@@ -100,7 +103,7 @@ def run():
         with server.db() as c: c.execute("UPDATE jobs SET state='failed' WHERE id=?", (so['id'],))
         fw.set_auth(True); assert health()['flow'] == 'ok'
         st = json.loads(api('state'))['flow']
-        assert st == {'online': True, 'video': 'Flow Omni 1.2 Flash', 'image': 'Flow Nano Banana 2.1'}, st
+        assert st == {'online': True, 'video_api': False, 'video': 'Flow Omni 1.2 Flash', 'image': 'Flow Nano Banana 2.1'}, st
         assert json.loads(api('state', owner=False))['flow'] == st                          # model names only, no sign-in detail
         j = json.loads(api('create', req(4, renderer='h3')))['job']                         # a client-sent renderer is ignored
         assert j['renderer'] == 'flow' and 'queue_position' not in j and j['kind'] == 'video'
@@ -179,7 +182,7 @@ def run():
 
         # 4. A shot that may already be billed is never re-run; finished shots are never re-billed on resume.
         add('flowjob3', 'flow', shots, route='continuous'); mode('maybe'); job = fw.claim(); fw.work(job)
-        r3 = row('flowjob3'); assert len(calls()) == 1 and r3['renderer'] == 'h3' and r3['state'] == 'queued' and 'maybe' in r3['note'] and '回退 H3 GPU' in r3['note'], dict(r3)
+        r3 = row('flowjob3'); assert len(calls()) == 1 and r3['renderer'] == 'flow' and r3['state'] == 'failed' and 'maybe' in r3['message'], dict(r3)
         with server.db() as c: c.execute("UPDATE jobs SET state='queued',renderer='flow' WHERE id='flowjob3'")   # a crash/resume on Flow itself
         mode('ok'); fw.work(fw.claim())
         assert row('flowjob3')['state'] == 'done'
@@ -206,7 +209,7 @@ def run():
         assert r['renderer'] == 'h3' and r['state'] == 'queued' and '80' in r['note'] and '50' in r['note'] and len(calls()) == 1, (dict(r), calls())
         for m in ('garbage', 'nofile'):
             jid = 'flowjob9' if m == 'garbage' else 'flowjob0'; add(jid, 'flow', shots); mode(m); fw.work(fw.claim())
-            assert row(jid)['renderer'] == 'h3' and row(jid)['state'] == 'queued' and len(calls()) == 1, m   # unknown outcome counts as maybe billed: no retry on Flow, GPU takes the job
+            assert row(jid)['renderer'] == 'flow' and row(jid)['state'] == 'failed' and len(calls()) == 1, m   # unknown outcome counts as maybe billed: no retry on Flow, GPU takes the job
         fw.CAP = 0; add('flowjobA', 'flow', shots); mode('ok'); fw.work(fw.claim())
         assert row('flowjobA')['renderer'] == 'h3' and calls() == [], 'no cap configured: gflow must not even start'; fw.CAP = 50
         with server.db() as c: c.execute("UPDATE jobs SET state='queued',tries=4,renderer='flow' WHERE id='flowjob7'")
@@ -371,7 +374,7 @@ def run():
         assert r['state'] == 'failed' and r['renderer'] == 'flow' and '参考图文件已过期' in r['message'] and not calls(), dict(r)
         add('refbad', 'flow', vshots(frame=a_id)); colset('refbad', frame=a_id); mode('maybe'); fw.work(fw.claim()); r = row('refbad')
         assert r['state'] == 'failed' and r['renderer'] == 'flow' and (r['note'] or '') == '', dict(r)
-        add('plainbad', 'flow', vshots()); mode('maybe'); fw.work(fw.claim()); r = row('plainbad'); assert r['renderer'] == 'h3' and r['state'] == 'queued'   # a plain video still falls back
+        add('plainbad', 'flow', vshots()); mode('maybe'); fw.work(fw.claim()); r = row('plainbad'); assert r['renderer'] == 'flow' and r['state'] == 'failed'   # a plain video still falls back
         with server.db() as c:
             c.execute("UPDATE jobs SET state='queued',updated=1,renderer='flow' WHERE id='refbad'")
             c.execute("UPDATE flow_status SET seen=seen-500")
@@ -396,6 +399,11 @@ def run():
                 if isinstance(m_, dict): m_ = m_.get(self.headers.get('Authorization', '').split(' ')[-1], 'ok')   # per-key behaviour for the two OpenAI keys
                 echo = GKEY if kind_ == 'gemini' else (self.headers.get('Authorization', '').split(' ')[-1] or OKEY)
                 if m_ == 'redirect': self.send_response(302); self.send_header('Location', 'http://127.0.0.1:%d/captured' % fake.server_port); self.send_header('Content-Length', '0'); self.end_headers(); return
+                if self.path.endswith('/interactions'):
+                    if am.get('video') == 'timeout': return send(504, {'error': {'message': 'timeout'}})
+                    if am.get('video') == 'quota': return send(429, {'error': {'message': 'quota'}})
+                    return send(200, {'status': 'completed', 'steps': [{'type': 'model_output', 'content': [
+                        {'type': 'video', 'mime_type': 'video/mp4', 'data': base64.b64encode((root / 'base.mp4').read_bytes()).decode()}]}]})
                 if m_ == 'quota': return send(429, {'error': {'code': 'insufficient_quota', 'message': 'You exceeded your current quota'}})
                 if m_ in ('401', '403'): return send(int(m_), {'error': {'code': 'invalid_api_key', 'message': 'Incorrect API key provided: ' + echo}})
                 if self.path.endswith('/images/generations') and not isinstance(json.loads(body).get('n'), int): return send(400, {'error': {'code': 'invalid_type', 'message': 'Invalid type for n: expected an integer, but got a string instead.'}})   # what the real API does
@@ -409,6 +417,38 @@ def run():
         fake = ThreadingHTTPServer(('127.0.0.1', 0), Fake); threading.Thread(target=fake.serve_forever, daemon=True).start()
         imgapi.GEMINI_BASE = 'http://127.0.0.1:%d/v1beta' % fake.server_port; imgapi.OPENAI_BASE = 'http://127.0.0.1:%d/v1' % fake.server_port
         os.environ.pop('GEMINI_API_KEY', None); os.environ.pop('H3_OPENAI_API_KEY', None); imgapi.GEMINI_ENV = str(root / 'no-gemini.env'); imgapi.OPENAI_ENV = str(root / 'no-openai.env')   # never the host's real key files
+        os.environ['GEMINI_API_KEY'] = GKEY
+        fw.beat(); fw.set_auth(False)
+        with server.db() as c:
+            assert server.pick_renderer(c, 'video', None, None) == 'flow'
+            assert server.pick_renderer(c, 'video', 'guest', None) == 'h3'
+            c.execute("UPDATE jobs SET state='failed' WHERE state='queued' AND id='refbad'")
+        def check_video(jid, flow_mode, api_mode):
+            add(jid, 'flow', [{'seconds': 10, 'prompt': 'a still lake', 'frame': a_id}])
+            fw.set_auth(True); seen_req.clear(); mode(flow_mode); am['video'] = api_mode
+            job = fw.claim(); assert job['id'] == jid
+            fw.work(job)
+            return row(jid)
+        r = check_video('api-video-ok', 'auth', 'ok')
+        assert r['state'] == 'done' and r['gpu'] == fw.videoapi.NAME and media.ready(root,r), dict(r)
+        path_, headers, raw = seen_req[0]; body = json.loads(raw)
+        assert len(seen_req) == 1 and path_.endswith('/interactions') and headers['x-goog-api-key'] == GKEY
+        assert body['model'] == 'gemini-omni-1.2-flash' and body['response_format']['duration'] == '10s'
+        assert body['input'][0]['data'] == base64.b64encode(png).decode() and body['generation_config']['video_config']['task'] == 'image_to_video'
+        r = check_video('api-video-unknown', 'maybe', 'ok')
+        assert r['state'] == 'failed' and not seen_req
+        r = check_video('api-terminal', 'terminal', 'ok')
+        assert r['state'] == 'done' and r['gpu'] == fw.videoapi.NAME and len(seen_req) == 1
+        r = check_video('api-policy', 'policy', 'ok')
+        assert r['state'] == 'failed' and not seen_req
+        r = check_video('api-video-timeout', 'auth', 'timeout')
+        assert r['state'] == 'failed' and len(seen_req) == 1
+        with server.db() as c: c.execute("UPDATE jobs SET state='queued' WHERE id='api-video-timeout'")
+        mode('ok'); seen_req.clear(); fw.work(fw.claim())
+        assert not seen_req and not calls() and row('api-video-timeout')['state'] == 'failed'
+        r = check_video('api-video-quota', 'auth', 'quota')
+        assert r['state'] == 'queued' and r['renderer'] == 'h3' and len(seen_req) == 1
+        os.environ.pop('GEMINI_API_KEY'); fw.set_auth(True)
         def img(jid, refs_=(), visitor=None, aspect='square', prompt='a cat, studio light'):
             add(jid, 'flow', [{'prompt': '猫', 'h3_prompt': prompt, 'seconds': 0}], precision='image-bf16', aspect=aspect); colset(jid, refs=json.dumps(list(refs_)) if refs_ else None, visitor=visitor)
         def go(jid, signed=True, **k):
