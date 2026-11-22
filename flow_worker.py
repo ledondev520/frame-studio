@@ -105,9 +105,18 @@ def image_args(aspect, out, refs=()):
     return a + ['--model', IMAGE_MODEL, '--aspect', aspect, '-n', '1', '--out-file', str(out), '--json', '--profile', PROFILE]
 
 def render(job, args, out, what):
+    # gflow changes the requested image extension to the format returned by Flow.
+    outputs = [out, out.with_suffix('.jpg'), out.with_suffix('.jpeg')] if args[0] == 'image' else [out]
     for attempt in range(3):
+        if args[0] == 'image':
+            for candidate in outputs:
+                candidate.unlink(missing_ok=True)
         code, o, err = run(args, job)
-        if code == 0 and out.is_file(): return
+        if code == 0:
+            for candidate in outputs:
+                if candidate.is_file():
+                    return candidate
+            raise ClipError(f'Flow {what}已结束，但没有找到输出文件')
         e = envelope(o)
         charged, nxt = e.get('charged', 'maybe'), e.get('next_action', 'none')
         why = imgapi.scrub(str(e.get('detail') or e.get('title') or err.strip()[-160:] or '未知错误'))[:200]
@@ -218,7 +227,9 @@ def process_image(job, scratch):
     try:
         if not signed_in(): raise ClipError('Flow 未登录')
         beat(job, 10, 'Flow 正在生成图片')
-        render(job, image_args(aspect, out, files) + ['--', prompt], out, '图片生成')
+        requested = scratch / 'flow.png'
+        source = render(job, image_args(aspect, requested, files) + ['--', prompt], requested, '图片生成')
+        imgapi.save_png(source, out)
     except LeaseLost: raise
     except Exception as e:
         # Flow Nano Banana is first. If it fails, the owner's image goes to the API renderers with the same prompt and references,

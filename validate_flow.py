@@ -17,8 +17,11 @@ if a[:2] == ['auth', 'renew']:
     sys.exit(0 if mode == 'renewable' else 1)
 if a[:2] == ['auth', 'login']: sys.exit(0)
 opt = lambda k: a[a.index(k) + 1]
-if a[0] == 'image' and mode == 'ok':
-    subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=96x128', '-frames:v', '1', opt('--out-file')], check=True)
+if a[0] == 'image' and mode in ('ok', 'jpg', 'jpeg'):
+    from pathlib import Path
+    output = Path(opt('--out-file'))
+    if mode != 'ok': output = output.with_suffix('.' + mode)
+    subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=96x128', '-frames:v', '1', str(output)], check=True)
     print(json.dumps({'status': 'ok'})); sys.exit(0)
 if a[0] == 'video' and (mode == 'cap' or opt('--max-credits') == '0'): fail(45, charged='no', next_action='fix_input', quoted=80, max_credits=int(opt('--max-credits')))
 if mode == 'maybe': fail(9, charged='maybe', next_action='reconcile', detail='poll timed out')
@@ -208,6 +211,7 @@ def run():
         for jid, asp in (('img1', 'square'), ('img2', 'landscape'), ('img3', 'portrait')): add(jid, 'flow', shotv, precision='image-bf16', aspect=asp)
         mode('ok')
         for jid, ratio in (('img1', '1:1'), ('img2', '4:3'), ('img3', '3:4')):
+            mode({'img1': 'ok', 'img2': 'jpg', 'img3': 'jpeg'}[jid])
             job = fw.claim(); assert job['id'] == jid and row(jid)['gpu'] == 'Flow Nano Banana 2.1', (job['id'], jid)
             fw.work(job); x = calls()[-1]
             assert x[:2] == ['image', 't2i'] and x[x.index('--model') + 1] == 'nano2.1' and x[x.index('--aspect') + 1] == ratio and x[-2:] == ['--', 'A detailed English visual prompt'], x
@@ -393,10 +397,11 @@ def run():
             r = go('f-flow', refs_=[a_id]); assert r['state'] == 'done' and r['message'] == '已完成（Google Flow）' and r['gpu'] == 'Flow Nano Banana 2.1' and not (r['note'] or '') and not seen_req
             # Flow signed out: the owner's image goes straight to Gemini with the same prompt and the same reference images
             os.environ['GEMINI_API_KEY'] = GKEY
-            r = go('f-out', signed=False, refs_=[a_id, b_id]); assert r['state'] == 'done' and r['message'] == '已完成（Gemini 2.5 Flash Image）' and r['gpu'] == 'Gemini 2.5 Flash Image', dict(r)
-            assert '已自动改用 Gemini 2.5 Flash Image（同一提示词与参考图）' in r['note'] and 'Flow 未登录' in r['note'] and not calls(), r['note']
+            r = go('f-out', signed=False, refs_=[a_id, b_id]); assert r['state'] == 'done' and r['message'] == '已完成（Gemini API · Nano Banana 2.1）' and r['gpu'] == 'Gemini API · Nano Banana 2.1', dict(r)
+            assert server.jobrow(r)['note'] == '' and server.jobrow(r)['gpu'] == r['gpu']
+            assert '已自动改用 Gemini API · Nano Banana 2.1（同一提示词与参考图）' in r['note'] and 'Flow 未登录' in r['note'] and not calls(), r['note']
             (path, hdr, body), = seen_req; body = json.loads(body); parts = body['contents'][0]['parts']
-            assert path.endswith('/models/gemini-2.5-flash-image:generateContent') and hdr['x-goog-api-key'] == GKEY and GKEY not in path
+            assert path.endswith('/models/gemini-nano-banana-2.1:generateContent') and hdr['x-goog-api-key'] == GKEY and GKEY not in path
             assert parts[0] == {'text': 'a cat, studio light'} and [x['inline_data']['data'] for x in parts[1:]] == [base64.b64encode(png).decode()] * 2 and body['generationConfig']['imageConfig'] == {'aspectRatio': '1:1'}
             with media.path(root, 'f-out', True).open('rb') as f: assert f.read(8) == b'\x89PNG\r\n\x1a\n'
             # anonymous visitors are not served by the API renderers (and Flow-only jobs stay queued while it is signed out)
@@ -404,21 +409,21 @@ def run():
             colset('f-vis', state='failed')
             # Flow errors mid-job (billing state unknown, so no retry): same prompt falls to Gemini and says why
             fw.set_auth(True); img('f-err'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-err')
-            assert r['state'] == 'done' and r['gpu'] == 'Gemini 2.5 Flash Image' and 'Flow 不可用（Flow 图片生成失败' in r['note'] and len(seen_req) == 1 and sum(1 for x in calls() if x[0] == 'image') == 1, dict(r)
+            assert r['state'] == 'done' and r['gpu'] == 'Gemini API · Nano Banana 2.1' and 'Flow 不可用（Flow 图片生成失败' in r['note'] and len(seen_req) == 1 and sum(1 for x in calls() if x[0] == 'image') == 1, dict(r)
             # visitors keep Flow-only behaviour: a Flow error never reaches the API renderers
             img('f-vis2', visitor='a' * 64); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-vis2'); assert r['state'] == 'failed' and not seen_req and r['gpu'] == 'Flow Nano Banana 2.1', dict(r)
             # Gemini down, OpenAI not configured: the job fails and says exactly that. The key never appears anywhere.
             am['gemini'] = 'error'; img('f-none'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-none')
-            assert r['state'] == 'failed' and 'Gemini 2.5 Flash Image 失败' in r['message'] and 'OpenAI GPT Image 2.6 Sunburst 回退未配置' in r['message'], r['message']
+            assert r['state'] == 'failed' and 'Gemini API · Nano Banana 2.1 失败' in r['message'] and 'OpenAI GPT Image 2.6 Sunburst 回退未配置' in r['message'], r['message']
             # Gemini down, OpenAI configured: text-to-image via generations, image-to-image via edits (multipart, the same references)
             os.environ['H3_OPENAI_API_KEY'] = OKEY; img('f-oai'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai')
-            assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and 'Gemini 2.5 Flash Image 失败' in r['note'] and '已自动改用 OpenAI GPT Image 2.6 Sunburst' in r['note'], dict(r)
+            assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and 'Gemini API · Nano Banana 2.1 失败' in r['note'] and '已自动改用 OpenAI GPT Image 2.6 Sunburst' in r['note'], dict(r)
             gen = [x for x in seen_req if x[0].endswith('/images/generations')][0]; assert gen[1]['authorization'] == 'Bearer ' + OKEY
             assert json.loads(gen[2]) == {'model': 'gpt-image-2.6-sunburst', 'prompt': 'a cat, studio light', 'size': '1024x1024', 'n': 1}
             img('f-oai2', refs_=[a_id, b_id], aspect='portrait'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai2'); assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary', dict(r)
             ed = [x for x in seen_req if x[0].endswith('/images/edits')][0]; assert ed[2].count(b'name="image[]"') == 2 and b'a cat, studio light' in ed[2] and b'1024x1536' in ed[2] and ed[1]['content-type'].startswith('multipart/form-data')
             # an API that answers with JPEG still ends as a PNG; a refusal (no image) moves on to the next step
-            am.update(gemini='jpeg', openai='ok'); img('f-jpg'); mode('maybe'); fw.work(fw.claim()); r = row('f-jpg'); assert r['state'] == 'done' and r['gpu'] == 'Gemini 2.5 Flash Image'
+            am.update(gemini='jpeg', openai='ok'); img('f-jpg'); mode('maybe'); fw.work(fw.claim()); r = row('f-jpg'); assert r['state'] == 'done' and r['gpu'] == 'Gemini API · Nano Banana 2.1'
             with media.path(root, 'f-jpg', True).open('rb') as f: assert f.read(8) == b'\x89PNG\r\n\x1a\n'
             am.update(gemini='empty'); img('f-empty'); mode('maybe'); fw.work(fw.claim()); r = row('f-empty'); assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and '没有返回图片' in r['note'], dict(r)
             # two OpenAI keys: primary first; 401/403/429/quota move the same request to the secondary; a refused prompt does not; only the label is recorded
@@ -450,7 +455,7 @@ def run():
             os.environ['H3_OPENAI_API_KEY'] = OKEY; am['gemini'] = 'ok'
             # no Gemini key anywhere: skipped and recorded as unconfigured (the key can also come from the env file)
             os.environ.pop('GEMINI_API_KEY', None); imgapi.GEMINI_ENV = str(root / 'nope.env'); am['openai'] = 'ok'; img('f-nokey'); mode('maybe'); fw.work(fw.claim()); r = row('f-nokey')
-            assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and 'Gemini 2.5 Flash Image 回退未配置' in r['note'], dict(r)
+            assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and 'Gemini API · Nano Banana 2.1 回退未配置' in r['note'], dict(r)
             os.environ.pop('H3_OPENAI_API_KEY', None); os.environ.pop('H3_OPENAI_API_KEY_2', None)
             (root / 'o.env').write_text('H3_OPENAI_API_KEY="from-file-openai"\nexport H3_OPENAI_API_KEY_2=from-file-2\n'); imgapi.OPENAI_ENV = str(root / 'o.env')
             assert imgapi.openai_keys() == [('primary', 'from-file-openai'), ('secondary', 'from-file-2')], 'both keys come from /root/.openai.env'
