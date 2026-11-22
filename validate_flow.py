@@ -397,21 +397,21 @@ def run():
             img('f-vis2', visitor='a' * 64); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-vis2'); assert r['state'] == 'failed' and not seen_req and r['gpu'] == 'Flow Nano Banana 2.1', dict(r)
             # Gemini down, OpenAI not configured: the job fails and says exactly that. The key never appears anywhere.
             am['gemini'] = 'error'; img('f-none'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-none')
-            assert r['state'] == 'failed' and 'Gemini 2.5 Flash Image 失败' in r['message'] and 'OpenAI GPT Image 回退未配置' in r['message'], r['message']
+            assert r['state'] == 'failed' and 'Gemini 2.5 Flash Image 失败' in r['message'] and 'OpenAI GPT Image 2.6 Sunburst 回退未配置' in r['message'], r['message']
             # Gemini down, OpenAI configured: text-to-image via generations, image-to-image via edits (multipart, the same references)
             os.environ['H3_OPENAI_API_KEY'] = OKEY; img('f-oai'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai')
-            assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image' and 'Gemini 2.5 Flash Image 失败' in r['note'] and '已自动改用 OpenAI GPT Image' in r['note'], dict(r)
+            assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst' and 'Gemini 2.5 Flash Image 失败' in r['note'] and '已自动改用 OpenAI GPT Image 2.6 Sunburst' in r['note'], dict(r)
             gen = [x for x in seen_req if x[0].endswith('/images/generations')][0]; assert gen[1]['authorization'] == 'Bearer ' + OKEY
-            assert json.loads(gen[2]) == {'model': 'gpt-image-1', 'prompt': 'a cat, studio light', 'size': '1024x1024', 'n': '1'}
-            img('f-oai2', refs_=[a_id, b_id], aspect='portrait'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai2'); assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image', dict(r)
+            assert json.loads(gen[2]) == {'model': 'gpt-image-2.6-sunburst', 'prompt': 'a cat, studio light', 'size': '1024x1024', 'n': '1'}
+            img('f-oai2', refs_=[a_id, b_id], aspect='portrait'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai2'); assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst', dict(r)
             ed = [x for x in seen_req if x[0].endswith('/images/edits')][0]; assert ed[2].count(b'name="image[]"') == 2 and b'a cat, studio light' in ed[2] and b'1024x1536' in ed[2] and ed[1]['content-type'].startswith('multipart/form-data')
             # an API that answers with JPEG still ends as a PNG; a refusal (no image) moves on to the next step
             am.update(gemini='jpeg', openai='ok'); img('f-jpg'); mode('maybe'); fw.work(fw.claim()); r = row('f-jpg'); assert r['state'] == 'done' and r['gpu'] == 'Gemini 2.5 Flash Image'
             with media.path(root, 'f-jpg', True).open('rb') as f: assert f.read(8) == b'\x89PNG\r\n\x1a\n'
-            am.update(gemini='empty'); img('f-empty'); mode('maybe'); fw.work(fw.claim()); r = row('f-empty'); assert r['gpu'] == 'OpenAI GPT Image' and '没有返回图片' in r['note'], dict(r)
+            am.update(gemini='empty'); img('f-empty'); mode('maybe'); fw.work(fw.claim()); r = row('f-empty'); assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst' and '没有返回图片' in r['note'], dict(r)
             # no Gemini key anywhere: skipped and recorded as unconfigured (the key can also come from the env file)
             os.environ.pop('GEMINI_API_KEY'); imgapi.GEMINI_ENV = str(root / 'nope.env'); am['openai'] = 'ok'; img('f-nokey'); mode('maybe'); fw.work(fw.claim()); r = row('f-nokey')
-            assert r['gpu'] == 'OpenAI GPT Image' and 'Gemini 2.5 Flash Image 回退未配置' in r['note'], dict(r)
+            assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst' and 'Gemini 2.5 Flash Image 回退未配置' in r['note'], dict(r)
             (root / 'g.env').write_text('GEMINI_MODEL=whatever\nexport GEMINI_API_KEY="from-file-key"\n'); imgapi.GEMINI_ENV = str(root / 'g.env'); assert imgapi.gemini_key() == 'from-file-key'
         dump = json.dumps([list(map(str, x)) for x in sqlite3.connect(root / 'studio.sqlite').execute('SELECT * FROM jobs')], ensure_ascii=False)
         assert GKEY not in dump and OKEY not in dump, 'API keys never reach job rows'

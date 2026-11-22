@@ -6,10 +6,10 @@ from pathlib import Path
 GEMINI_MODEL = 'gemini-2.5-flash-image'
 GEMINI_BASE = os.environ.get('H3_GEMINI_BASE', 'https://generativelanguage.googleapis.com/v1beta')
 GEMINI_ENV = os.environ.get('H3_GEMINI_ENV', '/root/.gemini.env')   # systemd also loads it into the unit (EnvironmentFile), the service user cannot open /root
-OPENAI_MODEL = os.environ.get('H3_OPENAI_IMAGE_MODEL', 'gpt-image-1')
+OPENAI_MODEL = os.environ.get('H3_OPENAI_IMAGE_MODEL', 'gpt-image-2.6-sunburst')   # id from OpenAI's model page; images.generations and images.edits
 OPENAI_BASE = os.environ.get('H3_OPENAI_BASE', 'https://api.openai.com/v1')
 OPENAI_SIZE = {'1:1': '1024x1024', '4:3': '1536x1024', '3:4': '1024x1536'}
-NAMES = {'gemini': 'Gemini 2.5 Flash Image', 'openai': 'OpenAI GPT Image'}   # what the job status shows
+NAMES = {'gemini': 'Gemini 2.5 Flash Image', 'openai': 'OpenAI GPT Image 2.6 Sunburst' if OPENAI_MODEL == 'gpt-image-2.6-sunburst' else 'OpenAI ' + OPENAI_MODEL}   # what the job status shows
 TIMEOUT = 120
 
 class Unavailable(Exception): pass   # not configured: the step is skipped
