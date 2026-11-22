@@ -124,6 +124,9 @@ def jobrow(r,internal=False,c=None):
  x['append_source']=bool(x['parent'] and x['total_seconds']>x['seconds'])
  x['route']=r['route'];x['model']=r['director_model'];x['renderer']='flow' if r['renderer']=='flow' or x['kind']=='image' else 'h3'
  x['note']=r['note'] or '';x['frame']=bool(r['frame']);x['refs']=len(json.loads(r['refs'] or '[]'))
+ if not internal and x['kind']=='image' and x['state']=='done' and x['gpu']:
+  # The card already credits the final renderer. Keep fallback diagnostics in the job record.
+  x['note']=re.split(r'(?m)^Flow 不可用（',x['note'],maxsplit=1)[0].rstrip()
  # Estimated Flow credits for the whole video, known as soon as the director has split it (before it runs).
  x['credits']=sum(director.flow_credits(sh.get('seconds') or 0) for sh in x['shots'] if isinstance(sh,dict)) if x['renderer']=='flow' and x['kind']=='video' else 0
  if not internal:x['watch_token']=watch_token(r['id'])

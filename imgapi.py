@@ -3,14 +3,14 @@ step. Keys come from the environment (or, for Gemini, its env file) only and are
 import base64, json, os, re, subprocess, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 
-GEMINI_MODEL = 'gemini-2.5-flash-image'
+GEMINI_MODEL = 'gemini-nano-banana-2.1'
 GEMINI_BASE = os.environ.get('H3_GEMINI_BASE', 'https://generativelanguage.googleapis.com/v1beta')
 GEMINI_ENV = os.environ.get('H3_GEMINI_ENV', '/root/.gemini.env')   # systemd also loads it into the unit (EnvironmentFile), the service user cannot open /root
 OPENAI_ENV = os.environ.get('H3_OPENAI_ENV', '/root/.openai.env')   # same for H3_OPENAI_API_KEY (root 600)
 OPENAI_MODEL = os.environ.get('H3_OPENAI_IMAGE_MODEL', 'gpt-image-2.6-sunburst')   # id from OpenAI's model page; images.generations and images.edits
 OPENAI_BASE = os.environ.get('H3_OPENAI_BASE', 'https://api.openai.com/v1')
 OPENAI_SIZE = {'1:1': '1024x1024', '4:3': '1536x1024', '3:4': '1024x1536'}
-NAMES = {'gemini': 'Gemini 2.5 Flash Image', 'openai': 'OpenAI GPT Image 2.6 Sunburst' if OPENAI_MODEL == 'gpt-image-2.6-sunburst' else 'OpenAI ' + OPENAI_MODEL}   # what the job status shows
+NAMES = {'gemini': 'Gemini API · Nano Banana 2.1', 'openai': 'OpenAI GPT Image 2.6 Sunburst' if OPENAI_MODEL == 'gpt-image-2.6-sunburst' else 'OpenAI ' + OPENAI_MODEL}   # what the job status shows
 TIMEOUT = 120
 
 class Unavailable(Exception): pass   # not configured: the step is skipped
@@ -77,6 +77,16 @@ def openai(prompt, aspect, refs):
     if not item.get('b64_json'): raise Failed('没有返回图片')
     return base64.b64decode(item['b64_json'])
 
+def save_png(source, out):
+    """Publish the native PNG or decode another image format into a PNG."""
+    with source.open('rb') as f:
+        is_png = f.read(8) == b'\x89PNG\r\n\x1a\n'
+    if is_png:
+        os.replace(source, out)
+    else:
+        subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-i', str(source),
+                        '-frames:v', '1', str(out)], check=True, capture_output=True)
+
 def render(prompt, aspect, refs, out):
     """Try Gemini then OpenAI. Writes a PNG to `out`; returns (display name of the renderer that made it, [what the earlier steps said]).
     Raises Failed when none could."""
@@ -86,11 +96,15 @@ def render(prompt, aspect, refs, out):
             data = step(prompt, aspect, refs)
         except Unavailable as e: trail.append(f'{NAMES[name]} 回退未配置（{e}）'); continue
         except Failed as e: trail.append(f'{NAMES[name]} 失败（{e}）'); continue
-        Path(out).write_bytes(data)
-        if not data.startswith(b'\x89PNG'):   # the API chose JPEG/WebP: media.py serves PNG only
-            tmp = Path(str(out) + '.src'); Path(out).rename(tmp)
-            try: subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-i', str(tmp), '-frames:v', '1', str(out)], check=True, capture_output=True)
-            except Exception: trail.append(f'{NAMES[name]} 返回了无法转换的图片'); tmp.unlink(missing_ok=True); Path(out).unlink(missing_ok=True); continue
-            tmp.unlink(missing_ok=True)
+        source = Path(str(out) + '.src')
+        source.write_bytes(data)
+        try:
+            save_png(source, out)
+        except subprocess.CalledProcessError:
+            trail.append(f'{NAMES[name]} 返回了无法转换的图片')
+            Path(out).unlink(missing_ok=True)
+            continue
+        finally:
+            source.unlink(missing_ok=True)
         return NAMES[name], trail
     raise Failed('；'.join(trail))
