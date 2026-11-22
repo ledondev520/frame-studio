@@ -64,6 +64,7 @@ python3 validate_pool.py
 python3 validate_scale.py
 python3 validate_multiuser.py
 python3 validate_worker_loop.py
+python3 validate_flow.py   # 假 gflow，不登录、不扣 Flow 额度
 node --check app.js
 # 片段中转测试需要提供一段很小的测试 MP4：
 python3 validate_relay.py /path/to/small-test.mp4
@@ -113,18 +114,21 @@ MCP 返回 JSON 或 SSE；失败时使用原 REST 请求恢复，创建保持相
 
 `/api/preview/<id>` 与原片接口共享鉴权、Range 和 HEAD；仅私有缓存且每次复验权限。准备中或失败会显示状态，并始终提供高清原片下载。`validate_previews.py` 验证真实转码、新上传与旧片补齐、失败重试、原片完整性和权限隔离。
 
-## 图片创作
-创作台可切换视频和图片。图片通过 Gemini 4 Hydrogen（LOW） 扩写中文画面设计及英文 H3-Image 提示词，保留原语言可见文字；原有视频导演仍使用 Argon。图片只使用 MiniMax-H3-Image 原始 BF16，不加载量化版本。默认横图 4:3（2048×1536），另有竖图 3:4（1536×2048）及方幅 1:1（2048×2048）；旧任务的 5:3/3:5 尺寸继续兼容，官方六步采样。
-图片以 `image-bf16` 独立执行模式进入现有队列，视频工作端不会领取图片。自动调度只申请 A100/H100，并由执行端验证 80GB 显存及 130GiB 可用主机 RAM；不回退 G4 或小显存卡。`colab-image-worker.py` 由既有私有调度身份启动；也可在已挂载 Drive、已有 studio-device.json 配对的空闲运行时启动，直接复用原版缓存与 Drive 输出。首次安装与约 135GB 权重准备耗时较长；同一进程连续接单时复用管线及本机缓存，运行时被回收后需重新准备。
-生成 PNG 保存至 Drive，并通过现有认证上传保留 VPS 私有副本。图片预览、下载和追踪链接沿用任务所有者/访客隔离。验证：`python3 validate_images.py`；视频回归沿用 validate_multiuser、validate_pool 与 validate_worker_loop。部署同时更新服务端、前端、图片执行脚本及 autowake/controller.py，并重启两个服务；数据库仅新增可空的 aspect 列，历史任务保留。
+## 图片创作与 Google Flow
+创作台可切换视频和图片。图片由 Gemini 4 Hydrogen（LOW）扩写中文画面设计及英文提示词（保留原语言可见文字；视频导演仍使用 Argon），再交给 **Google Flow · Nano Banana 2.1** 生成 PNG（`gflow image t2i`）。默认横图 4:3，另有竖图 3:4 与方幅 1:1。图片不再使用 GPU：没有 Flow 时图片创建返回 503，不会静默回退。
+视频：站主（非访客、非续拍）的新视频在 Flow 在线时由 **Google Flow · Omni 1.2 Flash** 渲染，其余仍走 H3 Colab GPU。渲染端由服务器按规则选择，页面不提供任何模型或渲染器选项，只显示正在使用的模型名。
+Flow 通过独立进程 `flow_worker.py`（systemd 单元 `deploy/h3-flow.service`）调用非官方 CLI `gflow-cli` 驱动 Flow 网页，消耗站主自己的 Flow 额度；不使用 Gemini API / Vertex 生成视频或图片。每镜用 `--max-credits` 设上限（默认 100，超过即拒绝且不扣费），每镜完成即写入断点，进程崩溃后不会重复计费。
+配置（环境变量，不是用户选项）：`H3_FLOW_MODEL`（默认 `omni-1.2-flash`）、`H3_FLOW_IMAGE_MODEL`（默认 `nano2.1`）、`H3_FLOW_MAX_CREDITS_PER_CLIP`、`H3_FLOW_PROFILE`（默认 `studio`）、`H3_FLOW_HOME`（持久登录目录，默认 `/var/lib/h3-flow`）。
+**一次性安装与登录**：安装（幂等）`/opt/h3-studio/current/deploy/install-flow.sh`；登录需要真人在浏览器里完成一次 Google 登录：`ssh -X root@<服务器> 'cd /opt/h3-studio/current && python3 flow_worker.py login'`。之后会话由服务端自动保活（`gflow auth renew`），页面没有任何登录步骤。未登录时 Flow 不会被页面使用，视频照常走 GPU。
+健康：`/api/health` 的 `flow` 字段为 `off`（无 Flow 进程）、`offline`、`signed-out`、`ok`，仅供运维。免费报价检查：`python3 flow_worker.py quote 8`（`--max-credits 0`，不生成、不扣费）。验证：`python3 validate_flow.py`（假 gflow）与 `python3 validate_images.py`。
 
 ## 冷启动与模型缓存
 
-图片和视频分别显示执行端实测的启动环境、下载权重、复用本机权重与加载模型阶段。准备回报不算可接单心跳，不会提前领取任务。权重进度按本机已完整写入且大小符合清单的文件统计，显示已就绪 GB、总 GB、文件数及本次复用量；临时下载文件不计入，文件完成前数字可能保持不变。环境启动和模型加载不显示推算百分比。超过 90 秒没有准备回报时明确标注最后一次实测，避免将停滞包装成持续加载。
+视频 GPU 显示执行端实测的启动环境、下载权重、复用本机权重与加载模型阶段。准备回报不算可接单心跳，不会提前领取任务。权重进度按本机已完整写入且大小符合清单的文件统计，显示已就绪 GB、总 GB、文件数及本次复用量；临时下载文件不计入，文件完成前数字可能保持不变。环境启动和模型加载不显示推算百分比。超过 90 秒没有准备回报时明确标注最后一次实测，避免将停滞包装成持续加载。
 
-同一运行时连续接单复用本机权重；图片工作进程还复用已加载管线。重启进程但保留本机文件时跳过完整文件下载，重新加载模型。Colab 运行时被回收后，其临时磁盘缓存可能消失，新机器仍需要传输权重。当前图片自动工作端从固定模型源恢复约 135GB 权重，尚未接入 Drive 权重后备；量化视频约 40GB 权重先使用快速模型源，源不可用时再从私有 Drive 缓存恢复。Drive 备份不会自动成为新 GPU 的本机缓存。
+同一运行时连续接单复用本机权重。重启进程但保留本机文件时跳过完整文件下载，重新加载模型。Colab 运行时被回收后，其临时磁盘缓存可能消失，新机器仍需要传输权重。量化视频约 40GB 权重先使用快速模型源，源不可用时再从私有 Drive 缓存恢复。Drive 备份不会自动成为新 GPU 的本机缓存。
 
-GPU 准备从分镜编排阶段开始，空闲执行端优先复用；视频申请顺序为 A100 → G4 → H100，图片保留 A100 → H100。空闲十分钟回收保留，不设置全天占卡，也不以循环计算模拟使用。页面分别显示在线、已分配准备中、申请中和 Google 活动运行时限制。
+GPU 准备从分镜编排阶段开始，空闲执行端优先复用；视频申请顺序为 A100 → G4 → H100。空闲十分钟回收保留，不设置全天占卡，也不以循环计算模拟使用。页面分别显示在线、已分配准备中、申请中和 Google 活动运行时限制。
 
 当前量化视频的四个固定权重文件约 40GB，以原仓库 revision 的 SHA-256 校验后保存至私有 Google Drive。缓存索引保存在 `/var/lib/h3-autowake/model-cache-drive.json`，只有 size、sha256 和 Drive 校验结果吻合的文件才发布。Google 凭据留在服务器，已配对执行端通过认证接口流式读取；服务器不落地整套模型。换卡仍需要网络传输和加载，持久缓存不等于零冷启动。
 

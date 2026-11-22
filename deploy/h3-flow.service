@@ -1,0 +1,32 @@
+[Unit]
+Description=H3 Studio Google Flow renderer (gflow-cli: Omni video, Nano Banana images)
+After=network-online.target h3-studio.service
+
+[Service]
+Type=simple
+User=h3-studio
+Group=h3-studio
+WorkingDirectory=/opt/h3-studio/current
+StateDirectory=h3-flow
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/h3-flow
+Environment=H3_FLOW_HOME=/var/lib/h3-flow
+# Models and the per-clip credit ceiling are configuration, not user choices. Override with a drop-in, e.g.
+#   Environment=H3_FLOW_MODEL=omni-1.2-flash  H3_FLOW_IMAGE_MODEL=nano2.1  H3_FLOW_MAX_CREDITS_PER_CLIP=100
+ExecStart=/usr/bin/xvfb-run -a /usr/bin/python3 -B /opt/h3-studio/current/flow_worker.py
+# Exits by itself (code 0) when a new release is deployed; this brings it back on the new code.
+Restart=always
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/h3-studio
+PrivateTmp=true
+# /opt/google is root:keya 0750 on this host, so this user cannot reach Chrome. Show the service (only) the Chrome
+# directory through a private mount instead of loosening the host permission.
+TemporaryFileSystem=/opt/google:ro
+BindReadOnlyPaths=/opt/google/chrome
+
+[Install]
+WantedBy=multi-user.target
