@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Google Flow renderer for videos and images, run as its own process (never inside the web service).
 
-Chrome and the owner's Google session live here, not in server.py. It claims renderer='flow' jobs from the shared SQLite and
+The browser and the owner's Google session live here, not in server.py. It claims renderer='flow' jobs from the shared SQLite and
 renders them with gflow-cli: one billed Flow clip per video shot (each kept as a checkpoint, so a crash never re-bills a
 finished shot) stitched by ffmpeg, or one Nano Banana image. The result goes to media.py; everything after is the normal pipeline.
 
@@ -20,6 +20,7 @@ _venv = Path('/opt/h3-studio/flow-venv/bin/gflow')
 BIN = os.environ.get('H3_FLOW_BIN') or (str(_venv) if _venv.is_file() else 'gflow')   # deploy/install-flow.sh puts it in the venv
 MODEL = os.environ.get('H3_FLOW_MODEL', 'omni-1.2-flash')           # video, fixed by config, never a user choice
 IMAGE_MODEL = os.environ.get('H3_FLOW_IMAGE_MODEL', 'nano2.1')     # Nano Banana 2.1
+BROWSERS = os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '/opt/h3-studio/flow-browsers')   # bundled Chromium, installed by deploy/install-flow.sh
 HOME = os.environ.get('H3_FLOW_HOME', '/var/lib/h3-flow')          # GFLOW_CLI_HOME: the persistent Google session lives here
 PROFILE = os.environ.get('H3_FLOW_PROFILE', 'studio')
 _cap = os.environ.get('H3_FLOW_MAX_CREDITS_PER_CLIP', '100')
@@ -60,10 +61,10 @@ def set_auth(ok, msg=''):
         c.execute('UPDATE flow_status SET auth=?,message=? WHERE id=1', (int(ok), msg[:200]))
 
 def env():
-    return {**os.environ, 'GFLOW_CLI_HOME': HOME, 'GFLOW_CLI_TELEMETRY': '0', 'DO_NOT_TRACK': '1'}
+    return {**({'PLAYWRIGHT_BROWSERS_PATH': BROWSERS} if os.path.isdir(BROWSERS) else {}), **os.environ, 'GFLOW_CLI_HOME': HOME, 'GFLOW_CLI_TELEMETRY': '0', 'DO_NOT_TRACK': '1'}
 
 def run(args, job=None, limit=CLIP_TIMEOUT):
-    """gflow in its own process group (it spawns Chrome): heartbeat while waiting, kill the whole group on timeout/stop."""
+    """gflow in its own process group (it spawns the browser): heartbeat while waiting, kill the whole group on timeout/stop."""
     p = subprocess.Popen([BIN, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env(), start_new_session=True)
     end = time.monotonic() + limit
     try:
@@ -284,9 +285,10 @@ def quote(seconds=8):
     else: print(f'UNEXPECTED exit {code}; charged={e.get("charged", "?")}: {(o or err)[-300:]}'); sys.exit(1)
 
 def login():
-    """The one human step: Google sign-in in a real browser window (needs a display, e.g. ssh -X). No credentials pass through here."""
+    """The one human step: Google sign-in in a browser window (needs a display, e.g. ssh -X). No credentials pass through here.
+    'internal' = Playwright's bundled Chromium: its cookies are readable on any OS, so the same profile can also be made on a Mac and copied here (README)."""
     Path(HOME).mkdir(parents=True, exist_ok=True)
-    rc = subprocess.call([BIN, 'auth', 'login', '--browser', 'chrome', '--profile', PROFILE], env=env())
+    rc = subprocess.call([BIN, 'auth', 'login', '--browser', 'internal', '--profile', PROFILE], env=env())
     if rc == 0 and os.geteuid() == 0:
         subprocess.run(['chown', '-R', f'{USER}:{USER}', HOME], check=True)   # the service runs as h3-studio
     if rc == 0:

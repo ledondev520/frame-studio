@@ -11,6 +11,7 @@ StateDirectory=h3-flow
 StateDirectoryMode=0700
 Environment=HOME=/var/lib/h3-flow
 Environment=H3_FLOW_HOME=/var/lib/h3-flow
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/h3-studio/flow-browsers
 # Models and the per-clip credit ceiling are configuration, not user choices. Override with a drop-in, e.g.
 #   Environment=H3_FLOW_MODEL=omni-1.2-flash  H3_FLOW_IMAGE_MODEL=nano2.1  H3_FLOW_MAX_CREDITS_PER_CLIP=100
 ExecStart=/usr/bin/xvfb-run -a /usr/bin/python3 -B /opt/h3-studio/current/flow_worker.py
@@ -23,10 +24,6 @@ ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/h3-studio
 PrivateTmp=true
-# /opt/google is root:keya 0750 on this host, so this user cannot reach Chrome. Show the service (only) the Chrome
-# directory through a private mount instead of loosening the host permission.
-TemporaryFileSystem=/opt/google:ro
-BindReadOnlyPaths=/opt/google/chrome
 
 [Install]
 WantedBy=multi-user.target

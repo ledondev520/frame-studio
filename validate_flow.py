@@ -195,12 +195,12 @@ def run():
         mode('busy'); assert fw.check_auth() is None and health()['flow'] == 'signed-out'
         mode('ok'); assert fw.check_auth() is True and health()['flow'] == 'ok'
 
-        # 5d. The one human step: login opens the real sign-in flow (system Chrome) for the stored profile, then verifies it.
+        # 5d. The one human step: login opens the real sign-in flow (Playwright's bundled Chromium) for the stored profile, then verifies it.
         (root / 'calls.log').write_text(''); fw.HOME = str(root / 'flow-home'); geteuid, os.geteuid = os.geteuid, lambda: 1000
         try: fw.login(); raise SystemExit('login must exit')
         except SystemExit as e: assert e.code == 0
         finally: os.geteuid = geteuid
-        assert calls()[0] == ['auth', 'login', '--browser', 'chrome', '--profile', 'studio'] and L() == [['auth', 'login'], ['auth', 'status']]
+        assert calls()[0] == ['auth', 'login', '--browser', 'internal', '--profile', 'studio'] and L() == [['auth', 'login'], ['auth', 'status']]
 
         # 6. Quote-only is free by construction; clip lengths follow the model.
         mode('ok'); buf = io.StringIO()

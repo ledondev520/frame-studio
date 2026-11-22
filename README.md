@@ -119,7 +119,20 @@ MCP 返回 JSON 或 SSE；失败时使用原 REST 请求恢复，创建保持相
 视频：站主（非访客、非续拍）的新视频在 Flow 在线时由 **Google Flow · Omni 1.2 Flash** 渲染，其余仍走 H3 Colab GPU。渲染端由服务器按规则选择，页面不提供任何模型或渲染器选项，只显示正在使用的模型名。
 Flow 通过独立进程 `flow_worker.py`（systemd 单元 `deploy/h3-flow.service`）调用非官方 CLI `gflow-cli` 驱动 Flow 网页，消耗站主自己的 Flow 额度；不使用 Gemini API / Vertex 生成视频或图片。每镜用 `--max-credits` 设上限（默认 100，超过即拒绝且不扣费），每镜完成即写入断点，进程崩溃后不会重复计费。
 配置（环境变量，不是用户选项）：`H3_FLOW_MODEL`（默认 `omni-1.2-flash`）、`H3_FLOW_IMAGE_MODEL`（默认 `nano2.1`）、`H3_FLOW_MAX_CREDITS_PER_CLIP`、`H3_FLOW_PROFILE`（默认 `studio`）、`H3_FLOW_HOME`（持久登录目录，默认 `/var/lib/h3-flow`）。
-**一次性安装与登录**：安装（幂等）`/opt/h3-studio/current/deploy/install-flow.sh`；登录需要真人在浏览器里完成一次 Google 登录：`ssh -X root@<服务器> 'cd /opt/h3-studio/current && python3 flow_worker.py login'`。之后会话由服务端自动保活（`gflow auth renew`），页面没有任何登录步骤。未登录时 Flow 不会被页面使用，视频照常走 GPU。
+**一次性安装与登录**（只需真人登录一次；页面没有任何登录步骤）：
+1. 服务器安装（幂等，不动网页服务）：`/opt/h3-studio/current/deploy/install-flow.sh`。它会装 gflow-cli、Playwright 自带的 Chromium（`/opt/h3-studio/flow-browsers`）和 `h3-flow` 服务；登录前 Flow 不会被页面使用，视频照常走 GPU。
+2. 在站主的 Mac 上用 **internal**（Playwright 自带 Chromium）登录。真 Chrome 的 cookie 用本机系统密钥加密，复制到 Linux 无法解密，internal 的可以。版本必须与服务器一致（Chromium 149；服务器拒绝打开更新版 Chromium 写入的 profile，exit 11）：
+   ```bash
+   uv tool install gflow-cli==0.105.0
+   GFLOW_CLI_HOME=$HOME/gflow-h3 gflow auth login --browser internal --profile studio   # 弹出浏览器，真人完成 Google 登录；完成后自动关闭
+   ```
+3. 把 profile 目录复制到服务器的 `H3_FLOW_HOME`（`/var/lib/h3-flow`）。profile 名固定为 `studio`（`H3_FLOW_PROFILE`），目录是 `profile_studio`；`Singleton*` 是 Chromium 的占用锁（含 Mac 主机名），不要带上：
+   ```bash
+   COPYFILE_DISABLE=1 tar -C $HOME/gflow-h3 --exclude='Singleton*' -czf - profile_studio | ssh root@<服务器> \
+     'systemctl stop h3-flow 2>/dev/null; mkdir -p /var/lib/h3-flow && rm -rf /var/lib/h3-flow/profile_studio && tar -C /var/lib/h3-flow -xzf - && chown -R h3-studio:h3-studio /var/lib/h3-flow && chmod 700 /var/lib/h3-flow && systemctl start h3-flow'
+   ```
+4. 在服务器上验证（以服务用户运行，期望 `cookies_present: True`）：`cd / && runuser -u h3-studio -- env GFLOW_CLI_HOME=/var/lib/h3-flow /opt/h3-studio/flow-venv/bin/gflow auth status --profile studio`。约 30 秒内 `/api/health` 的 `flow` 变为 `ok`，Flow 自动启用；之后会话由服务端用 `gflow auth renew` 保活。
+   gflow 文档提示：跨机器复用 profile 可能因设备指纹不一致被 Google 判为可疑；若出现，改在服务器上直接登录（备选，需要 X11 转发）：`ssh -X root@<服务器> 'cd /opt/h3-studio/current && python3 flow_worker.py login'`，它同样使用 `--browser internal`。
 健康：`/api/health` 的 `flow` 字段为 `off`（无 Flow 进程）、`offline`、`signed-out`、`ok`，仅供运维。免费报价检查：`python3 flow_worker.py quote 8`（`--max-credits 0`，不生成、不扣费）。验证：`python3 validate_flow.py`（假 gflow）与 `python3 validate_images.py`。
 
 ## 冷启动与模型缓存
