@@ -372,7 +372,7 @@ def run():
                 send(200, {'data': [{'b64_json': base64.b64encode(img).decode()}]})
         fake = ThreadingHTTPServer(('127.0.0.1', 0), Fake); threading.Thread(target=fake.serve_forever, daemon=True).start()
         imgapi.GEMINI_BASE = 'http://127.0.0.1:%d/v1beta' % fake.server_port; imgapi.OPENAI_BASE = 'http://127.0.0.1:%d/v1' % fake.server_port
-        os.environ.pop('GEMINI_API_KEY', None); os.environ.pop('H3_OPENAI_API_KEY', None)
+        os.environ.pop('GEMINI_API_KEY', None); os.environ.pop('H3_OPENAI_API_KEY', None); imgapi.GEMINI_ENV = str(root / 'no-gemini.env'); imgapi.OPENAI_ENV = str(root / 'no-openai.env')   # never the host's real key files
         def img(jid, refs_=(), visitor=None, aspect='square', prompt='a cat, studio light'):
             add(jid, 'flow', [{'prompt': '猫', 'h3_prompt': prompt, 'seconds': 0}], precision='image-bf16', aspect=aspect); colset(jid, refs=json.dumps(list(refs_)) if refs_ else None, visitor=visitor)
         def go(jid, signed=True, **k):
@@ -412,6 +412,8 @@ def run():
             # no Gemini key anywhere: skipped and recorded as unconfigured (the key can also come from the env file)
             os.environ.pop('GEMINI_API_KEY'); imgapi.GEMINI_ENV = str(root / 'nope.env'); am['openai'] = 'ok'; img('f-nokey'); mode('maybe'); fw.work(fw.claim()); r = row('f-nokey')
             assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst' and 'Gemini 2.5 Flash Image 回退未配置' in r['note'], dict(r)
+            os.environ.pop('H3_OPENAI_API_KEY', None)
+            (root / 'o.env').write_text('H3_OPENAI_API_KEY="from-file-openai"\n'); imgapi.OPENAI_ENV = str(root / 'o.env'); assert imgapi.openai_key() == 'from-file-openai'
             (root / 'g.env').write_text('GEMINI_MODEL=whatever\nexport GEMINI_API_KEY="from-file-key"\n'); imgapi.GEMINI_ENV = str(root / 'g.env'); assert imgapi.gemini_key() == 'from-file-key'
         dump = json.dumps([list(map(str, x)) for x in sqlite3.connect(root / 'studio.sqlite').execute('SELECT * FROM jobs')], ensure_ascii=False)
         assert GKEY not in dump and OKEY not in dump, 'API keys never reach job rows'
