@@ -5,6 +5,8 @@ import preparation
 MAX_CARDS=32
 MAX_JOB_CARDS=6
 FRESH=100
+# Flow renders on the VPS (video: owner's Flow worker, images: always): none of it is GPU demand.
+GPU="coalesce(renderer,'h3')='h3' AND coalesce(precision,'quantized')!='image-bf16'"
 def requeue_expired(c,t):
     c.execute("UPDATE jobs SET state='queued',progress=0,message='GPU 断线，保留已完成镜头并等待重新调度',lease=NULL,deadline=NULL,wid=NULL,updated=? WHERE state='running' AND deadline<?",(t,t))
 def requeue_device(c,device,t):
@@ -39,7 +41,7 @@ def _compatible(wr,j):
         (not tot or tot==j['seconds'] or bool(wr['append_ok'])))
 def need(c,t):
     workers=_live_workers(c,t)
-    jobs=list(c.execute("select * from jobs where state in ('planning','queued','running') order by case state when 'running' then 0 else 1 end,created,rowid"))
+    jobs=list(c.execute("select * from jobs where "+GPU+" and state in ('planning','queued','running') order by case state when 'running' then 0 else 1 end,created,rowid"))
     tasks={}
     for s in c.execute("""select s.* from shot_tasks s join jobs j on j.id=s.job_id and j.lease=s.epoch where j.state='running'"""):
         tasks.setdefault(s['job_id'],[]).append(s)
@@ -72,7 +74,7 @@ def need(c,t):
 def device_compatible_with_pending(c,dev,t):
     workers=[wr for wid,wr in _live_workers(c,t).items() if device(wid)==dev]
     if not workers:return True
-    jobs=list(c.execute("select * from jobs where state in ('planning','queued')"))
+    jobs=list(c.execute("select * from jobs where state in ('planning','queued') and "+GPU))
     if any(_compatible(wr,j) for wr in workers for j in jobs):return True
     open_jobs=list(c.execute("select distinct j.* from jobs j join shot_tasks s on s.job_id=j.id and s.epoch=j.lease where j.state='running' and s.state='open'"))
     return any(_compatible(wr,j) for wr in workers for j in open_jobs)
@@ -80,14 +82,14 @@ def device_compatible_with_pending(c,dev,t):
 def queue_position(c,job,t=None):
     if not job or job['state']!='queued':return None
     mode=job['precision'] or 'quantized'
-    ids=[r[0] for r in c.execute("SELECT id FROM jobs WHERE state='queued' AND COALESCE(precision,'quantized')=? ORDER BY created,id",(mode,))]
+    ids=[r[0] for r in c.execute("SELECT id FROM jobs WHERE state='queued' AND "+GPU+" AND COALESCE(precision,'quantized')=? ORDER BY created,id",(mode,))]
     return (ids.index(job['id'])+1) if job['id'] in ids else 1
 
 def cluster_summary(c,t):
     workers=_live_workers(c,t)
-    running=c.execute("SELECT COUNT(*) FROM jobs WHERE state='running'").fetchone()[0]
-    recovering=c.execute("SELECT COUNT(*) FROM jobs WHERE state='running' AND updated<?",(t-FRESH,)).fetchone()[0]
-    queued=c.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('planning','queued')").fetchone()[0]
+    running=c.execute("SELECT COUNT(*) FROM jobs WHERE "+GPU+" AND state='running'").fetchone()[0]
+    recovering=c.execute("SELECT COUNT(*) FROM jobs WHERE "+GPU+" AND state='running' AND updated<?",(t-FRESH,)).fetchone()[0]
+    queued=c.execute("SELECT COUNT(*) FROM jobs WHERE "+GPU+" AND state IN ('planning','queued')").fetchone()[0]
     live_devices={device(w) for w in workers}
     signals=[r for r in c.execute('SELECT device,stage FROM pool_signal WHERE until>?',(t,)) if r['device'] not in live_devices]
     return {'online_count':len(workers),'running_jobs':running,'recovering_jobs':recovering,'queued_jobs':queued,

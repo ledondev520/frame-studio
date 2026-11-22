@@ -86,9 +86,7 @@ def ensure_folder(auth,slot):
         save(shared,{'folder':fid});slot.cache['folder']=fid;slot.persist();return fid
 def ticket(auth,job,slot):
     folder=ensure_folder(auth,slot)
-    image=slot.cache.get('mode')=='image-bf16'
-    mime='image/png' if image else 'video/mp4'
-    r=auth.post('https://www.googleapis.com/upload/drive/v3/files',params={'uploadType':'resumable','fields':'id'},json={'name':'H3-'+job+('.png' if image else '.mp4'),'parents':[folder]},headers={'X-Upload-Content-Type':mime},timeout=25)
+    r=auth.post('https://www.googleapis.com/upload/drive/v3/files',params={'uploadType':'resumable','fields':'id'},json={'name':'H3-'+job+'.mp4','parents':[folder]},headers={'X-Upload-Content-Type':'video/mp4'},timeout=25)
     r.raise_for_status();return r.headers['Location']
 def setup(c):
     c.execute('create table if not exists pool_boots(device text primary key,mode text,until integer)')
@@ -141,7 +139,7 @@ class Slot:
         with database() as c:c.execute('insert or ignore into pairs(verifier,device,gpu,code,expiry,approved) values(?,?,?,NULL,0,1)',(v,self.device,s.accelerator))
         fc=RuntimeFiles(s);fc.upload(str(self.identity),'h3managedidentity.json')
         fc.upload(str(DIR/'preparation_client.py'),'h3_preparation.py')
-        fc.upload(str(DIR.parent/'colab-image-worker.py' if self.cache['mode']=='image-bf16' else DIR/('cold-bf16.py' if self.cache['mode']=='bf16' else 'cold-worker.py')),'h3managedworker.py')
+        fc.upload(str(DIR/('cold-bf16.py' if self.cache['mode']=='bf16' else 'cold-worker.py')),'h3managedworker.py')
         response=requests.get(fc.url+'/api/kernels',headers=fc.headers,timeout=(5,15));response.raise_for_status()
         kernels=response.json()
         if any(k.get('execution_state')=='busy' for k in kernels):self.attach(s,kernels);return
@@ -247,8 +245,8 @@ class Slot:
         if not machine:
             if not want:return
             mode=want;a.update(mode=mode,pending=t,retry=t+300);self.persist()
-            models=(Accelerator.H100,Accelerator.A100) if mode in ('bf16','image-bf16') else (Accelerator.H100,Accelerator.A100,Accelerator.G4)
-            highmem=(mode in ('bf16','image-bf16'))
+            models=(Accelerator.H100,Accelerator.A100) if mode=='bf16' else (Accelerator.H100,Accelerator.A100,Accelerator.G4)
+            highmem=(mode=='bf16')
             def _try_assign():
                 lim=False
                 for model in models:

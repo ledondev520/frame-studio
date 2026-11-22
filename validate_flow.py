@@ -1,0 +1,422 @@
+"""Google Flow renderer against a fake gflow. Isolated SQLite, real ffmpeg, no Google account and no Flow credits."""
+import base64, contextlib, io, itertools, json, os, sqlite3, stat, subprocess, tempfile, threading, urllib.error, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import checkpoints, director, fleet, flow_worker as fw, imgapi, media, refs, server
+from unittest.mock import patch
+
+STUB = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+a = sys.argv[1:]
+open(os.environ['FAKE_LOG'], 'a').write(json.dumps(a) + '\n')
+mode = open(os.environ['FAKE_MODE']).read().strip()
+fail = lambda code, **e: (print(json.dumps({'status': 'fail', 'error': e})), sys.exit(code))
+if a[:2] == ['auth', 'status']: sys.exit({'signedout': 1, 'renewable': 1, 'busy': 11}.get(mode, 0))
+if a[:2] == ['auth', 'renew']:
+    if mode == 'renewable': open(os.environ['FAKE_MODE'], 'w').write('ok')
+    sys.exit(0 if mode == 'renewable' else 1)
+if a[:2] == ['auth', 'login']: sys.exit(0)
+opt = lambda k: a[a.index(k) + 1]
+if a[0] == 'image' and mode == 'ok':
+    subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=96x128', '-frames:v', '1', opt('--out-file')], check=True)
+    print(json.dumps({'status': 'ok'})); sys.exit(0)
+if a[0] == 'video' and (mode == 'cap' or opt('--max-credits') == '0'): fail(45, charged='no', next_action='fix_input', quoted=80, max_credits=int(opt('--max-credits')))
+if mode == 'maybe': fail(9, charged='maybe', next_action='reconcile', detail='poll timed out')
+if mode == 'auth': fail(3, charged='no', next_action='reauth', detail='session expired')
+if mode == 'garbage': print('boom'); sys.exit(1)
+if mode == 'transient-once':
+    open(os.environ['FAKE_MODE'], 'w').write('ok'); fail(6, charged='no', next_action='retry', detail='network')
+if a[1] == 'i2v': assert os.path.getsize(opt('--initial-frame')) > 0
+if a[1] in ('r2v', 'i2i'): assert all(os.path.getsize(a[i + 1]) > 0 for i, x in enumerate(a) if x == '--ref') and '--ref' in a
+if mode != 'nofile':
+    subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=24', '-f', 'lavfi', '-i', 'sine=frequency=440',
+                    '-t', opt('--duration'), '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', opt('--out-file')], check=True)
+print(json.dumps({'status': 'ok'}))
+'''
+
+def probe(path):
+    out = subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type:format=duration', '-of', 'json', str(path)])
+    d = json.loads(out)
+    return float(d['format']['duration']), {s['codec_type'] for s in d['streams']}
+
+def run():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp); server.DATA = server.KEYS = root; server.setup()
+        (root / 'worker-key').write_text('private-test')
+        stub = root / 'gflow'; stub.write_text(STUB); stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+        os.environ.update(FAKE_LOG=str(root / 'calls.log'), FAKE_MODE=str(root / 'mode'))
+        fw.BIN = str(stub); fw.CAP = 50; fw.RETRY_DELAY = 0; fw.MODEL = 'omni-1.2-flash'
+        seq = itertools.count(1)   # creation order = FIFO order
+        def mode(m): (root / 'mode').write_text(m); (root / 'calls.log').write_text('')
+        def calls(): return [json.loads(l) for l in (root / 'calls.log').read_text().splitlines()]
+        def add(jid, rd, shots, route='story', state='queued', prompt='海边的猫', precision='quantized', aspect=None):
+            with server.db() as c:
+                c.execute("INSERT INTO jobs(id,request,prompt,brief,shots,seconds,state,progress,message,created,updated,route,quality,precision,renderer,aspect) VALUES(?,?,?,?,?,?,?,0,'',?,?,?,'standard',?,?,?)",
+                          (jid, 'req-' + jid, prompt, prompt, json.dumps(shots), sum(s['seconds'] for s in shots), state, next(seq), 1, route, precision, rd, aspect))
+        def colset(jid, **kv):
+            with server.db() as c: c.execute('UPDATE jobs SET ' + ','.join(k + '=?' for k in kv) + ' WHERE id=?', (*kv.values(), jid))
+        def row(jid):
+            with server.db() as c: return c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+        shots = [{'seconds': 5, 'prompt': '-远景：海边'}, {'seconds': 5, 'prompt': '切镜', 'cut': True}, {'seconds': 5, 'prompt': '继续动作'}]
+
+        # 1. API: nobody picks a renderer; the server routes. Images exist only on Flow; the owner's videos use Flow while its worker
+        #    is signed in; visitors and continuations keep the GPU path; nothing about sign-in state is user-facing.
+        http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler); threading.Thread(target=http.serve_forever, daemon=True).start()
+        base = 'http://127.0.0.1:%d/api/' % http.server_port
+        with server.db() as c: c.execute('INSERT INTO sessions VALUES(?,?)', (server.digest('owner-token'), 2 ** 31))
+        def api(path, body=None, owner=True, status=200, extra=None):
+            h = {'Origin': server.ORIGIN, 'Content-Type': 'application/json', **({'Cookie': 'h3_sid=owner-token'} if owner else {'Cookie': 'h3_vid=' + 'a' * 64}), **(extra or {})}
+            try: r = urllib.request.urlopen(urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(), headers=h), timeout=10)
+            except urllib.error.HTTPError as e: r = e
+            data = r.read(); assert r.code == status, (path, r.code, status, data[:200]); return data
+        req = lambda n, **k: {'prompt': '海边的猫', 'seconds': 15, 'request_id': 'flow-req-%014d' % n, **k}
+        health = lambda: json.loads(urllib.request.urlopen(base + 'health', timeout=10).read())
+        assert json.loads(api('state'))['flow'] == {'online': False, 'video': None, 'image': None} and health()['flow'] == 'off'
+        j1 = json.loads(api('create', req(1)))['job']
+        assert j1['renderer'] == 'h3' and 'Flow 未启用' in j1['note'] and '改用 H3 GPU' in j1['note'], j1   # no Flow worker: the GPU path, and the job says why
+        for bad in (5, 12, 125, 0): api('create', req(20 + bad, seconds=bad), status=400)  # 10..120 s in 5 s steps only
+        for ok in (10, 120): api('create', req(30 + ok, seconds=ok))
+        api('create', req(2, kind='image', aspect='square'), status=503)                    # no worker at all: nothing could make the image
+        fw.beat(); assert health()['flow'] == 'signed-out'
+        api('create', req(3, kind='image', aspect='square'), owner=False, status=503)       # worker up, Flow signed out: a visitor never spends the owner's API keys
+        so = json.loads(api('create', req(3, kind='image', aspect='square')))['job']; assert so['renderer'] == 'flow' and so['state'] == 'planning'   # the owner's image waits for the API renderers
+        with server.db() as c: c.execute("UPDATE jobs SET state='failed' WHERE id=?", (so['id'],))
+        fw.set_auth(True); assert health()['flow'] == 'ok'
+        st = json.loads(api('state'))['flow']
+        assert st == {'online': True, 'video': 'Flow Omni 1.2 Flash', 'image': 'Flow Nano Banana 2.1'}, st
+        assert json.loads(api('state', owner=False))['flow'] == st                          # model names only, no sign-in detail
+        j = json.loads(api('create', req(4, renderer='h3')))['job']                         # a client-sent renderer is ignored
+        assert j['renderer'] == 'flow' and 'queue_position' not in j and j['kind'] == 'video'
+        assert json.loads(api('create', req(4, renderer='h3')))['job']['id'] == j['id']     # idempotent
+        v = json.loads(api('create', req(5), owner=False))['job']
+        assert v['renderer'] == 'h3' and v['note'] == '', v                                  # a visitor never spends the owner's credits, and that is not a "fallback"
+        for n, who, aspect in ((6, True, 'portrait'), (7, False, 'square')):
+            im = json.loads(api('create', req(n, kind='image', seconds=0, aspect=aspect), owner=who))['job']
+            assert im['kind'] == 'image' and im['renderer'] == 'flow' and 'queue_position' not in im and im['aspect'] == aspect, im
+        assert health()['flow'] == 'ok'
+        with server.db() as c: c.execute('UPDATE flow_status SET seen=seen-500')
+        assert health()['flow'] == 'offline' and json.loads(api('state'))['flow']['online'] is False
+        api('create', req(8, kind='image', seconds=0), status=503)                          # a dead worker is not "online"
+        j9 = json.loads(api('create', req(9)))['job']; assert j9['renderer'] == 'h3' and 'Flow 未响应' in j9['note'], j9
+        fw.beat()
+        # An unfinished image job from the old GPU path is adopted by Flow on startup.
+        add('legacyimg', None, [{'prompt': '旧', 'h3_prompt': 'old prompt', 'seconds': 0}], precision='image-bf16', aspect='landscape')
+        server.setup(); assert row('legacyimg')['renderer'] == 'flow'
+
+        # 2. Isolation: GPU workers never take a Flow job and Flow jobs never create GPU demand.
+        with server.db() as c: c.execute("UPDATE jobs SET state='done'")
+        add('flowjob1', 'flow', shots)
+        add('gpuless-image', None, [{'prompt': 'x', 'h3_prompt': 'y', 'seconds': 0}], precision='image-bf16')   # legacy row, not even migrated
+        claim = lambda: json.loads(urllib.request.urlopen(urllib.request.Request(base + 'worker/claim', data=json.dumps(dict(worker_id='w', gpu='A100')).encode(),
+                        headers={'Authorization': 'Bearer private-test', 'Content-Type': 'application/json'}), timeout=10).read())
+        assert claim()['job'] is None
+        try: urllib.request.urlopen(urllib.request.Request(base + 'worker/claim', data=json.dumps(dict(worker_id='w', gpu='A100', precision='image-bf16')).encode(), headers={'Authorization': 'Bearer private-test', 'Content-Type': 'application/json'}), timeout=10); raise SystemExit('image GPU workers must be rejected')
+        except urllib.error.HTTPError as e: assert e.code == 400
+        with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='gpuless-image'"); c.execute("UPDATE jobs SET state='cancelled' WHERE state='planning'")
+        with server.db() as c:
+            assert fleet.need(c, 10 ** 10) == [] and fleet.cluster_summary(c, 10 ** 10)['queued_jobs'] == 0
+            c.execute("UPDATE jobs SET state='queued' WHERE id='gpuless-image'"); assert fleet.need(c, 10 ** 10) == [], 'image jobs never create GPU demand'; c.execute("UPDATE jobs SET state='cancelled' WHERE id='gpuless-image'")
+            assert not fleet.device_compatible_with_pending(c, fleet.device('w'), server.now()), 'a queued Flow job is not work a GPU device can serve'
+        add('h3job2', 'h3', shots)
+        assert claim()['job']['id'] == 'h3job2'
+        with server.db() as c: c.execute("UPDATE jobs SET state='done' WHERE id='h3job2'")
+        assert server.jobrow(row('flowjob1'))['credits'] == 45 and server.jobrow(row('h3job2'))['credits'] == 0   # 3 x 5 s at 3 credits/s; GPU jobs cost no Flow credits
+        assert fw.claim()['id'] == 'flowjob1'
+        with server.db() as c: c.execute("UPDATE jobs SET state='queued',lease=NULL,wid=NULL,tries=0 WHERE id='flowjob1'")
+        # Flow went down while jobs were queued: after FLOW_WAIT only the stale Flow *videos* move to the GPU, one job at a time, with a note.
+        add('stalevid', 'flow', shots); add('freshvid', 'flow', shots); add('stalepic', 'flow', [{'prompt': 'x', 'h3_prompt': 'y', 'seconds': 0}], precision='image-bf16')
+        with server.db() as c:
+            c.execute("UPDATE jobs SET updated=? WHERE id IN ('stalevid','stalepic')", (server.now() - server.FLOW_WAIT - 5,)); c.execute("UPDATE jobs SET updated=? WHERE id='freshvid'", (server.now(),))
+            server.cleanup(c)
+        assert row('stalevid')['renderer'] == 'flow', 'Flow is still online here'
+        with server.db() as c:
+            c.execute('UPDATE flow_status SET auth=0'); server.cleanup(c)
+        sv = row('stalevid'); assert sv['renderer'] == 'h3' and 'Flow 未登录' in sv['note'] and sv['state'] == 'queued', dict(sv)
+        assert row('freshvid')['renderer'] == 'flow' and row('stalepic')['renderer'] == 'flow', 'only stale videos move; images have no other renderer'
+        fw.set_auth(True)
+        with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id IN ('stalevid','freshvid','stalepic')")
+
+        # 3. Pipeline: capped clips, continuity frame only for the non-cut shot, stitched into media.py, served with Range.
+        mode('ok'); job = fw.claim(); fw.process(job)
+        a = calls(); assert [x[1] for x in a] == ['t2v', 't2v', 'i2v'], a
+        for x in a:
+            assert x[x.index('--max-credits') + 1] == '50' and x[x.index('--duration') + 1] == '5' and x[x.index('--aspect') + 1] == '16:9' and x[-2] == '--'
+        assert a[0][-1] == '-远景：海边'    # a prompt that looks like an option stays a prompt
+        r = row('flowjob1'); assert r['state'] == 'done' and r['media_sha'] and media.ready(root, r) and media.local(r) and not media.driveid(r)
+        dur, kinds = probe(media.path(root, 'flowjob1')); assert abs(dur - 15) < 0.6 and kinds == {'video', 'audio'}, (dur, kinds)
+        assert not (root / 'flow-scratch' / 'flowjob1').exists() and not list((root / 'media').glob('put-flow-*'))
+        tok = server.watch_token('flowjob1')
+        got = urllib.request.urlopen(base + 'media/flowjob1?token=' + tok, timeout=10); assert got.status == 200 and got.headers['Content-Type'] == 'video/mp4'
+        part = urllib.request.urlopen(urllib.request.Request(base + 'media/flowjob1?token=' + tok, headers={'Range': 'bytes=0-99'}), timeout=10); assert part.status == 206 and len(part.read()) == 100
+        shown = {x['id']: x for x in json.loads(api('state'))['jobs']}['flowjob1']; assert shown['media_ready'] is True and shown['renderer'] == 'flow' and shown['state'] == 'done'
+
+        # 4. A shot that may already be billed is never re-run; finished shots are never re-billed on resume.
+        add('flowjob3', 'flow', shots, route='continuous'); mode('maybe'); job = fw.claim(); fw.work(job)
+        r3 = row('flowjob3'); assert len(calls()) == 1 and r3['renderer'] == 'h3' and r3['state'] == 'queued' and 'maybe' in r3['note'] and '回退 H3 GPU' in r3['note'], dict(r3)
+        with server.db() as c: c.execute("UPDATE jobs SET state='queued',renderer='flow' WHERE id='flowjob3'")   # a crash/resume on Flow itself
+        mode('ok'); fw.work(fw.claim())
+        assert row('flowjob3')['state'] == 'done'
+        add('flowjob4', 'flow', shots); mode('ok'); fw.work(fw.claim()); assert len(calls()) == 3
+        with server.db() as c: c.execute("UPDATE jobs SET state='queued',media_sha=NULL WHERE id='flowjob4'")
+        media.path(root, 'flowjob4').unlink(); (root / 'calls.log').write_text(''); fw.work(fw.claim())
+        assert calls() == [] and row('flowjob4')['state'] == 'done' and media.ready(root, row('flowjob4')), 'resume must not call gflow again'
+        # shot 0 survived an earlier crash: only the missing shots are rendered
+        add('flowjob5', 'flow', shots); mode('ok'); job = fw.claim()
+        out = root / 'seed.mp4'; subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=24', '-f', 'lavfi', '-i', 'sine', '-t', '5', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', str(out)], check=True)
+        fw.keep(job, 0, out); (root / 'calls.log').write_text(''); fw.work(job)
+        assert [x[1] for x in calls()] == ['t2v', 'i2v'] and row('flowjob5')['state'] == 'done'
+
+        # 5. Failure handling.
+        add('flowjob6', 'flow', shots); mode('transient-once'); fw.work(fw.claim())
+        assert row('flowjob6')['state'] == 'done' and len(calls()) == 4, 'one charged:no retry, then 3 clips'
+        add('flowjob7', 'flow', shots); mode('auth'); fw.work(fw.claim())
+        r = row('flowjob7'); assert r['state'] == 'queued' and r['renderer'] == 'h3' and r['lease'] is None and len(calls()) == 1 and '登录已失效' in r['note'], dict(r)
+        assert r['tries'] == 0 and r['gpu'] is None, 'a fallback starts the GPU path clean'
+        with server.db() as c: assert c.execute('SELECT auth FROM flow_status').fetchone()[0] == 0   # sign-in lost: requeued, worker stops claiming
+        fw.set_auth(True)
+        with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='flowjob7'")   # keep the FIFO queue clear for the next case
+        add('flowjob8', 'flow', shots); mode('cap'); fw.work(fw.claim()); r = row('flowjob8')
+        assert r['renderer'] == 'h3' and r['state'] == 'queued' and '80' in r['note'] and '50' in r['note'] and len(calls()) == 1, (dict(r), calls())
+        for m in ('garbage', 'nofile'):
+            jid = 'flowjob9' if m == 'garbage' else 'flowjob0'; add(jid, 'flow', shots); mode(m); fw.work(fw.claim())
+            assert row(jid)['renderer'] == 'h3' and row(jid)['state'] == 'queued' and len(calls()) == 1, m   # unknown outcome counts as maybe billed: no retry on Flow, GPU takes the job
+        fw.CAP = 0; add('flowjobA', 'flow', shots); mode('ok'); fw.work(fw.claim())
+        assert row('flowjobA')['renderer'] == 'h3' and calls() == [], 'no cap configured: gflow must not even start'; fw.CAP = 50
+        with server.db() as c: c.execute("UPDATE jobs SET state='queued',tries=4,renderer='flow' WHERE id='flowjob7'")
+        assert fw.claim() is None and row('flowjob7')['renderer'] == 'h3' and row('flowjob7')['state'] == 'queued', 'crash loops stop re-billing Flow and go to the GPU'
+        # SIGTERM in the middle of a job: it ends 'failed' (never left running to be re-run and re-billed) and the worker still exits
+        add('flowjobS', 'flow', shots); job = fw.claim(); real_run = fw.run
+        def term(*a, **k): raise SystemExit(0)
+        fw.run = term
+        try: fw.work(job); raise AssertionError('SIGTERM must keep unwinding')
+        except SystemExit: pass
+        finally: fw.run = real_run
+        r = row('flowjobS'); assert r['renderer'] == 'h3' and r['state'] == 'queued' and r['lease'] is None and 'Flow 服务重启' in r['note'], dict(r)
+        add('flowjobB', 'flow', shots); job = fw.claim()
+        with server.db() as c: c.execute("UPDATE jobs SET lease='someone-else' WHERE id='flowjobB'")
+        try: fw.beat(job); raise SystemExit('lease loss undetected')
+        except fw.LeaseLost: pass
+
+        # 5b. Images: Nano Banana via gflow t2i (no credit cap flag exists or is sent), the director's English prompt, per-canvas ratio,
+        #     served as PNG, and ahead of queued videos (gflow's profile lock allows one generation at a time).
+        shotv = [{'seconds': 0, 'prompt': '中文描述', 'h3_prompt': 'A detailed English visual prompt'}]
+        add('vidwait', 'flow', shots)
+        for jid, asp in (('img1', 'square'), ('img2', 'landscape'), ('img3', 'portrait')): add(jid, 'flow', shotv, precision='image-bf16', aspect=asp)
+        mode('ok')
+        for jid, ratio in (('img1', '1:1'), ('img2', '4:3'), ('img3', '3:4')):
+            job = fw.claim(); assert job['id'] == jid and row(jid)['gpu'] == 'Flow Nano Banana 2.1', (job['id'], jid)
+            fw.work(job); x = calls()[-1]
+            assert x[:2] == ['image', 't2i'] and x[x.index('--model') + 1] == 'nano2.1' and x[x.index('--aspect') + 1] == ratio and x[-2:] == ['--', 'A detailed English visual prompt'], x
+            assert '--max-credits' not in x and x[x.index('-n') + 1] == '1' and x[x.index('--profile') + 1] == 'studio'
+            r = row(jid); assert r['state'] == 'done' and media.ready(root, r) and media.local(r) and media.path(root, jid, True).suffix == '.png'
+        png = urllib.request.urlopen(base + 'media/img1?token=' + server.watch_token('img1'), timeout=10)
+        assert png.status == 200 and png.headers['Content-Type'] == 'image/png' and png.read(8) == b'\x89PNG\r\n\x1a\n'
+        shown = {x['id']: x for x in json.loads(api('state'))['jobs']}['img1']; assert shown['kind'] == 'image' and shown['media_ready'] is True and shown['renderer'] == 'flow'
+        assert not list((root / 'media').glob('put-flow-*')) and not (root / 'flow-scratch' / 'img1').exists()
+        assert fw.claim()['id'] == 'vidwait'
+        with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='vidwait'")
+        add('img4', 'flow', shotv, precision='image-bf16', aspect='square'); mode('maybe'); fw.work(fw.claim())
+        assert row('img4')['state'] == 'failed' and len(calls()) == 1, 'an image whose billing is unknown is not re-run either'
+
+        # 5c. Session upkeep is automatic: probe, renew when due or failing (rate-limited), never a verdict while the profile is in use.
+        L = lambda: [x[:2] for x in calls()]
+        mode('renewable'); fw.renewed = float('-inf'); assert fw.check_auth() is True
+        assert L() == [['auth', 'status'], ['auth', 'renew'], ['auth', 'status']] and health()['flow'] == 'ok' and calls()[1][-2:] == ['--profile', 'studio']
+        (root / 'calls.log').write_text(''); assert fw.check_auth() is True and L() == [['auth', 'status']], 'healthy session: no renew until due'
+        mode('signedout'); fw.renewed = float('-inf'); assert fw.check_auth() is False and health()['flow'] == 'signed-out' and L().count(['auth', 'renew']) == 1
+        (root / 'calls.log').write_text(''); assert fw.check_auth() is False and L() == [['auth', 'status']], 'failing session: renew retries are rate-limited'
+        mode('busy'); assert fw.check_auth() is None and health()['flow'] == 'signed-out'
+        mode('ok'); assert fw.check_auth() is True and health()['flow'] == 'ok'
+
+        # 5d. The one human step: login opens the real sign-in flow (Playwright's bundled Chromium) for the stored profile, then verifies it.
+        (root / 'calls.log').write_text(''); fw.HOME = str(root / 'flow-home'); geteuid, os.geteuid = os.geteuid, lambda: 1000
+        try: fw.login(); raise SystemExit('login must exit')
+        except SystemExit as e: assert e.code == 0
+        finally: os.geteuid = geteuid
+        assert calls()[0] == ['auth', 'login', '--browser', 'internal', '--profile', 'studio'] and L() == [['auth', 'login'], ['auth', 'status']]
+
+        # 6. Quote-only is free by construction; clip lengths follow the model.
+        mode('ok'); buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): fw.quote(8)
+        assert 'quote: 80 credits' in buf.getvalue() and calls()[-1][calls()[-1].index('--max-credits') + 1] == '0', buf.getvalue()
+        assert [fw.clip_len(x) for x in (1, 5, 9, 15, 20)] == [3, 5, 9, 15, 15]
+        fw.MODEL = 'veo-lite'; assert [fw.clip_len(x) for x in (1, 5, 10, 15)] == [4, 6, 8, 8]; fw.MODEL = 'omni-1.2-flash'
+        # 7. Director: 10 s .. 2 min, split into Flow segments of 10 or 15 s, cheapest first, with continuity rules.
+        assert director.ALLOWED_SECONDS == tuple(range(10, 125, 5)) and 125 not in director.ALLOWED_SECONDS
+        for total in director.ALLOWED_SECONDS:
+            sp = director.flow_split(total); assert sum(sp) == total and set(sp) <= {10, 15} and sp.count(15) == total % 10 // 5 and len(sp) <= 12, (total, sp)
+        assert [director.flow_credits(x) for x in (10, 15)] == [30, 60] and sum(map(director.flow_credits, director.flow_split(120))) == 360
+        def entry(sec, cut=False):
+            return f"{'[CUT]' if cut else ''}{sec}|男人在雨中的街道上走着|||A man walks down a rainy street, same grey coat, neon light.|||Steady rain and traffic hum.|||Slow piano, same tempo."
+        def plan_with(total, seconds, renderer='flow', cut=False):
+            raw = json.dumps(['story', 'hd'] + [entry(x, cut=cut and i > 0) for i, x in enumerate(seconds)], ensure_ascii=False); seen = []
+            with patch('director.generate', side_effect=lambda *a: (seen.append(a[2]), raw)[1]):
+                return director.plan({'prompt': '雨夜街头', 'seconds': total, 'renderer': renderer}, root, server.fail, None), seen
+        out, seen = plan_with(25, [10, 15], cut=True)
+        assert [x['seconds'] for x in out['shots']] == [10, 15] and not any(x.get('cut') for x in out['shots']), 'Flow plans never contain a hard cut'
+        rules = seen[0]['systemInstruction']['parts'][0]['text']
+        assert '不要使用 [CUT]' in rules and '10 或 15' in rules and '末帧' in rules and '外貌' in rules and '同一首配乐' in rules, 'continuity rules reach the model'
+        assert json.loads(seen[0]['contents'][0]['parts'][0]['text'])['参考时长'] == [10, 15]
+        out, seen = plan_with(25, [12, 13]); assert [x['seconds'] for x in out['shots']] == [10, 15] and len(seen) == 2, 'lengths repaired to 10/15 after one retry'
+        try: plan_with(30, [5] * 6); raise AssertionError('unfixable lengths must not be accepted')
+        except server.Problem as e: assert e.code == 502
+        out, seen = plan_with(10, [10], renderer='h3'); assert 'FLOW' not in json.dumps(seen[0]) and '不要使用 [CUT]' not in seen[0]['systemInstruction']['parts'][0]['text']
+        out, _ = plan_with(25, [12, 13], renderer='h3', cut=True); assert [x['seconds'] for x in out['shots']] == [12, 13] and out['shots'][1].get('cut'), 'GPU plans keep their own rules'
+
+        # 8. Seamless joins are an acceptance criterion: every join of the final video is checked, and a jump is reported, not hidden.
+        ff = lambda *a: subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', *a], check=True)
+        enc = ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac']
+        ff('-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=24', '-f', 'lavfi', '-i', 'sine=frequency=440', *enc, '-t', '9', str(root / 'base.mp4'))
+        d1 = 1 / 24
+        def piece(name, ss, t): ff('-ss', f'{ss:.4f}', '-i', str(root / 'base.mp4'), '-t', f'{t:.4f}', *enc, str(root / name))
+        piece('s1.mp4', 0, 3); piece('s2.mp4', 3 - d1, 3 + d1); piece('s3.mp4', 6 - d1, 3 + d1)   # s2, s3 open with a copy of the previous last frame, like i2v
+        ff('-f', 'lavfi', '-i', 'mandelbrot=size=320x240:rate=24', '-f', 'lavfi', '-i', 'sine=frequency=880', '-t', '3', *enc, str(root / 'cut.mp4'))
+        ff('-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30', '-t', '3', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(root / 'odd.mp4'))   # other size and fps, no audio
+        def joined(name, parts, cont):
+            dest = root / f'{name}.mp4'; t = media.stitch([root / f'{x}.mp4' for x in parts], dest, cont); return dest, t, media.join_report(dest, t)
+        dest, t, rep = joined('smooth', ['s1', 's2', 's3'], [False, True, True])
+        dur, kinds = probe(dest)
+        assert [round(x, 1) for x in t] == [3.0, 6.0] and abs(dur - 9.0) < 0.2 and kinds == {'video', 'audio'}, (t, dur, kinds)
+        assert rep['ok'] and rep['jumps'] == [] and all(j['diff'] < 14 for j in rep['joins']), rep         # a continuous scene: no visible join
+        assert '2 处接缝平滑' in fw.seam_note(rep)
+        _, _, rep = joined('hardcut', ['s1', 'cut', 's3'], [False, False, True])
+        assert not rep['ok'] and rep['jumps'] == [1, 2] and all(j['diff'] > 30 for j in rep['joins']), rep    # a hard cut at every join is caught at every join
+        assert '第 1、2 处接缝检测到明显跳变' in fw.seam_note(rep)
+        dest, t, rep = joined('mixed', ['s1', 'odd', 's3'], [False, False, True])
+        dur, kinds = probe(dest); assert kinds == {'video', 'audio'} and abs(dur - 9.0) < 0.2, (dur, kinds)  # other size/fps/no audio is normalised, never a failed stitch
+        # end to end through the worker: three continuing segments are stitched, checked, and the result is recorded on the job
+        add('seamjob', 'flow', [{'seconds': 10, 'prompt': 'a'}, {'seconds': 10, 'prompt': 'b'}, {'seconds': 10, 'prompt': 'c'}]); mode('ok'); fw.work(fw.claim())
+        sj = row('seamjob'); assert sj['state'] == 'done' and '接缝' in sj['note'] and '处接缝平滑' in sj['note'], dict(sj)
+        assert server.jobrow(sj)['credits'] == 90 and '衔接检查' in server.jobrow(sj)['note']
+        assert all('--resolution' in c and c[c.index('--resolution') + 1] == '720p' for c in calls() if c[0] == 'video'), 'credit math is for 720p: always requested'
+        # 9. Image-to-video (first frame), reference-to-video (ingredients) and image-to-image: owner + Flow only, models stay fixed.
+        ff('-f', 'lavfi', '-i', 'testsrc2=size=64x64', '-frames:v', '1', str(root / 'ref.png')); png = (root / 'ref.png').read_bytes()
+        def upload(body, owner=True, status=200):
+            h = {'Origin': server.ORIGIN, 'Content-Type': 'image/png', **({'Cookie': 'h3_sid=owner-token'} if owner else {'Cookie': 'h3_vid=' + 'a' * 64})}
+            try: r = urllib.request.urlopen(urllib.request.Request(base + 'upload', data=body, headers=h), timeout=10)
+            except urllib.error.HTTPError as e: r = e
+            data = r.read(); assert r.code == status, (r.code, status, data[:200]); return json.loads(data) if status == 200 else None
+        up = lambda: upload(png)['id']
+        upload(png, owner=False, status=401); upload(b'GIF89a not an image', status=415); upload(b'', status=413)
+        with patch.object(refs, 'MAX', 40): upload(png, status=413)
+        a_id, b_id, c_id = up(), up(), up()
+        assert oct((root / 'refs').stat().st_mode & 0o777) == '0o700' and all(oct(f.stat().st_mode & 0o777) == '0o600' for f in (root / 'refs').iterdir())
+        fw.set_auth(True); fw.beat()
+        jf = json.loads(api('create', req(41, frame=a_id)))['job']
+        assert jf['renderer'] == 'flow' and jf['frame'] is True and jf['refs'] == 0 and jf['kind'] == 'video', jf
+        jr = json.loads(api('create', req(42, refs=[a_id, b_id, c_id])))['job']; assert jr['renderer'] == 'flow' and jr['refs'] == 3 and jr['frame'] is False
+        ji = json.loads(api('create', req(43, kind='image', seconds=0, aspect='square', prompt='把背景换成雨夜', refs=[a_id, b_id])))['job']
+        assert ji['kind'] == 'image' and ji['renderer'] == 'flow' and ji['state'] == 'queued' and ji['refs'] == 2, ji            # an edit instruction needs no storyboard
+        assert json.loads(row(ji['id'])['shots']) == [{'prompt': '把背景换成雨夜', 'h3_prompt': '把背景换成雨夜', 'seconds': 0}] and row(ji['id'])['route'] == 'image'
+        assert json.loads(api('create', req(44, kind='image', seconds=0, aspect='square')))['job']['refs'] == 0                  # no reference: still text-to-image
+        api('create', req(45, frame=a_id, refs=[b_id]), status=400)                                                              # a frame and reference images are two different jobs
+        api('create', req(46, kind='image', seconds=0, frame=a_id), status=400)
+        api('create', req(47, refs=['f' * 32]), status=400); api('create', req(48, refs=['../../etc/passwd']), status=400)         # only ids this server issued
+        api('create', req(49, refs=[a_id] * 8), status=400); api('create', req(50, kind='image', seconds=0, refs=[a_id] * 5), status=400)
+        api('create', req(51, frame=a_id), owner=False, status=403); api('create', req(52, refs=[a_id], parent='x' * 8), status=400)   # the owner's credits only; no continuations
+        with server.db() as c: c.execute("UPDATE jobs SET state='failed' WHERE state IN ('queued','planning')")
+        with server.db() as c: c.execute('UPDATE flow_status SET seen=seen-500')
+        api('create', req(53, frame=a_id), status=503); api('create', req(54, kind='image', seconds=0, refs=[a_id]), status=503)   # never silently drops the reference
+        fw.beat()
+        # director: references ride along with the shots
+        with patch('director.generate', side_effect=lambda *x: json.dumps(['story', 'hd'] + [entry(10)] * 2, ensure_ascii=False)):
+            out = director.plan({'prompt': '雨夜', 'seconds': 20, 'renderer': 'flow', 'frame': a_id, 'refs': json.dumps([b_id])}, root, server.fail, None)
+        assert out['shots'][0]['frame'] == a_id and 'frame' not in out['shots'][1] and all(x['refs'] == [b_id] for x in out['shots'])
+        # worker: the real argv of every path (the stub asserts the files exist)
+        add('i2i', 'flow', [{'prompt': '把背景换成雨夜', 'h3_prompt': '把背景换成雨夜', 'seconds': 0}], precision='image-bf16', aspect='square')
+        mode('ok')
+        with server.db() as c: c.execute('UPDATE jobs SET refs=? WHERE id=?', (json.dumps([a_id, b_id]), 'i2i'))
+        fw.work(fw.claim()); r = row('i2i'); assert r['state'] == 'done', dict(r)
+        g = [x for x in calls() if x[0] == 'image']; assert len(g) == 1 and g[0][:2] == ['image', 'i2i'] and g[0].count('--ref') == 2 and g[0][-2:] == ['--', '把背景换成雨夜'], g
+        assert [g[0][i + 1] for i, x in enumerate(g[0]) if x == '--ref'] == [str(refs.path(root, a_id)), str(refs.path(root, b_id))] and g[0][g[0].index('--model') + 1] == 'nano2.1'
+        vshots = lambda **k: [{'seconds': 10, 'prompt': 'one', **k}, {'seconds': 10, 'prompt': 'two'}]
+        add('i2vjob', 'flow', vshots(frame=a_id)); colset('i2vjob', frame=a_id); mode('ok'); fw.work(fw.claim()); r = row('i2vjob'); assert r['state'] == 'done', dict(r)
+        g = [x for x in calls() if x[0] == 'video']; assert [x[1] for x in g] == ['i2v', 'i2v'], g
+        assert g[0][g[0].index('--initial-frame') + 1] == str(refs.path(root, a_id)) and g[1][g[1].index('--initial-frame') + 1] != str(refs.path(root, a_id)), 'shot 1 starts from the uploaded frame, then each shot from the previous last frame'
+        add('r2vjob', 'flow', vshots(refs=[a_id, b_id])); colset('r2vjob', refs=json.dumps([a_id, b_id])); mode('ok')
+        with server.db() as c: c.execute("UPDATE jobs SET shots=? WHERE id='r2vjob'", (json.dumps([{'seconds': 10, 'prompt': 'one', 'refs': [a_id, b_id]}, {'seconds': 10, 'prompt': 'two', 'refs': [a_id, b_id]}]),))
+        fw.work(fw.claim()); r = row('r2vjob'); assert r['state'] == 'done', dict(r)
+        g = [x for x in calls() if x[0] == 'video']; assert [x[1] for x in g] == ['r2v', 'i2v'], g       # references start the video; the last frame keeps every join seamless
+        assert g[0].count('--ref') == 2 and '--initial-frame' not in g[0] and all(a[a.index('--max-credits') + 1] == '50' for a in g)
+        # a missing reference file is an error, never a silent text-only render; a failed reference video never moves to the GPU (it cannot see the image)
+        add('gone', 'flow', vshots(frame='e' * 32)); colset('gone', frame='e' * 32); mode('ok'); fw.work(fw.claim()); r = row('gone')
+        assert r['state'] == 'failed' and r['renderer'] == 'flow' and '参考图文件已过期' in r['message'] and not calls(), dict(r)
+        add('refbad', 'flow', vshots(frame=a_id)); colset('refbad', frame=a_id); mode('maybe'); fw.work(fw.claim()); r = row('refbad')
+        assert r['state'] == 'failed' and r['renderer'] == 'flow' and (r['note'] or '') == '', dict(r)
+        add('plainbad', 'flow', vshots()); mode('maybe'); fw.work(fw.claim()); r = row('plainbad'); assert r['renderer'] == 'h3' and r['state'] == 'queued'   # a plain video still falls back
+        with server.db() as c:
+            c.execute("UPDATE jobs SET state='queued',updated=1,renderer='flow' WHERE id='refbad'")
+            c.execute("UPDATE flow_status SET seen=seen-500")
+        with server.db() as c: server.flow_fallback(c); assert c.execute("SELECT renderer FROM jobs WHERE id='refbad'").fetchone()[0] == 'flow', 'stale reference jobs wait for Flow'
+        fw.beat()
+        # free quotes of the reference paths (cap 0: refused before submit, nothing charged)
+        for kind_, cmd_ in (('i2v', 'i2v'), ('r2v', 'r2v')):
+            mode('ok'); fw.quote(8, kind_); g = [x for x in calls() if x[0] == 'video']
+            assert len(g) == 1 and g[0][1] == cmd_ and g[0][g[0].index('--max-credits') + 1] == '0', g
+        # 10. Image fallback chain: Flow Nano Banana, then Gemini API, then OpenAI (env-gated). Same prompt, same references, silent to the
+        #     user, and the job records which renderer actually made the image. A local fake API stands in for both services.
+        ff('-f', 'lavfi', '-i', 'testsrc=size=96x128', '-frames:v', '1', str(root / 'out.png')); ff('-f', 'lavfi', '-i', 'testsrc=size=96x128', '-frames:v', '1', str(root / 'out.jpg'))
+        outpng, outjpg = (root / 'out.png').read_bytes(), (root / 'out.jpg').read_bytes()
+        GKEY, OKEY = 'gem-secret-key-0123456789', 'oai-secret-key-0123456789'; seen_req = []; am = {'gemini': 'ok', 'openai': 'ok'}
+        class Fake(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers['Content-Length'])); seen_req.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+                kind_ = 'gemini' if 'generateContent' in self.path else 'openai'
+                def send(code, obj): b = json.dumps(obj).encode(); self.send_response(code); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+                m_ = am[kind_]
+                if m_ == 'error': return send(500, {'error': {'message': 'boom, key=' + (GKEY if kind_ == 'gemini' else OKEY)}})
+                if m_ == 'empty': return send(200, {'candidates': [{'content': {'parts': [{'text': 'blocked'}]}}]})
+                img = outjpg if m_ == 'jpeg' else outpng
+                if kind_ == 'gemini': return send(200, {'candidates': [{'content': {'parts': [{'text': 'ok'}, {'inlineData': {'mimeType': 'image/png', 'data': base64.b64encode(img).decode()}}]}}]})
+                send(200, {'data': [{'b64_json': base64.b64encode(img).decode()}]})
+        fake = ThreadingHTTPServer(('127.0.0.1', 0), Fake); threading.Thread(target=fake.serve_forever, daemon=True).start()
+        imgapi.GEMINI_BASE = 'http://127.0.0.1:%d/v1beta' % fake.server_port; imgapi.OPENAI_BASE = 'http://127.0.0.1:%d/v1' % fake.server_port
+        os.environ.pop('GEMINI_API_KEY', None); os.environ.pop('H3_OPENAI_API_KEY', None)
+        def img(jid, refs_=(), visitor=None, aspect='square', prompt='a cat, studio light'):
+            add(jid, 'flow', [{'prompt': '猫', 'h3_prompt': prompt, 'seconds': 0}], precision='image-bf16', aspect=aspect); colset(jid, refs=json.dumps(list(refs_)) if refs_ else None, visitor=visitor)
+        def go(jid, signed=True, **k):
+            img(jid, **k); fw.set_auth(signed); seen_req.clear(); mode('ok'); job = fw.claim(owner_images_only=not signed); assert job and job['id'] == jid, jid; fw.work(job); return row(jid)
+        with patch.object(imgapi.time, 'sleep'):
+            r = go('f-flow', refs_=[a_id]); assert r['state'] == 'done' and r['message'] == '已完成（Google Flow）' and r['gpu'] == 'Flow Nano Banana 2.1' and not (r['note'] or '') and not seen_req
+            # Flow signed out: the owner's image goes straight to Gemini with the same prompt and the same reference images
+            os.environ['GEMINI_API_KEY'] = GKEY
+            r = go('f-out', signed=False, refs_=[a_id, b_id]); assert r['state'] == 'done' and r['message'] == '已完成（Gemini 2.5 Flash Image）' and r['gpu'] == 'Gemini 2.5 Flash Image', dict(r)
+            assert '已自动改用 Gemini 2.5 Flash Image（同一提示词与参考图）' in r['note'] and 'Flow 未登录' in r['note'] and not calls(), r['note']
+            (path, hdr, body), = seen_req; body = json.loads(body); parts = body['contents'][0]['parts']
+            assert path.endswith('/models/gemini-2.5-flash-image:generateContent') and hdr['x-goog-api-key'] == GKEY and GKEY not in path
+            assert parts[0] == {'text': 'a cat, studio light'} and [x['inline_data']['data'] for x in parts[1:]] == [base64.b64encode(png).decode()] * 2 and body['generationConfig']['imageConfig'] == {'aspectRatio': '1:1'}
+            with media.path(root, 'f-out', True).open('rb') as f: assert f.read(8) == b'\x89PNG\r\n\x1a\n'
+            # anonymous visitors are not served by the API renderers (and Flow-only jobs stay queued while it is signed out)
+            img('f-vis', visitor='a' * 64); assert fw.claim(owner_images_only=True) is None and row('f-vis')['state'] == 'queued'
+            colset('f-vis', state='failed')
+            # Flow errors mid-job (billing state unknown, so no retry): same prompt falls to Gemini and says why
+            fw.set_auth(True); img('f-err'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-err')
+            assert r['state'] == 'done' and r['gpu'] == 'Gemini 2.5 Flash Image' and 'Flow 不可用（Flow 图片生成失败' in r['note'] and len(seen_req) == 1 and sum(1 for x in calls() if x[0] == 'image') == 1, dict(r)
+            # visitors keep Flow-only behaviour: a Flow error never reaches the API renderers
+            img('f-vis2', visitor='a' * 64); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-vis2'); assert r['state'] == 'failed' and not seen_req and r['gpu'] == 'Flow Nano Banana 2.1', dict(r)
+            # Gemini down, OpenAI not configured: the job fails and says exactly that. The key never appears anywhere.
+            am['gemini'] = 'error'; img('f-none'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-none')
+            assert r['state'] == 'failed' and 'Gemini 2.5 Flash Image 失败' in r['message'] and 'OpenAI GPT Image 2.6 Sunburst 回退未配置' in r['message'], r['message']
+            # Gemini down, OpenAI configured: text-to-image via generations, image-to-image via edits (multipart, the same references)
+            os.environ['H3_OPENAI_API_KEY'] = OKEY; img('f-oai'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai')
+            assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst' and 'Gemini 2.5 Flash Image 失败' in r['note'] and '已自动改用 OpenAI GPT Image 2.6 Sunburst' in r['note'], dict(r)
+            gen = [x for x in seen_req if x[0].endswith('/images/generations')][0]; assert gen[1]['authorization'] == 'Bearer ' + OKEY
+            assert json.loads(gen[2]) == {'model': 'gpt-image-2.6-sunburst', 'prompt': 'a cat, studio light', 'size': '1024x1024', 'n': '1'}
+            img('f-oai2', refs_=[a_id, b_id], aspect='portrait'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai2'); assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst', dict(r)
+            ed = [x for x in seen_req if x[0].endswith('/images/edits')][0]; assert ed[2].count(b'name="image[]"') == 2 and b'a cat, studio light' in ed[2] and b'1024x1536' in ed[2] and ed[1]['content-type'].startswith('multipart/form-data')
+            # an API that answers with JPEG still ends as a PNG; a refusal (no image) moves on to the next step
+            am.update(gemini='jpeg', openai='ok'); img('f-jpg'); mode('maybe'); fw.work(fw.claim()); r = row('f-jpg'); assert r['state'] == 'done' and r['gpu'] == 'Gemini 2.5 Flash Image'
+            with media.path(root, 'f-jpg', True).open('rb') as f: assert f.read(8) == b'\x89PNG\r\n\x1a\n'
+            am.update(gemini='empty'); img('f-empty'); mode('maybe'); fw.work(fw.claim()); r = row('f-empty'); assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst' and '没有返回图片' in r['note'], dict(r)
+            # no Gemini key anywhere: skipped and recorded as unconfigured (the key can also come from the env file)
+            os.environ.pop('GEMINI_API_KEY'); imgapi.GEMINI_ENV = str(root / 'nope.env'); am['openai'] = 'ok'; img('f-nokey'); mode('maybe'); fw.work(fw.claim()); r = row('f-nokey')
+            assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst' and 'Gemini 2.5 Flash Image 回退未配置' in r['note'], dict(r)
+            (root / 'g.env').write_text('GEMINI_MODEL=whatever\nexport GEMINI_API_KEY="from-file-key"\n'); imgapi.GEMINI_ENV = str(root / 'g.env'); assert imgapi.gemini_key() == 'from-file-key'
+        dump = json.dumps([list(map(str, x)) for x in sqlite3.connect(root / 'studio.sqlite').execute('SELECT * FROM jobs')], ensure_ascii=False)
+        assert GKEY not in dump and OKEY not in dump, 'API keys never reach job rows'
+        http.shutdown()
+    print('PASS server-side routing (no picker), Flow images + videos isolated from GPU, capped clips, continuity, resume without re-billing, no retry when billing is unknown, session renew/health, media served by media.py')
+
+if __name__ == '__main__':
+    run()
