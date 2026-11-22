@@ -1,12 +1,13 @@
-"""Image fallbacks behind Flow Nano Banana: Gemini API, then OpenAI. The same prompt and the same reference images go to every
-step. Keys come from the environment (or, for Gemini, its env file) only and are scrubbed from every message that leaves here."""
+"""Image fallbacks behind Flow Nano Banana: Gemini API, then OpenAI (primary key, then secondary key). The same prompt and the same
+reference images go to every step. Keys come from the environment or their env files, travel only as request headers, and are
+scrubbed from every message that leaves here; the job records at most 'primary' or 'secondary'."""
 import base64, json, os, re, subprocess, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 
 GEMINI_MODEL = 'gemini-nano-banana-2.1'
 GEMINI_BASE = os.environ.get('H3_GEMINI_BASE', 'https://generativelanguage.googleapis.com/v1beta')
 GEMINI_ENV = os.environ.get('H3_GEMINI_ENV', '/root/.gemini.env')   # systemd also loads it into the unit (EnvironmentFile), the service user cannot open /root
-OPENAI_ENV = os.environ.get('H3_OPENAI_ENV', '/root/.openai.env')   # same for H3_OPENAI_API_KEY (root 600)
+OPENAI_ENV = os.environ.get('H3_OPENAI_ENV', '/root/.openai.env')   # same for H3_OPENAI_API_KEY and H3_OPENAI_API_KEY_2 (root 600)
 OPENAI_MODEL = os.environ.get('H3_OPENAI_IMAGE_MODEL', 'gpt-image-2.6-sunburst')   # id from OpenAI's model page; images.generations and images.edits
 OPENAI_BASE = os.environ.get('H3_OPENAI_BASE', 'https://api.openai.com/v1')
 OPENAI_SIZE = {'1:1': '1024x1024', '4:3': '1536x1024', '3:4': '1024x1536'}
@@ -14,10 +15,15 @@ NAMES = {'gemini': 'Gemini API · Nano Banana 2.1', 'openai': 'OpenAI GPT Image 
 TIMEOUT = 120
 
 class Unavailable(Exception): pass   # not configured: the step is skipped
-class Failed(Exception): pass
+class Failed(Exception):
+    def __init__(self, msg, code=0, reason=''): super().__init__(msg); self.code, self.reason = code, reason
+
+SECRETS = ('GEMINI_API_KEY', 'H3_OPENAI_API_KEY', 'H3_OPENAI_API_KEY_2')   # primary and secondary OpenAI keys
+_held = {}
 
 def secret(name, path):
-    """A key from the environment, else from its env file (systemd loads the same file into the unit). Never logged."""
+    """A key from this process (see hold_keys), the environment, or its env file. Never logged, never in a URL or a command line."""
+    if _held.get(name): return _held[name]
     if os.environ.get(name, '').strip(): return os.environ[name].strip()
     try:
         for line in Path(path).read_text().splitlines():
@@ -26,13 +32,25 @@ def secret(name, path):
     except OSError: pass
     return ''
 
+def hold_keys():
+    """Move the keys out of os.environ: gflow, Chromium and ffmpeg children must never inherit them."""
+    for n in SECRETS:
+        v = os.environ.pop(n, '').strip()
+        if v: _held[n] = v
+
 def gemini_key(): return secret('GEMINI_API_KEY', GEMINI_ENV)
-def openai_key(): return secret('H3_OPENAI_API_KEY', OPENAI_ENV)
+def openai_keys(): return [(label, k) for label, n in (('primary', 'H3_OPENAI_API_KEY'), ('secondary', 'H3_OPENAI_API_KEY_2')) if (k := secret(n, OPENAI_ENV))]
 
 def scrub(text):
-    for k in (gemini_key(), openai_key()):
-        if k: text = str(text).replace(k, '***')
-    return str(text)
+    """Every message that leaves this module (job status, logs) goes through here: known keys, then anything shaped like one."""
+    text = str(text)
+    for k in [gemini_key(), *(k for _, k in openai_keys())]:
+        if k: text = text.replace(k, '***')
+    return re.sub(r'\b(?:sk-[A-Za-z0-9_*-]{4,}|AIza[0-9A-Za-z_*-]{8,})', '***', text)   # OpenAI echoes a masked key (prefix + last 4) on a 401
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k): return None   # urllib would replay the key header on the redirect target
+_open = urllib.request.build_opener(_NoRedirect).open
 
 def mime(p): return 'image/png' if str(p).lower().endswith('.png') else 'image/jpeg'
 
@@ -40,14 +58,15 @@ def post(url, headers, body, ctype='application/json'):
     for attempt in (0, 1):
         try:
             req = urllib.request.Request(url, data=body, headers={'Content-Type': ctype, **headers})
-            return json.load(urllib.request.urlopen(req, timeout=TIMEOUT))
+            return json.load(_open(req, timeout=TIMEOUT))
         except urllib.error.HTTPError as e:
-            if e.code in (429, 500, 502, 503, 504) and not attempt: time.sleep(3); continue
-            try: msg = (json.loads(e.read()).get('error') or {}).get('message') or ''
-            except Exception: msg = ''
-            raise Failed(scrub(f'HTTP {e.code} {msg}'[:160]))
+            if e.code in (500, 502, 503, 504) and not attempt: time.sleep(3); continue   # a 429 is a quota verdict (next key), not worth a retry
+            try: err = json.loads(e.read()).get('error') or {}
+            except Exception: err = {}
+            reason = str(err.get('code') or err.get('type') or err.get('status') or '')
+            raise Failed(scrub(f'HTTP {e.code} {reason} {err.get("message") or ""}')[:160], e.code, scrub(reason)[:60])   # scrub first, then cut
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
-            raise Failed(scrub(f'{type(e).__name__}'))
+            raise Failed(scrub(type(e).__name__))
 
 def gemini(prompt, aspect, refs):
     key = gemini_key()
@@ -58,17 +77,15 @@ def gemini(prompt, aspect, refs):
     for cand in d.get('candidates') or []:
         for part in (cand.get('content') or {}).get('parts') or []:
             inline = part.get('inlineData') or part.get('inline_data') or {}
-            if inline.get('data'): return base64.b64decode(inline['data'])
+            if inline.get('data'): return base64.b64decode(inline['data']), '', []
     raise Failed('没有返回图片（可能被安全策略拦截）')
 
-def openai(prompt, aspect, refs):
-    key = openai_key()
-    if not key: raise Unavailable('未配置 H3_OPENAI_API_KEY')
-    fields = {'model': OPENAI_MODEL, 'prompt': prompt, 'size': OPENAI_SIZE.get(aspect, '1024x1024'), 'n': '1'}
+def openai_once(key, prompt, aspect, refs):
+    fields = {'model': OPENAI_MODEL, 'prompt': prompt, 'size': OPENAI_SIZE.get(aspect, '1024x1024'), 'n': 1}   # JSON wants an integer n (OpenAI answers 400 invalid_type for "1")
     auth = {'Authorization': 'Bearer ' + key}
     if refs:   # image-to-image: the edits endpoint takes the reference images as files
         b = uuid.uuid4().hex
-        body = b''.join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields.items())
+        body = b''.join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields.items())   # form fields are text
         for p in refs: body += f'--{b}\r\nContent-Disposition: form-data; name="image[]"; filename="{Path(p).name}"\r\nContent-Type: {mime(p)}\r\n\r\n'.encode() + Path(p).read_bytes() + b'\r\n'
         d = post(OPENAI_BASE + '/images/edits', auth, body + f'--{b}--\r\n'.encode(), f'multipart/form-data; boundary={b}')
     else:
@@ -76,6 +93,18 @@ def openai(prompt, aspect, refs):
     item = (d.get('data') or [{}])[0]
     if not item.get('b64_json'): raise Failed('没有返回图片')
     return base64.b64decode(item['b64_json'])
+
+def openai(prompt, aspect, refs):
+    """Primary key first. On 401/403/429/quota or billing trouble the same request goes to the secondary key; any other failure
+    (a refused prompt, a server error) would repeat with the second key, so it stops. Only 'primary'/'secondary' is ever recorded."""
+    keys = openai_keys()
+    if not keys: raise Unavailable('未配置 H3_OPENAI_API_KEY')
+    notes = []
+    for n, (label, key) in enumerate(keys):
+        try: return openai_once(key, prompt, aspect, refs), label, notes
+        except Failed as e:
+            notes.append(f'{label} 失败（{e}）')
+            if n + 1 == len(keys) or not (e.code in (401, 403, 429) or re.search(r'quota|billing|insufficient', f'{e.reason} {e}', re.I)): raise Failed('；'.join(notes))
 
 def save_png(source, out):
     """Publish the native PNG or decode another image format into a PNG."""
@@ -93,18 +122,20 @@ def render(prompt, aspect, refs, out):
     trail = []
     for name, step in (('gemini', gemini), ('openai', openai)):
         try:
-            data = step(prompt, aspect, refs)
+            data, label, notes = step(prompt, aspect, refs)
         except Unavailable as e: trail.append(f'{NAMES[name]} 回退未配置（{e}）'); continue
         except Failed as e: trail.append(f'{NAMES[name]} 失败（{e}）'); continue
+        except Exception as e: trail.append(f'{NAMES[name]} 失败（{scrub(type(e).__name__)}）'); continue   # nothing else leaves this module unscrubbed
+        trail += [f'{NAMES[name]} {x}' for x in notes]
         source = Path(str(out) + '.src')
         source.write_bytes(data)
         try:
             save_png(source, out)
-        except subprocess.CalledProcessError:
+        except Exception:   # also a missing ffmpeg
             trail.append(f'{NAMES[name]} 返回了无法转换的图片')
             Path(out).unlink(missing_ok=True)
             continue
         finally:
             source.unlink(missing_ok=True)
-        return NAMES[name], trail
+        return NAMES[name] + (f' · {label}' if label else ''), trail
     raise Failed('；'.join(trail))

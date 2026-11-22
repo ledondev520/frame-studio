@@ -62,7 +62,7 @@ def set_auth(ok, msg=''):
         c.execute('UPDATE flow_status SET auth=?,message=? WHERE id=1', (int(ok), msg[:200]))
 
 def env():
-    return {**({'PLAYWRIGHT_BROWSERS_PATH': BROWSERS} if os.path.isdir(BROWSERS) else {}), **os.environ, 'GFLOW_CLI_HOME': HOME, 'GFLOW_CLI_TELEMETRY': '0', 'DO_NOT_TRACK': '1'}
+    return {**({'PLAYWRIGHT_BROWSERS_PATH': BROWSERS} if os.path.isdir(BROWSERS) else {}), **{k: v for k, v in os.environ.items() if k not in imgapi.SECRETS}, 'GFLOW_CLI_HOME': HOME, 'GFLOW_CLI_TELEMETRY': '0', 'DO_NOT_TRACK': '1'}
 
 def run(args, job=None, limit=CLIP_TIMEOUT):
     """gflow in its own process group (it spawns the browser): heartbeat while waiting, kill the whole group on timeout/stop."""
@@ -119,7 +119,7 @@ def render(job, args, out, what):
             raise ClipError(f'Flow {what}已结束，但没有找到输出文件')
         e = envelope(o)
         charged, nxt = e.get('charged', 'maybe'), e.get('next_action', 'none')
-        why = str(e.get('detail') or e.get('title') or err.strip()[-160:] or '未知错误')[:200]
+        why = imgapi.scrub(str(e.get('detail') or e.get('title') or err.strip()[-160:] or '未知错误'))[:200]
         if code == 45: raise ClipError(f"单镜报价 {e.get('quoted')} 积分，超过上限 {CAP}，未扣积分：{why}")
         if code in (3, 8, 12, 14) or nxt == 'reauth':
             if charged == 'no': raise ClipError('Google Flow 登录已失效，服务端正在恢复，稍后自动重试', requeue=True)
@@ -185,7 +185,7 @@ def stitch(job, fp, shots):
         note = ''
         if times:   # every join of the final video is checked for a visible jump; a failed check never costs the delivered video
             try: note = seam_note(media.join_report(tmp, times))
-            except Exception as e: note = '衔接检查未能完成'; print('join check failed:', type(e).__name__, e, flush=True)
+            except Exception as e: note = '衔接检查未能完成'; print('join check failed:', type(e).__name__, imgapi.scrub(e), flush=True)
         finish(job, tmp, sha, note=note)
     finally:
         tmp.unlink(missing_ok=True)
@@ -336,13 +336,19 @@ def work(job):
         else: release(job, 'failed', 'Flow 服务重启，参考图视频不会自动重跑以免重复扣积分，请重新提交。')
         raise
     except Exception as e:
-        print('flow job failed:', type(e).__name__, e, flush=True)
+        print('flow job failed:', type(e).__name__, imgapi.scrub(e), flush=True)
         if video: fall_back(job, f'渲染出错 {type(e).__name__}')
         else: release(job, 'failed', 'Flow 渲染失败，请稍后重新提交。')
+
+def lock_home():
+    """The saved Google session is owner-only, even if a profile was copied in with the Mac's modes."""
+    subprocess.run(['chmod', '-R', 'go-rwx', HOME], check=False)
 
 def main():
     if 'DISPLAY' not in os.environ and not os.environ.get('H3_FLOW_BIN'): sys.exit('需要显示环境：xvfb-run -a python3 flow_worker.py')
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    imgapi.hold_keys()   # the API keys stay in this process only: gflow, Chromium and ffmpeg children never inherit them
+    lock_home()
     server.setup()
     print(f'flow worker: video={MODEL} cap={CAP}/clip image={IMAGE_MODEL} profile={PROFILE} home={HOME}', flush=True)
     next_auth, signed_in = 0, False
@@ -377,6 +383,7 @@ def login():
     rc = subprocess.call([BIN, 'auth', 'login', '--browser', 'internal', '--profile', PROFILE], env=env())
     if rc == 0 and os.geteuid() == 0:
         subprocess.run(['chown', '-R', f'{USER}:{USER}', HOME], check=True)   # the service runs as h3-studio
+        subprocess.run(['chmod', '-R', 'go-rwx', HOME], check=True)
     if rc == 0:
         rc = subprocess.call([BIN, 'auth', 'status', '--profile', PROFILE], env=env())
     print('登录完成，Flow 将在 30 秒内自动启用。' if rc == 0 else '登录未完成，请重新运行。')

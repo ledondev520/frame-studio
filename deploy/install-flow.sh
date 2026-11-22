@@ -18,6 +18,10 @@ for tool in xvfb-run xauth ffmpeg; do command -v "$tool" >/dev/null || { echo "m
 BROWSERS="${PLAYWRIGHT_BROWSERS_PATH:-$BASE/flow-browsers}"
 PLAYWRIGHT_BROWSERS_PATH="$BROWSERS" "$VENV/bin/playwright" install chromium
 chmod -R a+rX "$BROWSERS"
+# API key files are root-only; tighten them if someone left them wider.
+for f in /root/.gemini.env /root/.openai.env; do
+  if [ -f "$f" ]; then chmod 600 "$f"; chown root:root "$f"; fi
+done
 install -m 0644 "$(dirname "$(readlink -f "$0")")/h3-flow.service" /etc/systemd/system/h3-flow.service
 systemctl daemon-reload
 systemctl enable --now h3-flow.service
