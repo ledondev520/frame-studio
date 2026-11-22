@@ -62,8 +62,8 @@ def run():
             shots = json.dumps([{'seconds': 10, 'prompt': '海边', 'cut': i > 0} for i in range(3)])
             with server.db() as c:
                 c.execute("UPDATE jobs SET state='queued',shots=?,route='story',audio_mode='original'", (shots,))
-                assert len(server.fleet.need(c, server.now())) >= 32
-            assert server.fleet.MAX_CARDS >= 32
+                assert len(server.fleet.need(c, server.now())) >= server.fleet.MAX_CARDS
+            assert server.fleet.MAX_CARDS == 16   # the pool size the owner runs; raising it is a deliberate change to fleet.py and here
             # Existing jobs offer helpers, but waiting users must receive primary workers first.
             first = claim(0)
             assert first['job'] and first['assist'] is None

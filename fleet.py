@@ -2,7 +2,7 @@
 import json
 import checkpoints
 import preparation
-MAX_CARDS=32
+MAX_CARDS=16
 MAX_JOB_CARDS=6
 FRESH=100
 # Flow renders on the VPS (video: owner's Flow worker, images: always): none of it is GPU demand.
