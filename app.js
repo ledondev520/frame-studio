@@ -33,6 +33,7 @@ let creationKind = 'video';
 let imageAspect = 'landscape';
 let videoQuality = 'hd_fast';
 let onlineModes = null;
+let flowInfo = null;   // {online, video, image}: display names only, the server decides who renders what
 let serverClockOffset = 0;
 let previewJob = '';
 let stopPlaybackCheck = () => {};
@@ -177,8 +178,10 @@ function showRole(value) {
 function paintMode() {
   const image = creationKind === 'image';
   $('promptMeta').textContent = image ? '主体 · 构图 · 光线 · 风格' : '画面 · 动作 · 声音 · 对白';
+  // The owner's new videos (not continuations) are rendered by Flow while it is up; images always are. Display only, never a choice.
+  const flowVideo = !image && role === 'owner' && flowInfo?.online && !parentId ? flowInfo.video : '';
   $('videoDuration').hidden = image;
-  if ($('videoQuality')) $('videoQuality').hidden = image;
+  if ($('videoQuality')) $('videoQuality').hidden = image || !!flowVideo;
   $('imageCanvas').hidden = !image;
 
   for (const el of document.querySelectorAll('[name=creationKind]')) {
@@ -193,15 +196,17 @@ function paintMode() {
 
   const hint = $('qualityHint');
   if (hint) {
-    const wake = !image && onlineModes && !onlineModes.includes('quantized') ? ' 提交后自动唤醒 GPU。' : '';
+    const wake = !image && !flowVideo && onlineModes && !onlineModes.includes('quantized') ? ' 提交后自动唤醒 GPU。' : '';
     const qNote = videoQuality === 'fast'
       ? '草样 448p（8步极速，出片最快，适合先试创意）'
       : videoQuality === 'hd'
         ? '精修 768p（20步完整去噪，画质最细腻但耗时较长）'
         : '极速 768p（8步加速，保持 768p 高清同时提速 2.5×）';
     hint.textContent = image
-      ? '写下简短画面想法即可，系统会自动补全构图与光影细节。'
-      : qNote + ' · 可写明「竖屏」或「保留原声」。' + wake;
+      ? (flowInfo?.image ? flowInfo.image + ' · ' : '') + '写下简短画面想法即可，系统会自动补全构图与光影细节。'
+      : flowVideo
+        ? flowVideo + ' · 可写明「竖屏」。'
+        : qNote + ' · 可写明「竖屏」或「保留原声」。' + wake;
   }
 }
 
@@ -443,6 +448,7 @@ function fmtEta(sec) {
 }
 
 function conciseQueueMsg(j) {
+  if (j.renderer === 'flow') return '等待 Flow 生成…';
   const msg = String(j.message || '');
   const prefix = j.recovering ? 'GPU 断线自动恢复 · ' : '';
   const pos = j.queue_position ? `第 ${j.queue_position} 位 · ` : '';
@@ -463,8 +469,7 @@ function conciseRunStage(j) {
   if (j.recovering) return '任务回报中断，正在检查并自动恢复…';
   if (j.kind === 'image') {
     if (j.progress >= 92) return '正在保存图片…';
-    if (s.includes('准备 GPU') || s.includes('加载')) return '正在准备生图环境…';
-    if (s.includes('领取任务')) return 'GPU 已接单，即将开始生图…';
+    if (s.includes('领取任务')) return 'Flow 已接单，即将开始生图…';
     return '正在生成图片…';
   }
   const m = /^生成第 (\d+)\/(\d+) 镜$/.exec(s);
@@ -481,7 +486,7 @@ function preparationDetail(list, container) {
   const gb = n => (n / 1e9).toFixed(1) + ' GB';
   const now = Math.floor(Date.now() / 1000) + serverClockOffset;
   for (const p of list || []) {
-    const kind = p.mode === 'image-bf16' ? '图片' : p.mode === 'bf16' ? '视频 · 原始 BF16' : '视频 · 量化版';
+    const kind = p.mode === 'bf16' ? '视频 · 原始 BF16' : '视频 · 量化版';
     const box = tx('div', '', 'jobLive preparation');
     const title = kind + ' GPU · ' + (labels[p.stage] || '等待执行端回报');
     const top = tx('div', '', 'samplerTop');
@@ -867,13 +872,13 @@ function buildJobCard(j) {
   const specItems = isImage
     ? [
         aspectLabels[inferAspectFromJob(j)] || '横图',
-        sh0?.width && sh0?.height && !isMobileViewport() ? `${sh0.width}×${sh0.height}` : ''
+        j.renderer === 'flow' && j.gpu ? j.gpu : ''
       ].filter(Boolean)
     : [
         (j.total_seconds || j.seconds) + ' 秒',
         j.shots?.length ? j.shots.length + ' 镜' : '',
         j.precision === 'bf16' ? 'BF16' : '',
-        j.quality === 'hd_fast' ? '极速 768p' : j.quality === 'fast' ? '草样 448p' : j.quality === 'hd' ? '精修 768p' : ''
+        j.renderer === 'flow' ? (j.gpu || '') : (j.quality === 'hd_fast' ? '极速 768p' : j.quality === 'fast' ? '草样 448p' : j.quality === 'hd' ? '精修 768p' : '')
       ].filter(Boolean);
   for (const item of specItems) specs.append(tx('span', item, 'spec'));
   metaRow.append(specs);
@@ -1124,6 +1129,7 @@ async function refresh(first = false) {
 
     const w = d.worker || {};
     onlineModes = d.online_modes || null;
+    flowInfo = d.flow || null;
     paintMode();
     paintWorkerStatus(w);
     $('preparation').replaceChildren();
