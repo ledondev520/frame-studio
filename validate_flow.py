@@ -23,6 +23,16 @@ if a[0] == 'image' and mode in ('ok', 'jpg', 'jpeg'):
     if mode != 'ok': output = output.with_suffix('.' + mode)
     subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=96x128', '-frames:v', '1', str(output)], check=True)
     print(json.dumps({'status': 'ok'})); sys.exit(0)
+if a[0] == 'video':
+    assert os.path.samefile(opt('--out-dir'), os.path.dirname(opt('--out-file')))
+    if mode.startswith('delivery-'):
+        fail(6, type='https://gflow-cli.dev/errors/media-download', charged='yes', next_action='reconcile', operation_id='11111111-1111-4111-8111-111111111111')
+if a[:2] == ['data', 'download']:
+    if mode == 'delivery-error': fail(6, charged='no', next_action='retry')
+    assert a[2] == '11111111-1111-4111-8111-111111111111'
+    target = os.path.join(opt('--out'), a[2] + '.mp4')
+    subprocess.run(['ffmpeg','-y','-nostdin','-loglevel','error','-f','lavfi','-i','color=size=320x240:rate=24','-t','5','-c:v','libx264',target],check=True)
+    sys.exit(0)
 if a[0] == 'video' and (mode == 'cap' or opt('--max-credits') == '0'): fail(45, charged='no', next_action='fix_input', quoted=80, max_credits=int(opt('--max-credits')))
 if mode == 'maybe': fail(9, charged='maybe', next_action='reconcile', detail='poll timed out')
 if mode == 'auth': fail(3, charged='no', next_action='reauth', detail='session expired')
@@ -156,6 +166,16 @@ def run():
         got = urllib.request.urlopen(base + 'media/flowjob1?token=' + tok, timeout=10); assert got.status == 200 and got.headers['Content-Type'] == 'video/mp4'
         part = urllib.request.urlopen(urllib.request.Request(base + 'media/flowjob1?token=' + tok, headers={'Range': 'bytes=0-99'}), timeout=10); assert part.status == 206 and len(part.read()) == 100
         shown = {x['id']: x for x in json.loads(api('state'))['jobs']}['flowjob1']; assert shown['media_ready'] is True and shown['renderer'] == 'flow' and shown['state'] == 'done'
+
+        for mode_name, expected in [('delivery-ok', 'done'), ('delivery-error', 'failed')]:
+            add(mode_name, 'flow', shots[:1]); mode(mode_name); fw.work(fw.claim())
+            recovered = row(mode_name)
+            assert recovered['state'] == expected and recovered['renderer'] == 'flow', dict(recovered)
+            assert [args[:2] for args in calls()] == [['video', 't2v'], ['data', 'download']]
+            if expected == 'done':
+                assert media.ready(root, recovered)
+            else:
+                assert '11111111-1111-4111-8111-111111111111' in recovered['message']
 
         # 4. A shot that may already be billed is never re-run; finished shots are never re-billed on resume.
         add('flowjob3', 'flow', shots, route='continuous'); mode('maybe'); job = fw.claim(); fw.work(job)
