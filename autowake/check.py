@@ -61,10 +61,10 @@ def multiuser_pool():
     with patch.object(m,'StateStore'),patch.object(m,'creds'),patch.object(m,'PublicColab',return_value=cl),patch.object(m.Slot,'initialize') as start,patch.object(m.Slot,'register'):
         slots=[m.Slot(i) for i in range(m.fleet.MAX_CARDS)]
         with ThreadPoolExecutor(10) as ex:list(ex.map(lambda slot:slot.step(),slots))
-        assert len({slot.cache.get('endpoint') for slot in slots})==32
-        assert cl.assign.call_count==start.call_count==32
+        assert len({slot.cache.get('endpoint') for slot in slots})==len(slots)
+        assert cl.assign.call_count==start.call_count==len(slots)
         for slot in slots:slot.step()
-        assert cl.assign.call_count==32,'Restarting a poll must not allocate duplicate GPUs'
+        assert cl.assign.call_count==len(slots),'Restarting a poll must not allocate duplicate GPUs'
         folders={'trashed11111':{'trashed':True},'canonical1111':{'trashed':False}};created=[];uploads=[]
         auth=Mock()
         def dget(url,params=None,timeout=0):
