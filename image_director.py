@@ -67,7 +67,7 @@ def plan(d,keys,fail,emit=None):
                 time.sleep(max(1,delay));continue
             if e.code in (429,500,502,503,504):
                 try:
-                    fb=director._call_gemini_text(body,(lambda r_:partial(director.preview(r_))) if emit else None)
+                    fb=director._call_vertex_fallbacks(keys,body,(lambda r_:partial(director.preview(r_))) if emit else None)
                     if fb:
                         values=json.loads(fb)
                         if isinstance(values,list) and len(values)==2:
@@ -78,7 +78,7 @@ def plan(d,keys,fail,emit=None):
             if e.code in (429,500,502,503,504) and attempt<2:time.sleep((3,8)[attempt]);continue
             if e.code in (429,500,502,503,504):
                 try:
-                    fb=director._call_gemini_text(body,(lambda r_:partial(director.preview(r_))) if emit else None)
+                    fb=director._call_vertex_fallbacks(keys,body,(lambda r_:partial(director.preview(r_))) if emit else None)
                     if fb:
                         values=json.loads(fb)
                         if isinstance(values,list) and len(values)==2:

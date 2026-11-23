@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 
 MODEL = 'gemini-4-argon'
+VERTEX_FALLBACKS = (('global', 'gemini-2.5-flash'), ('us-central1', 'gemini-2.5-flash'), ('global', 'gemini-2.5-pro'))
 DEFAULT_PROJECT = 'YOUR_GOOGLE_CLOUD_PROJECT'
 PROJECT = DEFAULT_PROJECT
 def _resolve_project(keys=None):
@@ -131,6 +132,35 @@ def generate(url, key_path, body, emit):
                 emit(partial)
                 last=partial
         return _stream_sse(r, on_raw)
+
+def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought=None, with_thinking=False, location='global'):
+    host = 'aiplatform.googleapis.com' if location == 'global' else f'{location}-aiplatform.googleapis.com'
+    url = f'https://{host}/v1/projects/{proj}/locations/{location}/publishers/google/models/{model_name}:generateContent'
+    gcfg = {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}
+    if with_thinking:
+        gcfg['thinkingConfig'] = {'thinkingLevel': 'LOW'}
+    req_body = {**body, 'generationConfig': gcfg}
+    if not on_raw:
+        return generate(url, key_path, req_body, None)
+    surl = url.replace(':generateContent', ':streamGenerateContent?alt=sse')
+    req = urllib.request.Request(
+        surl,
+        data=json.dumps(req_body).encode(),
+        headers={'Content-Type': 'application/json', 'X-goog-api-key': key_path.read_text().strip()},
+    )
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return _stream_sse(r, on_raw, on_thought)
+
+def _call_vertex_fallbacks(keys, body, on_raw=None, on_thought=None):
+    key_path = Path(keys) / 'vertex-api-key'
+    proj = _resolve_project(keys)
+    if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
+        for loc, fb_model in VERTEX_FALLBACKS:
+            try:
+                return _call_vertex_model(proj, key_path, fb_model, body, on_raw, on_thought, with_thinking=False, location=loc)
+            except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
+                continue
+    return _call_gemini_text(body, on_raw, on_thought)
 
 def _call_gemini_text(body, on_raw=None, on_thought=None):
     import imgapi
@@ -271,7 +301,7 @@ def plan(d, keys, fail, emit=None):
                             time.sleep(max(1,delay));continue
                         if e.code in (429,500,502,503,504):
                             try:
-                                fb=_call_gemini_text(body,(lambda r_:partial(preview(r_))) if emit else None)
+                                fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None)
                                 if fb is not None:raw=fb;break
                             except Exception:pass
                         fail(503,f'Argon 请求未成功（{e.code}），请稍后重试。')
@@ -280,7 +310,7 @@ def plan(d, keys, fail, emit=None):
                             time.sleep((3,8)[retry]);continue
                         if e.code in (429,500,502,503,504):
                             try:
-                                fb=_call_gemini_text(body,(lambda r_:partial(preview(r_))) if emit else None)
+                                fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None)
                                 if fb is not None:raw=fb;break
                             except Exception:pass
                         fail(503,'Argon 输出流中断，请稍后重试。')
@@ -429,38 +459,21 @@ def _partial_inspire_snapshot(raw):
 
 
 def _call_text_model(keys, body, on_raw=None, on_thought=None):
-    """Use Vertex API key (same key as director.plan) when present, falling back to GEMINI_API_KEY on 429/5xx."""
+    """Use Vertex API key (same key as director.plan) when present, falling back to high-quota Vertex GA models & GEMINI_API_KEY on 429/5xx."""
     key_path = Path(keys) / 'vertex-api-key'
     proj = _resolve_project(keys)
     if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
-        url = f'https://aiplatform.googleapis.com/v1/projects/{proj}/locations/global/publishers/google/models/{MODEL}:generateContent'
-        vertex_body = {
-            **body,
-            'generationConfig': {
-                **body.get('generationConfig', {}),
-                'thinkingConfig': {'thinkingLevel': 'LOW'},
-            },
-        }
         try:
-            if not on_raw:
-                return generate(url, key_path, vertex_body, None)
-            surl = url.replace(':generateContent', ':streamGenerateContent?alt=sse')
-            req = urllib.request.Request(
-                surl,
-                data=json.dumps(vertex_body).encode(),
-                headers={'Content-Type': 'application/json', 'X-goog-api-key': key_path.read_text().strip()},
-            )
-            with urllib.request.urlopen(req, timeout=120) as r:
-                return _stream_sse(r, on_raw, on_thought)
+            return _call_vertex_model(proj, key_path, MODEL, body, on_raw, on_thought, with_thinking=True)
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503, 504):
-                fb = _call_gemini_text(body, on_raw, on_thought)
+                fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought)
                 if fb is not None:
                     return fb
             raise
         except StreamTransientError as e:
             if e.code in (429, 500, 502, 503, 504):
-                fb = _call_gemini_text(body, on_raw, on_thought)
+                fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought)
                 if fb is not None:
                     return fb
             raise
