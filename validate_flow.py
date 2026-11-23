@@ -552,6 +552,16 @@ def run():
             assert insp_v['topic_title'] == '一杯咖啡的房租' and len(seen_vertex) == 1
             assert '/projects/prod-live-proj/' in seen_vertex[0][0] and seen_vertex[0][1] == root / 'vertex-api-key'
             assert seen_vertex[0][2]['generationConfig'].get('thinkingConfig') == {'thinkingLevel': 'LOW'}
+            # SQLite topics persistence & visitor isolation (/api/topics/save, /api/state, /api/topics/delete).
+            t_guest = {'id': 'topic-guest-1', 'title': '宠物零食', 'brief': '60秒宠物零食主题', 'directions': [{'id': 'd1', 'title': '毛孩子视角'}], 'refs': [{'id': a_id, 'thumb': 'data:image/jpeg;base64,AAA'}], 'updatedAt': 1700000000000}
+            assert json.loads(api('topics/save', {'topic': t_guest}, owner=False))['ok'] is True
+            st_guest = json.loads(api('state', owner=False))
+            assert len(st_guest['topics']) == 1 and st_guest['topics'][0]['id'] == 'topic-guest-1' and st_guest['topics'][0]['refs'][0]['thumb'] == '', st_guest['topics']
+            st_owner = json.loads(api('state', owner=True))
+            assert not any(t['id'] == 'topic-guest-1' for t in st_owner['topics']), 'guest topics stay isolated from owner'
+            api('topics/save', {'topic': {**t_guest, 'title': 'hijack'}}, owner=True, status=403)
+            assert json.loads(api('topics/delete', {'id': 'topic-guest-1'}, owner=False))['ok'] is True
+            assert json.loads(api('state', owner=False))['topics'] == []
             gen = [x for x in seen_req if x[0].endswith('/images/generations')][0]; assert gen[1]['authorization'] == 'Bearer ' + OKEY
             assert json.loads(gen[2]) == {'model': 'gpt-image-2.6-sunburst', 'prompt': 'a cat, studio light', 'size': '1024x1024', 'n': 1}
             img('f-oai2', refs_=[a_id, b_id], aspect='portrait'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai2'); assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary', dict(r)

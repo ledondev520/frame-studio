@@ -4,161 +4,113 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#101310">
-  <meta name="description" content="映室创作工作台：投喂文字与图片，发散意想不到的商业创意方向、出概念图与动态样片，一键导出甲方提案，本地自动保存，无需登录。">
-  <title>映室 · 商业创意与影像工作台</title>
+  <meta name="description" content="映室 · 商业创意发散与影像生成工作台">
+  <title>映室</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23dff49c'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%231f2d11' stroke-width='2.4'/%3E%3Ccircle cx='16' cy='16' r='3.4' fill='%231f2d11'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="style.css?v=board2">
-  <script src="app.js?v=board2" defer></script>
+  <link rel="stylesheet" href="style.css?v=clean3">
+  <script src="app.js?v=clean3" defer></script>
 </head>
 <body>
   <header class="top">
     <div class="brand">
       <i class="brandmark" aria-hidden="true">◉</i>
       <span class="brandName">映室</span>
-      <b>/</b>
-      <small>FRAME ROOM</small>
     </div>
     <div class="topRight">
       <button id="historyToggle" type="button" class="topPillBtn" aria-expanded="false" aria-controls="topicTray">
-        <span>项目记录</span>
+        <span>项目</span>
         <b id="topicCount">1</b>
       </button>
       <div class="topend" role="status" aria-live="polite">
         <span id="gpuDot" class="pulse" aria-hidden="true">●</span>
-        <span id="gpu">准备就绪</span>
+        <span id="gpu">就绪</span>
       </div>
     </div>
   </header>
 
   <main>
-    <section id="topicTray" class="topicTray" hidden aria-label="本地历史项目">
+    <section id="topicTray" class="topicTray" hidden aria-label="项目列表">
       <div class="trayHead">
-        <div class="trayTitle">
-          <strong>本地项目板</strong>
-          <span class="micro">保存在当前浏览器 · 无需登录</span>
-        </div>
-        <button id="newTopicBtn" type="button" class="ghostBtn">＋ 新建主题</button>
+        <strong>项目</strong>
+        <button id="newTopicBtn" type="button" class="ghostBtn">＋ 新建</button>
       </div>
       <div id="topicCards" class="topicCards"></div>
-    </section>
-
-    <section class="hero">
-      <div class="heroText">
-        <div class="kicker"><span></span>映室 · 商业创意与样片工作台</div>
-        <h1>从一段需求，到能拍板的样片<span>。</span></h1>
-        <p>投喂文字与参考图，发散意想不到的破局方向、出概念图与动态样片；也可直接生成。本地自动保存，无需登录。</p>
-      </div>
     </section>
 
     <p id="activationMsg" class="msg bannerMsg" role="status"></p>
 
     <div id="desk">
-      <div class="sectionbar">
-        <div class="heading">
-          <span class="num">01</span>
-          <h2>主题投喂与直出台</h2>
-        </div>
-        <span id="draftStatus" class="micro">本地自动保存</span>
-      </div>
-
       <section class="stageBox" id="feedDropZone">
-        <div class="controlsBar">
-          <fieldset class="modelPick compactPick">
-            <legend>创作类型</legend>
-            <div class="modelOptions">
+        <div class="composerTop">
+          <div class="composerControls">
+            <div class="segGroup kindSeg" role="radiogroup" aria-label="创作类型">
               <label><input type="radio" name="creationKind" value="video" checked><span>视频</span></label>
               <label><input type="radio" name="creationKind" value="image"><span>图片</span></label>
             </div>
-          </fieldset>
-
-          <fieldset id="enginePick" class="modelPick compactPick enginePickWrap">
-            <legend>生成引擎</legend>
-            <div id="engineOptions" class="modelOptions fourCols"></div>
-          </fieldset>
+            <div id="engineOptions" class="segGroup engineSeg" role="radiogroup" aria-label="生成引擎"></div>
+          </div>
+          <div class="composerTopRight">
+            <span id="draftStatus" class="saveBadge"></span>
+            <button id="clearPrompt" type="button" class="textBtn" hidden>清空</button>
+          </div>
         </div>
-        <p class="sub engineStatusLine" id="engineHint">默认自动：先调 Google Flow，失败自动切 Gemini API，再失败回退 H3 GPU。</p>
-
-        <div class="ideaHead feedHead">
-          <h3><label for="prompt">投喂客户需求、主题文字，或直接写画面创意</label></h3>
-          <button id="clearPrompt" type="button" class="ghostBtn" hidden aria-label="清空已输入内容">清空 ×</button>
-        </div>
+        <p class="engineWarn" id="engineHint" hidden></p>
 
         <div id="reply" hidden>
           <span id="replyText"></span>
-          <button id="newIdea" type="button">改为独立创意 ×</button>
+          <button id="newIdea" type="button">取消续拍 ×</button>
         </div>
 
-        <textarea id="prompt" maxlength="8000" placeholder="例如：帮一家主打东方茶香的精品咖啡馆拍 15 秒商业宣传片，预算有限，不想拍成普通探店，希望有让人停下来看的反差感…（也可直接写画面提示词立即生成）"></textarea>
+        <textarea id="prompt" maxlength="8000" aria-label="主题、需求或画面描述" placeholder="输入主题、需求或画面描述…"></textarea>
 
-        <div class="inputmeta">
-          <span id="promptMeta" class="metaHint">文字需求 + 产品/参考图 → 发散破局方向，或直接生成</span>
-          <span id="count">0 / 8000</span>
-        </div>
-
-        <div id="refBox" class="refStrip">
-          <label class="refAdd" for="refInput">＋ 投喂产品图 / 参考图</label>
-          <input id="refInput" type="file" accept="image/png,image/jpeg" multiple hidden>
-          <span id="refThumbs" class="refThumbs"></span>
-          <fieldset id="refUse" class="modelPick inlineRefUse" hidden>
-            <legend>直接生成视频时的参考图用途</legend>
-            <div class="modelOptions">
-              <label><input type="radio" name="refUse" value="frame" checked><span>作为首帧（图生视频）</span></label>
-              <label><input type="radio" name="refUse" value="refs"><span>作为人物/产品/风格参考</span></label>
+        <div class="composerDock">
+          <div id="refBox" class="refDock">
+            <label class="chipBtn" for="refInput">＋ 参考图</label>
+            <input id="refInput" type="file" accept="image/png,image/jpeg" multiple hidden>
+            <span id="refThumbs" class="refThumbs"></span>
+            <div id="refUse" class="segGroup miniSeg" role="radiogroup" aria-label="参考图用途" hidden>
+              <label><input type="radio" name="refUse" value="frame" checked><span>首帧</span></label>
+              <label><input type="radio" name="refUse" value="refs"><span>参考</span></label>
             </div>
-          </fieldset>
-          <p class="sub" id="refHint"></p>
+          </div>
+          <span id="count" class="countBadge">0 / 8000</span>
         </div>
 
-        <div class="directOptions">
-          <fieldset id="imageCanvas" class="modelPick compactPick" hidden>
-            <legend>图片画幅</legend>
-            <div class="modelOptions threeCols">
+        <div class="composerFoot">
+          <div class="composerParams">
+            <div id="imageCanvas" class="segGroup miniSeg" role="radiogroup" aria-label="图片画幅" hidden>
               <label><input type="radio" name="imageAspect" value="landscape" checked><span>横图</span></label>
               <label><input type="radio" name="imageAspect" value="portrait"><span>竖图</span></label>
               <label><input type="radio" name="imageAspect" value="square"><span>方幅</span></label>
             </div>
-          </fieldset>
 
-          <div id="videoDuration" class="lengthPick compactLen">
-            <label for="duration">
-              <span id="lengthLabel">直接成片时长</span>
-              <output id="durationText" for="duration">15 秒</output>
-            </label>
-            <input type="range" id="duration" min="10" max="120" step="5" value="15" list="durationTicks">
-            <datalist id="durationTicks">
-              <option value="10"></option>
-              <option value="15"></option>
-              <option value="30"></option>
-              <option value="60"></option>
-              <option value="90"></option>
-              <option value="120"></option>
-            </datalist>
-            <div id="durationStops" class="rangeStops" role="group" aria-label="可选时长">
-              <button type="button" data-sec="10" aria-pressed="false">10秒</button>
-              <button type="button" data-sec="15" aria-pressed="true">15秒</button>
-              <button type="button" data-sec="30" aria-pressed="false">30秒</button>
-              <button type="button" data-sec="60" aria-pressed="false">60秒</button>
-              <button type="button" data-sec="90" aria-pressed="false">90秒</button>
-              <button type="button" data-sec="120" aria-pressed="false">120秒</button>
+            <div id="videoDuration" class="durDock">
+              <div id="durationStops" class="durPills" role="group" aria-label="成片时长">
+                <button type="button" data-sec="10" aria-pressed="false">10s</button>
+                <button type="button" data-sec="15" aria-pressed="true">15s</button>
+                <button type="button" data-sec="30" aria-pressed="false">30s</button>
+                <button type="button" data-sec="60" aria-pressed="false">60s</button>
+                <button type="button" data-sec="90" aria-pressed="false">90s</button>
+                <button type="button" data-sec="120" aria-pressed="false">120s</button>
+              </div>
+              <div class="durSliderWrap">
+                <input type="range" id="duration" min="10" max="120" step="5" value="15" aria-label="视频时长">
+                <output id="durationText" for="duration">15s</output>
+              </div>
             </div>
-          </div>
 
-          <fieldset id="videoQuality" class="modelPick compactPick" hidden>
-            <legend>H3 GPU 速度与画质</legend>
-            <div class="modelOptions threeCols">
+            <div id="videoQuality" class="segGroup miniSeg" role="radiogroup" aria-label="H3 GPU 画质" hidden>
               <label><input type="radio" name="videoQuality" value="hd_fast" checked><span>极速 768p</span></label>
               <label><input type="radio" name="videoQuality" value="hd"><span>精修 768p</span></label>
               <label><input type="radio" name="videoQuality" value="fast"><span>草样 448p</span></label>
             </div>
-          </fieldset>
-        </div>
+          </div>
 
-        <p class="sub" id="qualityHint"></p>
-
-        <div class="actionrow stageActions">
-          <button id="exploreBtn" type="button" class="primary">✦ 发散破局方向 →</button>
-          <button id="submit" disabled class="secondary directSubmitBtn">直接生成视频 →</button>
-          <button id="exportPitchBtn" type="button" class="ghostBtn exportPitchInline" hidden>导出甲方提案页</button>
+          <div class="composerBtns">
+            <button id="exploreBtn" type="button" class="primary">✦ 发散方向</button>
+            <button id="submit" disabled class="secondary directSubmitBtn">生成视频</button>
+            <button id="exportPitchBtn" type="button" class="ghostBtn" hidden>导出提案</button>
+          </div>
         </div>
         <p id="workMsg" class="msg" role="status"></p>
       </section>
@@ -167,7 +119,7 @@
         <div class="boardTitle">
           <h3 id="boardHeading">实时分镜</h3>
           <div class="boardMeta">
-            <span id="shotLabel" class="tag">等待创意</span>
+            <span id="shotLabel" class="tag"></span>
             <button id="toggleShots" type="button" class="ghostBtn" hidden>展开</button>
           </div>
         </div>
@@ -175,70 +127,43 @@
         <div id="shots"></div>
       </article>
 
-      <section id="exploreStage" class="exploreStage" hidden aria-label="创意发散与视觉延伸板">
+      <section id="exploreStage" class="exploreStage" hidden aria-label="创意方向">
         <div class="diagnosisBar">
           <div class="diagMain">
             <div class="diagTopRow">
-              <span class="diagPill">破局诊断</span>
               <strong id="topicHeading" class="topicHeading"></strong>
             </div>
             <p id="diagnosisText" class="diagnosisText"></p>
             <div class="styleAnchorRow">
-              <label for="styleAnchorInput">视觉基调</label>
-              <input id="styleAnchorInput" type="text" maxlength="1200" placeholder="全片统一视觉与声音基调（生图与样片自动沿用）">
+              <label for="styleAnchorInput">基调</label>
+              <input id="styleAnchorInput" type="text" maxlength="1200" placeholder="画面与声音基调">
             </div>
           </div>
           <div class="diagActions">
-            <button id="exploreMoreBtn" type="button" class="ghostBtn">换一批全新角度</button>
-            <button id="exportPitchBtn2" type="button" class="primary compactBtn">导出甲方提案页 →</button>
+            <button id="exploreMoreBtn" type="button" class="ghostBtn">换一批</button>
+            <button id="exportPitchBtn2" type="button" class="primary compactBtn">导出提案</button>
           </div>
         </div>
 
         <div id="branchTree" class="branchTree"></div>
       </section>
 
-      <div class="sectionbar historytitle">
-        <div class="heading">
-          <span class="num">02</span>
-          <h2 id="historyTitle">任务与作品</h2>
-        </div>
-        <span id="jobCount" class="micro">视频 0 · 图片 0</span>
-      </div>
-
-      <div id="workSwitch" class="workSwitch" role="tablist" aria-label="作品类型区分">
-        <button id="kindVideoTab" type="button" class="workTab" role="tab" data-work-kind="video" aria-selected="true" aria-controls="workLibrary">
-          <span class="workTabTop">
-            <span class="workTabTitle">
-              <i class="workIcon" aria-hidden="true">▶</i>
-              <strong>视频成片</strong>
-            </span>
-            <span id="videoKindCount" class="workCount">0 个</span>
-          </span>
-          <span class="workTabSub">
-            <span id="videoKindHint" class="workHint">概念样片 · 商业短片与续拍</span>
-            <span id="videoActiveBadge" class="workActiveBadge" hidden></span>
-          </span>
-        </button>
-        <button id="kindImageTab" type="button" class="workTab" role="tab" data-work-kind="image" aria-selected="false" aria-controls="workLibrary">
-          <span class="workTabTop">
-            <span class="workTabTitle">
-              <i class="workIcon" aria-hidden="true">▣</i>
-              <strong>图片作品</strong>
-            </span>
-            <span id="imageKindCount" class="workCount">0 张</span>
-          </span>
-          <span class="workTabSub">
-            <span id="imageKindHint" class="workHint">视觉概念帧 · 情绪板参考</span>
-            <span id="imageActiveBadge" class="workActiveBadge" hidden></span>
-          </span>
-        </button>
-      </div>
-
-      <section id="workLibrary" class="workLibrary" data-kind="video" data-paged="0" role="tabpanel" aria-labelledby="kindVideoTab">
+      <section id="workLibrary" class="workLibrary" data-kind="video" data-paged="0" aria-label="作品列表">
         <div class="jobbar">
           <div class="jobbarLeft">
-            <strong id="libraryLabel" class="libraryLabel">视频列表</strong>
-            <div id="tabs" class="tabs" role="group" aria-label="筛选当前类型任务">
+            <div id="workSwitch" class="segGroup libSeg" role="tablist" aria-label="作品类型">
+              <button id="kindVideoTab" type="button" role="tab" data-work-kind="video" aria-selected="true" aria-controls="workLibrary">
+                <span>视频</span>
+                <b id="videoKindCount" class="segCount">0</b>
+                <i id="videoActiveBadge" class="segActiveDot" hidden></i>
+              </button>
+              <button id="kindImageTab" type="button" role="tab" data-work-kind="image" aria-selected="false" aria-controls="workLibrary">
+                <span>图片</span>
+                <b id="imageKindCount" class="segCount">0</b>
+                <i id="imageActiveBadge" class="segActiveDot" hidden></i>
+              </button>
+            </div>
+            <div id="tabs" class="tabs" role="group" aria-label="筛选状态">
               <button type="button" data-filter="all" aria-pressed="true">全部</button>
               <button type="button" data-filter="active" aria-pressed="false">进行中</button>
               <button type="button" data-filter="done" aria-pressed="false">已完成</button>
@@ -246,15 +171,15 @@
           </div>
           <div class="jobbarRight">
             <div id="topPager" class="topPager" hidden></div>
-            <span class="tag" id="workerSeen">准备中</span>
+            <span class="tag quietTag" id="workerSeen">就绪</span>
           </div>
         </div>
 
         <p id="jobsMsg" class="msg jobsMsg" role="status"></p>
-        <div id="preparation" hidden aria-label="视频 GPU 准备进度"></div>
+        <div id="preparation" hidden aria-label="GPU 准备进度"></div>
         <div id="jobs" aria-live="off"></div>
 
-        <nav id="jobPager" class="jobPager" aria-label="作品列表分页" hidden>
+        <nav id="jobPager" class="jobPager" aria-label="分页" hidden>
           <span id="pagerInfo" class="pagerInfo"></span>
           <div id="pagerControls" class="pagerControls"></div>
         </nav>
@@ -265,7 +190,7 @@
 
     <dialog id="preview">
       <div class="playerHead">
-        <strong id="previewHeading">作品预览</strong>
+        <strong id="previewHeading">预览</strong>
         <button id="closePreview" type="button" aria-label="关闭预览">关闭 ×</button>
       </div>
       <div id="frame"></div>
@@ -273,14 +198,13 @@
         <p id="previewStatus" role="status"></p>
         <div class="playerActions">
           <button id="retryPreview" type="button" class="secondary downloadBtn" hidden>播放／重试</button>
-          <a id="downloadFilm" class="secondary downloadBtn" href="#" download>下载高清原片</a>
+          <a id="downloadFilm" class="secondary downloadBtn" href="#" download>下载原片</a>
         </div>
       </div>
     </dialog>
 
     <footer>
       <span>映室</span>
-      <span class="footSub">商业创意发散与影像工作台 · 本地自动保存</span>
     </footer>
   </main>
 </body>
