@@ -42,11 +42,13 @@ RELEASE = Path(sys.argv[0]).resolve().parent
 
 class LeaseLost(Exception): pass
 class ClipError(Exception):
-    def __init__(self, msg, requeue=False):
-        super().__init__(msg); self.requeue = requeue
+    def __init__(self, msg, requeue=False, pre_charge=False):
+        super().__init__(msg); self.requeue = requeue; self.pre_charge = pre_charge
 
 class FlowUnavailable(ClipError):
     """Flow confirmed a service failure before charging this shot."""
+    def __init__(self, msg, requeue=False):
+        super().__init__(msg, requeue=requeue, pre_charge=True)
 
 class ClipDeliveryError(ClipError):
     """A generated clip exists in Flow; do not submit another render."""
@@ -54,12 +56,15 @@ class ClipDeliveryError(ClipError):
 def clip_len(sec):
     return min(LENGTHS.get(MODEL, (4, 6, 8)), key=lambda x: (abs(x - sec), -x))
 
+def job_engine(job):
+    return (job['engine'] if 'engine' in job.keys() else None) or 'auto'
+
 def beat(job=None, pct=None, msg=None):
     """Heartbeat for the site and, while a job runs, its lease. Raises LeaseLost if the web service re-queued the job."""
     t = server.now()
     with server.db() as c:
-        c.execute("INSERT INTO flow_status(id,seen,auth,model,image_model,cap,video_api) VALUES(1,?,0,?,?,?,?) ON CONFLICT(id) DO UPDATE SET seen=excluded.seen,model=excluded.model,image_model=excluded.image_model,cap=excluded.cap,video_api=excluded.video_api",
-                  (t, VIDEO_NAME, IMAGE_NAME, CAP, int(bool(imgapi.gemini_key()))))
+        c.execute("INSERT INTO flow_status(id,seen,auth,model,image_model,cap,video_api,image_gemini,image_openai) VALUES(1,?,0,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET seen=excluded.seen,model=excluded.model,image_model=excluded.image_model,cap=excluded.cap,video_api=excluded.video_api,image_gemini=excluded.image_gemini,image_openai=excluded.image_openai",
+                  (t, VIDEO_NAME, IMAGE_NAME, CAP, int(bool(imgapi.gemini_key())), int(bool(imgapi.gemini_key())), int(bool(imgapi.openai_keys()))))
         if job and not c.execute("UPDATE jobs SET deadline=?,updated=?,progress=COALESCE(?,progress),message=COALESCE(?,message) WHERE id=? AND lease=? AND state='running'",
                                  (t + 900, t, pct, msg, job['id'], job['lease'])).rowcount:
             raise LeaseLost()
@@ -153,7 +158,7 @@ def render(job, args, out, what):
             if all(re.fullmatch(r'(?:PUBLIC_ERROR_)?(?:INTERNAL(?:_ERROR)?|BACKEND_ERROR|SERVICE_UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED)', str(r), re.I) for r in reasons):
                 raise FlowUnavailable('Flow 已确认生成失败：' + ', '.join(reasons))
             raise ClipDeliveryError('Flow 未能生成这个镜头，请核对生成记录')
-        if code == 45: raise ClipError(f"单镜报价 {e.get('quoted')} 积分，超过上限 {CAP}，未扣积分：{why}")
+        if code == 45: raise ClipError(f"单镜报价 {e.get('quoted')} 积分，超过上限 {CAP}，未扣积分：{why}", pre_charge=True)
         if code in (3, 8, 12, 14) or nxt == 'reauth':
             if charged == 'no': raise FlowUnavailable('Google Flow 登录已失效，服务端正在恢复，稍后自动重试', requeue=True)
         elif charged == 'no' and nxt in ('retry', 'retry_after') and attempt < 2:
@@ -165,8 +170,9 @@ def render(job, args, out, what):
                 'BrowserEngineUnavailableError', 'VideoModelSelectionError', 'ProfileAccessError', 'ConfigurationError',
             ):
                 raise FlowUnavailable(f'Flow 未能生成视频：{why}')
+            raise ClipError(f'Flow {what}失败（退出码 {code}，扣费状态 {charged}）：{why}', pre_charge=True)
         # Never re-run a paid generation that might already be billed.
-        raise ClipError(f'Flow {what}失败（退出码 {code}，扣费状态 {charged}）：{why}')
+        raise ClipError(f'Flow {what}失败（退出码 {code}，扣费状态 {charged}）：{why}', pre_charge=(charged == 'no'))
 
 def ref_files(ids):
     """Uploaded reference ids -> files. A purged or missing file is an error, never a silent fall back to text-only."""
@@ -178,43 +184,63 @@ def api_shots(c, jid, spec):
     return {r[0] for r in c.execute('SELECT shot FROM video_api_attempts WHERE job=? AND spec=?', (jid, spec))}
 
 def render_clip(job, ix, spec, shot, out, aspect, frame=None):
-    if CAP < 1: raise ClipError('未配置 H3_FLOW_MAX_CREDITS_PER_CLIP，拒绝生成')
+    eng = job_engine(job)
     if frame is None and shot.get('frame'): frame = ref_files([shot['frame']])[0]
     references = [] if frame else ref_files(shot.get('refs'))
+    def call_api(flow_why=''):
+        with server.db() as c:
+            if ix in api_shots(c, job['id'], spec):
+                raise ClipDeliveryError('此镜已有 Gemini API 提交记录，请核对结果后再生成')
+        if not imgapi.gemini_key():
+            raise ClipError('未配置 Gemini 视频 API', pre_charge=True)
+        # Commit the reservation under the current lease before the single billed POST.
+        msg = f'Flow 不可用，正在通过 Gemini API 生成' if flow_why else '正在通过 Gemini API 生成'
+        note_line = f'Flow 不可用（{flow_why[:120]}），已自动切换 Gemini 视频 API' if flow_why else ''
+        with server.db() as c:
+            if not c.execute("UPDATE jobs SET gpu=?,message=?,note=CASE WHEN ?='' THEN note ELSE COALESCE(note||char(10),'')||? END WHERE id=? AND lease=? AND state='running'",
+                             (videoapi.NAME, msg, note_line, note_line, job['id'], job['lease'])).rowcount:
+                raise LeaseLost()
+            if not c.execute('INSERT OR IGNORE INTO video_api_attempts(job,spec,shot) VALUES(?,?,?)',
+                             (job['id'], spec, ix)).rowcount:
+                raise ClipDeliveryError('此镜已有 Gemini API 提交记录，请核对结果后再生成')
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(videoapi.render, shot['prompt'], clip_len(shot['seconds']), aspect, RESOLUTION, frame, references, out)
+                while not wait([future], timeout=15).done: beat(job)
+                future.result()
+        except imgapi.Failed as exc:
+            if exc.code in (400, 401, 403, 404, 429, 500, 502, 503):
+                raise ClipError(f'Gemini 视频 API 未受理请求：{exc}') from exc
+            raise ClipDeliveryError(f'Gemini 视频 API 未交付成片，请核对结果：{exc}') from exc
+        except imgapi.Unavailable as exc:
+            raise ClipError(str(exc), pre_charge=True) from exc
+        except LeaseLost:
+            raise
+        except Exception as exc:
+            raise ClipDeliveryError('Gemini 视频 API 提交后中断，请核对结果') from exc
+
+    if eng == 'api':
+        call_api()
+        return
+
     with server.db() as c:
         if ix in api_shots(c, job['id'], spec):
             raise ClipDeliveryError('此镜已有 Gemini API 提交记录，请核对结果后再生成')
+
     try:
-        if not signed_in() and imgapi.gemini_key():
-            raise FlowUnavailable('Flow 未登录')
+        if CAP < 1: raise ClipError('未配置 H3_FLOW_MAX_CREDITS_PER_CLIP，拒绝生成', pre_charge=True)
+        if not signed_in():
+            if eng == 'auto' and imgapi.gemini_key(): raise FlowUnavailable('Flow 未登录')
+            if eng == 'flow': raise FlowUnavailable('Flow 未登录')
         render(job, clip_args(shot['seconds'], aspect, out, CAP, frame, references) + ['--', shot['prompt']], out, '视频生成')
         return
-    except FlowUnavailable as exc:
+    except ClipError as exc:
         if exc.requeue: set_auth(False, str(exc))
-        if job['visitor'] or job['parent'] or not imgapi.gemini_key(): raise
-    # Commit the reservation under the current lease before the single billed POST.
-    with server.db() as c:
-        if not c.execute("UPDATE jobs SET gpu=?,message=? WHERE id=? AND lease=? AND state='running'",
-                         (videoapi.NAME, 'Flow 不可用，正在通过 Gemini API 生成', job['id'], job['lease'])).rowcount:
-            raise LeaseLost()
-        if not c.execute('INSERT OR IGNORE INTO video_api_attempts(job,spec,shot) VALUES(?,?,?)',
-                         (job['id'], spec, ix)).rowcount:
-            raise ClipDeliveryError('此镜已有 Gemini API 提交记录，请核对结果后再生成')
-    try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(videoapi.render, shot['prompt'], clip_len(shot['seconds']), aspect, RESOLUTION, frame, references, out)
-            while not wait([future], timeout=15).done: beat(job)
-            future.result()
-    except imgapi.Failed as exc:
-        if exc.code in (401, 404, 429):
-            raise ClipError(f'Gemini 视频 API 未受理请求：{exc}') from exc
-        raise ClipDeliveryError(f'Gemini 视频 API 未交付成片，请核对结果：{exc}') from exc
-    except imgapi.Unavailable as exc:
-        raise ClipError(str(exc)) from exc
-    except LeaseLost:
-        raise
-    except Exception as exc:
-        raise ClipDeliveryError('Gemini 视频 API 提交后中断，请核对结果') from exc
+        if eng != 'auto' or isinstance(exc, ClipDeliveryError) or not exc.pre_charge:
+            raise
+        if job['parent'] or not imgapi.gemini_key():
+            raise
+        call_api(str(exc))
 
 def keep(job, ix, src):
     n = src.stat().st_size
@@ -271,20 +297,24 @@ def stitch(job, fp, shots):
         tmp.unlink(missing_ok=True)
 
 def continues(job, shots, ix):
-    """Same continuity rule as the GPU worker: a shot that is not a cut continues from the previous shot's last frame."""
-    return ix > 0 and not (shots[ix].get('cut') is True and job['route'] != 'continuous')
+    """Same continuity rule as the GPU worker: a shot that is not a cut (and has no pinned frame) continues from the previous shot's last frame."""
+    return ix > 0 and not shots[ix].get('frame') and not (shots[ix].get('cut') is True and job['route'] != 'continuous')
 
 def process_video(job, scratch):
     jid, shots, fp = job['id'], json.loads(job['shots']), checkpoints.spec(job)
+    eng = job_engine(job)
     aspect = '9:16' if re.search(r'竖屏|9:16|portrait', job['brief'] or job['prompt'], re.I) else '16:9'
     for ix, shot in enumerate(shots):
         clip = checkpoints.path(server.DATA, jid, ix, fp)
         if have(job, ix, clip):
             beat(job, int(4 + 85 * (ix + 1) / len(shots)), f'已有第 {ix + 1}/{len(shots)} 镜，无需重新生成')
             continue
-        beat(job, int(4 + 85 * ix / len(shots)), f'Flow 正在生成第 {ix + 1}/{len(shots)} 镜')
+        label = 'Gemini API' if eng == 'api' else 'Flow'
+        beat(job, int(4 + 85 * ix / len(shots)), f'{label} 正在生成第 {ix + 1}/{len(shots)} 镜')
         frame = None
-        if continues(job, shots, ix):
+        if shot.get('frame'):
+            frame = ref_files([shot['frame']])[0]
+        elif continues(job, shots, ix):
             frame = scratch / f'{ix}.png'; last_frame(checkpoints.path(server.DATA, jid, ix - 1, fp), frame)
         out = scratch / f'{ix}.mp4'
         render_clip(job, ix, fp, shot, out, aspect, frame)
@@ -303,25 +333,30 @@ def process_image(job, scratch):
     prompt = shot.get('h3_prompt') or shot['prompt']   # the director's English visual prompt, or the edit instruction; every renderer gets this same text
     files = ref_files(json.loads(job['refs'] or '[]'))
     aspect = RATIOS.get(job['aspect'] or 'landscape', '4:3')
+    eng = job_engine(job)
     by, name, note = 'Google Flow', None, ''
-    try:
-        if not signed_in(): raise ClipError('Flow 未登录')
-        beat(job, 10, 'Flow 正在生成图片')
-        requested = scratch / 'flow.png'
-        source = render(job, image_args(aspect, requested, files) + ['--', prompt], requested, '图片生成')
-        imgapi.save_png(source, out)
-    except LeaseLost: raise
-    except Exception as e:
-        # Flow Nano Banana is first. If it fails, the owner's image goes to the API renderers with the same prompt and references,
-        # and the job says which one made it. Anonymous visitors never spend the owner's API keys.
-        if job['visitor']: raise
-        why = str(e) if isinstance(e, ClipError) else f'渲染出错 {type(e).__name__}'
-        if isinstance(e, ClipError) and e.requeue: set_auth(False, why)
-        out.unlink(missing_ok=True)
-        beat(job, 30, 'Flow 不可用，改用图像 API 生成')
-        try: name, trail = imgapi.render(prompt, aspect, files, out)
-        except imgapi.Failed as f: raise ClipError(f'Flow 失败（{why[:100]}）；{f}'[:340])
-        by, note = name, '；'.join([f'Flow 不可用（{why[:140]}），已自动改用 {name}（同一提示词与参考图）', *trail])
+    if eng in ('gemini', 'openai'):
+        beat(job, 25, f'正在通过 {imgapi.NAMES[eng]} 生成图片')
+        try: name, trail = imgapi.render(prompt, aspect, files, out, providers=(eng,))
+        except imgapi.Failed as f: raise ClipError(str(f)[:340])
+        by, note = name, '；'.join(trail)
+    else:
+        try:
+            if not signed_in(): raise ClipError('Flow 未登录')
+            beat(job, 10, 'Flow 正在生成图片')
+            requested = scratch / 'flow.png'
+            source = render(job, image_args(aspect, requested, files) + ['--', prompt], requested, '图片生成')
+            imgapi.save_png(source, out)
+        except LeaseLost: raise
+        except Exception as e:
+            if eng == 'flow': raise
+            why = str(e) if isinstance(e, ClipError) else f'渲染出错 {type(e).__name__}'
+            if isinstance(e, ClipError) and e.requeue: set_auth(False, why)
+            out.unlink(missing_ok=True)
+            beat(job, 30, 'Flow 不可用，改用图像 API 生成')
+            try: name, trail = imgapi.render(prompt, aspect, files, out)
+            except imgapi.Failed as f: raise ClipError(f'Flow 失败（{why[:100]}）；{f}'[:340])
+            by, note = name, '；'.join([f'Flow 不可用（{why[:140]}），已自动改用 {name}（同一提示词与参考图）', *trail])
     beat(job, 92, '图片已生成，正在保存')
     tmp = server.DATA / 'media' / ('put-flow-' + job['id'] + '.part')
     try:
@@ -344,9 +379,8 @@ def process(job):
 TO_GPU = "UPDATE jobs SET renderer='h3',state='queued',tries=0,progress=0,gpu=NULL,wid=NULL,lease=NULL,deadline=NULL,message=?,note=COALESCE(note||char(10),'')||?,updated=? "
 
 def fall_back(job, why):
-    """This one job is rendered by the H3 GPU instead. That can never bill Flow again, so it is safe after any failure, and it is
-    recorded on the job. Flow stays the default for every other job; images have no other renderer."""
-    n = f'Flow 不可用（{why[:140]}），已自动回退 H3 GPU'
+    """This one auto job is rendered by the H3 GPU instead. That can never bill Flow or Gemini API again."""
+    n = f'{why[:180]}，已自动回退 H3 GPU' if why.startswith(('Flow', 'Gemini')) else f'Flow 不可用（{why[:140]}），已自动回退 H3 GPU'
     with server.db() as c:
         c.execute(TO_GPU + "WHERE id=? AND lease=? AND state='running'", (n, n, server.now(), job['id'], job['lease']))
 
@@ -359,18 +393,28 @@ def claim(owner_images_only=False):
     t = server.now()
     with server.db() as c:
         # Images are quick and cost nothing, so they go first; gflow's profile lock allows one generation at a time.
-        only = " AND precision='image-bf16' AND visitor IS NULL" if owner_images_only else ''   # signed out: only what the API renderers can finish
-        if owner_images_only and imgapi.gemini_key():
-            only = " AND visitor IS NULL AND parent IS NULL"
+        only = ''
+        if owner_images_only:   # Flow signed out: only claim jobs that configured APIs can execute
+            parts = []
+            has_gem, has_oai = bool(imgapi.gemini_key()), bool(imgapi.openai_keys())
+            img_engs = [e for e, ok in (('gemini', has_gem), ('openai', has_oai), ('auto', has_gem or has_oai)) if ok]
+            if img_engs:
+                parts.append(f"(precision='image-bf16' AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in img_engs)}))")
+            if has_gem:
+                parts.append("(COALESCE(precision,'quantized')!='image-bf16' AND parent IS NULL AND COALESCE(engine,'auto') IN ('auto','api'))")
+            if not parts: return None
+            only = ' AND (' + ' OR '.join(parts) + ')'
         r = c.execute("SELECT * FROM jobs WHERE state='queued' AND renderer='flow'" + only + " ORDER BY precision='image-bf16' DESC,created,id LIMIT 1").fetchone()
         if not r: return None
+        eng = job_engine(r)
         if (r['tries'] or 0) >= MAX_TRIES:
             n = 'Flow 任务多次中断，已停止以免重复扣除积分'
-            if not gpu_ok(r): c.execute("UPDATE jobs SET state='failed',message=?,updated=? WHERE id=?", (n + '；请重新提交。', t, r['id']))
+            if not (gpu_ok(r) and eng == 'auto'): c.execute("UPDATE jobs SET state='failed',message=?,updated=? WHERE id=?", (n + '；请重新提交。', t, r['id']))
             else: c.execute(TO_GPU + 'WHERE id=?', (n + '，已自动回退 H3 GPU', n + '，已自动回退 H3 GPU', t, r['id']))
             return None
-        c.execute("UPDATE jobs SET state='running',message='Flow 已领取任务',progress=0,wid=?,gpu=?,lease=?,deadline=?,updated=?,tries=tries+1 WHERE id=? AND state='queued' AND renderer='flow'",
-                  (WID, IMAGE_NAME if r['precision'] == 'image-bf16' else VIDEO_NAME, secrets.token_urlsafe(24), t + 900, t, r['id']))
+        gpu_label = (imgapi.NAMES[eng] if eng in ('gemini', 'openai') else IMAGE_NAME) if r['precision'] == 'image-bf16' else (videoapi.NAME if eng == 'api' else VIDEO_NAME)
+        c.execute("UPDATE jobs SET state='running',message=?,progress=0,wid=?,gpu=?,lease=?,deadline=?,updated=?,tries=tries+1 WHERE id=? AND state='queued' AND renderer='flow'",
+                  (f'{gpu_label} 已领取任务', WID, gpu_label, secrets.token_urlsafe(24), t + 900, t, r['id']))
         if not c.execute('SELECT 1 FROM jobs WHERE id=? AND lease IS NOT NULL AND wid=?', (r['id'], WID)).fetchone(): return None
         return c.execute('SELECT * FROM jobs WHERE id=?', (r['id'],)).fetchone()
 
@@ -399,11 +443,14 @@ def check_auth():
     return ok
 
 def gpu_ok(job):
-    """Only a plain video can be rendered by the GPU path instead: it cannot see reference images, and an image has no other renderer."""
-    return job['precision'] != 'image-bf16' and not job['frame'] and not job['refs']
+    """Only a plain video without reference images can be rendered by the GPU path."""
+    if job['precision'] == 'image-bf16' or job['frame'] or job['refs']:
+        return False
+    return not any(isinstance(sh, dict) and (sh.get('frame') or sh.get('refs')) for sh in json.loads(job['shots'] or '[]'))
 
 def work(job):
-    video = gpu_ok(job)
+    eng = job_engine(job)
+    video = gpu_ok(job) and eng == 'auto'
     try:
         process(job)
     except LeaseLost:
@@ -413,13 +460,13 @@ def work(job):
     except ClipError as e:
         if e.requeue: set_auth(False, str(e))
         if video: fall_back(job, str(e))
-        else: release(job, 'queued' if e.requeue else 'failed', str(e))
-    except SystemExit:   # SIGTERM mid-job: a clip may be billed but undelivered, so Flow never re-runs it; a video goes to the GPU
+        else: release(job, 'queued' if e.requeue and eng == 'auto' else 'failed', str(e))
+    except SystemExit:   # SIGTERM mid-job: a clip may be billed but undelivered, so Flow never re-runs it; an auto video goes to the GPU
         with server.db() as c: submitted = api_shots(c, job['id'], checkpoints.spec(job))
         if submitted: release(job, 'failed', 'Gemini API 提交后服务重启，请核对结果')
         elif video: fall_back(job, 'Flow 服务重启')
         elif job['precision'] == 'image-bf16': release(job, 'queued', 'Flow 服务重启，稍后自动重试')
-        else: release(job, 'failed', 'Flow 服务重启，参考图视频不会自动重跑以免重复扣积分，请重新提交。')
+        else: release(job, 'failed', 'Flow 服务重启，任务不会自动重跑以免重复扣积分，请重新提交。')
         raise
     except Exception as e:
         print('flow job failed:', type(e).__name__, imgapi.scrub(e), flush=True)

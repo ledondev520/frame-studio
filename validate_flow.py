@@ -79,8 +79,8 @@ def run():
             with server.db() as c: return c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
         shots = [{'seconds': 5, 'prompt': '-远景：海边'}, {'seconds': 5, 'prompt': '切镜', 'cut': True}, {'seconds': 5, 'prompt': '继续动作'}]
 
-        # 1. API: nobody picks a renderer; the server routes. Images exist only on Flow; the owner's videos use Flow while its worker
-        #    is signed in; visitors and continuations keep the GPU path; nothing about sign-in state is user-facing.
+        # 1. API: default engine='auto' routes video Flow -> Gemini API -> H3 GPU for all users (no login required),
+        #    and users can explicitly choose engine ('auto'/'flow'/'api'/'h3' for video; 'auto'/'flow'/'gemini'/'openai' for image).
         http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler); threading.Thread(target=http.serve_forever, daemon=True).start()
         base = 'http://127.0.0.1:%d/api/' % http.server_port
         with server.db() as c: c.execute('INSERT INTO sessions VALUES(?,?)', (server.digest('owner-token'), 2 ** 31))
@@ -91,32 +91,40 @@ def run():
             data = r.read(); assert r.code == status, (path, r.code, status, data[:200]); return data
         req = lambda n, **k: {'prompt': '海边的猫', 'seconds': 15, 'request_id': 'flow-req-%014d' % n, **k}
         health = lambda: json.loads(urllib.request.urlopen(base + 'health', timeout=10).read())
-        assert json.loads(api('state'))['flow'] == {'online': False, 'video_api': False, 'video': None, 'image': None} and health()['flow'] == 'off'
+        assert json.loads(api('state'))['flow'] == {'online': False, 'video_api': False, 'image_gemini': False, 'image_openai': False, 'video': None, 'image': None} and health()['flow'] == 'off'
         j1 = json.loads(api('create', req(1)))['job']
-        assert j1['renderer'] == 'h3' and 'Flow 未启用' in j1['note'] and '改用 H3 GPU' in j1['note'], j1   # no Flow worker: the GPU path, and the job says why
+        assert j1['renderer'] == 'h3' and j1['engine'] == 'auto' and 'Flow 未启用' in j1['note'] and '改用 H3 GPU' in j1['note'], j1
         for bad in (5, 12, 125, 0): api('create', req(20 + bad, seconds=bad), status=400)  # 10..120 s in 5 s steps only
         for ok in (10, 120): api('create', req(30 + ok, seconds=ok))
         api('create', req(2, kind='image', aspect='square'), status=503)                    # no worker at all: nothing could make the image
         fw.beat(); assert health()['flow'] == 'signed-out'
-        api('create', req(3, kind='image', aspect='square'), owner=False, status=503)       # worker up, Flow signed out: a visitor never spends the owner's API keys
-        so = json.loads(api('create', req(3, kind='image', aspect='square')))['job']; assert so['renderer'] == 'flow' and so['state'] == 'planning'   # the owner's image waits for the API renderers
-        with server.db() as c: c.execute("UPDATE jobs SET state='failed' WHERE id=?", (so['id'],))
+        api('create', req(3, kind='image', aspect='square'), owner=False, status=503)       # signed out and no image API keys configured
+        api('create', req(3, kind='image', aspect='square'), status=503)
         fw.set_auth(True); assert health()['flow'] == 'ok'
         st = json.loads(api('state'))['flow']
-        assert st == {'online': True, 'video_api': False, 'video': 'Flow Omni 1.2 Flash', 'image': 'Flow Nano Banana 2.1'}, st
-        assert json.loads(api('state', owner=False))['flow'] == st                          # model names only, no sign-in detail
-        j = json.loads(api('create', req(4, renderer='h3')))['job']                         # a client-sent renderer is ignored
-        assert j['renderer'] == 'flow' and 'queue_position' not in j and j['kind'] == 'video'
-        assert json.loads(api('create', req(4, renderer='h3')))['job']['id'] == j['id']     # idempotent
+        assert st == {'online': True, 'video_api': False, 'image_gemini': False, 'image_openai': False, 'video': 'Flow Omni 1.2 Flash', 'image': 'Flow Nano Banana 2.1'}, st
+        assert json.loads(api('state', owner=False))['flow'] == st
+        # Explicit engine picker works; unknown engine rejected with 400.
+        api('create', req(39, engine='bogus'), status=400)
+        api('create', req(40, kind='image', seconds=0, engine='h3'), status=400)
+        j = json.loads(api('create', req(4, engine='h3')))['job']
+        assert j['renderer'] == 'h3' and j['engine'] == 'h3' and j['note'] == '' and j['kind'] == 'video', j
+        assert json.loads(api('create', req(4, engine='h3')))['job']['id'] == j['id']     # idempotent
+        api('create', req(4, engine='flow'), status=409)                                   # same request_id with different engine rejected
+        # Anonymous (no-login) visitor defaults to Flow when Flow is online!
         v = json.loads(api('create', req(5), owner=False))['job']
-        assert v['renderer'] == 'h3' and v['note'] == '', v                                  # a visitor never spends the owner's credits, and that is not a "fallback"
+        assert v['renderer'] == 'flow' and v['engine'] == 'auto' and v['note'] == '', v
+        v_flow = json.loads(api('create', req(15, engine='flow'), owner=False))['job']
+        assert v_flow['renderer'] == 'flow' and v_flow['engine'] == 'flow', v_flow
+        api('create', req(16, engine='api'), owner=False, status=503)                      # Gemini video API not configured yet
         for n, who, aspect in ((6, True, 'portrait'), (7, False, 'square')):
             im = json.loads(api('create', req(n, kind='image', seconds=0, aspect=aspect), owner=who))['job']
-            assert im['kind'] == 'image' and im['renderer'] == 'flow' and 'queue_position' not in im and im['aspect'] == aspect, im
+            assert im['kind'] == 'image' and im['renderer'] == 'flow' and im['engine'] == 'auto' and 'queue_position' not in im and im['aspect'] == aspect, im
         assert health()['flow'] == 'ok'
         with server.db() as c: c.execute('UPDATE flow_status SET seen=seen-500')
         assert health()['flow'] == 'offline' and json.loads(api('state'))['flow']['online'] is False
         api('create', req(8, kind='image', seconds=0), status=503)                          # a dead worker is not "online"
+        api('create', req(18, engine='flow'), status=503)                                   # explicit flow refuses when offline
         j9 = json.loads(api('create', req(9)))['job']; assert j9['renderer'] == 'h3' and 'Flow 未响应' in j9['note'], j9
         fw.beat()
         # An unfinished image job from the old GPU path is adopted by Flow on startup.
@@ -320,7 +328,7 @@ def run():
         sj = row('seamjob'); assert sj['state'] == 'done' and '接缝' in sj['note'] and '处接缝平滑' in sj['note'], dict(sj)
         assert server.jobrow(sj)['credits'] == 90 and '衔接检查' in server.jobrow(sj)['note']
         assert all('--resolution' in c and c[c.index('--resolution') + 1] == '720p' for c in calls() if c[0] == 'video'), 'credit math is for 720p: always requested'
-        # 9. Image-to-video (first frame), reference-to-video (ingredients) and image-to-image: owner + Flow only, models stay fixed.
+        # 9. Image-to-video (first frame), reference-to-video (ingredients) and image-to-image: no login required, still validated.
         ff('-f', 'lavfi', '-i', 'testsrc2=size=64x64', '-frames:v', '1', str(root / 'ref.png')); png = (root / 'ref.png').read_bytes()
         def upload(body, owner=True, status=200):
             h = {'Origin': server.ORIGIN, 'Content-Type': 'image/png', **({'Cookie': 'h3_sid=owner-token'} if owner else {'Cookie': 'h3_vid=' + 'a' * 64})}
@@ -328,7 +336,8 @@ def run():
             except urllib.error.HTTPError as e: r = e
             data = r.read(); assert r.code == status, (r.code, status, data[:200]); return json.loads(data) if status == 200 else None
         up = lambda: upload(png)['id']
-        upload(png, owner=False, status=401); upload(b'GIF89a not an image', status=415); upload(b'', status=413)
+        assert upload(png, owner=False, status=200)['id']                                   # no login required for ref upload
+        upload(b'GIF89a not an image', status=415); upload(b'', status=413)
         with patch.object(refs, 'MAX', 40): upload(png, status=413)
         a_id, b_id, c_id = up(), up(), up()
         assert oct((root / 'refs').stat().st_mode & 0o777) == '0o700' and all(oct(f.stat().st_mode & 0o777) == '0o600' for f in (root / 'refs').iterdir())
@@ -344,7 +353,16 @@ def run():
         api('create', req(46, kind='image', seconds=0, frame=a_id), status=400)
         api('create', req(47, refs=['f' * 32]), status=400); api('create', req(48, refs=['../../etc/passwd']), status=400)         # only ids this server issued
         api('create', req(49, refs=[a_id] * 8), status=400); api('create', req(50, kind='image', seconds=0, refs=[a_id] * 5), status=400)
-        api('create', req(51, frame=a_id), owner=False, status=403); api('create', req(52, refs=[a_id], parent='x' * 8), status=400)   # the owner's credits only; no continuations
+        api('create', req(51, frame=a_id, engine='h3'), status=400)                                                              # H3 GPU cannot use reference images
+        assert json.loads(api('create', req(510, frame=a_id), owner=False))['job']['renderer'] == 'flow'                         # visitor can use frame without login
+        api('create', req(52, refs=[a_id], parent='x' * 8), status=400)
+        # Custom storyboard submission with per-shot pinned reference frames queues directly without waiting for planning.
+        custom = json.loads(api('create', req(511, seconds=15, shots=[
+            {'seconds': 5, 'prompt': 'Shot one', 'frame': a_id},
+            {'seconds': 10, 'prompt': 'Shot two', 'frame': b_id},
+        ]), owner=False))['job']
+        assert custom['state'] == 'queued' and custom['renderer'] == 'flow' and custom['seconds'] == 15 and len(custom['shots']) == 2, custom
+        assert custom['shots'][0]['frame'] == a_id and custom['shots'][1]['frame'] == b_id
         with server.db() as c: c.execute("UPDATE jobs SET state='failed' WHERE state IN ('queued','planning')")
         with server.db() as c: c.execute('UPDATE flow_status SET seen=seen-500')
         api('create', req(53, frame=a_id), status=503); api('create', req(54, kind='image', seconds=0, refs=[a_id]), status=503)   # never silently drops the reference
@@ -402,6 +420,7 @@ def run():
                 if self.path.endswith('/interactions'):
                     if am.get('video') == 'timeout': return send(504, {'error': {'message': 'timeout'}})
                     if am.get('video') == 'quota': return send(429, {'error': {'message': 'quota'}})
+                    if am.get('video') == 'error': return send(500, {'error': {'message': 'internal'}})
                     return send(200, {'status': 'completed', 'steps': [{'type': 'model_output', 'content': [
                         {'type': 'video', 'mime_type': 'video/mp4', 'data': base64.b64encode((root / 'base.mp4').read_bytes()).decode()}]}]})
                 if m_ == 'quota': return send(429, {'error': {'code': 'insufficient_quota', 'message': 'You exceeded your current quota'}})
@@ -421,16 +440,19 @@ def run():
         fw.beat(); fw.set_auth(False)
         with server.db() as c:
             assert server.pick_renderer(c, 'video', None, None) == 'flow'
-            assert server.pick_renderer(c, 'video', 'guest', None) == 'h3'
+            assert server.pick_renderer(c, 'video', 'guest', None) == 'flow'   # no-login visitor also defaults to Flow/API chain
+            assert server.pick_renderer(c, 'video', 'guest', None, 'h3') == 'h3'
             c.execute("UPDATE jobs SET state='failed' WHERE state='queued' AND id='refbad'")
-        def check_video(jid, flow_mode, api_mode):
-            add(jid, 'flow', [{'seconds': 10, 'prompt': 'a still lake', 'frame': a_id}])
+        def check_video(jid, flow_mode, api_mode, engine='auto', with_frame=True, visitor=None):
+            shot = {'seconds': 10, 'prompt': 'a still lake', **({'frame': a_id} if with_frame else {})}
+            add(jid, 'flow', [shot]); colset(jid, engine=engine, visitor=visitor)
             fw.set_auth(True); seen_req.clear(); mode(flow_mode); am['video'] = api_mode
             job = fw.claim(); assert job['id'] == jid
             fw.work(job)
             return row(jid)
-        r = check_video('api-video-ok', 'auth', 'ok')
-        assert r['state'] == 'done' and r['gpu'] == fw.videoapi.NAME and media.ready(root,r), dict(r)
+        # Auto video: Flow fails (auth) -> Gemini API succeeds (even for no-login visitor!), carrying shot frame.
+        r = check_video('api-video-ok', 'auth', 'ok', visitor='a' * 64)
+        assert r['state'] == 'done' and r['gpu'] == fw.videoapi.NAME and media.ready(root, r), dict(r)
         path_, headers, raw = seen_req[0]; body = json.loads(raw)
         assert len(seen_req) == 1 and path_.endswith('/interactions') and headers['x-goog-api-key'] == GKEY
         assert body['model'] == 'gemini-omni-1.2-flash' and body['response_format']['duration'] == '10s'
@@ -446,38 +468,81 @@ def run():
         with server.db() as c: c.execute("UPDATE jobs SET state='queued' WHERE id='api-video-timeout'")
         mode('ok'); seen_req.clear(); fw.work(fw.claim())
         assert not seen_req and not calls() and row('api-video-timeout')['state'] == 'failed'
-        r = check_video('api-video-quota', 'auth', 'quota')
-        assert r['state'] == 'queued' and r['renderer'] == 'h3' and len(seen_req) == 1
+        # Full 3-stage auto chain: plain video -> Flow fails (auth) -> Gemini API fails (quota) -> falls back to H3 GPU!
+        r = check_video('api-video-quota', 'auth', 'quota', with_frame=False, visitor='a' * 64)
+        assert r['state'] == 'queued' and r['renderer'] == 'h3' and len(seen_req) == 1, dict(r)
+        with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='api-video-quota'")
+        # Auto chain also covers Flow cap exceeded -> Gemini API -> H3 GPU when API returns HTTP 500!
+        r = check_video('api-video-cap-500', 'cap', 'error', with_frame=False, visitor='a' * 64)
+        assert r['state'] == 'queued' and r['renderer'] == 'h3' and len(seen_req) == 1, dict(r)
+        with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='api-video-cap-500'")
+        # Explicit engine='api': skips Flow completely and calls Gemini API directly; on failure does NOT fall back to H3.
+        r = check_video('api-only-ok', 'auth', 'ok', engine='api', with_frame=False)
+        assert r['state'] == 'done' and r['gpu'] == fw.videoapi.NAME and not calls() and len(seen_req) == 1, dict(r)
+        r = check_video('api-only-fail', 'ok', 'quota', engine='api', with_frame=False)
+        assert r['state'] == 'failed' and r['renderer'] == 'flow' and not calls() and len(seen_req) == 1, dict(r)
+        # Explicit engine='flow': runs Flow only; on failure does NOT call Gemini API and does NOT fall back to H3.
+        r = check_video('flow-only-fail', 'terminal', 'ok', engine='flow', with_frame=False)
+        assert r['state'] == 'failed' and r['renderer'] == 'flow' and not seen_req, dict(r)
         os.environ.pop('GEMINI_API_KEY'); fw.set_auth(True)
-        def img(jid, refs_=(), visitor=None, aspect='square', prompt='a cat, studio light'):
-            add(jid, 'flow', [{'prompt': '猫', 'h3_prompt': prompt, 'seconds': 0}], precision='image-bf16', aspect=aspect); colset(jid, refs=json.dumps(list(refs_)) if refs_ else None, visitor=visitor)
+        def img(jid, refs_=(), visitor=None, aspect='square', prompt='a cat, studio light', engine='auto'):
+            add(jid, 'flow', [{'prompt': '猫', 'h3_prompt': prompt, 'seconds': 0}], precision='image-bf16', aspect=aspect); colset(jid, refs=json.dumps(list(refs_)) if refs_ else None, visitor=visitor, engine=engine)
         def go(jid, signed=True, **k):
             img(jid, **k); fw.set_auth(signed); seen_req.clear(); mode('ok'); job = fw.claim(owner_images_only=not signed); assert job and job['id'] == jid, jid; fw.work(job); return row(jid)
         with patch.object(imgapi.time, 'sleep'):
             r = go('f-flow', refs_=[a_id]); assert r['state'] == 'done' and r['message'] == '已完成（Google Flow）' and r['gpu'] == 'Flow Nano Banana 2.1' and not (r['note'] or '') and not seen_req
-            # Flow signed out: the owner's image goes straight to Gemini with the same prompt and the same reference images
+            # /api/refs/from-job turns a finished image job into a reusable ref id (respecting visitor isolation).
+            colset('f-flow', visitor=server.digest('a' * 64))
+            ref_from = json.loads(api('refs/from-job', {'job_id': 'f-flow'}, owner=False))
+            assert refs.path(root, ref_from['id']) is not None
+            api('refs/from-job', {'job_id': 'f-flow'}, owner=False, extra={'Cookie': 'h3_vid=' + 'b' * 64}, status=404)
+            # Flow signed out: auto image goes straight to Gemini with the same prompt and references (for any user).
             os.environ['GEMINI_API_KEY'] = GKEY
-            r = go('f-out', signed=False, refs_=[a_id, b_id]); assert r['state'] == 'done' and r['message'] == '已完成（Gemini API · Nano Banana 2.1）' and r['gpu'] == 'Gemini API · Nano Banana 2.1', dict(r)
+            r = go('f-out', signed=False, refs_=[a_id, b_id], visitor='a' * 64); assert r['state'] == 'done' and r['message'] == '已完成（Gemini API · Nano Banana 2.1）' and r['gpu'] == 'Gemini API · Nano Banana 2.1', dict(r)
             assert server.jobrow(r)['note'] == '' and server.jobrow(r)['gpu'] == r['gpu']
             assert '已自动改用 Gemini API · Nano Banana 2.1（同一提示词与参考图）' in r['note'] and 'Flow 未登录' in r['note'] and not calls(), r['note']
             (path, hdr, body), = seen_req; body = json.loads(body); parts = body['contents'][0]['parts']
             assert path.endswith('/models/gemini-nano-banana-2.1:generateContent') and hdr['x-goog-api-key'] == GKEY and GKEY not in path
             assert parts[0] == {'text': 'a cat, studio light'} and [x['inline_data']['data'] for x in parts[1:]] == [base64.b64encode(png).decode()] * 2 and body['generationConfig']['imageConfig'] == {'aspectRatio': '1:1'}
             with media.path(root, 'f-out', True).open('rb') as f: assert f.read(8) == b'\x89PNG\r\n\x1a\n'
-            # anonymous visitors are not served by the API renderers (and Flow-only jobs stay queued while it is signed out)
-            img('f-vis', visitor='a' * 64); assert fw.claim(owner_images_only=True) is None and row('f-vis')['state'] == 'queued'
-            colset('f-vis', state='failed')
-            # Flow errors mid-job (billing state unknown, so no retry): same prompt falls to Gemini and says why
-            fw.set_auth(True); img('f-err'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-err')
+            # Explicit engine='flow' image stays queued when Flow is signed out and does not fall back to API on error.
+            img('f-only-signedout', engine='flow'); assert fw.claim(owner_images_only=True) is None and row('f-only-signedout')['state'] == 'queued'
+            colset('f-only-signedout', state='failed')
+            fw.set_auth(True); img('f-only-err', engine='flow'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-only-err')
+            assert r['state'] == 'failed' and not seen_req and r['gpu'] == 'Flow Nano Banana 2.1', dict(r)
+            # Explicit engine='gemini' skips Flow completely.
+            r = go('f-gem-only', signed=True, engine='gemini'); assert r['state'] == 'done' and r['gpu'] == 'Gemini API · Nano Banana 2.1' and not calls() and len(seen_req) == 1
+            # Flow errors mid-job (auto): falls to Gemini and says why (also for visitors).
+            fw.set_auth(True); img('f-err', visitor='a' * 64); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-err')
             assert r['state'] == 'done' and r['gpu'] == 'Gemini API · Nano Banana 2.1' and 'Flow 不可用（Flow 图片生成失败' in r['note'] and len(seen_req) == 1 and sum(1 for x in calls() if x[0] == 'image') == 1, dict(r)
-            # visitors keep Flow-only behaviour: a Flow error never reaches the API renderers
-            img('f-vis2', visitor='a' * 64); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-vis2'); assert r['state'] == 'failed' and not seen_req and r['gpu'] == 'Flow Nano Banana 2.1', dict(r)
             # Gemini down, OpenAI not configured: the job fails and says exactly that. The key never appears anywhere.
             am['gemini'] = 'error'; img('f-none'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-none')
             assert r['state'] == 'failed' and 'Gemini API · Nano Banana 2.1 失败' in r['message'] and 'OpenAI GPT Image 2.6 Sunburst 回退未配置' in r['message'], r['message']
             # Gemini down, OpenAI configured: text-to-image via generations, image-to-image via edits (multipart, the same references)
             os.environ['H3_OPENAI_API_KEY'] = OKEY; img('f-oai'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai')
             assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and 'Gemini API · Nano Banana 2.1 失败' in r['note'] and '已自动改用 OpenAI GPT Image 2.6 Sunburst' in r['note'], dict(r)
+            # Explicit engine='openai' skips Flow and Gemini completely.
+            r = go('f-oai-only', signed=True, engine='openai'); assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and not calls() and len(seen_req) == 1 and seen_req[0][0].endswith('/images/generations')
+            # /api/inspire multimodal exploration (text + uploaded reference image) and child branching.
+            inspire_mock = json.dumps({
+                'topic_title': '一杯咖啡的房租',
+                'diagnosis': '常规财经口播容易说教，建议用具体物证制造反差。',
+                'style_anchor': '9:16 竖屏，黑白纪实胶片质感，局部荧光黄',
+                'directions': [
+                    {'tag': '反差切口', 'title': '一杯咖啡里有多少是房租？', 'why_unexpected': '把日常消费拆成商业尽调', 'visual_metaphor': '白色热敏小票卷起化作城市高楼剪影', 'hook_line': '你买一杯咖啡，买的是咖啡，还是在这条街坐一会儿的理由？', 'recommended_seconds': 15, 'image_prompt': '黑白微距白瓷咖啡杯与卷曲空白小票，边缘一点荧光黄', 'video_prompt': '镜头缓推白瓷咖啡杯，热气缓缓升起，街声自然流入'},
+                    {'tag': '视觉隐喻', 'title': '打烊前的空椅子', 'why_unexpected': '从无人时刻切入固定成本', 'visual_metaphor': '晨光斜切空咖啡馆的金属桌椅', 'hook_line': '没有客人的时候，房租依然在按秒计费。', 'recommended_seconds': 10, 'image_prompt': '营业前空咖啡馆与晨光，黑白纪实摄影', 'video_prompt': '缓慢横移掠过空座与吧台'}
+                ]
+            }, ensure_ascii=False)
+            seen_inspire = []
+            def fake_text_model(keys_, body_):
+                seen_inspire.append(body_)
+                return inspire_mock
+            with patch('director._call_text_model', side_effect=fake_text_model):
+                insp = json.loads(api('inspire', {'brief': '帮商业财经IP拍一条咖啡馆商业观察宣传片', 'refs': [a_id]}, owner=False))
+                branch = json.loads(api('inspire', {'brief': '咖啡馆商业观察', 'parent_angle': insp['directions'][0], 'steer': '更克制高级'}, owner=False))
+            assert insp['topic_title'] == '一杯咖啡的房租' and len(insp['directions']) == 2 and insp['directions'][0]['tag'] == '反差切口', insp
+            assert any('inlineData' in p for p in seen_inspire[0]['contents'][0]['parts']), 'uploaded reference image must reach multimodal Gemini'
+            assert '更克制高级' in seen_inspire[1]['contents'][0]['parts'][-1]['text'] and len(branch['directions']) == 2, branch
             gen = [x for x in seen_req if x[0].endswith('/images/generations')][0]; assert gen[1]['authorization'] == 'Bearer ' + OKEY
             assert json.loads(gen[2]) == {'model': 'gpt-image-2.6-sunburst', 'prompt': 'a cat, studio light', 'size': '1024x1024', 'n': 1}
             img('f-oai2', refs_=[a_id, b_id], aspect='portrait'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai2'); assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary', dict(r)
@@ -524,7 +589,7 @@ def run():
         assert not any(k in dump for k in (GKEY, OKEY, OKEY2)), 'API keys never reach job rows'
         assert not any(k.encode() in p_.encode() for k in (GKEY, OKEY, OKEY2) for p_ in [x[0] for x in seen_req]), 'keys are never in a URL'
         http.shutdown()
-    print('PASS server-side routing (no picker), Flow images + videos isolated from GPU, capped clips, continuity, resume without re-billing, no retry when billing is unknown, session renew/health, media served by media.py')
+    print('PASS engine picker + Flow->API->H3 auto chain, no-login uploads/refs/inspire/custom shots, capped clips, continuity, resume without re-billing, session renew/health, media served by media.py')
 
 if __name__ == '__main__':
     run()

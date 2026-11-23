@@ -116,11 +116,13 @@ def save_png(source, out):
         subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-i', str(source),
                         '-frames:v', '1', str(out)], check=True, capture_output=True)
 
-def render(prompt, aspect, refs, out):
-    """Try Gemini then OpenAI. Writes a PNG to `out`; returns (display name of the renderer that made it, [what the earlier steps said]).
+def render(prompt, aspect, refs, out, providers=('gemini', 'openai')):
+    """Try providers in order (default Gemini then OpenAI). Writes a PNG to `out`; returns (renderer display name, trail).
     Raises Failed when none could."""
+    steps = {'gemini': gemini, 'openai': openai}
     trail = []
-    for name, step in (('gemini', gemini), ('openai', openai)):
+    for name in providers:
+        step = steps[name]
         try:
             data, label, notes = step(prompt, aspect, refs)
         except Unavailable as e: trail.append(f'{NAMES[name]} 回退未配置（{e}）'); continue
