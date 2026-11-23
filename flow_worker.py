@@ -36,6 +36,7 @@ NAMES = {'omni-1.2-flash': 'Omni 1.2 Flash', 'omni-1.2': 'Omni 1.2', 'omni-flash
 VIDEO_NAME, IMAGE_NAME = (f'Flow {NAMES.get(m, m)}' for m in (MODEL, IMAGE_MODEL))   # what the site displays; never a choice
 RATIOS = {'square': '1:1', 'landscape': '4:3', 'portrait': '3:4'}
 AUTH_EVERY, SIGNED_OUT_EVERY = 600, 30        # seconds between session probes (a probe is a cookie check: no browser, no credits)
+CREDITS_EVERY, CREDITS_RETRY = 600, 300       # seconds between free Flow credit balance refreshes
 RENEW_EVERY, RENEW_RETRY = 6 * 3600, 1800     # healthy sessions are refreshed this often; a failing one is retried this often
 RETRY_DELAY = 30                               # seconds x attempt, only for failures gflow itself marks charged: no
 RELEASE = Path(sys.argv[0]).resolve().parent
@@ -72,6 +73,45 @@ def beat(job=None, pct=None, msg=None):
 def set_auth(ok, msg=''):
     with server.db() as c:
         c.execute('UPDATE flow_status SET auth=?,message=? WHERE id=1', (int(ok), msg[:200]))
+
+def set_credits(amount):
+    with server.db() as c:
+        c.execute('UPDATE flow_status SET credits=?,credits_seen=? WHERE id=1', (int(amount), server.now()))
+
+def _parse_credits(text):
+    raw = str(text or '').strip()
+    if not raw: return None
+    try:
+        d = json.loads(raw)
+        if isinstance(d, dict):
+            candidates = [d, d.get('data'), d.get('result'), d.get('profile')]
+            if isinstance(d.get('profiles'), list) and d['profiles']: candidates.append(d['profiles'][0])
+            for obj in candidates:
+                if not isinstance(obj, dict): continue
+                for k in ('credits', 'balance', 'remaining_credits', 'credit_balance'):
+                    v = obj.get(k)
+                    if type(v) is int and v >= 0: return v
+                    if isinstance(v, str) and re.fullmatch(r'[0-9][0-9,]*', v.strip()): return int(v.replace(',', ''))
+    except ValueError:
+        pass
+    m = re.search(r'(?i)\bcredits?\s*[:=]\s*([0-9][0-9,]*)', raw)
+    return int(m.group(1).replace(',', '')) if m else None
+
+def check_credits():
+    """Read Flow's current credit balance via gflow (spends nothing) and persist it for the studio UI."""
+    for extra in (['--json'], []):
+        try:
+            code, out, err = run(['credits', 'user', '--profile', PROFILE, *extra], limit=120)
+        except ClipError:
+            return None
+        if code == 11: return None
+        if code == 0:
+            val = _parse_credits(out)
+            if val is None: val = _parse_credits(err)
+            if val is not None:
+                set_credits(val)
+                return val
+    return None
 
 def env():
     return {**({'PLAYWRIGHT_BROWSERS_PATH': BROWSERS} if os.path.isdir(BROWSERS) else {}), **{k: v for k, v in os.environ.items() if k not in imgapi.SECRETS}, 'GFLOW_CLI_HOME': HOME, 'GFLOW_CLI_TELEMETRY': '0', 'DO_NOT_TRACK': '1'}
@@ -486,16 +526,21 @@ def main():
     lock_home()
     server.setup()
     print(f'flow worker: video={MODEL} cap={CAP}/clip image={IMAGE_MODEL} profile={PROFILE} home={HOME}', flush=True)
-    next_auth, signed_in = 0, False
+    next_auth, next_credits, signed_in = 0, 0, False
     while True:
         beat()
         if time.monotonic() >= next_auth:
             signed_in = check_auth() or False
             next_auth = time.monotonic() + (AUTH_EVERY if signed_in else SIGNED_OUT_EVERY)
+        if signed_in and time.monotonic() >= next_credits:
+            got = check_credits()
+            next_credits = time.monotonic() + (CREDITS_EVERY if got is not None else CREDITS_RETRY)
         with server.db() as c:
             row = c.execute('SELECT auth FROM flow_status WHERE id=1').fetchone()
         job = claim(owner_images_only=not (row and row['auth']))   # never claim video (never spend credits) without a verified session
-        if job: work(job)
+        if job:
+            work(job)
+            if signed_in and job['precision'] != 'image-bf16': next_credits = 0   # refresh balance right after a Flow video finishes
         else:
             if Path(sys.argv[0]).resolve().parent != RELEASE: sys.exit(0)   # a new release was deployed: systemd restarts us into it
             time.sleep(5)

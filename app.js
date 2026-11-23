@@ -322,7 +322,10 @@ function shortGpuName(raw) {
   return 'GPU';
 }
 
+let lastWorkerState = null;
+
 function paintWorkerStatus(w) {
+  lastWorkerState = w;
   const n = Number(w?.online_count) || 0;
   const run = Number(w?.running_jobs) || 0;
   const q = Number(w?.queued_jobs) || 0;
@@ -332,11 +335,25 @@ function paintWorkerStatus(w) {
   const on = Boolean(w?.online || n > 0);
   const flowOn = Boolean(flowInfo?.online || flowInfo?.video_api || flowInfo?.image_gemini || flowInfo?.image_openai);
 
+  const credits = Number.isFinite(flowInfo?.credits) ? flowInfo.credits : null;
+  const fmtCredits = credits !== null ? credits.toLocaleString('en-US') : '';
+  const gpuPill = $('gpu')?.parentElement;
+  if (gpuPill) {
+    gpuPill.title = credits !== null
+      ? `Google Flow 剩余 ${fmtCredits} Credits（10 秒约 30 积分 / 15 秒约 60 积分）`
+      : '';
+  }
+
   $('gpuDot').dataset.online = (on || flowOn) ? '1' : '0';
   if (on) {
-    $('gpu').textContent = n > 1 ? `${n} 卡在线` : `${shortGpuName(w?.gpu)}`;
+    const gpuBase = n > 1 ? `${n} 卡在线` : `${shortGpuName(w?.gpu)}`;
+    $('gpu').textContent = (flowInfo?.online && credits !== null)
+      ? (isMobileViewport() ? `${gpuBase} · ${fmtCredits}` : `${gpuBase} · ${fmtCredits} 积分`)
+      : gpuBase;
   } else if (flowInfo?.online) {
-    $('gpu').textContent = 'Flow 在线';
+    $('gpu').textContent = credits !== null
+      ? (isMobileViewport() ? `Flow · ${fmtCredits}` : `Flow · ${fmtCredits} 积分`)
+      : 'Flow 在线';
   } else if (flowInfo?.video_api || flowInfo?.image_gemini) {
     $('gpu').textContent = 'API 就绪';
   } else if (loading > 0) {
@@ -551,7 +568,8 @@ function paintEnginePicker() {
     const on = engineAvailable(creationKind, opt.value);
     const lbl = document.createElement('label');
     if (!on) lbl.className = 'isOffline';
-    lbl.title = opt.sub + (on ? '' : '（当前未就绪）');
+    const creditSuffix = (opt.value === 'flow' && Number.isFinite(flowInfo?.credits)) ? ` · 剩余 ${flowInfo.credits.toLocaleString('en-US')} 积分` : '';
+    lbl.title = opt.sub + creditSuffix + (on ? '' : '（当前未就绪）');
     const inp = document.createElement('input');
     inp.type = 'radio';
     inp.name = 'engineChoice';
@@ -2883,6 +2901,7 @@ window.addEventListener('resize', () => {
   const nowMobile = isMobileViewport();
   if (nowMobile !== lastMobile) {
     lastMobile = nowMobile;
+    if (lastWorkerState !== null) paintWorkerStatus(lastWorkerState);
     renderJobs();
   }
 });

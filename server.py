@@ -67,6 +67,8 @@ def setup():
   fcols={r[1] for r in c.execute('PRAGMA table_info(flow_status)')}
   for k in ('video_api','image_gemini','image_openai'):
    if k not in fcols:c.execute(f'ALTER TABLE flow_status ADD COLUMN {k} INTEGER NOT NULL DEFAULT 0')
+  for k in ('credits','credits_seen'):
+   if k not in fcols:c.execute(f'ALTER TABLE flow_status ADD COLUMN {k} INTEGER')
   c.execute(sampling.TABLE)
   c.execute(preparation.TABLE)
   c.execute(shot_tasks.TABLE)
@@ -100,6 +102,8 @@ def flow_state(c):
   'video_api':bool(alive and r['video_api']),
   'image_gemini':bool(alive and ('image_gemini' in cols and r['image_gemini'])),
   'image_openai':bool(alive and ('image_openai' in cols and r['image_openai'])),
+  'credits':r['credits'] if (r and 'credits' in cols and r['credits'] is not None) else None,
+  'credits_seen':r['credits_seen'] if (r and 'credits_seen' in cols and r['credits_seen'] is not None) else None,
   'video':r['model'] if r else None,
   'image':r['image_model'] if r else None,
  }
