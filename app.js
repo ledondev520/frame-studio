@@ -79,8 +79,11 @@ const aspectLabels = {
 
 let topics = [];
 let activeTopicId = '';
+let studioMode = 'pitch';
 let trayOpen = false;
 let exploringBusy = false;
+let streamState = null;
+let streamTickTimer = null;
 const openSteerDirs = new Set();
 const steerDrafts = new Map();
 const openPromptDirs = new Set();
@@ -213,6 +216,7 @@ function newTopic(d = {}) {
     id: d.id || ('topic-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6)),
     title: String(d.title || '').trim().slice(0, 60),
     brief: String(d.brief ?? d.prompt ?? '').slice(0, 8000),
+    directPrompt: String(d.directPrompt || '').slice(0, 8000),
     diagnosis: String(d.diagnosis || '').trim().slice(0, 500),
     styleAnchor: String(d.styleAnchor ?? d.style ?? '').trim().slice(0, 1200),
     kind: d.kind === 'image' ? 'image' : 'video',
@@ -439,7 +443,7 @@ function topicCoverSrc(t) {
   for (const d of t.directions || []) {
     for (const ref of d.imageJobs || []) {
       const j = findJobById(ref.id);
-      if (j && j.state === 'done' && j.media_ready) return mediaUrl(j);
+      if (j && j.state === 'done' && j.media_ready) return thumbUrl(j, 'sm');
     }
   }
   const firstRef = (t.refs || []).find(r => r.thumb);
@@ -524,7 +528,8 @@ function renderTopicTray() {
 
 function syncActiveTopicFromDom() {
   const t = currentTopic();
-  t.brief = $('prompt').value;
+  if (studioMode === 'direct') t.directPrompt = $('prompt').value;
+  else t.brief = $('prompt').value;
   if ($('styleAnchorInput')) t.styleAnchor = $('styleAnchorInput').value;
   t.kind = creationKind;
   t.videoEngine = videoEngine;
@@ -535,16 +540,16 @@ function syncActiveTopicFromDom() {
   t.updatedAt = Date.now();
 }
 
-function loadTopicIntoDom(t) {
+function loadTopicIntoDom(t, resetEngine = false) {
   activeTopicId = t.id;
   creationKind = t.kind === 'image' ? 'image' : 'video';
-  videoEngine = ['auto', 'flow', 'api', 'h3'].includes(t.videoEngine) ? t.videoEngine : 'auto';
-  imageEngine = ['auto', 'flow', 'gemini', 'openai'].includes(t.imageEngine) ? t.imageEngine : 'auto';
+  videoEngine = resetEngine ? 'auto' : (['auto', 'flow', 'api', 'h3'].includes(t.videoEngine) ? t.videoEngine : 'auto');
+  imageEngine = resetEngine ? 'auto' : (['auto', 'flow', 'gemini', 'openai'].includes(t.imageEngine) ? t.imageEngine : 'auto');
   imageAspect = ['square', 'landscape', 'portrait'].includes(t.aspect) ? t.aspect : 'landscape';
   videoQuality = ['hd_fast', 'hd', 'fast'].includes(t.quality) ? t.quality : 'hd_fast';
   duration = snapDuration(t.seconds);
   parentId = '';
-  $('prompt').value = t.brief || '';
+  $('prompt').value = studioMode === 'direct' ? (t.directPrompt || '') : (t.brief || '');
   if ($('styleAnchorInput')) $('styleAnchorInput').value = t.styleAnchor || '';
   openSteerDirs.clear();
   steerDrafts.clear();
@@ -557,15 +562,38 @@ function loadTopicIntoDom(t) {
   renderTopicTray();
 }
 
+function setStudioMode(nextMode, persist = true) {
+  const normalized = nextMode === 'direct' ? 'direct' : 'pitch';
+  const prev = studioMode;
+  if (prev !== normalized) {
+    const t = currentTopic();
+    if (prev === 'direct') t.directPrompt = $('prompt').value;
+    else t.brief = $('prompt').value;
+    studioMode = normalized;
+    $('prompt').value = studioMode === 'direct' ? (t.directPrompt || '') : (t.brief || '');
+  } else {
+    studioMode = normalized;
+  }
+  if (persist) localWrite('studio-mode', studioMode);
+  if ($('desk')) $('desk').dataset.mode = studioMode;
+  if ($('modePitchTab')) $('modePitchTab').setAttribute('aria-selected', String(studioMode === 'pitch'));
+  if ($('modeDirectTab')) $('modeDirectTab').setAttribute('aria-selected', String(studioMode === 'direct'));
+  paintMode();
+  paintReply();
+  syncComposerMeta();
+  renderExploreStage();
+  renderShots();
+}
+
 // ---------- Engine picker & composer controls ----------
 function paintEnginePicker() {
   const box = $('engineOptions');
   if (!box) return;
-  const isImage = creationKind === 'image';
+  const isImage = studioMode === 'direct' && creationKind === 'image';
   const opts = isImage ? IMAGE_ENGINE_OPTS : VIDEO_ENGINE_OPTS;
-  const cur = activeEngine();
+  const cur = isImage ? imageEngine : videoEngine;
   box.replaceChildren(...opts.map(opt => {
-    const on = engineAvailable(creationKind, opt.value);
+    const on = engineAvailable(isImage ? 'image' : 'video', opt.value);
     const lbl = document.createElement('label');
     if (!on) lbl.className = 'isOffline';
     const creditSuffix = (opt.value === 'flow' && Number.isFinite(flowInfo?.credits)) ? ` · 剩余 ${flowInfo.credits.toLocaleString('en-US')} 积分` : '';
@@ -593,9 +621,9 @@ function paintEnginePicker() {
   const hint = $('engineHint');
   if (!hint) return;
   let warn = '';
-  if (!isImage && parentId) {
+  if (studioMode === 'direct' && !isImage && parentId) {
     warn = '续拍固定使用 H3 GPU。';
-  } else if (cur !== 'auto' && !engineAvailable(creationKind, cur)) {
+  } else if (cur !== 'auto' && !engineAvailable(isImage ? 'image' : 'video', cur)) {
     const label = opts.find(o => o.value === cur)?.label || cur;
     warn = `${label} 当前未就绪，可切换「自动」或其他引擎。`;
   }
@@ -606,15 +634,28 @@ function paintEnginePicker() {
 const refUse = () => document.querySelector('[name=refUse]:checked')?.value || 'frame';
 
 function paintMode() {
-  const image = creationKind === 'image';
+  const isPitch = studioMode === 'pitch';
+  const image = !isPitch && creationKind === 'image';
   const topicRefs = currentTopic().refs || [];
   paintEnginePicker();
-  const usesH3 = !image && (Boolean(parentId) || videoEngine === 'h3' || (videoEngine === 'auto' && !flowInfo?.online && !flowInfo?.video_api));
-  $('videoDuration').hidden = image;
-  if ($('videoQuality')) $('videoQuality').hidden = image || !usesH3;
-  $('imageCanvas').hidden = !image;
-  $('refBox').hidden = Boolean(parentId);
-  $('refUse').hidden = image || !topicRefs.length || Boolean(parentId) || videoEngine === 'h3';
+  const usesH3 = !isPitch && !image && (Boolean(parentId) || videoEngine === 'h3' || (videoEngine === 'auto' && !flowInfo?.online && !flowInfo?.video_api));
+
+  if ($('kindSeg')) $('kindSeg').hidden = isPitch;
+  $('videoDuration').hidden = isPitch || image;
+  if ($('videoQuality')) $('videoQuality').hidden = isPitch || image || !usesH3;
+  $('imageCanvas').hidden = isPitch || !image;
+  $('refBox').hidden = !isPitch && Boolean(parentId);
+  $('refUse').hidden = isPitch || image || !topicRefs.length || Boolean(parentId) || videoEngine === 'h3';
+  if ($('exploreBtn')) $('exploreBtn').hidden = !isPitch;
+  if ($('submit')) $('submit').hidden = isPitch;
+  if ($('workLibrary')) $('workLibrary').hidden = isPitch;
+
+  const promptEl = $('prompt');
+  if (promptEl) {
+    promptEl.placeholder = isPitch
+      ? '输入客户需求、产品卖点或创意想法，流式发散破局方向…'
+      : (image ? '直接描述静态画面主体、构图、光影与材质…' : '直接描述画面内容、运镜轨迹与环境声…');
+  }
 
   for (const el of document.querySelectorAll('[name=creationKind]')) el.checked = el.value === creationKind;
   for (const el of document.querySelectorAll('[name=imageAspect]')) el.checked = el.value === imageAspect;
@@ -709,7 +750,7 @@ async function addRefFromJob(j) {
 function attachImageJobToDirection(j) {
   const topic = currentTopic();
   if (!topic.directions.length) {
-    showJobsMsg('当前主题还没有发散方向，请先点击上方「发散破局方向」。', 4000);
+    showJobsMsg('当前主题还没有发散方向，请先切换到「创意提案」发散方向。', 4000);
     return;
   }
   const target = topic.directions.find(d => d.starred) || topic.directions[0];
@@ -717,6 +758,7 @@ function attachImageJobToDirection(j) {
   if (!target.imageJobs.some(x => x.id === j.id)) {
     target.imageJobs.push({ id: j.id, token: tok });
   }
+  setStudioMode('pitch');
   changed();
   renderExploreStage();
   renderTopicTray();
@@ -730,14 +772,15 @@ function startTopicFromJob(j) {
     title: brief.slice(0, 18),
     brief,
     kind: jobKind(j),
-    videoEngine,
-    imageEngine,
+    videoEngine: 'auto',
+    imageEngine: 'auto',
     aspect: inferAspectFromJob(j),
     quality: videoQuality,
     seconds: jobKind(j) === 'image' ? 15 : snapDuration(j.seconds)
   });
   topics.unshift(fresh);
-  loadTopicIntoDom(fresh);
+  setStudioMode('pitch');
+  loadTopicIntoDom(fresh, true);
   save('已新建主题');
   showFormMsg('已用该作品的创意新建主题，点击「发散破局方向」即可延伸更多方案。', 4500);
   $('desk').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -781,14 +824,205 @@ function showJobsMsg(text, autoHideMs = 4500) {
   }
 }
 
-// ---------- Creative Exploration & Branching Tree ----------
+// ---------- Creative Exploration & Branching Tree (Streaming) ----------
+function updateStreamBar() {
+  const bar = $('streamBar');
+  if (!bar) return;
+  if (!streamState) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const elapsed = Math.max(0, Math.floor((Date.now() - streamState.startedAt) / 1000));
+  if ($('streamText')) $('streamText').textContent = streamState.status || '正在流式生成创意方向…';
+  if ($('streamElapsed')) $('streamElapsed').textContent = `${elapsed}s`;
+}
+
+function buildStreamingCard(item, idx, isLast) {
+  const card = tx('article', '', 'angleCard isStreaming');
+  const head = tx('div', '', 'angleHead');
+  const tags = tx('div', '', 'angleTags');
+  tags.append(tx('span', item.tag || `方向 ${idx + 1}`, 'angleTag'));
+  if (item.recommended_seconds) tags.append(tx('span', `${item.recommended_seconds}s`, 'angleSec'));
+  head.append(tags, tx('span', isLast ? '生成中…' : '已成型', 'streamBadge'));
+  card.append(head);
+
+  if (item.title) {
+    const h = tx('h4', item.title, 'angleTitle' + (isLast && !item.why_unexpected ? ' streamCaret' : ''));
+    card.append(h);
+  } else {
+    const sk = tx('div', '', 'streamSkelLine');
+    sk.style.width = '68%';
+    sk.style.height = '18px';
+    card.append(sk);
+  }
+
+  if (item.why_unexpected) {
+    card.append(tx('p', item.why_unexpected, 'angleWhy' + (isLast && !item.visual_metaphor ? ' streamCaret' : '')));
+  } else if (item.title) {
+    const sk = tx('div', '', 'streamSkelLine');
+    sk.style.width = '92%';
+    card.append(sk);
+  }
+
+  if (item.visual_metaphor || item.hook_line) {
+    const vBox = tx('div', '', 'angleVisualBox');
+    if (item.visual_metaphor) {
+      vBox.append(tx('p', item.visual_metaphor, 'angleVisual' + (isLast && !item.hook_line ? ' streamCaret' : '')));
+    }
+    if (item.hook_line) {
+      vBox.append(tx('blockquote', `“${item.hook_line}”`, 'angleHook' + (isLast ? ' streamCaret' : '')));
+    }
+    card.append(vBox);
+  } else if (item.why_unexpected) {
+    const sk = tx('div', '', 'streamSkelLine');
+    sk.style.width = '84%';
+    card.append(sk);
+  }
+  return card;
+}
+
+function renderStreamingPreview() {
+  if (!streamState || studioMode !== 'pitch') return;
+  const topic = currentTopic();
+  const stage = $('exploreStage');
+  const tree = $('branchTree');
+  stage.hidden = false;
+  updateStreamBar();
+
+  const p = streamState.partial || {};
+  const isRoot = !streamState.parentId;
+  const diagBar = $('diagnosisBar');
+
+  if (isRoot) {
+    const showDiag = Boolean(p.topic_title || p.diagnosis || p.style_anchor || topic.diagnosis || topic.directions.length);
+    if (diagBar) diagBar.hidden = !showDiag;
+    if (showDiag) {
+      $('topicHeading').textContent = p.topic_title || topicDisplayTitle(topic);
+      const diagText = p.diagnosis || topic.diagnosis || '';
+      $('diagnosisText').textContent = diagText;
+      $('diagnosisText').hidden = !diagText;
+      $('diagnosisText').classList.toggle('streamCaret', Boolean(p.diagnosis && !(p.directions && p.directions.length)));
+      if ($('styleAnchorInput') && p.style_anchor && document.activeElement !== $('styleAnchorInput')) {
+        $('styleAnchorInput').value = p.style_anchor;
+      }
+    }
+  } else if (diagBar) {
+    diagBar.hidden = false;
+  }
+
+  const dirs = Array.isArray(p.directions) && p.directions.length
+    ? p.directions
+    : [{ tag: '构思中', title: '', why_unexpected: '' }];
+
+  const streamBox = tx('div', '', 'branchGrid');
+  streamBox.dataset.streamGrid = '1';
+  dirs.forEach((item, idx) => {
+    streamBox.append(buildStreamingCard(item, idx, idx === dirs.length - 1));
+  });
+
+  if (streamState.parentId) {
+    const parentCard = tree.querySelector(`.angleCard[data-dir-id="${streamState.parentId}"]`);
+    let container = tree.querySelector(`[data-stream-branch="${streamState.parentId}"]`);
+    if (!container) {
+      container = tx('div', '', 'branchChildren');
+      container.dataset.streamBranch = streamState.parentId;
+      const existingSub = tree.querySelector(`[data-branch-of="${streamState.parentId}"]`);
+      if (existingSub) {
+        existingSub.append(container);
+      } else if (parentCard && parentCard.parentElement) {
+        parentCard.parentElement.after(container);
+      } else {
+        tree.append(container);
+      }
+    }
+    const parentDir = topic.directions.find(d => d.id === streamState.parentId);
+    container.replaceChildren(
+      tx('div', `↳ 正在延展「${parentDir?.title || '该方向'}」…`, 'branchCrumb'),
+      streamBox
+    );
+    if (!streamState.scrolled) {
+      streamState.scrolled = true;
+      container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  } else {
+    let holder = tree.querySelector('[data-stream-root="1"]');
+    if (!holder) {
+      holder = tx('div', '', 'branchGroup');
+      holder.dataset.streamRoot = '1';
+      if (topic.directions.length) tree.append(holder);
+      else tree.replaceChildren(holder);
+    }
+    holder.replaceChildren(streamBox);
+    if (!streamState.scrolled) {
+      streamState.scrolled = true;
+      stage.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }
+}
+
+async function consumeInspireStream(payload, onEvent) {
+  const res = await fetch('api/inspire', {
+    method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: {
+      'Content-Type': 'application/json',
+      'Accept': 'application/x-ndjson'
+    },
+    body: JSON.stringify(payload)
+  });
+  const ctype = (res.headers.get('Content-Type') || '').toLowerCase();
+  if (!res.ok) {
+    let errMsg = '创意发散请求未成功，请稍后重试。';
+    try {
+      const data = await res.json();
+      if (data?.error) errMsg = data.error;
+    } catch {}
+    throw new Error(errMsg);
+  }
+  if (!ctype.includes('ndjson') || !res.body) {
+    return await res.json();
+  }
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  let finalData = null;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (value) buf += dec.decode(value, { stream: !done });
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      let ev;
+      try { ev = JSON.parse(line); } catch { continue; }
+      if (ev.type === 'error') throw new Error(ev.error || '创意发散中断，请重试。');
+      if (ev.type === 'done') finalData = ev.data || ev;
+      else if (onEvent) onEvent(ev);
+    }
+    if (done) break;
+  }
+  if (buf.trim()) {
+    try {
+      const ev = JSON.parse(buf.trim());
+      if (ev.type === 'error') throw new Error(ev.error || '创意发散中断，请重试。');
+      if (ev.type === 'done') finalData = ev.data || ev;
+    } catch {}
+  }
+  if (!finalData) throw new Error('创意流式输出未完整结束，请重试。');
+  return finalData;
+}
+
 async function exploreDirections(parentDir = null, steerText = '') {
   if (exploringBusy) return;
+  if (studioMode !== 'pitch') setStudioMode('pitch');
   const topic = currentTopic();
   const brief = $('prompt').value.trim();
   const refIds = (topic.refs || []).map(r => r.id).slice(0, 4);
   if (!brief && !parentDir && !refIds.length) {
-    showFormMsg('先输入主题或上传参考图。', 3500);
+    showFormMsg('先输入客户需求、主题或上传参考图。', 3500);
     $('prompt').focus();
     return;
   }
@@ -796,16 +1030,26 @@ async function exploreDirections(parentDir = null, steerText = '') {
   const busyKey = parentDir ? 'branch:' + parentDir.id : 'root';
   exploringBusy = true;
   busyDirActions.add(busyKey);
+  streamState = {
+    parentId: parentDir ? parentDir.id : '',
+    status: parentDir ? `正在沿「${parentDir.title.slice(0, 14)}」深挖细分方向…` : '正在分析需求并构思破局切口…',
+    startedAt: Date.now(),
+    partial: null,
+    scrolled: false
+  };
+  clearInterval(streamTickTimer);
+  streamTickTimer = setInterval(updateStreamBar, 1000);
 
   const mainBtn = $('exploreBtn');
   const moreBtn = $('exploreMoreBtn');
   if (mainBtn) {
     mainBtn.disabled = true;
     mainBtn.dataset.busy = '1';
-    if (!parentDir) mainBtn.textContent = '发散中…';
+    if (!parentDir) mainBtn.textContent = '流式发散中…';
   }
   if (moreBtn) moreBtn.disabled = true;
   if (parentDir) renderExploreStage();
+  renderStreamingPreview();
 
   try {
     const existingTitles = (topic.directions || []).map(d => d.title).filter(Boolean).slice(-24);
@@ -824,7 +1068,24 @@ async function exploreDirections(parentDir = null, steerText = '') {
         }
       } : {})
     };
-    const res = await api('inspire', payload);
+    const res = await consumeInspireStream(payload, ev => {
+      if (!streamState) return;
+      if (ev.type === 'status' && ev.message) {
+        streamState.status = ev.message;
+        updateStreamBar();
+      } else if (ev.type === 'partial' && ev.data) {
+        streamState.partial = ev.data;
+        const n = Array.isArray(ev.data.directions) ? ev.data.directions.length : 0;
+        if (n > 0) {
+          streamState.status = parentDir
+            ? `正在流式生成第 ${n} 个延展子方向…`
+            : `已锁定破局切口，正在流式输出第 ${n} 个创意方向…`;
+        } else if (ev.data.diagnosis) {
+          streamState.status = '已产出避坑诊断与视觉基调，即将生成方向卡片…';
+        }
+        renderStreamingPreview();
+      }
+    });
     if (!parentDir) {
       if (res.topic_title && !topic.title) topic.title = res.topic_title;
       else if (res.topic_title && !topic.directions.length) topic.title = res.topic_title;
@@ -844,6 +1105,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
       openSteerDirs.delete(parentDir.id);
       steerDrafts.delete(parentDir.id);
     }
+    streamState = null;
     changed();
     renderExploreStage();
     renderTopicTray();
@@ -860,14 +1122,19 @@ async function exploreDirections(parentDir = null, steerText = '') {
       $('exploreStage').scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   } catch (e) {
+    streamState = null;
     showFormMsg(e.message || '创意发散失败，请重试。', 6000);
   } finally {
+    clearInterval(streamTickTimer);
+    streamTickTimer = null;
+    streamState = null;
+    updateStreamBar();
     exploringBusy = false;
     busyDirActions.delete(busyKey);
     if (mainBtn) {
       mainBtn.disabled = false;
       delete mainBtn.dataset.busy;
-      mainBtn.textContent = '✦ 发散方向';
+      mainBtn.textContent = '✦ 发散破局方向';
     }
     if (moreBtn) moreBtn.disabled = false;
     renderExploreStage();
@@ -897,6 +1164,7 @@ async function generateDirectionImage(dir) {
       r = await api('create', {
         prompt: fullPrompt,
         kind: 'image',
+        direct: true,
         engine: imageEngine,
         aspect,
         seconds: 0,
@@ -909,6 +1177,7 @@ async function generateDirectionImage(dir) {
         r = await api('create', {
           prompt: fullPrompt,
           kind: 'image',
+          direct: true,
           engine: imageEngine,
           aspect,
           seconds: 0,
@@ -1038,9 +1307,16 @@ function buildDirectionMedia(dir, prevMedia = null) {
       btn.className = 'mediaThumbBtn';
       btn.title = '点击放大查看概念图';
       const im = document.createElement('img');
-      im.src = mediaUrl(j);
+      im.src = thumbUrl(j, 'sm');
+      im.loading = 'lazy';
+      im.decoding = 'async';
       im.alt = dir.title + ' 概念图';
       im.dataset.jobId = j.id;
+      im.onerror = () => {
+        if (im.dataset.fb) return;
+        im.dataset.fb = '1';
+        im.src = mediaUrl(j);
+      };
       btn.append(im);
       btn.onclick = () => openPreview(j);
 
@@ -1077,10 +1353,23 @@ function buildDirectionMedia(dir, prevMedia = null) {
         ? (j.message || '生成未完成')
         : j?.state === 'running'
           ? `生成概念图中${j.progress ? ' ' + j.progress + '%' : '…'}`
-          : `概念图 · ${st}`;
+          : (j?.message || `概念图 · ${st}`);
       pend.append(tx('span', detail));
       const foot = tx('div', '', 'mediaTileFoot');
       foot.append(tx('span', '概念帧', 'micro'));
+      const acts = tx('span', '');
+      acts.style.display = 'inline-flex';
+      acts.style.gap = '4px';
+      acts.style.alignItems = 'center';
+      if (j?.state === 'failed') {
+        const retryBtn = tx('button', '重试', 'mediaTileBtn');
+        retryBtn.type = 'button';
+        retryBtn.onclick = () => {
+          dir.imageJobs.splice(idx, 1);
+          generateDirectionImage(dir);
+        };
+        acts.append(retryBtn);
+      }
       const rm = tx('button', '×', 'topicDel');
       rm.type = 'button';
       rm.title = '移除记录';
@@ -1089,7 +1378,8 @@ function buildDirectionMedia(dir, prevMedia = null) {
         changed();
         renderExploreStage(false);
       };
-      foot.append(rm);
+      acts.append(rm);
+      foot.append(acts);
       tile.append(pend, foot);
     }
     wrap.append(tile);
@@ -1107,11 +1397,17 @@ function buildDirectionMedia(dir, prevMedia = null) {
     const tile = tx('div', '', 'mediaTile');
     tile.dataset.tileKey = tKey;
     if (j && j.state === 'done' && j.media_ready) {
-      const pend = tx('div', '', 'mediaPending');
+      const posterWrap = tx('div', '', 'mediaVideoPoster');
+      const poster = document.createElement('img');
+      poster.src = thumbUrl(j, 'sm');
+      poster.loading = 'lazy';
+      poster.decoding = 'async';
+      poster.alt = '';
+      poster.onerror = () => poster.remove();
       const play = tx('button', `▶ 播放样片 · ${j.seconds || dir.recommended_seconds}秒`, 'mediaVideoBadge');
       play.type = 'button';
       play.onclick = () => openPreview(j);
-      pend.append(play);
+      posterWrap.append(poster, play);
       const foot = tx('div', '', 'mediaTileFoot');
       foot.append(tx('span', j.gpu || '动态样片', 'micro'));
       const acts = tx('span', '');
@@ -1133,7 +1429,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
       };
       acts.append(dl, rm);
       foot.append(acts);
-      tile.append(pend, foot);
+      tile.append(posterWrap, foot);
     } else {
       const pend = tx('div', '', 'mediaPending');
       const st = j ? (states[j.state] || j.state) : '同步中';
@@ -1141,10 +1437,23 @@ function buildDirectionMedia(dir, prevMedia = null) {
         ? (j.message || '样片未完成')
         : j?.state === 'running'
           ? `生成样片中${j.progress ? ' ' + j.progress + '%' : '…'}`
-          : `动态样片 · ${st}`;
+          : (j?.message || `动态样片 · ${st}`);
       pend.append(tx('span', detail));
       const foot = tx('div', '', 'mediaTileFoot');
       foot.append(tx('span', `${dir.recommended_seconds}秒样片`, 'micro'));
+      const acts = tx('span', '');
+      acts.style.display = 'inline-flex';
+      acts.style.gap = '4px';
+      acts.style.alignItems = 'center';
+      if (j?.state === 'failed') {
+        const retryBtn = tx('button', '重试', 'mediaTileBtn');
+        retryBtn.type = 'button';
+        retryBtn.onclick = () => {
+          dir.videoJobs.splice(idx, 1);
+          generateDirectionVideo(dir);
+        };
+        acts.append(retryBtn);
+      }
       const rm = tx('button', '×', 'topicDel');
       rm.type = 'button';
       rm.title = '移除记录';
@@ -1153,7 +1462,8 @@ function buildDirectionMedia(dir, prevMedia = null) {
         changed();
         renderExploreStage(false);
       };
-      foot.append(rm);
+      acts.append(rm);
+      foot.append(acts);
       tile.append(pend, foot);
     }
     wrap.append(tile);
@@ -1384,10 +1694,19 @@ function renderExploreStage(fromPoll = false) {
   const topic = currentTopic();
   const stage = $('exploreStage');
   const tree = $('branchTree');
+  if (studioMode !== 'pitch') {
+    stage.hidden = true;
+    return;
+  }
+  if (streamState && fromPoll) {
+    patchExploreMediaOnly();
+    return;
+  }
   const hasDirs = (topic.directions || []).length > 0;
-  const showStage = hasDirs || Boolean(topic.diagnosis);
+  const showStage = hasDirs || Boolean(topic.diagnosis) || Boolean(streamState);
 
   stage.hidden = !showStage;
+  updateStreamBar();
   if ($('exportPitchBtn')) $('exportPitchBtn').hidden = true;
   if ($('exportPitchBtn2')) $('exportPitchBtn2').hidden = !hasDirs;
 
@@ -1397,9 +1716,11 @@ function renderExploreStage(fromPoll = false) {
     return;
   }
 
+  if ($('diagnosisBar')) $('diagnosisBar').hidden = !hasDirs && !topic.diagnosis && !streamState?.partial;
   $('topicHeading').textContent = topicDisplayTitle(topic);
   $('diagnosisText').textContent = topic.diagnosis || '';
   $('diagnosisText').hidden = !topic.diagnosis;
+  $('diagnosisText').classList.remove('streamCaret');
   if ($('styleAnchorInput') && document.activeElement !== $('styleAnchorInput')) {
     $('styleAnchorInput').value = topic.styleAnchor || '';
   }
@@ -1427,7 +1748,8 @@ function renderExploreStage(fromPoll = false) {
       byParent.get(d.parentId).push(d);
     }
   }
-  tree.replaceChildren(roots.length ? renderBranchGroup(roots, byParent, 0) : tx('div', '点击上方「✦ 发散方向」生成创意卡片。', 'empty'));
+  tree.replaceChildren(roots.length ? renderBranchGroup(roots, byParent, 0) : tx('div', '点击上方「✦ 发散破局方向」生成创意卡片。', 'empty'));
+  if (streamState) renderStreamingPreview();
 }
 
 // ---------- Client Pitch Standalone HTML Export ----------
@@ -1520,7 +1842,7 @@ async function exportPitchHtml() {
         const j = findJobById(ref.id);
         if (!j || j.state !== 'done' || !j.media_ready) continue;
         const abs = new URL(mediaUrl(j), location.href).href;
-        const dataUrl = await fetchImageAsDataUrl(mediaUrl(j), j.id);
+        const dataUrl = await fetchImageAsDataUrl(thumbUrl(j, 'lg'), j.id);
         imgsHtml.push(`<figure class="frame"><img src="${escapeHtml(dataUrl || abs)}" alt="${escapeHtml(d.title)} 概念帧"><figcaption>视觉概念帧</figcaption></figure>`);
       }
       const vidsHtml = [];
@@ -1669,8 +1991,7 @@ function renderShots(j = boardJob) {
   const writing = cur?.state === 'planning';
   const failed = cur?.state === 'failed';
   const isImage = cur ? cur.kind === 'image' : creationKind === 'image';
-  const hasExplore = (currentTopic().directions || []).length > 0;
-  const shouldShow = Boolean(cur && (writing || failed || (view.length && (isActiveState(cur.state) || !hasExplore))));
+  const shouldShow = studioMode === 'direct' && Boolean(cur && (writing || failed || view.length));
 
   card.hidden = !shouldShow;
   card.dataset.empty = shouldShow ? '0' : '1';
@@ -2069,6 +2390,13 @@ function updateWorkSwitch(videoJobs, imageJobs) {
   iBadge.hidden = !iActive;
   iBadge.textContent = iActive ? String(iActive) : '';
 
+  const dBadge = $('directActiveBadge');
+  if (dBadge) {
+    const totalActive = vActive + iActive;
+    dBadge.hidden = !totalActive;
+    dBadge.textContent = totalActive ? String(totalActive) : '';
+  }
+
   $('kindVideoTab').setAttribute('aria-selected', String(workKind === 'video'));
   $('kindImageTab').setAttribute('aria-selected', String(workKind === 'image'));
 
@@ -2240,6 +2568,7 @@ async function rerunJob(j) {
 function fillComposerFromJob(j) {
   const isImage = jobKind(j) === 'image';
   const brief = j.brief || j.prompt || '';
+  setStudioMode('direct');
   if ($('prompt').value.trim() && $('prompt').value !== brief && !confirm('要用这条任务的提示词替换当前输入框内容吗？')) return;
   creationKind = isImage ? 'image' : 'video';
   if (isImage) imageAspect = inferAspectFromJob(j);
@@ -2254,7 +2583,7 @@ function fillComposerFromJob(j) {
   }
   $('prompt').value = brief;
   changed();
-  showFormMsg('已填入创意，可修改后重新发散或直接生成。', 4000);
+  showFormMsg('已填入创意，可修改后直接重新生成。', 4000);
   $('prompt').scrollIntoView({ behavior: 'smooth', block: 'center' });
   $('prompt').focus();
 }
@@ -2373,6 +2702,7 @@ function buildJobCard(j) {
       const seq = tx('button', '续拍', 'actBtn');
       seq.type = 'button';
       seq.onclick = () => {
+        setStudioMode('direct');
         if ($('prompt').value.trim() && $('prompt').value !== j.brief && !confirm('当前输入框已有内容，要清空并从这条成片结尾续拍吗？')) return;
         creationKind = 'video';
         setWorkKind('video', true);
@@ -2602,9 +2932,9 @@ async function refresh(first = false) {
         const local = localRead('draft', null);
         const draft = owner ? (d.draft || (local ? { ...local, parent: '' } : null)) : local;
         topics = [newTopic(draft || {})];
-        loadTopicIntoDom(topics[0]);
+        loadTopicIntoDom(topics[0], first);
       } else {
-        loadTopicIntoDom(currentTopic());
+        loadTopicIntoDom(currentTopic(), first);
       }
       const cur = currentTopic();
       $('draftStatus').textContent = topicHasContent(cur) ? '已同步' : '';
@@ -2658,12 +2988,20 @@ if ($('historyToggle')) {
   };
 }
 
+if ($('studioModeSwitch')) {
+  $('studioModeSwitch').onclick = e => {
+    const b = e.target.closest('[data-studio-mode]');
+    if (!b) return;
+    setStudioMode(b.dataset.studioMode, true);
+  };
+}
+
 if ($('newTopicBtn')) {
   $('newTopicBtn').onclick = () => {
-    const fresh = newTopic({ kind: creationKind, videoEngine, imageEngine, aspect: imageAspect, quality: videoQuality, seconds: duration });
+    const fresh = newTopic({ kind: creationKind, videoEngine: 'auto', imageEngine: 'auto', aspect: imageAspect, quality: videoQuality, seconds: duration });
     topics.unshift(fresh);
     trayOpen = false;
-    loadTopicIntoDom(fresh);
+    loadTopicIntoDom(fresh, true);
     save('已新建主题');
     $('prompt').focus();
   };
@@ -2799,7 +3137,7 @@ $('submit').onclick = async () => {
     $('prompt').focus();
     return;
   }
-  const prompt = combineWithStyle(topic.styleAnchor, rawPrompt).slice(0, 8000);
+  const prompt = (studioMode === 'direct' ? rawPrompt : combineWithStyle(topic.styleAnchor, rawPrompt)).slice(0, 8000);
   const topicRefs = topic.refs || [];
   const allowRefs = !parentId && (creationKind === 'image' || videoEngine !== 'h3');
   const maxRefN = creationKind === 'image' ? 4 : ((videoEngine === 'api' || !flowInfo?.online) ? 6 : 7);
@@ -2850,6 +3188,8 @@ $('submit').onclick = async () => {
 
 // ---------- Boot & polling ----------
 async function boot() {
+  const savedMode = localRead('studio-mode', 'pitch');
+  studioMode = savedMode === 'direct' ? 'direct' : 'pitch';
   const savedKind = localRead('work-kind', '');
   if (savedKind === 'video' || savedKind === 'image') {
     workKind = savedKind;
@@ -2859,8 +3199,9 @@ async function boot() {
   if (stored?.topics?.length) {
     topics = stored.topics.map(newTopic);
     activeTopicId = stored.activeId && topics.some(t => t.id === stored.activeId) ? stored.activeId : topics[0].id;
-    loadTopicIntoDom(currentTopic());
+    loadTopicIntoDom(currentTopic(), true);
   }
+  setStudioMode(studioMode, false);
   renderJobs();
   const hash = new URLSearchParams(location.hash.slice(1));
   const token = hash.get('activate');
@@ -2911,10 +3252,22 @@ setInterval(() => {
   if (!document.hidden) refresh(!logged);
 }, 5000);
 
-// ---------- Preview modal & stall recovery ----------
+// ---------- Preview modal & ultra-light fast loading ----------
 let previewWatch = 0;
+let previewAbort = null;
+let previewBlobUrl = '';
+let previewLoadGen = 0;
 
 function clearPreview() {
+  previewLoadGen++;
+  if (previewAbort) {
+    try { previewAbort.abort(); } catch {}
+    previewAbort = null;
+  }
+  if (previewBlobUrl) {
+    try { URL.revokeObjectURL(previewBlobUrl); } catch {}
+    previewBlobUrl = '';
+  }
   stopPlaybackCheck();
   stopPlaybackCheck = () => {};
   clearInterval(previewWatch);
@@ -2940,6 +3293,19 @@ function mediaUrl(j, preview = false, bust = 0) {
   return 'api/' + (preview ? 'preview/' : 'media/') + encodeURIComponent(j.id) + (q.length ? '?' + q.join('&') : '');
 }
 
+function thumbUrl(j, size = 'sm') {
+  const tok = j.watch_token || jobToken(j.id);
+  const q = ['size=' + (size === 'lg' ? 'lg' : 'sm')];
+  if (tok) q.push('token=' + encodeURIComponent(tok));
+  return 'api/thumb/' + encodeURIComponent(j.id) + '?' + q.join('&');
+}
+
+function fmtKb(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  return Math.max(1, Math.round(n / 1024)) + ' KB';
+}
+
 function bufferedEnd(v, at) {
   let end = 0;
   for (let i = 0; i < v.buffered.length; i++) {
@@ -2950,13 +3316,13 @@ function bufferedEnd(v, at) {
   return end;
 }
 
-function playPreview(v) {
+function playPreview(v, readyMsg = '') {
   v.play().catch(e => {
     if (!$('frame').contains(v)) return;
     v.dataset.playError = e.name;
     $('previewStatus').textContent = e.name === 'NotAllowedError'
-      ? '浏览器需要再次确认，请点「播放／重试」。'
-      : '视频尚未开始播放，请重试或下载高清原片。';
+      ? (readyMsg || '极速预览已就绪，点击画面或「播放」即可观看。')
+      : '视频未能自动起播，请点击「播放／重试」或下载原片。';
     $('retryPreview').hidden = false;
   });
 }
@@ -3036,135 +3402,170 @@ function checkPlayback(v, j) {
   };
 }
 
-function renderPreview(j) {
+function renderPreview(j, forceReload = false) {
   const image = j.kind === 'image';
   const frame = $('frame');
   const state = image ? 'ready' : (j.preview_status || 'pending');
   const key = j.id + ':' + state;
-  if (frame.dataset.preview === key) return;
+  if (!forceReload && frame.dataset.preview === key) return;
   frame.dataset.preview = key;
 
   clearPreview();
+  const gen = previewLoadGen;
   $('retryPreview').hidden = true;
+  $('retryPreview').textContent = '播放／重试';
 
-  const url = mediaUrl(j);
-  $('downloadFilm').href = url + (url.includes('?') ? '&' : '?') + 'download=1';
+  const rawUrl = mediaUrl(j);
+  $('downloadFilm').href = rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'download=1';
   $('downloadFilm').download = '映室-' + j.id.slice(0, 8) + (image ? '.png' : '.mp4');
   $('previewHeading').textContent = image ? '图片预览' : '成片预览';
-  $('downloadFilm').textContent = image ? '下载图片' : '下载高清原片';
+  $('downloadFilm').textContent = image ? '下载原图' : '下载高清原片';
 
   if (image) {
     const img = document.createElement('img');
-    img.src = url;
-    img.alt = j.brief || '生成图片';
-    img.onerror = () => {
-      $('previewStatus').textContent = '图片加载失败，请关闭后重试或下载原图。';
+    const lightUrl = thumbUrl(j, 'lg');
+    $('previewStatus').textContent = '正在加载轻量预览…';
+    img.onload = () => {
+      if (gen !== previewLoadGen) return;
+      $('previewStatus').textContent = '轻量预览 · 点右下角可下载 2K 无损原图。';
+      $('retryPreview').hidden = true;
     };
+    img.onerror = () => {
+      if (gen !== previewLoadGen) return;
+      if (!img.dataset.fb) {
+        img.dataset.fb = '1';
+        img.src = rawUrl;
+        return;
+      }
+      $('previewStatus').textContent = '图片加载较慢或中断，可重试或直接下载原图。';
+      $('retryPreview').hidden = false;
+      $('retryPreview').textContent = '重新加载';
+    };
+    img.src = lightUrl + (forceReload ? '&r=' + Date.now() : '');
+    img.alt = j.brief || '生成图片';
     frame.replaceChildren(img);
-    $('previewStatus').textContent = '';
     return;
   }
 
-  const readyText = '轻量预览 · 下载可获取高清原片。';
+  const readyText = '360p 极速预览 · 下载可获取高清原片。';
   $('previewStatus').textContent = state === 'ready'
-    ? readyText
+    ? '正在拉取 360p 极速预览…'
     : state === 'failed'
-      ? '预览暂不可用，后台会重试；高清原片可直接下载。'
-      : '预览版准备中，完成后即可播放；高清原片已保存，可直接下载。';
+      ? '预览转码暂未成功，后台会自动重试；高清原片可直接下载。'
+      : '360p 极速预览生成中（通常几秒内完成）；高清原片已就绪，可直接下载。';
 
   if (state !== 'ready') return;
-  const v = document.createElement('video');
-  v.src = mediaUrl(j, true);
-  v.controls = true;
-  v.playsInline = true;
-  v.preload = 'auto';
-  v.setAttribute('aria-label', j.brief || '成片预览');
 
-  let retries = 0;
-  let recovering = false;
-  let lastTime = -1;
-  let lastBuf = -1;
-  let stalledTicks = 0;
+  // Show instant poster + real download progress bar, then hand complete in-memory Blob to <video>
+  // (avoids iOS Safari Range-request spinner deadlocks and mid-playback stalling).
+  const loadBox = tx('div', '', 'previewLoadBox');
+  const posterImg = document.createElement('img');
+  posterImg.src = thumbUrl(j, 'sm');
+  posterImg.alt = '';
+  posterImg.onerror = () => posterImg.remove();
+  const overlay = tx('div', '', 'previewLoadOverlay');
+  const titleEl = tx('strong', '正在缓冲 360p 极速预览…');
+  const track = tx('div', '', 'previewProgTrack');
+  const fill = tx('div', '', 'previewProgFill');
+  track.append(fill);
+  const subEl = tx('span', '连接中…');
+  overlay.append(titleEl, track, subEl);
+  loadBox.append(posterImg, overlay);
+  frame.replaceChildren(loadBox);
 
-  const recover = (manual = false) => {
-    if ((recovering && !manual) || previewJob !== j.id) return;
-    if (!manual && retries >= 3) {
-      $('previewStatus').textContent = '预览加载失败，可重试或下载高清原片。';
-      $('retryPreview').hidden = false;
-      clearInterval(previewWatch);
-      previewWatch = 0;
-      return;
-    }
-    recovering = true;
-    retries = manual ? 0 : retries + 1;
-    stalledTicks = 0;
-    const resumeAt = Number.isFinite(v.currentTime) && v.currentTime > 0.2 ? v.currentTime : 0;
-    const wantPlay = manual || (!v.paused && !v.ended) || Boolean(v.error);
-    $('previewStatus').textContent = '网络波动，正在自动续播…';
-    $('retryPreview').hidden = false;
-    v.pause();
-    v.removeAttribute('src');
-    v.load();
-    v.onloadedmetadata = () => {
-      v.onloadedmetadata = null;
-      if (resumeAt > 0 && (!Number.isFinite(v.duration) || resumeAt < v.duration - 0.15)) {
-        try { v.currentTime = resumeAt; } catch {}
-      }
-      recovering = false;
-      lastTime = v.currentTime;
-      lastBuf = bufferedEnd(v, v.currentTime);
-      if (wantPlay) playPreview(v);
+  const attachVideo = (srcUrl, sizeText = '') => {
+    if (gen !== previewLoadGen || previewJob !== j.id) return;
+    const v = document.createElement('video');
+    v.src = srcUrl;
+    v.poster = thumbUrl(j, 'sm');
+    v.controls = true;
+    v.playsInline = true;
+    v.preload = 'auto';
+    v.setAttribute('aria-label', j.brief || '成片预览');
+    const doneMsg = sizeText ? `360p 极速预览已就绪（${sizeText}）· 下载可获取高清原片。` : readyText;
+    v.onplaying = () => {
+      if (gen !== previewLoadGen) return;
+      delete v.dataset.playError;
+      $('previewStatus').textContent = doneMsg;
+      $('retryPreview').hidden = true;
     };
-    v.src = mediaUrl(j, true, Date.now() + '_' + retries);
-    v.load();
+    v.onerror = () => {
+      if (gen !== previewLoadGen) return;
+      $('previewStatus').textContent = '视频播放异常，请点击「重新加载」或下载高清原片。';
+      $('retryPreview').textContent = '重新加载';
+      $('retryPreview').hidden = false;
+    };
+    frame.replaceChildren(v);
+    stopPlaybackCheck = checkPlayback(v, j);
+    $('previewStatus').textContent = doneMsg;
+    playPreview(v, sizeText ? `360p 极速预览已就绪（${sizeText}），点画面即可播放。` : '');
   };
 
-  v._recover = recover;
-  v.onwaiting = () => {
-    if (!recovering) {
-      $('previewStatus').textContent = '正在缓冲视频…';
+  const ctrl = new AbortController();
+  previewAbort = ctrl;
+  const pUrl = mediaUrl(j, true, forceReload ? Date.now() : 0);
+  let lastByteAt = Date.now();
+  const stallGuard = setInterval(() => {
+    if (gen !== previewLoadGen) {
+      clearInterval(stallGuard);
+      return;
+    }
+    if (Date.now() - lastByteAt > 15000) {
+      clearInterval(stallGuard);
+      try { ctrl.abort(); } catch {}
+    }
+  }, 2000);
+
+  (async () => {
+    try {
+      const res = await fetch(pUrl, { credentials: 'same-origin', signal: ctrl.signal });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const total = Number(res.headers.get('Content-Length') || 0);
+      if (total > 12 * 1024 * 1024 || !res.body) {
+        clearInterval(stallGuard);
+        attachVideo(pUrl);
+        return;
+      }
+      const reader = res.body.getReader();
+      const chunks = [];
+      let received = 0;
+      const began = performance.now();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (gen !== previewLoadGen) return;
+        if (done) break;
+        chunks.push(value);
+        received += value.byteLength;
+        lastByteAt = Date.now();
+        const pct = total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 50;
+        fill.style.width = Math.max(8, pct) + '%';
+        const sec = Math.max(0.2, (performance.now() - began) / 1000);
+        const speed = fmtKb(received / sec) + '/s';
+        subEl.textContent = total > 0
+          ? `${pct}% · ${fmtKb(received)} / ${fmtKb(total)} · ${speed}`
+          : `已下载 ${fmtKb(received)} · ${speed}`;
+        $('previewStatus').textContent = total > 0
+          ? `正在缓冲 360p 极速预览（${pct}%）…`
+          : `正在缓冲 360p 极速预览（${fmtKb(received)}）…`;
+      }
+      clearInterval(stallGuard);
+      if (gen !== previewLoadGen) return;
+      fill.style.width = '100%';
+      const blob = new Blob(chunks, { type: 'video/mp4' });
+      const blobUrl = URL.createObjectURL(blob);
+      previewBlobUrl = blobUrl;
+      attachVideo(blobUrl, fmtKb(blob.size));
+    } catch {
+      clearInterval(stallGuard);
+      if (gen !== previewLoadGen || previewJob !== j.id) return;
+      titleEl.textContent = '网络较慢或连接中断';
+      subEl.textContent = '可点击下方「重新加载」，或直接「下载高清原片」保存到相册观看';
+      fill.style.width = '0%';
+      $('previewStatus').textContent = '预览加载超时或中断，可重试或直接下载高清原片。';
+      $('retryPreview').textContent = '重新加载';
       $('retryPreview').hidden = false;
     }
-  };
-  v.onplaying = () => {
-    recovering = false;
-    stalledTicks = 0;
-    delete v.dataset.playError;
-    $('previewStatus').textContent = readyText;
-    $('retryPreview').hidden = true;
-  };
-  v.onerror = () => {
-    recovering = false;
-    recover(false);
-  };
-
-  frame.append(v);
-  stopPlaybackCheck = checkPlayback(v, j);
-  playPreview(v);
-
-  previewWatch = setInterval(() => {
-    if (!v.isConnected || previewJob !== j.id) {
-      clearInterval(previewWatch);
-      previewWatch = 0;
-      return;
-    }
-    if (document.hidden || recovering || v.paused || v.ended) {
-      stalledTicks = 0;
-      lastTime = v.currentTime;
-      lastBuf = bufferedEnd(v, v.currentTime);
-      return;
-    }
-    const t = v.currentTime;
-    const b = bufferedEnd(v, t);
-    if (Math.abs(t - lastTime) < 0.02 && b <= lastBuf + 0.02 && v.readyState < 3) {
-      stalledTicks++;
-      if (stalledTicks >= 3) recover(false);
-    } else {
-      stalledTicks = 0;
-    }
-    lastTime = t;
-    lastBuf = b;
-  }, 1000);
+  })();
 }
 
 function openPreview(j) {
@@ -3176,10 +3577,13 @@ function openPreview(j) {
 }
 
 $('retryPreview').onclick = () => {
+  const j = findJobById(previewJob);
   const v = $('frame').querySelector('video');
-  if (!v) return;
-  if (v.error || (!v.paused && v.readyState < 3)) v._recover?.(true);
-  else playPreview(v);
+  if (v && !v.error && v.readyState >= 2) {
+    playPreview(v);
+    return;
+  }
+  if (j) renderPreview(j, true);
 };
 
 $('closePreview').onclick = () => $('preview').close();
@@ -3191,13 +3595,12 @@ $('preview').onclose = () => {
 
 function paintReply() {
   const j = jobs.find(x => x.id === parentId);
-  $('reply').hidden = !parentId;
-  $('replyText').textContent = parentId
+  const showReply = studioMode === 'direct' && Boolean(parentId);
+  $('reply').hidden = !showReply;
+  $('replyText').textContent = showReply
     ? '续拍 · ' + ((j?.brief || j?.prompt || '原片').slice(0, 36))
     : '';
-  $('prompt').placeholder = parentId
-    ? '写接下来发生什么…'
-    : '输入主题、需求或画面描述…';
+  if (showReply) $('prompt').placeholder = '写接下来发生什么…';
   syncComposerMeta();
 }
 

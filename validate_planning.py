@@ -138,6 +138,35 @@ def safety_and_recovery():
  assert len(seen_bodies)==3
  assert seen_bodies[2]['generationConfig']['maxOutputTokens']>seen_bodies[1]['generationConfig']['maxOutputTokens']
  assert out['route']=='story' and out['quality']=='hd' and sum(x['seconds'] for x in out['shots'])==15
- print('PASS Argon/Hydrogen safety fast-fail (422, 0 retries), stream retry, MAX_TOKENS expansion, tolerant unpack & duration reconciliation')
+ # 4. run_planner degrades 503/429 (e.g. Hydrogen 429) to queued direct-fallback instead of killing the job, while 422 safety still fails.
+ with tempfile.TemporaryDirectory() as tmp:
+  server.DATA=server.KEYS=Path(tmp);server.setup()
+  with server.db() as c:
+   c.execute("INSERT INTO jobs(id,brief,prompt,precision,seconds,state,shots,aspect,renderer,engine,created) VALUES('img429','暗黑厨房蓝猫','暗黑厨房蓝猫','image-bf16',0,'planning','[]','landscape','flow','auto',1)")
+   c.execute("INSERT INTO jobs(id,brief,prompt,precision,seconds,state,shots,aspect,renderer,engine,created) VALUES('img422','违规词','违规词','image-bf16',0,'planning','[]','landscape','flow','auto',2)")
+  stop=threading.Event()
+  orig_db=server.db
+  @contextlib.contextmanager
+  def cdb():
+   if stop.is_set():raise SystemExit()
+   with orig_db() as c:yield c
+  def fake_plan(d,keys,fail,emit=None):
+   if d['id']=='img429':fail(503,'Hydrogen 请求未成功（429），请稍后重试。')
+   fail(422,'创意触发了模型安全策略限制')
+  def run_one():
+   try:server.run_planner(True)
+   except SystemExit:pass
+  t=threading.Thread(target=run_one,daemon=True)
+  with patch.object(server,'db',cdb),patch.object(image_director,'plan',side_effect=fake_plan):
+   t.start()
+   dl=time.monotonic()+3
+   while time.monotonic()<dl:
+    with orig_db() as c:rows={r['id']:dict(r) for r in c.execute('SELECT id,state,director_model,note FROM jobs')}
+    if rows['img429']['state']!='planning' and rows['img422']['state']!='planning':break
+    time.sleep(.02)
+   stop.set();server.plan_wake.set();t.join(2)
+  assert rows['img429']['state']=='queued' and rows['img429']['director_model']=='direct-fallback' and '限流' in (rows['img429']['note'] or ''),rows
+  assert rows['img422']['state']=='failed',rows
+ print('PASS Argon/Hydrogen safety fast-fail (422, 0 retries), stream retry, MAX_TOKENS expansion, tolerant unpack, duration reconciliation & 429 direct-queue fallback')
 
 if __name__=='__main__':streaming();independent(False);independent(True);safety_and_recovery()

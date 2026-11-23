@@ -61,10 +61,29 @@ def plan(d,keys,fail,emit=None):
             if e.code==400 and director.re.search(r'safety|prohibited|blocked|policy|recitation',detail,director.re.I):
                 print(f'director blocked model={MODEL} reason=HTTP_400_SAFETY',flush=True)
                 fail(422,'创意触发了模型安全策略限制（如露骨或敏感描写），未生成画面描述；请调整措辞后重试。')
-            if e.code in (429,500,502,503,504) and attempt<2:time.sleep((4,12)[attempt]);continue
+            if e.code in (429,500,502,503,504) and attempt<2:
+                wait=e.headers.get('Retry-After','') if e.headers else ''
+                delay=min(12,int(wait)) if wait.isdigit() else (3,8)[attempt]
+                time.sleep(max(1,delay));continue
+            if e.code in (429,500,502,503,504):
+                try:
+                    fb=director._call_gemini_text(body,(lambda r_:partial(director.preview(r_))) if emit else None)
+                    if fb:
+                        values=json.loads(fb)
+                        if isinstance(values,list) and len(values)==2:
+                            return validate({'description':values[0],'prompt':values[1]},d['aspect'])
+                except Exception:pass
             fail(503,f'Hydrogen 请求未成功（{e.code}），请稍后重试。')
         except director.StreamTransientError as e:
             if e.code in (429,500,502,503,504) and attempt<2:time.sleep((3,8)[attempt]);continue
+            if e.code in (429,500,502,503,504):
+                try:
+                    fb=director._call_gemini_text(body,(lambda r_:partial(director.preview(r_))) if emit else None)
+                    if fb:
+                        values=json.loads(fb)
+                        if isinstance(values,list) and len(values)==2:
+                            return validate({'description':values[0],'prompt':values[1]},d['aspect'])
+                except Exception:pass
             fail(503,'Hydrogen 输出流中断，请稍后重试。')
         except (TimeoutError,urllib.error.URLError):
             if attempt<1:time.sleep(2);continue

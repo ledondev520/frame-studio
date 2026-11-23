@@ -244,8 +244,31 @@ def run_planner(images=False):
   except Exception as e:
    code=e.code if isinstance(e,Problem) else 500
    msg=str(e) if isinstance(e,Problem) else '分镜生成失败，请重新提交。'
-   with db() as c:c.execute("UPDATE jobs SET state='failed',shots='[]',message=?,updated=? WHERE id=? AND state='planning'",(msg,now(),r['id']))
-   print('director failed job=%s kind=%s code=%d total_s=%.3f msg=%s'%(r['id'],'image' if images else 'video',code,time.monotonic()-start,msg),flush=True)
+   if isinstance(e,Problem) and code in (503,504):
+    eng=(r['engine'] if 'engine' in r.keys() else None) or 'auto'
+    wait_target={'api':'Gemini API','gemini':'Gemini API','openai':'OpenAI','h3':'GPU'}.get(eng,'Flow' if r['renderer']=='flow' else 'GPU')
+    if images:
+     w,h=image_director.SIZES.get(r['aspect'] or 'landscape',(2048,1536))
+     fb_shots=[{'prompt':r['brief'] or r['prompt'],'h3_prompt':r['prompt'],'width':w,'height':h,'seconds':0}]
+     fb_note='提示词扩写遇限流，已直接使用原画面描述生成'
+     with db() as c:c.execute("UPDATE jobs SET shots=?,quality='standard',audio_mode='original',route='image',director_model='direct-fallback',state='queued',note=CASE WHEN COALESCE(note,'')='' THEN ? ELSE note||char(10)||? END,updated=?,message=? WHERE id=? AND state='planning'",(pack(fb_shots),fb_note,fb_note,now(),'已直连 '+wait_target+' 生成',r['id']))
+    else:
+     segs=director.flow_split(r['seconds']) if r['renderer']=='flow' else ([r['seconds']] if r['seconds']<=15 else director.flow_split(r['seconds']))
+     fb_shots=[{'prompt':r['prompt'],'h3_prompt':r['prompt'],'seconds':sec} for sec in segs]
+     if r['renderer']=='flow':
+      if r['frame']:fb_shots[0]['frame']=r['frame']
+      if r['refs']:
+       try:rlist=json.loads(r['refs'])
+       except Exception:rlist=[]
+       if rlist:
+        for sh in fb_shots:sh['refs']=list(rlist)
+     qual='hd' if r['precision']=='bf16' else (r['quality'] or 'hd_fast')
+     fb_note='分镜扩写遇限流，已直接使用原创意分段生成'
+     with db() as c:c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route='story',director_model='direct-fallback',state='queued',note=CASE WHEN COALESCE(note,'')='' THEN ? ELSE note||char(10)||? END,updated=?,message=? WHERE id=? AND state='planning'",(pack(fb_shots),qual,fb_note,fb_note,now(),'已直连 '+wait_target+' 生成',r['id']))
+    print('director fallback-queued job=%s kind=%s code=%d total_s=%.3f msg=%s'%(r['id'],'image' if images else 'video',code,time.monotonic()-start,msg),flush=True)
+   else:
+    with db() as c:c.execute("UPDATE jobs SET state='failed',shots='[]',message=?,updated=? WHERE id=? AND state='planning'",(msg,now(),r['id']))
+    print('director failed job=%s kind=%s code=%d total_s=%.3f msg=%s'%(r['id'],'image' if images else 'video',code,time.monotonic()-start,msg),flush=True)
 
 def worker_fields(d):
  wid=s(d.get('worker_id'),120);gpu=s(d.get('gpu'),120)
@@ -270,7 +293,7 @@ class Handler(BaseHTTPRequestHandler):
  def send(self,code,obj,ctype='application/json; charset=utf-8',hdr=None):
   blob=obj if isinstance(obj,bytes) else pack(obj).encode()
   self.send_response(code);self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(blob)))
-  for k,v in {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",**(hdr or {})}.items():self.send_header(k,v)
+  for k,v in {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self' blob:; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",**(hdr or {})}.items():self.send_header(k,v)
   self.end_headers()
   if self.command!='HEAD': self.wfile.write(blob)
  def session(self,c):
@@ -301,6 +324,8 @@ class Handler(BaseHTTPRequestHandler):
   if m and self.command in ('GET','HEAD'):return media.serve(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),download=qs.get('download')==['1'])
   m=re.fullmatch(r'/api/preview/([A-Za-z0-9_-]{1,120})',p)
   if m and self.command in ('GET','HEAD'):return media.serve(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),preview=True)
+  m=re.fullmatch(r'/api/thumb/([A-Za-z0-9_-]{1,120})',p)
+  if m and self.command in ('GET','HEAD'):return media.serve_thumb(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),size=(qs.get('size') or ['sm'])[0])
   checkpoint=re.fullmatch(r'/api/worker/media/checkpoint/([A-Za-z0-9_-]{1,120})/([0-9]{1,2})',p)
   if checkpoint and self.command in ('PUT','GET','HEAD'):return checkpoints.serve(self,checkpoint[1],int(checkpoint[2]),DATA,db,fail)
   relay=re.fullmatch(r'/api/worker/media/shot/([0-9a-f]{32})',p)
@@ -431,7 +456,22 @@ class Handler(BaseHTTPRequestHandler):
     lim=c.execute('SELECT minute,n FROM throttles WHERE ip=?',(ip,)).fetchone()
     if lim and lim['minute']==bucket and lim['n']>=120:fail(429,'本小时创意发散次数较多，请稍后再试。')
     c.execute('INSERT INTO throttles VALUES(?,?,1) ON CONFLICT(ip) DO UPDATE SET minute=excluded.minute,n=CASE WHEN minute=excluded.minute THEN n+1 ELSE 1 END',(ip,bucket))
-   return self.send(200,director.inspire(d,KEYS,fail,data=DATA))
+   if self.headers.get('Accept')!='application/x-ndjson':
+    return self.send(200,director.inspire(d,KEYS,fail,data=DATA))
+   started=False
+   def event(obj):
+    nonlocal started
+    if not started:
+     self.send_response(200);self.send_header('Content-Type','application/x-ndjson; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Accel-Buffering','no');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Connection','close');self.end_headers();started=True;self.close_connection=True
+    self.wfile.write((pack(obj)+'\n').encode());self.wfile.flush()
+   try:
+    result=director.inspire(d,KEYS,fail,data=DATA,emit=event)
+    event({'type':'done','data':result})
+   except (ConnectionResetError,BrokenPipeError):pass
+   except Exception as e:
+    if not started:raise
+    event({'type':'error','error':str(e) if isinstance(e,Problem) else '创意发散中断，请重试。'})
+   return
   cookie_attr=f'; Path={PREFIX}/; HttpOnly; SameSite=Strict'+('; Secure' if ORIGIN.startswith('https:') else '')
   if p=='/api/state' and self.command=='GET':
    with db() as c:
@@ -603,7 +643,7 @@ class Handler(BaseHTTPRequestHandler):
      jid=uuid.uuid4().hex
      c.execute("INSERT INTO jobs(precision,visitor,id,request,parent,brief,prompt,seconds,state,progress,shots,message,created,updated) VALUES(?,?,?,?,?,?,?,?,'planning',0,'[]','已收到创意，等待编排',?,?)",(mode,visitor,jid,req,parent,brief,prompt,sec,now(),now()))
      c.execute('UPDATE jobs SET total_seconds=?,audio_mode=?,quality=?,aspect=?,renderer=?,engine=?,note=?,frame=?,refs=? WHERE id=?',(total,raw_am,explicit_q,aspect,rd,engine,note,frame,pack(rl) if rl else None,jid))
-     if kind=='image' and rl:
+     if kind=='image' and (rl or d.get('direct') is True):
       wmsg='等待 ' + ({'gemini':'Gemini API','openai':'OpenAI','flow':'Flow'}.get(engine,'Flow')) + ' 生成'
       c.execute("UPDATE jobs SET state='queued',route='image',shots=?,message=? WHERE id=?",(pack([{'prompt':brief,'h3_prompt':brief,'seconds':0}]),wmsg,jid))
      elif custom_shots:

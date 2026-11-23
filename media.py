@@ -19,11 +19,34 @@ def image_job(r):return 'precision' in r.keys() and r['precision']=='image-bf16'
 def path(data,id,image=False):return data/'media'/(hashlib.sha256(id.encode()).hexdigest()+('.png' if image else '.mp4'))
 def ready(data,r):return bool(r['media_sha'] and path(data,r['id'],image_job(r)).is_file())
 def preview_path(data,r):
- return data/'previews'/(hashlib.sha256(r['id'].encode()).hexdigest()+'-'+r['media_sha']+'-v1.mp4')
+ return data/'previews'/(hashlib.sha256(r['id'].encode()).hexdigest()+'-'+r['media_sha']+'-v2.mp4')
+def thumb_path(data,r,size='sm'):
+ sz='lg' if size=='lg' else 'sm'
+ return data/'previews'/(hashlib.sha256(r['id'].encode()).hexdigest()+'-'+r['media_sha']+'-thumb-'+sz+'.jpg')
 def preview_status(data,r):
  if ('precision' in r.keys() and r['precision']=='image-bf16') or not ready(data,r):return None
  p=preview_path(data,r)
  return 'ready' if p.is_file() else 'failed' if p.with_suffix('.failed').exists() else 'pending'
+
+def make_thumb(data,r,size='sm'):
+ sz='lg' if size=='lg' else 'sm'
+ edge=1080 if sz=='lg' else 560
+ qv='5' if sz=='lg' else '6'
+ source=path(data,r['id'],image_job(r));dest=thumb_path(data,r,sz);tmp=None
+ if dest.is_file():return dest
+ try:
+  with tempfile.NamedTemporaryFile(dir=dest.parent,suffix='.part',delete=False) as f:tmp=Path(f.name)
+  vf=f"scale='min(iw,{edge})':'min(ih,{edge})':force_original_aspect_ratio=decrease:force_divisible_by=2"
+  subprocess.run(['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),
+   '-frames:v','1','-vf',vf,'-q:v',qv,'-f','image2','-vcodec','mjpeg',str(tmp)],
+   check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=30)
+  if tmp.stat().st_size<=0:raise ValueError('Empty thumb')
+  os.replace(tmp,dest)
+  return dest
+ except (OSError,ValueError,subprocess.SubprocessError):
+  return None
+ finally:
+  if tmp:tmp.unlink(missing_ok=True)
 
 def make_preview(data,r):
  source=path(data,r['id']);dest=preview_path(data,r);tmp=None
@@ -32,10 +55,10 @@ def make_preview(data,r):
   with tempfile.NamedTemporaryFile(dir=dest.parent,suffix='.part',delete=False) as f:tmp=Path(f.name)
   subprocess.run(['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-threads','4','-i',str(source),
    '-map','0:v:0','-map','0:a:0?','-map_metadata','-1','-filter_threads','2','-vf',
-   "scale=w='if(gte(iw,ih),min(iw,1280),min(iw,720))':h='if(gte(iw,ih),min(ih,720),min(ih,1280))':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
-   '-c:v','libx264','-preset','veryfast','-crf','26','-maxrate','2500k','-bufsize','5000k',
+   "scale=w='if(gte(iw,ih),min(iw,640),min(iw,360))':h='if(gte(iw,ih),min(ih,360),min(ih,640))':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+   '-c:v','libx264','-preset','veryfast','-crf','31','-maxrate','380k','-bufsize','760k',
    '-threads','4','-pix_fmt','yuv420p','-force_key_frames','expr:gte(t,n_forced*2)',
-   '-c:a','aac','-b:a','96k','-movflags','+faststart','-f','mp4',str(tmp)],
+   '-c:a','aac','-b:a','48k','-movflags','+faststart','-f','mp4',str(tmp)],
    check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=900)
   with tmp.open('rb') as f:
    if not video_file(f,tmp.stat().st_size):raise ValueError('Invalid preview')
@@ -182,7 +205,7 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False):
  target=path(data,jid,image_job(r))
  if preview:
   if preview_status(data,r)!='ready':fail(409,'预览版准备中，高清原片可下载')
-  target=preview_path(data,r);etag='"'+r['media_sha']+'-preview-v1"'
+  target=preview_path(data,r);etag='"'+r['media_sha']+'-preview-v2"'
   if not h.headers.get('Range') and _etag_match(h.headers.get('If-None-Match'),etag):
    h.send_response(304);h.send_header('ETag',etag);h.send_header('Accept-Ranges','bytes');h.send_header('Cache-Control','private, no-cache');h.end_headers()
    return
@@ -212,6 +235,32 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False):
     chunk=f.read(min(left,262144))
     if not chunk:break
     h.wfile.write(chunk);left-=len(chunk)
+  except (BrokenPipeError,ConnectionResetError):pass
+
+def serve_thumb(h,jid,data,db,fail,watch_ok=False,size='sm'):
+ sz='lg' if size=='lg' else 'sm'
+ with db() as c:
+  visitor=None if watch_ok else h.visitor(c)
+  r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
+  if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r):fail(404,'缩略图尚未就绪')
+  etag='"'+r['media_sha']+'-thumb-'+sz+'"'
+ if _etag_match(h.headers.get('If-None-Match'),etag):
+  h.send_response(304);h.send_header('ETag',etag);h.send_header('Cache-Control','private, max-age=86400');h.end_headers()
+  return
+ target=make_thumb(data,r,sz)
+ ctype='image/jpeg'
+ if target is None:
+  if image_job(r):
+   target=path(data,jid,True);ctype='image/png'
+  else:
+   fail(404,'封面尚未就绪')
+ blob=target.read_bytes()
+ h.send_response(200)
+ h.send_header('Content-Type',ctype);h.send_header('Content-Length',str(len(blob)));h.send_header('ETag',etag)
+ h.send_header('Cache-Control','private, max-age=86400');h.send_header('X-Content-Type-Options','nosniff');h.send_header('Cross-Origin-Resource-Policy','same-origin')
+ h.end_headers()
+ if h.command!='HEAD':
+  try:h.wfile.write(blob)
   except (BrokenPipeError,ConnectionResetError):pass
 
 # ---- Segment stitching and the seam check (Flow renders one clip per segment; the GPU path stitches on its worker) ----

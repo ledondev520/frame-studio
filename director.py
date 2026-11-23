@@ -90,6 +90,28 @@ def _inspect_event(event):
     text = ''.join(p.get('text', '') for p in parts if isinstance(p, dict) and not p.get('thought'))
     return text, finish
 
+def _stream_sse(resp, emit_raw=None, on_thought=None):
+    raw=''; last_finish=None; saw_candidates=False
+    for line in resp:
+        if not line.startswith(b'data:'):continue
+        line=line[5:].strip()
+        if not line or line==b'[DONE]':continue
+        event=json.loads(line)
+        if event.get('candidates'):
+            saw_candidates=True
+            if on_thought:
+                parts=((event['candidates'][0] or {}).get('content') or {}).get('parts') or []
+                if any(isinstance(p,dict) and p.get('thought') for p in parts):
+                    on_thought()
+        chunk,finish=_inspect_event(event)
+        if finish:last_finish=finish
+        if chunk:
+            raw+=chunk
+            if emit_raw:emit_raw(raw)
+    if last_finish=='MAX_TOKENS':raise TruncatedError('MAX_TOKENS')
+    if not saw_candidates and not raw.strip():raise BlockedError('EMPTY_CANDIDATES')
+    return raw
+
 def generate(url, key_path, body, emit):
     if emit:url=url.replace(':generateContent',':streamGenerateContent?alt=sse')
     req=urllib.request.Request(url, data=json.dumps(body).encode(),
@@ -101,23 +123,32 @@ def generate(url, key_path, body, emit):
             if finish=='MAX_TOKENS':raise TruncatedError('MAX_TOKENS')
             if not (event.get('candidates') or []) and not text.strip():raise BlockedError('EMPTY_CANDIDATES')
             return text
-        raw=''; last=[]; last_finish=None; saw_candidates=False
-        for line in r:
-            if not line.startswith(b'data:'):continue
-            line=line[5:].strip()
-            if not line or line==b'[DONE]':continue
-            event=json.loads(line)
-            if event.get('candidates'):saw_candidates=True
-            chunk,finish=_inspect_event(event)
-            if finish:last_finish=finish
-            raw+=chunk
+        last=[]
+        def on_raw(raw):
+            nonlocal last
             partial=preview(raw)
             if partial!=last and any(partial):
                 emit(partial)
                 last=partial
-        if last_finish=='MAX_TOKENS':raise TruncatedError('MAX_TOKENS')
-        if not saw_candidates and not raw.strip():raise BlockedError('EMPTY_CANDIDATES')
-        return raw
+        return _stream_sse(r, on_raw)
+
+def _call_gemini_text(body, on_raw=None, on_thought=None):
+    import imgapi
+    gkey=imgapi.gemini_key()
+    if not gkey:return None
+    gmodel=os.environ.get('H3_INSPIRE_MODEL','gemini-2.5-flash')
+    suffix=':streamGenerateContent?alt=sse' if on_raw else ':generateContent'
+    url=f'{imgapi.GEMINI_BASE}/models/{gmodel}{suffix}'
+    gbody={**body,'generationConfig':{k:v for k,v in (body.get('generationConfig') or {}).items() if k!='thinkingConfig'}}
+    req=urllib.request.Request(url, data=json.dumps(gbody).encode(),
+        headers={'Content-Type':'application/json','x-goog-api-key':gkey})
+    with urllib.request.urlopen(req,timeout=120) as r:
+        if on_raw:return _stream_sse(r, on_raw, on_thought)
+        event=json.load(r)
+        text,finish=_inspect_event(event)
+        if finish=='MAX_TOKENS':raise TruncatedError('MAX_TOKENS')
+        if not (event.get('candidates') or []) and not text.strip():raise BlockedError('EMPTY_CANDIDATES')
+        return text
 
 def rjson(response):
     event=json.load(response)
@@ -238,10 +269,20 @@ def plan(d, keys, fail, emit=None):
                             wait=e.headers.get('Retry-After','') if e.headers else ''
                             delay=min(30,int(wait)) if wait.isdigit() else (4,12)[retry]
                             time.sleep(max(1,delay));continue
+                        if e.code in (429,500,502,503,504):
+                            try:
+                                fb=_call_gemini_text(body,(lambda r_:partial(preview(r_))) if emit else None)
+                                if fb is not None:raw=fb;break
+                            except Exception:pass
                         fail(503,f'Argon 请求未成功（{e.code}），请稍后重试。')
                     except StreamTransientError as e:
                         if e.code in (429,500,502,503,504) and retry<2:
                             time.sleep((3,8)[retry]);continue
+                        if e.code in (429,500,502,503,504):
+                            try:
+                                fb=_call_gemini_text(body,(lambda r_:partial(preview(r_))) if emit else None)
+                                if fb is not None:raw=fb;break
+                            except Exception:pass
                         fail(503,'Argon 输出流中断，请稍后重试。')
                     except (TimeoutError,urllib.error.URLError):
                         if retry<1:time.sleep(2);continue
@@ -294,8 +335,101 @@ def plan(d, keys, fail, emit=None):
     finally:_gate.release()
 
 
-def _call_text_model(keys, body):
-    """Use Vertex API key (same key as director.plan) when present, otherwise fall back to GEMINI_API_KEY."""
+def _close_partial_json(raw):
+    """Best-effort parser for an in-progress JSON object streamed from an LLM."""
+    s = raw.lstrip()
+    if not s or not s.startswith('{'):
+        return None
+    try:
+        return json.loads(s)
+    except ValueError:
+        pass
+    in_str = False
+    esc = False
+    stack = []
+    for ch in s:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch in '{[':
+                stack.append('}' if ch == '{' else ']')
+            elif ch in '}]' and stack and stack[-1] == ch:
+                stack.pop()
+    base = s
+    if in_str:
+        # Trim incomplete escape sequence (up to \uXXXX = 6 chars) before closing quote.
+        m = re.search(r'\\(?:u[0-9a-fA-F]{0,3})?$', base)
+        if m:
+            base = base[:m.start()]
+        base += '"'
+    closing = ''.join(reversed(stack))
+    candidates = [base + closing]
+    trimmed = base.rstrip()
+    if trimmed.endswith(':'):
+        candidates.append(trimmed + 'null' + closing)
+    if trimmed.endswith(','):
+        candidates.append(trimmed[:-1] + closing)
+    # Handle incomplete object member (e.g., `{"a":1,"b"` or `{"a":1,"b":` or incomplete number/bool)
+    for cut_pat in (
+        r',\s*"(?:[^"\\]|\\.)*"\s*:?\s*$',
+        r',\s*[^,\{\[\]\}]+$',
+        r':\s*$',
+    ):
+        cut = re.sub(cut_pat, '', trimmed)
+        if cut != trimmed:
+            candidates.append(cut + closing)
+    # Also try closing after dropping dangling key inside empty object `{"key"` -> `{}`
+    cut_first = re.sub(r'\{\s*"(?:[^"\\]|\\.)*"\s*:?\s*$', '{', trimmed)
+    if cut_first != trimmed:
+        candidates.append(cut_first + closing)
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            continue
+    return None
+
+
+def _partial_inspire_snapshot(raw):
+    obj = _close_partial_json(raw)
+    if not isinstance(obj, dict):
+        return None
+    dirs = []
+    if isinstance(obj.get('directions'), list):
+        for item in obj['directions'][:4]:
+            if not isinstance(item, dict):
+                continue
+            row = {}
+            for k in ('tag', 'title', 'why_unexpected', 'visual_metaphor', 'hook_line', 'image_prompt', 'video_prompt'):
+                v = item.get(k)
+                if isinstance(v, str) and v.strip():
+                    row[k] = v.strip()
+            sec = item.get('recommended_seconds')
+            if type(sec) is int and sec in (10, 15):
+                row['recommended_seconds'] = sec
+            if row:
+                dirs.append(row)
+    snap = {}
+    for k in ('topic_title', 'diagnosis', 'style_anchor'):
+        v = obj.get(k)
+        if isinstance(v, str) and v.strip():
+            snap[k] = v.strip()
+    if dirs:
+        snap['directions'] = dirs
+    return snap or None
+
+
+def _call_text_model(keys, body, on_raw=None, on_thought=None):
+    """Use Vertex API key (same key as director.plan) when present, falling back to GEMINI_API_KEY on 429/5xx."""
     key_path = Path(keys) / 'vertex-api-key'
     proj = _resolve_project(keys)
     if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
@@ -307,24 +441,36 @@ def _call_text_model(keys, body):
                 'thinkingConfig': {'thinkingLevel': 'LOW'},
             },
         }
-        return generate(url, key_path, vertex_body, None)
-    import imgapi
-    gkey = imgapi.gemini_key()
-    if not gkey:
+        try:
+            if not on_raw:
+                return generate(url, key_path, vertex_body, None)
+            surl = url.replace(':generateContent', ':streamGenerateContent?alt=sse')
+            req = urllib.request.Request(
+                surl,
+                data=json.dumps(vertex_body).encode(),
+                headers={'Content-Type': 'application/json', 'X-goog-api-key': key_path.read_text().strip()},
+            )
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return _stream_sse(r, on_raw, on_thought)
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 504):
+                fb = _call_gemini_text(body, on_raw, on_thought)
+                if fb is not None:
+                    return fb
+            raise
+        except StreamTransientError as e:
+            if e.code in (429, 500, 502, 503, 504):
+                fb = _call_gemini_text(body, on_raw, on_thought)
+                if fb is not None:
+                    return fb
+            raise
+    fb = _call_gemini_text(body, on_raw, on_thought)
+    if fb is None:
         raise FileNotFoundError('未配置 Vertex 或 Gemini API 密钥，无法使用 AI 灵感扩写')
-    gmodel = os.environ.get('H3_INSPIRE_MODEL', 'gemini-2.5-flash')
-    url = f'{imgapi.GEMINI_BASE}/models/{gmodel}:generateContent'
-    req = urllib.request.Request(url, data=json.dumps(body).encode(),
-        headers={'Content-Type': 'application/json', 'x-goog-api-key': gkey})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        event = json.load(r)
-        text, finish = _inspect_event(event)
-        if finish == 'MAX_TOKENS': raise TruncatedError('MAX_TOKENS')
-        if not (event.get('candidates') or []) and not text.strip(): raise BlockedError('EMPTY_CANDIDATES')
-        return text
+    return fb
 
 
-def inspire(d, keys, fail, data=None):
+def inspire(d, keys, fail, data=None, emit=None):
     """Multimodal creative exploration & infinite branching for commercial video studios.
 
     Accepts topic brief text + optional uploaded product/reference images (refs) + optional parent_angle & steer
@@ -439,9 +585,29 @@ def inspire(d, keys, fail, data=None):
     }
     try:
         raw = ''
+        last_snap = None
+        last_emit = 0.0
+        thought_sent = False
+        if emit:
+            emit({'type': 'status', 'stage': 'thinking', 'message': '正在分析需求并构思破局切口…'})
+        def on_thought():
+            nonlocal thought_sent
+            if emit and not thought_sent:
+                thought_sent = True
+                emit({'type': 'status', 'stage': 'thinking', 'message': '正在推演反常规创意方向…'})
+        def on_raw(cur_raw):
+            nonlocal last_snap, last_emit
+            now_m = time.monotonic()
+            if now_m - last_emit < 0.12:
+                return
+            snap = _partial_inspire_snapshot(cur_raw)
+            if snap and snap != last_snap:
+                last_snap = snap
+                last_emit = now_m
+                emit({'type': 'partial', 'data': snap})
         for retry in range(2):
             try:
-                raw = _call_text_model(keys, body)
+                raw = _call_text_model(keys, body, on_raw, on_thought) if emit else _call_text_model(keys, body)
                 break
             except urllib.error.HTTPError as e:
                 detail = ''
@@ -450,9 +616,17 @@ def inspire(d, keys, fail, data=None):
                 if e.code == 400 and re.search(r'safety|prohibited|blocked|policy|recitation', detail, re.I):
                     raise BlockedError('HTTP_400_SAFETY')
                 if e.code in (429, 500, 502, 503, 504) and retry == 0:
+                    if emit:
+                        emit({'type': 'status', 'stage': 'retry', 'message': '上游限流，正在自动重试…'})
                     time.sleep(3); continue
                 print(f'inspire failed http={e.code}', flush=True)
                 fail(503, f'AI 创意发散请求未成功（{e.code}），请稍后重试。')
+            except StreamTransientError as e:
+                if e.code in (429, 500, 502, 503, 504) and retry == 0:
+                    if emit:
+                        emit({'type': 'status', 'stage': 'retry', 'message': '输出流波动，正在自动重试…'})
+                    time.sleep(2); continue
+                fail(503, 'AI 创意发散输出中断，请稍后重试。')
         obj = json.loads(raw)
         if not isinstance(obj, dict) or not isinstance(obj.get('directions'), list) or not obj['directions']:
             raise ValueError('invalid explore schema')

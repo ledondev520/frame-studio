@@ -564,6 +564,42 @@ def run():
             assert insp_v['topic_title'] == '一杯咖啡的房租' and len(seen_vertex) == 1
             assert '/projects/prod-live-proj/' in seen_vertex[0][0] and seen_vertex[0][1] == root / 'vertex-api-key'
             assert seen_vertex[0][2]['generationConfig'].get('thinkingConfig') == {'thinkingLevel': 'LOW'}
+            # Streaming NDJSON /api/inspire emits status -> partial -> done events cleanly.
+            sse_chunks = [
+                '{"topic_title":"黑五宠食","diagnosis":"跳出打折叫卖，',
+                '改用谍战偷吃反差","style_anchor":"暗调电影感","directions":[{"tag":"跨界叙事","title":"午夜喵汪大劫案","why_unexpected":"严肃谍战包软萌偷吃","visual_metaphor":"蓝猫戴头套潜入厨房","hook_line":"密谋了364天","recommended_seconds":15,"image_prompt":"暗黑厨房蓝猫","video_prompt":"蓝猫推开冰箱门"}]}',
+            ]
+            sse_wire = b''.join(
+                b'data: ' + json.dumps({'candidates': [{'content': {'parts': [{'text': c}]}}]}).encode() + b'\n\n'
+                for c in sse_chunks
+            )
+            real_open = urllib.request.urlopen
+            def sse_open(req_, *a, **kw):
+                if 'aiplatform.googleapis.com' in getattr(req_, 'full_url', ''):
+                    return io.BytesIO(sse_wire)
+                return real_open(req_, *a, **kw)
+            with patch.object(director, 'PROJECT', 'prod-live-proj'), patch('urllib.request.urlopen', side_effect=sse_open):
+                raw_ndjson = api('inspire', {'brief': '宠物零食黑五宣传'}, owner=False, extra={'Accept': 'application/x-ndjson'}).decode()
+            evs = [json.loads(ln) for ln in raw_ndjson.splitlines() if ln.strip()]
+            assert evs[0]['type'] == 'status' and any(e['type'] == 'partial' for e in evs) and evs[-1]['type'] == 'done', evs
+            assert evs[-1]['data']['directions'][0]['title'] == '午夜喵汪大劫案'
+            # Direct concept image skips Hydrogen planning; /api/thumb serves lightweight JPEG and caches ETag 304.
+            dir_img = json.loads(api('create', req(77, kind='image', seconds=0, direct=True), owner=False))['job']
+            assert dir_img['state'] == 'queued' and dir_img['renderer'] == 'flow', dir_img
+            import hashlib as _hl
+            tiny_png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+            media.path(root, dir_img['id'], True).write_bytes(tiny_png)
+            with server.db() as c:
+                c.execute("UPDATE jobs SET state='done',media_sha=? WHERE id=?", (_hl.sha256(tiny_png).hexdigest(), dir_img['id']))
+            treq = urllib.request.Request(base + 'thumb/' + dir_img['id'] + '?size=sm&token=' + dir_img['watch_token'])
+            with urllib.request.urlopen(treq, timeout=10) as tr:
+                tbody = tr.read(); tetag = tr.headers['ETag']
+                assert tr.headers['Content-Type'] in ('image/jpeg', 'image/png') and len(tbody) > 0
+            try:
+                urllib.request.urlopen(urllib.request.Request(base + 'thumb/' + dir_img['id'] + '?size=sm&token=' + dir_img['watch_token'], headers={'If-None-Match': tetag}), timeout=10)
+                raise AssertionError('Expected 304 on matching ETag')
+            except urllib.error.HTTPError as e304:
+                assert e304.code == 304
             # SQLite topics persistence & visitor isolation (/api/topics/save, /api/state, /api/topics/delete).
             t_guest = {'id': 'topic-guest-1', 'title': '宠物零食', 'brief': '60秒宠物零食主题', 'directions': [{'id': 'd1', 'title': '毛孩子视角'}], 'refs': [{'id': a_id, 'thumb': 'data:image/jpeg;base64,AAA'}], 'updatedAt': 1700000000000}
             assert json.loads(api('topics/save', {'topic': t_guest}, owner=False))['ok'] is True

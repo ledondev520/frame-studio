@@ -7,8 +7,8 @@
   <meta name="description" content="映室 · 商业创意发散与影像生成工作台">
   <title>映室</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23dff49c'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%231f2d11' stroke-width='2.4'/%3E%3Ccircle cx='16' cy='16' r='3.4' fill='%231f2d11'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="style.css?v=clean6">
-  <script src="app.js?v=clean6" defer></script>
+  <link rel="stylesheet" href="style.css?v=clean7">
+  <script src="app.js?v=clean7" defer></script>
 </head>
 <body>
   <header class="top">
@@ -46,11 +46,22 @@
 
     <p id="activationMsg" class="msg bannerMsg" role="status"></p>
 
-    <div id="desk">
+    <div id="desk" data-mode="pitch">
+      <nav id="studioModeSwitch" class="modeSwitch" role="tablist" aria-label="工作模式">
+        <button id="modePitchTab" type="button" role="tab" data-studio-mode="pitch" aria-selected="true">
+          <span class="modeTabTitle">✦ 创意提案</span>
+          <small class="modeTabSub">流式发散 · 概念帧 · 导出提案</small>
+        </button>
+        <button id="modeDirectTab" type="button" role="tab" data-studio-mode="direct" aria-selected="false">
+          <span class="modeTabTitle">▶ 直接生成 <i id="directActiveBadge" class="segActiveDot" hidden></i></span>
+          <small class="modeTabSub">直出视频 / 图片 · 作品库</small>
+        </button>
+      </nav>
+
       <section class="stageBox" id="feedDropZone">
         <div class="composerTop">
           <div class="composerControls">
-            <div class="segGroup kindSeg" role="radiogroup" aria-label="创作类型">
+            <div class="segGroup kindSeg" id="kindSeg" role="radiogroup" aria-label="创作类型">
               <label><input type="radio" name="creationKind" value="video" checked><span>视频</span></label>
               <label><input type="radio" name="creationKind" value="image"><span>图片</span></label>
             </div>
@@ -68,7 +79,7 @@
           <button id="newIdea" type="button">取消续拍 ×</button>
         </div>
 
-        <textarea id="prompt" maxlength="8000" aria-label="主题、需求或画面描述" placeholder="输入主题、需求或画面描述…"></textarea>
+        <textarea id="prompt" maxlength="8000" aria-label="主题、需求或画面描述" placeholder="输入客户需求、产品卖点或创意想法，流式发散破局方向…"></textarea>
 
         <div class="composerDock">
           <div id="refBox" class="refDock">
@@ -84,7 +95,7 @@
         </div>
 
         <div class="composerFoot">
-          <div class="composerParams">
+          <div class="composerParams" id="composerParams">
             <div id="imageCanvas" class="segGroup miniSeg" role="radiogroup" aria-label="图片画幅" hidden>
               <label><input type="radio" name="imageAspect" value="landscape" checked><span>横图</span></label>
               <label><input type="radio" name="imageAspect" value="portrait"><span>竖图</span></label>
@@ -114,8 +125,8 @@
           </div>
 
           <div class="composerBtns">
-            <button id="exploreBtn" type="button" class="primary">✦ 发散方向</button>
-            <button id="submit" disabled class="secondary directSubmitBtn">生成视频</button>
+            <button id="exploreBtn" type="button" class="primary">✦ 发散破局方向</button>
+            <button id="submit" disabled class="primary directSubmitBtn" hidden>生成视频</button>
             <button id="exportPitchBtn" type="button" class="ghostBtn" hidden>导出提案</button>
           </div>
         </div>
@@ -134,8 +145,14 @@
         <div id="shots"></div>
       </article>
 
-      <section id="exploreStage" class="exploreStage" hidden aria-label="创意方向">
-        <div class="diagnosisBar">
+      <section id="exploreStage" class="exploreStage" hidden aria-label="创意提案">
+        <div id="streamBar" class="streamBar" hidden role="status" aria-live="polite">
+          <span class="streamDot" aria-hidden="true"></span>
+          <span id="streamText" class="streamText">正在分析需求并构思破局切口…</span>
+          <span id="streamElapsed" class="streamElapsed">0s</span>
+        </div>
+
+        <div id="diagnosisBar" class="diagnosisBar">
           <div class="diagMain">
             <div class="diagTopRow">
               <strong id="topicHeading" class="topicHeading"></strong>
