@@ -11,14 +11,15 @@ import re
 from pathlib import Path
 
 MODEL = 'gemini-4-argon'
-PROJECT = 'YOUR_GOOGLE_CLOUD_PROJECT'
+DEFAULT_PROJECT = 'YOUR_GOOGLE_CLOUD_PROJECT'
+PROJECT = DEFAULT_PROJECT
 def _resolve_project(keys=None):
     for v in (os.environ.get('H3_GCP_PROJECT'), os.environ.get('GOOGLE_CLOUD_PROJECT')):
-        if v and v.strip() and v.strip() != 'YOUR_GOOGLE_CLOUD_PROJECT': return v.strip()
+        if v and v.strip() and v.strip() != DEFAULT_PROJECT: return v.strip()
     for d in ([Path(keys)] if keys else []) + [Path('/etc/h3-studio')]:
         try:
             p = d / 'gcp-project'
-            if p.is_file() and (t := p.read_text().strip()) and t != 'YOUR_GOOGLE_CLOUD_PROJECT': return t
+            if p.is_file() and (t := p.read_text().strip()) and t != DEFAULT_PROJECT: return t
         except OSError: pass
     return PROJECT
 PROJECT = _resolve_project()
@@ -294,12 +295,19 @@ def plan(d, keys, fail, emit=None):
 
 
 def _call_text_model(keys, body):
-    """Use Vertex API key when present, otherwise fall back to GEMINI_API_KEY so local runs also work."""
+    """Use Vertex API key (same key as director.plan) when present, otherwise fall back to GEMINI_API_KEY."""
     key_path = Path(keys) / 'vertex-api-key'
     proj = _resolve_project(keys)
-    if key_path.is_file() and proj != PROJECT:
+    if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
         url = f'https://aiplatform.googleapis.com/v1/projects/{proj}/locations/global/publishers/google/models/{MODEL}:generateContent'
-        return generate(url, key_path, body, None)
+        vertex_body = {
+            **body,
+            'generationConfig': {
+                **body.get('generationConfig', {}),
+                'thinkingConfig': {'thinkingLevel': 'LOW'},
+            },
+        }
+        return generate(url, key_path, vertex_body, None)
     import imgapi
     gkey = imgapi.gemini_key()
     if not gkey:
@@ -425,12 +433,26 @@ def inspire(d, keys, fail, data=None):
         'generationConfig': {
             'responseMimeType': 'application/json',
             'responseSchema': schema,
-            'maxOutputTokens': 8192,
+            'maxOutputTokens': 16384,
             'temperature': 0.9,
         },
     }
     try:
-        raw = _call_text_model(keys, body)
+        raw = ''
+        for retry in range(2):
+            try:
+                raw = _call_text_model(keys, body)
+                break
+            except urllib.error.HTTPError as e:
+                detail = ''
+                try: detail = e.read(2048).decode('utf-8', 'ignore')
+                except OSError: pass
+                if e.code == 400 and re.search(r'safety|prohibited|blocked|policy|recitation', detail, re.I):
+                    raise BlockedError('HTTP_400_SAFETY')
+                if e.code in (429, 500, 502, 503, 504) and retry == 0:
+                    time.sleep(3); continue
+                print(f'inspire failed http={e.code}', flush=True)
+                fail(503, f'AI 创意发散请求未成功（{e.code}），请稍后重试。')
         obj = json.loads(raw)
         if not isinstance(obj, dict) or not isinstance(obj.get('directions'), list) or not obj['directions']:
             raise ValueError('invalid explore schema')
