@@ -543,6 +543,15 @@ def run():
             assert insp['topic_title'] == '一杯咖啡的房租' and len(insp['directions']) == 2 and insp['directions'][0]['tag'] == '反差切口', insp
             assert any('inlineData' in p for p in seen_inspire[0]['contents'][0]['parts']), 'uploaded reference image must reach multimodal Gemini'
             assert '更克制高级' in seen_inspire[1]['contents'][0]['parts'][-1]['text'] and len(branch['directions']) == 2, branch
+            # Regression: when director.PROJECT is already resolved to the live GCP project at import time, _call_text_model must still use vertex-api-key (not fall through to missing GEMINI_API_KEY).
+            (root / 'vertex-api-key').write_text('dummy-vertex-key')
+            (root / 'gcp-project').write_text('prod-live-proj\n')
+            seen_vertex = []
+            with patch.object(director, 'PROJECT', 'prod-live-proj'), patch.dict(os.environ, {'GEMINI_API_KEY': ''}, clear=False), patch('director.generate', side_effect=lambda url_, kp_, b_, em_: (seen_vertex.append((url_, kp_, b_)), inspire_mock)[1]):
+                insp_v = director.inspire({'brief': '测试正式环境 Vertex 路由'}, root, server.fail, data=root)
+            assert insp_v['topic_title'] == '一杯咖啡的房租' and len(seen_vertex) == 1
+            assert '/projects/prod-live-proj/' in seen_vertex[0][0] and seen_vertex[0][1] == root / 'vertex-api-key'
+            assert seen_vertex[0][2]['generationConfig'].get('thinkingConfig') == {'thinkingLevel': 'LOW'}
             gen = [x for x in seen_req if x[0].endswith('/images/generations')][0]; assert gen[1]['authorization'] == 'Bearer ' + OKEY
             assert json.loads(gen[2]) == {'model': 'gpt-image-2.6-sunburst', 'prompt': 'a cat, studio light', 'size': '1024x1024', 'n': 1}
             img('f-oai2', refs_=[a_id, b_id], aspect='portrait'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai2'); assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary', dict(r)
