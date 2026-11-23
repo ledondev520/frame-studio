@@ -984,17 +984,36 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
   }
 }
 
-function buildDirectionMedia(dir) {
+function makeTileKey(kind, refId, j, extra = '') {
+  return `${kind}:${refId}:${j ? `${j.state}:${j.media_ready ? 1 : 0}:${j.progress || 0}:${j.message || ''}` : 'sync'}:${extra}`;
+}
+
+function buildDirectionMedia(dir, prevMedia = null) {
   const wrap = tx('div', '', 'cardMedia');
   wrap.dataset.dirMedia = dir.id;
   const imgList = dir.imageJobs || [];
   const vidList = dir.videoJobs || [];
   if (!imgList.length && !vidList.length) return null;
 
+  const reusable = new Map();
+  if (prevMedia) {
+    for (const el of prevMedia.querySelectorAll('.mediaTile[data-tile-key]')) {
+      reusable.set(el.dataset.tileKey, el);
+    }
+  }
+  const sigParts = [];
+
   for (let idx = 0; idx < imgList.length; idx++) {
     const ref = imgList[idx];
     const j = findJobById(ref.id);
+    const tKey = makeTileKey('img', ref.id, j, `${videoEngine === 'h3' ? 'h3' : 'v'}:${busyDirActions.has('vid:' + dir.id) ? 1 : 0}:${idx}`);
+    sigParts.push(tKey);
+    if (reusable.has(tKey)) {
+      wrap.append(reusable.get(tKey));
+      continue;
+    }
     const tile = tx('div', '', 'mediaTile');
+    tile.dataset.tileKey = tKey;
     if (j && j.state === 'done' && j.media_ready) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -1003,6 +1022,7 @@ function buildDirectionMedia(dir) {
       const im = document.createElement('img');
       im.src = mediaUrl(j);
       im.alt = dir.title + ' 概念图';
+      im.dataset.jobId = j.id;
       btn.append(im);
       btn.onclick = () => openPreview(j);
 
@@ -1026,7 +1046,7 @@ function buildDirectionMedia(dir) {
       rm.onclick = () => {
         dir.imageJobs.splice(idx, 1);
         changed();
-        renderExploreStage(true);
+        renderExploreStage(false);
         renderTopicTray();
       };
       acts.append(rm);
@@ -1049,7 +1069,7 @@ function buildDirectionMedia(dir) {
       rm.onclick = () => {
         dir.imageJobs.splice(idx, 1);
         changed();
-        renderExploreStage(true);
+        renderExploreStage(false);
       };
       foot.append(rm);
       tile.append(pend, foot);
@@ -1060,7 +1080,14 @@ function buildDirectionMedia(dir) {
   for (let idx = 0; idx < vidList.length; idx++) {
     const ref = vidList[idx];
     const j = findJobById(ref.id);
+    const tKey = makeTileKey('vid', ref.id, j, String(idx));
+    sigParts.push(tKey);
+    if (reusable.has(tKey)) {
+      wrap.append(reusable.get(tKey));
+      continue;
+    }
     const tile = tx('div', '', 'mediaTile');
+    tile.dataset.tileKey = tKey;
     if (j && j.state === 'done' && j.media_ready) {
       const pend = tx('div', '', 'mediaPending');
       const play = tx('button', `▶ 播放样片 · ${j.seconds || dir.recommended_seconds}秒`, 'mediaVideoBadge');
@@ -1083,7 +1110,7 @@ function buildDirectionMedia(dir) {
       rm.onclick = () => {
         dir.videoJobs.splice(idx, 1);
         changed();
-        renderExploreStage(true);
+        renderExploreStage(false);
         renderTopicTray();
       };
       acts.append(dl, rm);
@@ -1106,7 +1133,7 @@ function buildDirectionMedia(dir) {
       rm.onclick = () => {
         dir.videoJobs.splice(idx, 1);
         changed();
-        renderExploreStage(true);
+        renderExploreStage(false);
       };
       foot.append(rm);
       tile.append(pend, foot);
@@ -1114,7 +1141,19 @@ function buildDirectionMedia(dir) {
     wrap.append(tile);
   }
 
+  wrap.dataset.mediaSig = sigParts.join('|');
   return wrap;
+}
+
+function dirMediaSig(dir) {
+  const parts = [];
+  (dir.imageJobs || []).forEach((ref, idx) => {
+    parts.push(makeTileKey('img', ref.id, findJobById(ref.id), `${videoEngine === 'h3' ? 'h3' : 'v'}:${busyDirActions.has('vid:' + dir.id) ? 1 : 0}:${idx}`));
+  });
+  (dir.videoJobs || []).forEach((ref, idx) => {
+    parts.push(makeTileKey('vid', ref.id, findJobById(ref.id), String(idx)));
+  });
+  return parts.join('|');
 }
 
 function patchExploreMediaOnly() {
@@ -1124,13 +1163,25 @@ function patchExploreMediaOnly() {
     const dir = dirMap.get(card.dataset.dirId);
     if (!dir) continue;
     const oldMedia = card.querySelector('.cardMedia');
-    const nextMedia = buildDirectionMedia(dir);
-    if (oldMedia && nextMedia) oldMedia.replaceWith(nextMedia);
-    else if (oldMedia && !nextMedia) oldMedia.remove();
-    else if (!oldMedia && nextMedia) {
-      const fold = card.querySelector('.anglePromptFold');
-      if (fold) card.insertBefore(nextMedia, fold);
-      else card.append(nextMedia);
+    const nextSig = dirMediaSig(dir);
+    if (!(oldMedia && oldMedia.dataset.mediaSig === nextSig)) {
+      const nextMedia = buildDirectionMedia(dir, oldMedia);
+      if (oldMedia && nextMedia) oldMedia.replaceWith(nextMedia);
+      else if (oldMedia && !nextMedia) oldMedia.remove();
+      else if (!oldMedia && nextMedia) {
+        const fold = card.querySelector('.anglePromptFold');
+        if (fold) card.insertBefore(nextMedia, fold);
+        else card.append(nextMedia);
+      }
+    }
+    // Keep card's video CTA label synced when a concept image finishes
+    const vidBtn = card.querySelector('.angleActions button:nth-child(2)');
+    if (vidBtn && !busyDirActions.has('vid:' + dir.id)) {
+      const hasReadyImg = [...(dir.imageJobs || [])].some(x => {
+        const j = findJobById(x.id);
+        return j && j.state === 'done' && j.media_ready;
+      });
+      vidBtn.textContent = (hasReadyImg && videoEngine !== 'h3') ? '图生样片' : '动态样片';
     }
   }
 }
@@ -1300,6 +1351,17 @@ function renderBranchGroup(items, byParent, depth = 0) {
   return group;
 }
 
+let lastExploreStructKey = '';
+
+function exploreStructKey(topic) {
+  return [
+    topic.id,
+    videoEngine,
+    exploringBusy ? 1 : 0,
+    ...(topic.directions || []).map(d => `${d.id}:${d.parentId}:${d.starred ? 1 : 0}:${openSteerDirs.has(d.id) ? 1 : 0}:${busyDirActions.has('img:' + d.id) ? 1 : 0}:${busyDirActions.has('vid:' + d.id) ? 1 : 0}:${busyDirActions.has('branch:' + d.id) ? 1 : 0}`)
+  ].join('|');
+}
+
 function renderExploreStage(fromPoll = false) {
   const topic = currentTopic();
   const stage = $('exploreStage');
@@ -1312,6 +1374,7 @@ function renderExploreStage(fromPoll = false) {
   if ($('exportPitchBtn2')) $('exportPitchBtn2').hidden = !hasDirs;
 
   if (!showStage) {
+    lastExploreStructKey = '';
     tree.replaceChildren();
     return;
   }
@@ -1325,13 +1388,15 @@ function renderExploreStage(fromPoll = false) {
 
   const starredN = topic.directions.filter(d => d.starred).length;
   const pitchLabel = starredN ? `导出提案 (${starredN})` : '导出提案';
-  if ($('exportPitchBtn')) $('exportPitchBtn').textContent = pitchLabel;
-  if ($('exportPitchBtn2')) $('exportPitchBtn2').textContent = pitchLabel;
+  if ($('exportPitchBtn') && !$('exportPitchBtn').dataset.busy) $('exportPitchBtn').textContent = pitchLabel;
+  if ($('exportPitchBtn2') && !$('exportPitchBtn2').dataset.busy) $('exportPitchBtn2').textContent = pitchLabel;
 
-  if (fromPoll && tree.contains(document.activeElement)) {
+  const sKey = exploreStructKey(topic);
+  if (fromPoll && (sKey === lastExploreStructKey || tree.contains(document.activeElement))) {
     patchExploreMediaOnly();
     return;
   }
+  lastExploreStructKey = sKey;
 
   const idSet = new Set(topic.directions.map(d => d.id));
   const byParent = new Map();
@@ -1344,7 +1409,7 @@ function renderExploreStage(fromPoll = false) {
       byParent.get(d.parentId).push(d);
     }
   }
-  tree.replaceChildren(roots.length ? renderBranchGroup(roots, byParent, 0) : tx('div', '点击上方「✦ 发散破局方向」生成破局创意卡片。', 'empty'));
+  tree.replaceChildren(roots.length ? renderBranchGroup(roots, byParent, 0) : tx('div', '点击上方「✦ 发散方向」生成创意卡片。', 'empty'));
 }
 
 // ---------- Client Pitch Standalone HTML Export ----------
@@ -1357,11 +1422,37 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-async function fetchImageAsDataUrl(url) {
+function imgToJpegDataUrl(img, maxEdge = 1280) {
   try {
-    const res = await fetch(url, { credentials: 'same-origin' });
+    const w = img.naturalWidth || 1;
+    const h = img.naturalHeight || 1;
+    const scale = Math.min(1, maxEdge / Math.max(w, h));
+    const cv = document.createElement('canvas');
+    cv.width = Math.max(1, Math.round(w * scale));
+    cv.height = Math.max(1, Math.round(h * scale));
+    cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+    return cv.toDataURL('image/jpeg', 0.86);
+  } catch {
+    return '';
+  }
+}
+
+async function fetchImageAsDataUrl(url, jobId = '') {
+  if (jobId) {
+    const domImg = document.querySelector(`.mediaThumbBtn img[data-job-id="${jobId}"]`);
+    if (domImg && domImg.complete && domImg.naturalWidth > 0) {
+      const fast = imgToJpegDataUrl(domImg, 1280);
+      if (fast) return fast;
+    }
+  }
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 10000);
+  try {
+    const res = await fetch(url, { credentials: 'same-origin', signal: ctrl.signal });
     if (!res.ok) return '';
     const blob = await res.blob();
+    const compact = await makeThumbDataUrl(blob, 1280);
+    if (compact) return compact;
     return await new Promise(resolve => {
       const fr = new FileReader();
       fr.onload = () => resolve(typeof fr.result === 'string' ? fr.result : '');
@@ -1370,6 +1461,8 @@ async function fetchImageAsDataUrl(url) {
     });
   } catch {
     return '';
+  } finally {
+    clearTimeout(t);
   }
 }
 
@@ -1385,12 +1478,16 @@ function downloadTextFile(filename, text, mime = 'text/plain;charset=utf-8') {
 async function exportPitchHtml() {
   const topic = currentTopic();
   if (!topic.directions.length) {
-    showFormMsg('先发散出至少一个创意方向，再导出甲方提案页。', 3500);
+    showFormMsg('先发散出至少一个创意方向，再导出提案。', 3500);
     return;
   }
   const btns = [$('exportPitchBtn'), $('exportPitchBtn2')].filter(Boolean);
-  for (const b of btns) b.disabled = true;
-  showFormMsg('正在打包视觉概念帧与提案页…');
+  for (const b of btns) {
+    b.disabled = true;
+    b.dataset.busy = '1';
+    b.textContent = '打包中…';
+  }
+  showFormMsg('正在打包视觉提案页…');
   try {
     const starred = topic.directions.filter(d => d.starred);
     const chosen = starred.length ? starred : topic.directions;
@@ -1405,7 +1502,7 @@ async function exportPitchHtml() {
         const j = findJobById(ref.id);
         if (!j || j.state !== 'done' || !j.media_ready) continue;
         const abs = new URL(mediaUrl(j), location.href).href;
-        const dataUrl = await fetchImageAsDataUrl(mediaUrl(j));
+        const dataUrl = await fetchImageAsDataUrl(mediaUrl(j), j.id);
         imgsHtml.push(`<figure class="frame"><img src="${escapeHtml(dataUrl || abs)}" alt="${escapeHtml(d.title)} 概念帧"><figcaption>视觉概念帧</figcaption></figure>`);
       }
       const vidsHtml = [];
@@ -1506,7 +1603,13 @@ async function exportPitchHtml() {
   } catch (e) {
     showFormMsg('导出提案页失败：' + (e?.message || '请重试'), 5000);
   } finally {
-    for (const b of btns) b.disabled = false;
+    const starredN = topic.directions.filter(d => d.starred).length;
+    const pitchLabel = starredN ? `导出提案 (${starredN})` : '导出提案';
+    for (const b of btns) {
+      b.disabled = false;
+      delete b.dataset.busy;
+      b.textContent = pitchLabel;
+    }
   }
 }
 
