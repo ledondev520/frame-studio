@@ -11,7 +11,11 @@ import re
 from pathlib import Path
 
 MODEL = 'gemini-4-argon'
-VERTEX_FALLBACKS = (('global', 'gemini-2.5-flash'), ('us-central1', 'gemini-2.5-flash'), ('global', 'gemini-2.5-pro'))
+VERTEX_FALLBACKS = (
+    ('global', 'gemini-3.8-flash', True),
+    ('global', 'gemini-3.5-flash', False),
+    ('global', 'gemini-3-flash-preview', False),
+)
 DEFAULT_PROJECT = 'YOUR_GOOGLE_CLOUD_PROJECT'
 PROJECT = DEFAULT_PROJECT
 def _resolve_project(keys=None):
@@ -155,9 +159,9 @@ def _call_vertex_fallbacks(keys, body, on_raw=None, on_thought=None):
     key_path = Path(keys) / 'vertex-api-key'
     proj = _resolve_project(keys)
     if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
-        for loc, fb_model in VERTEX_FALLBACKS:
+        for loc, fb_model, use_thinking in VERTEX_FALLBACKS:
             try:
-                return _call_vertex_model(proj, key_path, fb_model, body, on_raw, on_thought, with_thinking=False, location=loc)
+                return _call_vertex_model(proj, key_path, fb_model, body, on_raw, on_thought, with_thinking=use_thinking, location=loc)
             except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
                 continue
     return _call_gemini_text(body, on_raw, on_thought)
@@ -166,7 +170,7 @@ def _call_gemini_text(body, on_raw=None, on_thought=None):
     import imgapi
     gkey=imgapi.gemini_key()
     if not gkey:return None
-    gmodel=os.environ.get('H3_INSPIRE_MODEL','gemini-2.5-flash')
+    gmodel=os.environ.get('H3_INSPIRE_MODEL','gemini-3.8-flash')
     suffix=':streamGenerateContent?alt=sse' if on_raw else ':generateContent'
     url=f'{imgapi.GEMINI_BASE}/models/{gmodel}{suffix}'
     gbody={**body,'generationConfig':{k:v for k,v in (body.get('generationConfig') or {}).items() if k!='thinkingConfig'}}
