@@ -23,10 +23,39 @@ def preview_path(data,r):
 def thumb_path(data,r,size='sm'):
  sz='lg' if size=='lg' else 'sm'
  return data/'previews'/(hashlib.sha256(r['id'].encode()).hexdigest()+'-'+r['media_sha']+'-thumb-'+sz+'.jpg')
+def strip_path(data,r):
+ return data/'previews'/(hashlib.sha256(r['id'].encode()).hexdigest()+'-'+r['media_sha']+'-strip-v1.jpg')
+def _cache_hdr(ver,sha,fallback):
+ return 'private, max-age=31536000, immutable' if (ver and sha and (ver==sha or ver==sha[:12])) else fallback
 def preview_status(data,r):
  if ('precision' in r.keys() and r['precision']=='image-bf16') or not ready(data,r):return None
  p=preview_path(data,r)
  return 'ready' if p.is_file() else 'failed' if p.with_suffix('.failed').exists() else 'pending'
+
+def make_strip(data,r):
+ if image_job(r):return None
+ dest=strip_path(data,r);tmp=None
+ if dest.is_file():return dest
+ pv=preview_path(data,r)
+ source=pv if pv.is_file() else path(data,r['id'],False)
+ if not source.is_file():return None
+ try:
+  try:dur=float((_probe(source,'format=duration','v:0') or ['0'])[0])
+  except Exception:dur=0.0
+  if dur<=0:dur=float((r['seconds'] if 'seconds' in r.keys() and r['seconds'] else 5))
+  rate=f'{6.0/max(dur*0.96,0.5):.4f}'
+  vf=f'fps={rate},scale=224:126:force_original_aspect_ratio=decrease,pad=224:126:(ow-iw)/2:(oh-ih)/2:color=0x0d110d,tile=3x2'
+  with tempfile.NamedTemporaryFile(dir=dest.parent,suffix='.part',delete=False) as f:tmp=Path(f.name)
+  subprocess.run(['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),
+   '-frames:v','1','-vf',vf,'-q:v','8','-f','image2','-vcodec','mjpeg',str(tmp)],
+   check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=30)
+  if tmp.stat().st_size<=0:raise ValueError('Empty strip')
+  os.replace(tmp,dest)
+  return dest
+ except (OSError,ValueError,subprocess.SubprocessError):
+  return None
+ finally:
+  if tmp:tmp.unlink(missing_ok=True)
 
 def make_thumb(data,r,size='sm'):
  sz='lg' if size=='lg' else 'sm'
@@ -196,18 +225,20 @@ def _etag_match(header,etag):
   if tok==norm:return True
  return False
 
-def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False):
+def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False,ver=''):
  with db() as c:
   visitor=None if watch_ok else h.visitor(c)
   r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
   if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r):fail(404,'此成片尚未同步站内预览')
   etag='"'+r['media_sha']+'"'
  target=path(data,jid,image_job(r))
+ cc='private, no-store'
  if preview:
   if preview_status(data,r)!='ready':fail(409,'预览版准备中，高清原片可下载')
   target=preview_path(data,r);etag='"'+r['media_sha']+'-preview-v2"'
+  cc=_cache_hdr(ver,r['media_sha'],'private, no-cache')
   if not h.headers.get('Range') and _etag_match(h.headers.get('If-None-Match'),etag):
-   h.send_response(304);h.send_header('ETag',etag);h.send_header('Accept-Ranges','bytes');h.send_header('Cache-Control','private, no-cache');h.end_headers()
+   h.send_response(304);h.send_header('ETag',etag);h.send_header('Accept-Ranges','bytes');h.send_header('Cache-Control',cc);h.end_headers()
    return
  with open(target,'rb') as f:
   size=os.fstat(f.fileno()).st_size;first,last=0,size-1;partial=False
@@ -224,7 +255,7 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False):
    partial=True
   h.send_response(206 if partial else 200)
   h.send_header('Content-Type','image/png' if image_job(r) else 'video/mp4');h.send_header('Accept-Ranges','bytes');h.send_header('Content-Length',str(last-first+1));h.send_header('ETag',etag)
-  h.send_header('Cache-Control','private, no-cache' if preview else 'private, no-store');h.send_header('X-Content-Type-Options','nosniff');h.send_header('Cross-Origin-Resource-Policy','same-origin')
+  h.send_header('Cache-Control',cc);h.send_header('X-Content-Type-Options','nosniff');h.send_header('Cross-Origin-Resource-Policy','same-origin')
   if download:h.send_header('Content-Disposition','attachment; filename="yingshi-'+jid+('.png' if image_job(r) else '.mp4')+'"')
   if partial:h.send_header('Content-Range',f'bytes {first}-{last}/{size}')
   h.end_headers()
@@ -237,15 +268,16 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False):
     h.wfile.write(chunk);left-=len(chunk)
   except (BrokenPipeError,ConnectionResetError):pass
 
-def serve_thumb(h,jid,data,db,fail,watch_ok=False,size='sm'):
+def serve_thumb(h,jid,data,db,fail,watch_ok=False,size='sm',ver=''):
  sz='lg' if size=='lg' else 'sm'
  with db() as c:
   visitor=None if watch_ok else h.visitor(c)
   r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
   if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r):fail(404,'缩略图尚未就绪')
   etag='"'+r['media_sha']+'-thumb-'+sz+'"'
+  cc=_cache_hdr(ver,r['media_sha'],'private, max-age=86400')
  if _etag_match(h.headers.get('If-None-Match'),etag):
-  h.send_response(304);h.send_header('ETag',etag);h.send_header('Cache-Control','private, max-age=86400');h.end_headers()
+  h.send_response(304);h.send_header('ETag',etag);h.send_header('Cache-Control',cc);h.end_headers()
   return
  target=make_thumb(data,r,sz)
  ctype='image/jpeg'
@@ -257,7 +289,28 @@ def serve_thumb(h,jid,data,db,fail,watch_ok=False,size='sm'):
  blob=target.read_bytes()
  h.send_response(200)
  h.send_header('Content-Type',ctype);h.send_header('Content-Length',str(len(blob)));h.send_header('ETag',etag)
- h.send_header('Cache-Control','private, max-age=86400');h.send_header('X-Content-Type-Options','nosniff');h.send_header('Cross-Origin-Resource-Policy','same-origin')
+ h.send_header('Cache-Control',cc);h.send_header('X-Content-Type-Options','nosniff');h.send_header('Cross-Origin-Resource-Policy','same-origin')
+ h.end_headers()
+ if h.command!='HEAD':
+  try:h.wfile.write(blob)
+  except (BrokenPipeError,ConnectionResetError):pass
+
+def serve_strip(h,jid,data,db,fail,watch_ok=False,ver=''):
+ with db() as c:
+  visitor=None if watch_ok else h.visitor(c)
+  r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
+  if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r) or image_job(r):fail(404,'关键帧速览尚未就绪')
+  etag='"'+r['media_sha']+'-strip-v1"'
+  cc=_cache_hdr(ver,r['media_sha'],'private, max-age=86400')
+ if _etag_match(h.headers.get('If-None-Match'),etag):
+  h.send_response(304);h.send_header('ETag',etag);h.send_header('Cache-Control',cc);h.end_headers()
+  return
+ target=make_strip(data,r)
+ if target is None:fail(404,'关键帧速览尚未就绪')
+ blob=target.read_bytes()
+ h.send_response(200)
+ h.send_header('Content-Type','image/jpeg');h.send_header('Content-Length',str(len(blob)));h.send_header('ETag',etag)
+ h.send_header('Cache-Control',cc);h.send_header('X-Content-Type-Options','nosniff');h.send_header('Cross-Origin-Resource-Policy','same-origin')
  h.end_headers()
  if h.command!='HEAD':
   try:h.wfile.write(blob)

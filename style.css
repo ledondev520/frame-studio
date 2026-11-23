@@ -2024,16 +2024,16 @@ footer {
 .mediaVideoPoster:hover img { opacity: .88; transform: scale(1.03); }
 .mediaVideoPoster .mediaVideoBadge { position: relative; z-index: 1; box-shadow: 0 4px 14px rgba(0, 0, 0, .45); }
 .previewLoadBox {
-  position: relative; width: 100%; min-height: 220px; aspect-ratio: 16 / 9;
+  position: relative; width: 100%; min-height: 220px; padding: 14px;
   border-radius: 10px; overflow: hidden; background: #0d110d;
-  display: flex; align-items: center; justify-content: center;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
 }
-.previewLoadBox img {
-  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; opacity: .45; filter: blur(1px);
+.previewLoadBox .previewPosterBg {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; opacity: .38; filter: blur(2px);
 }
 .previewLoadOverlay {
-  position: relative; z-index: 1; width: min(320px, 86%); padding: 14px 16px;
-  border-radius: 11px; background: rgba(16, 20, 16, .88); border: 1px solid #354533;
+  position: relative; z-index: 1; width: min(360px, 92%); padding: 12px 15px;
+  border-radius: 11px; background: rgba(16, 20, 16, .9); border: 1px solid #354533;
   display: grid; gap: 8px; text-align: center;
 }
 .previewLoadOverlay strong { font-size: 13px; color: #eef5e3; font-weight: 600; }
@@ -2043,6 +2043,15 @@ footer {
   height: 100%; width: 6%; border-radius: 999px; background: var(--accent);
   transition: width .18s ease;
 }
+.previewStripWrap {
+  position: relative; z-index: 1; width: min(560px, 100%);
+  display: grid; gap: 6px; text-align: center;
+}
+.previewStripImg {
+  width: 100%; height: auto; display: block; border-radius: 8px;
+  border: 1px solid #2c382a; background: #0d110d;
+}
+.previewStripCap { font-size: 11.5px; color: #9fb296; }
 .mediaPending {
   aspect-ratio: 16 / 10; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
   padding: 10px; text-align: center; font-size: 11.5px; color: #bfd0b2; background: #131913;

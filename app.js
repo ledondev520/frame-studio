@@ -3288,6 +3288,7 @@ function clearPreview() {
 function mediaUrl(j, preview = false, bust = 0) {
   const tok = j.watch_token || jobToken(j.id);
   const q = [];
+  if (preview && j.media_ver) q.push('v=' + encodeURIComponent(j.media_ver));
   if (tok) q.push('token=' + encodeURIComponent(tok));
   if (bust) q.push('r=' + bust);
   return 'api/' + (preview ? 'preview/' : 'media/') + encodeURIComponent(j.id) + (q.length ? '?' + q.join('&') : '');
@@ -3296,9 +3297,64 @@ function mediaUrl(j, preview = false, bust = 0) {
 function thumbUrl(j, size = 'sm') {
   const tok = j.watch_token || jobToken(j.id);
   const q = ['size=' + (size === 'lg' ? 'lg' : 'sm')];
+  if (j.media_ver) q.push('v=' + encodeURIComponent(j.media_ver));
   if (tok) q.push('token=' + encodeURIComponent(tok));
   return 'api/thumb/' + encodeURIComponent(j.id) + '?' + q.join('&');
 }
+
+function stripUrl(j) {
+  const tok = j.watch_token || jobToken(j.id);
+  const q = [];
+  if (j.media_ver) q.push('v=' + encodeURIComponent(j.media_ver));
+  if (tok) q.push('token=' + encodeURIComponent(tok));
+  return 'api/strip/' + encodeURIComponent(j.id) + (q.length ? '?' + q.join('&') : '');
+}
+
+const PreviewCache = (() => {
+  const NAME = 'yingshi-preview-v2';
+  const MAX_DISK = 24;
+  const MAX_MEM = 12;
+  const mem = new Map();
+  function keyFor(j) {
+    return new URL('api/preview/' + encodeURIComponent(j.id) + '?v=' + encodeURIComponent(j.media_ver || 'v2'), location.href).href;
+  }
+  function touchMem(k, blob) {
+    mem.delete(k);
+    mem.set(k, blob);
+    while (mem.size > MAX_MEM) mem.delete(mem.keys().next().value);
+  }
+  async function get(j) {
+    const k = keyFor(j);
+    if (mem.has(k)) return mem.get(k);
+    if (typeof caches === 'undefined') return null;
+    try {
+      const box = await caches.open(NAME);
+      const hit = await box.match(k);
+      if (!hit) return null;
+      const blob = await hit.blob();
+      if (blob.size > 0) {
+        touchMem(k, blob);
+        return blob;
+      }
+    } catch {}
+    return null;
+  }
+  async function put(j, blob) {
+    if (!blob || blob.size <= 0 || blob.size > 12 * 1024 * 1024) return;
+    const k = keyFor(j);
+    touchMem(k, blob);
+    if (typeof caches === 'undefined') return;
+    try {
+      const box = await caches.open(NAME);
+      await box.put(k, new Response(blob, { headers: { 'Content-Type': 'video/mp4' } }));
+      const keys = await box.keys();
+      if (keys.length > MAX_DISK) {
+        await Promise.all(keys.slice(0, keys.length - MAX_DISK).map(old => box.delete(old)));
+      }
+    } catch {}
+  }
+  return { get, put };
+})();
 
 function fmtKb(bytes) {
   const n = Number(bytes) || 0;
@@ -3456,10 +3512,10 @@ function renderPreview(j, forceReload = false) {
 
   if (state !== 'ready') return;
 
-  // Show instant poster + real download progress bar, then hand complete in-memory Blob to <video>
-  // (avoids iOS Safari Range-request spinner deadlocks and mid-playback stalling).
+  // Instant local cache hit -> 0ms offline-safe playback; otherwise show poster + 6-frame storyboard strip while buffering 360p MP4.
   const loadBox = tx('div', '', 'previewLoadBox');
   const posterImg = document.createElement('img');
+  posterImg.className = 'previewPosterBg';
   posterImg.src = thumbUrl(j, 'sm');
   posterImg.alt = '';
   posterImg.onerror = () => posterImg.remove();
@@ -3468,12 +3524,22 @@ function renderPreview(j, forceReload = false) {
   const track = tx('div', '', 'previewProgTrack');
   const fill = tx('div', '', 'previewProgFill');
   track.append(fill);
-  const subEl = tx('span', '连接中…');
+  const subEl = tx('span', '检查本地缓存…');
   overlay.append(titleEl, track, subEl);
-  loadBox.append(posterImg, overlay);
+  const stripWrap = tx('div', '', 'previewStripWrap');
+  stripWrap.hidden = true;
+  const stripImg = document.createElement('img');
+  stripImg.className = 'previewStripImg';
+  stripImg.alt = '关键帧速览';
+  stripImg.onload = () => {
+    if (gen === previewLoadGen) stripWrap.hidden = false;
+  };
+  stripImg.onerror = () => stripWrap.remove();
+  stripWrap.append(stripImg, tx('span', '6 帧速览已就绪 · 完整预览缓冲中', 'previewStripCap'));
+  loadBox.append(posterImg, overlay, stripWrap);
   frame.replaceChildren(loadBox);
 
-  const attachVideo = (srcUrl, sizeText = '') => {
+  const attachVideo = (srcUrl, sizeText = '', fromCache = false) => {
     if (gen !== previewLoadGen || previewJob !== j.id) return;
     const v = document.createElement('video');
     v.src = srcUrl;
@@ -3482,7 +3548,9 @@ function renderPreview(j, forceReload = false) {
     v.playsInline = true;
     v.preload = 'auto';
     v.setAttribute('aria-label', j.brief || '成片预览');
-    const doneMsg = sizeText ? `360p 极速预览已就绪（${sizeText}）· 下载可获取高清原片。` : readyText;
+    const doneMsg = fromCache
+      ? `本地缓存秒开（${sizeText}）· 不依赖网络 · 可下载高清原片。`
+      : (sizeText ? `360p 极速预览已就绪（${sizeText}）· 已存本地缓存，下次秒开。` : readyText);
     v.onplaying = () => {
       if (gen !== previewLoadGen) return;
       delete v.dataset.playError;
@@ -3498,25 +3566,39 @@ function renderPreview(j, forceReload = false) {
     frame.replaceChildren(v);
     stopPlaybackCheck = checkPlayback(v, j);
     $('previewStatus').textContent = doneMsg;
-    playPreview(v, sizeText ? `360p 极速预览已就绪（${sizeText}），点画面即可播放。` : '');
+    playPreview(v, sizeText ? `${fromCache ? '本地缓存' : '360p 极速预览'}已就绪（${sizeText}），点画面即可播放。` : '');
   };
 
-  const ctrl = new AbortController();
-  previewAbort = ctrl;
-  const pUrl = mediaUrl(j, true, forceReload ? Date.now() : 0);
-  let lastByteAt = Date.now();
-  const stallGuard = setInterval(() => {
-    if (gen !== previewLoadGen) {
-      clearInterval(stallGuard);
-      return;
-    }
-    if (Date.now() - lastByteAt > 15000) {
-      clearInterval(stallGuard);
-      try { ctrl.abort(); } catch {}
-    }
-  }, 2000);
-
   (async () => {
+    if (!forceReload) {
+      const cached = await PreviewCache.get(j);
+      if (gen !== previewLoadGen || previewJob !== j.id) return;
+      if (cached) {
+        const blobUrl = URL.createObjectURL(cached);
+        previewBlobUrl = blobUrl;
+        attachVideo(blobUrl, fmtKb(cached.size), true);
+        return;
+      }
+    }
+    if (gen !== previewLoadGen || previewJob !== j.id) return;
+    stripImg.src = stripUrl(j);
+    subEl.textContent = '连接中…';
+
+    const ctrl = new AbortController();
+    previewAbort = ctrl;
+    const pUrl = mediaUrl(j, true, forceReload ? Date.now() : 0);
+    let lastByteAt = Date.now();
+    const stallGuard = setInterval(() => {
+      if (gen !== previewLoadGen) {
+        clearInterval(stallGuard);
+        return;
+      }
+      if (Date.now() - lastByteAt > 15000) {
+        clearInterval(stallGuard);
+        try { ctrl.abort(); } catch {}
+      }
+    }, 2000);
+
     try {
       const res = await fetch(pUrl, { credentials: 'same-origin', signal: ctrl.signal });
       if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -3552,13 +3634,14 @@ function renderPreview(j, forceReload = false) {
       if (gen !== previewLoadGen) return;
       fill.style.width = '100%';
       const blob = new Blob(chunks, { type: 'video/mp4' });
+      PreviewCache.put(j, blob);
       const blobUrl = URL.createObjectURL(blob);
       previewBlobUrl = blobUrl;
-      attachVideo(blobUrl, fmtKb(blob.size));
+      attachVideo(blobUrl, fmtKb(blob.size), false);
     } catch {
       clearInterval(stallGuard);
       if (gen !== previewLoadGen || previewJob !== j.id) return;
-      titleEl.textContent = '网络较慢或连接中断';
+      titleEl.textContent = stripWrap.hidden ? '网络较慢或连接中断' : '视频缓冲中断（上方可先看关键帧速览）';
       subEl.textContent = '可点击下方「重新加载」，或直接「下载高清原片」保存到相册观看';
       fill.style.width = '0%';
       $('previewStatus').textContent = '预览加载超时或中断，可重试或直接下载高清原片。';

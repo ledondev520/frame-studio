@@ -161,6 +161,7 @@ def jobrow(r,internal=False,c=None):
  x['kind']='image' if x['precision']=='image-bf16' else 'video';x['aspect']=r['aspect'] or 'landscape'
  x['audio_mode']=r['audio_mode'] or 'original';x['quality']=r['quality'] or 'standard';x['shots']=json.loads(r['shots']);x['result_url']=r['result'] or '';x['parent']=r['parent'] or '';x['brief']=r['brief'] or r['prompt']
  x['media_ready']=media.ready(DATA,r) if r['state']=='done' else False
+ x['media_ver']=(r['media_sha'] or '')[:12] if x['media_ready'] else ''
  x['preview_status']=media.preview_status(DATA,r) if x['media_ready'] else None
  x['total_seconds']=(r['total_seconds'] if 'total_seconds' in r.keys() else None) or r['seconds']
  x['append_source']=bool(x['parent'] and x['total_seconds']>x['seconds'])
@@ -318,14 +319,17 @@ class Handler(BaseHTTPRequestHandler):
  def dispatch(self):
   parts=urlsplit(self.path);p=parts.path;qs=parse_qs(parts.query)
   qtoken=(qs.get('token') or [self.headers.get('X-H3-Watch-Token','')])[0]
+  qver=(qs.get('v') or [''])[0]
   cache=re.fullmatch(r'/api/worker/model-cache/([0-9a-f]{64})',p)
   if cache and self.command=='GET':return model_cache.serve(self,cache[1],fail)
   m=re.fullmatch(r'/api/media/([A-Za-z0-9_-]{1,120})',p)
   if m and self.command in ('GET','HEAD'):return media.serve(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),download=qs.get('download')==['1'])
   m=re.fullmatch(r'/api/preview/([A-Za-z0-9_-]{1,120})',p)
-  if m and self.command in ('GET','HEAD'):return media.serve(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),preview=True)
+  if m and self.command in ('GET','HEAD'):return media.serve(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),preview=True,ver=qver)
   m=re.fullmatch(r'/api/thumb/([A-Za-z0-9_-]{1,120})',p)
-  if m and self.command in ('GET','HEAD'):return media.serve_thumb(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),size=(qs.get('size') or ['sm'])[0])
+  if m and self.command in ('GET','HEAD'):return media.serve_thumb(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),size=(qs.get('size') or ['sm'])[0],ver=qver)
+  m=re.fullmatch(r'/api/strip/([A-Za-z0-9_-]{1,120})',p)
+  if m and self.command in ('GET','HEAD'):return media.serve_strip(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),ver=qver)
   checkpoint=re.fullmatch(r'/api/worker/media/checkpoint/([A-Za-z0-9_-]{1,120})/([0-9]{1,2})',p)
   if checkpoint and self.command in ('PUT','GET','HEAD'):return checkpoints.serve(self,checkpoint[1],int(checkpoint[2]),DATA,db,fail)
   relay=re.fullmatch(r'/api/worker/media/shot/([0-9a-f]{32})',p)
@@ -336,7 +340,8 @@ class Handler(BaseHTTPRequestHandler):
    return self.send(200,(ROOT/p[1:]).read_bytes(),'application/octet-stream',{'Content-Disposition':'attachment; filename="'+p[1:]+'"'})
   if self.command in ('GET','HEAD') and p in ('/','/index.html','/app.js','/style.css','/studio-art.svg'):
    name='index.html' if p in ('/','/index.html') else p[1:]
-   return self.send(200,(ROOT/name).read_bytes(),{'html':'text/html; charset=utf-8','js':'application/javascript; charset=utf-8','css':'text/css; charset=utf-8','svg':'image/svg+xml'}[name.split('.')[-1]])
+   cc='no-cache' if name=='index.html' else ('public, max-age=31536000, immutable' if qver else 'public, max-age=3600')
+   return self.send(200,(ROOT/name).read_bytes(),{'html':'text/html; charset=utf-8','js':'application/javascript; charset=utf-8','css':'text/css; charset=utf-8','svg':'image/svg+xml'}[name.split('.')[-1]],{'Cache-Control':cc})
   if p=='/api/health' and self.command in ('GET','HEAD'):return self.send(200,{'ok':True,'service':'minimax-h3-studio','flow':flow_health()})
   if p=='/api/upload' and self.command=='POST':
    if self.headers.get('Origin')!=ORIGIN:fail(403,'来源不匹配')
