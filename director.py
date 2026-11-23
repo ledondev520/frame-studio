@@ -291,3 +291,186 @@ def plan(d, keys, fail, emit=None):
                 if attempt:fail(502,f'Argon 的镜头安排未通过校验（{reason}），没有提交到 GPU；请重试或微调描述。')
                 body['contents'][0]['parts']=base_parts+[{'text':f'上次输出未通过校验：{reason}。每段严格用 秒数|中文分镜|||英文画面|||英文场内声|||英文配乐（无配乐填 N/A，不写引用编号或 <Picture 1> 标签）；请直接使用参考时长 {suggested}（总和 {total} 秒），并确保前两项为有效路线与 hd/fast。'}]
     finally:_gate.release()
+
+
+def _call_text_model(keys, body):
+    """Use Vertex API key when present, otherwise fall back to GEMINI_API_KEY so local runs also work."""
+    key_path = Path(keys) / 'vertex-api-key'
+    proj = _resolve_project(keys)
+    if key_path.is_file() and proj != PROJECT:
+        url = f'https://aiplatform.googleapis.com/v1/projects/{proj}/locations/global/publishers/google/models/{MODEL}:generateContent'
+        return generate(url, key_path, body, None)
+    import imgapi
+    gkey = imgapi.gemini_key()
+    if not gkey:
+        raise FileNotFoundError('未配置 Vertex 或 Gemini API 密钥，无法使用 AI 灵感扩写')
+    gmodel = os.environ.get('H3_INSPIRE_MODEL', 'gemini-2.5-flash')
+    url = f'{imgapi.GEMINI_BASE}/models/{gmodel}:generateContent'
+    req = urllib.request.Request(url, data=json.dumps(body).encode(),
+        headers={'Content-Type': 'application/json', 'x-goog-api-key': gkey})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        event = json.load(r)
+        text, finish = _inspect_event(event)
+        if finish == 'MAX_TOKENS': raise TruncatedError('MAX_TOKENS')
+        if not (event.get('candidates') or []) and not text.strip(): raise BlockedError('EMPTY_CANDIDATES')
+        return text
+
+
+def inspire(d, keys, fail, data=None):
+    """Multimodal creative exploration & infinite branching for commercial video studios.
+
+    Accepts topic brief text + optional uploaded product/reference images (refs) + optional parent_angle & steer
+    to generate a strategic diagnosis and 3-4 unexpected, actionable creative directions ready for image/video pre-vis.
+    """
+    import base64
+    import imgapi
+    import refs as refs_mod
+
+    brief = str(d.get('brief') or d.get('idea') or '').strip()[:8000]
+    style = str(d.get('style') or '').strip()[:1500]
+    steer = str(d.get('steer') or '').strip()[:1000]
+    parent = d.get('parent_angle') if isinstance(d.get('parent_angle'), dict) else None
+    existing = [str(x).strip()[:80] for x in (d.get('existing_titles') or [])[:24] if str(x).strip()]
+    ref_ids = [str(x).strip()[:32] for x in (d.get('refs') or [])[:4] if str(x).strip()]
+    if not brief and not parent and not ref_ids:
+        fail(400, '先输入客户需求、主题文字或上传参考图，再开始发散创意方向。')
+
+    image_parts = []
+    if data and ref_ids:
+        for rid in ref_ids:
+            p = refs_mod.path(data, rid)
+            if p and p.is_file():
+                raw_bytes = p.read_bytes()
+                if len(raw_bytes) <= 4 * 1024 * 1024:
+                    image_parts.append({
+                        'inlineData': {
+                            'mimeType': imgapi.mime(p),
+                            'data': base64.b64encode(raw_bytes).decode(),
+                        }
+                    })
+    if not brief and not parent and not image_parts:
+        fail(400, '参考图无效或已过期，请重新上传参考图或输入文字需求。')
+
+    is_branch = bool(parent)
+    count_hint = '3 个更深入、风格各异的子方向' if is_branch else '3 到 4 个彼此拉开明显差异的破局创意方向'
+    instructions = (
+        '你是顶级商业广告与视觉导演工作室的创意总监。客户会给你一段模糊的商业需求/主题，以及可选的产品图或视觉参考图。'
+        '你的目标不是写平铺直叙的流水账，而是帮工作室在比稿阶段快速找到「意想不到（unexpected）、有反差钩子、甲方一眼想点开看」的破局方向。'
+        '请仔细观察文字需求和附图里的产品形态、色彩、材质、场景线索（如有附图，务必把画面里看得见的视觉特征融入创意和提示词，绝不胡编图中没有的品牌文字或数据）。'
+        f'请输出严格 JSON 对象，包含：'
+        'topic_title（16字以内的项目短标题）、'
+        'diagnosis（一句话犀利避坑诊断：常规拍法容易陷入什么俗套，本案真正的破局切口是什么）、'
+        'style_anchor（一句全片统一的视觉质感与声音基调，如画幅、光影、色温、材质、节奏与禁忌项，供后续生图和生片统一画风）、'
+        f'directions（数组，包含 {count_hint}）。'
+        '每个方向包含字段：'
+        'tag（4字以内的切口标签，如「反差切口」「视觉隐喻」「情绪钩子」「微距物证」「跨界叙事」）、'
+        'title（让人停下来看的短片标题/核心钩子，18字以内）、'
+        'why_unexpected（1-2句犀利说明：为什么这个角度反常规、能打动甲方和观众）、'
+        'visual_metaphor（最抓人的核心标志性画面设想，具体到主体、材质、光线与构图）、'
+        'hook_line（开场前5秒可直接念给甲方听的抓人旁白或金句）、'
+        'recommended_seconds（推荐样片秒数，整数 10 或 15）、'
+        'image_prompt（用于立刻生成概念关键帧的详细中文画面描述：写清主体、构图留白、景别、光影、材质与色调，无乱码文字和水印）、'
+        'video_prompt（用于把该画面拉动为10-15秒动态概念样片的连续镜头描述：写清起幅动作、运镜轨迹、物理微变化与环境声景）。'
+        '只输出合法 JSON 对象，不要 Markdown 代码块。'
+    )
+    payload = {'项目原始需求': brief or '(基于附图与父方向继续延展)'}
+    if style:
+        payload['已有视觉基调'] = style
+    if image_parts:
+        payload['附图说明'] = f'已附带 {len(image_parts)} 张产品图/视觉参考图，请结合画面细节思考破局角度。'
+    if parent:
+        payload['正在延展的父方向'] = {
+            'title': str(parent.get('title') or '')[:120],
+            'why_unexpected': str(parent.get('why_unexpected') or '')[:400],
+            'visual_metaphor': str(parent.get('visual_metaphor') or '')[:500],
+            'hook_line': str(parent.get('hook_line') or '')[:300],
+        }
+        payload['延展要求'] = steer or '顺着这个方向继续往深处挖出 3 个更意想不到、更有视觉张力、彼此差异明显的细分演绎方向。'
+    elif steer:
+        payload['额外要求'] = steer
+    if existing:
+        payload['避免重复的已有方向标题'] = existing
+
+    schema = {
+        'type': 'OBJECT',
+        'properties': {
+            'topic_title': {'type': 'STRING'},
+            'diagnosis': {'type': 'STRING'},
+            'style_anchor': {'type': 'STRING'},
+            'directions': {
+                'type': 'ARRAY',
+                'minItems': 2,
+                'maxItems': 4,
+                'items': {
+                    'type': 'OBJECT',
+                    'properties': {
+                        'tag': {'type': 'STRING'},
+                        'title': {'type': 'STRING'},
+                        'why_unexpected': {'type': 'STRING'},
+                        'visual_metaphor': {'type': 'STRING'},
+                        'hook_line': {'type': 'STRING'},
+                        'recommended_seconds': {'type': 'INTEGER'},
+                        'image_prompt': {'type': 'STRING'},
+                        'video_prompt': {'type': 'STRING'},
+                    },
+                    'required': ['tag', 'title', 'why_unexpected', 'visual_metaphor', 'hook_line', 'recommended_seconds', 'image_prompt', 'video_prompt'],
+                },
+            },
+        },
+        'required': ['topic_title', 'diagnosis', 'style_anchor', 'directions'],
+    }
+    body = {
+        'systemInstruction': {'parts': [{'text': instructions}]},
+        'contents': [{'role': 'user', 'parts': [*image_parts, {'text': json.dumps(payload, ensure_ascii=False)}]}],
+        'generationConfig': {
+            'responseMimeType': 'application/json',
+            'responseSchema': schema,
+            'maxOutputTokens': 8192,
+            'temperature': 0.9,
+        },
+    }
+    try:
+        raw = _call_text_model(keys, body)
+        obj = json.loads(raw)
+        if not isinstance(obj, dict) or not isinstance(obj.get('directions'), list) or not obj['directions']:
+            raise ValueError('invalid explore schema')
+        directions = []
+        for item in obj['directions'][:4]:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get('title') or '').strip()[:80]
+            vis = str(item.get('visual_metaphor') or '').strip()[:1500]
+            img_p = str(item.get('image_prompt') or vis).strip()[:3000]
+            vid_p = str(item.get('video_prompt') or vis).strip()[:3000]
+            if not title or not (vis or img_p):
+                continue
+            sec = item.get('recommended_seconds')
+            sec = sec if type(sec) is int and sec in (10, 15) else 15
+            directions.append({
+                'tag': str(item.get('tag') or '破局角度').strip()[:20],
+                'title': title,
+                'why_unexpected': str(item.get('why_unexpected') or '').strip()[:600],
+                'visual_metaphor': vis or img_p[:300],
+                'hook_line': str(item.get('hook_line') or '').strip()[:400],
+                'recommended_seconds': sec,
+                'image_prompt': img_p or vis,
+                'video_prompt': vid_p or vis,
+            })
+        if not directions:
+            raise ValueError('empty directions')
+        return {
+            'topic_title': str(obj.get('topic_title') or brief[:18] or '新创意主题').strip()[:60],
+            'diagnosis': str(obj.get('diagnosis') or '').strip()[:500],
+            'style_anchor': str(obj.get('style_anchor') or style).strip()[:1200],
+            'directions': directions,
+        }
+    except BlockedError:
+        fail(422, SAFETY_MSG)
+    except FileNotFoundError as e:
+        fail(503, str(e))
+    except urllib.error.HTTPError as e:
+        fail(503, f'AI 创意发散请求未成功（{e.code}），请稍后重试。')
+    except (TimeoutError, urllib.error.URLError):
+        fail(504, 'AI 创意发散暂时未响应，请重试。')
+    except (ValueError, KeyError, TypeError, TruncatedError):
+        fail(502, 'AI 创意发散返回格式异常，请重试。')

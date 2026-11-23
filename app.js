@@ -28,35 +28,38 @@ let requestId = null;
 let activeJob = '';
 let watchToken = 0;
 const modelMode = 'quantized';
-const ALLOWED_SECONDS = Array.from({ length: 23 }, (_, i) => 10 + 5 * i);   // 10 s .. 2 min, 5 s steps (mirrors director.ALLOWED_SECONDS)
+const ALLOWED_SECONDS = Array.from({ length: 23 }, (_, i) => 10 + 5 * i);
 let creationKind = 'video';
+let videoEngine = 'auto';
+let imageEngine = 'auto';
 let imageAspect = 'landscape';
 let videoQuality = 'hd_fast';
 let onlineModes = null;
-let refs = [];   // uploaded reference images {id, url}: owner + Flow only, used as a first frame / reference ingredients / an image to edit
-let flowInfo = null;   // {online, video, image}: display names only, the server decides who renders what
+let flowInfo = null;
 let serverClockOffset = 0;
 let previewJob = '';
 let stopPlaybackCheck = () => {};
 let copiedJobId = '';
 
-function snapDuration(v) {
-  const n = Number(v);
-  if (!Number.isFinite(n)) return 15;
-  return ALLOWED_SECONDS.reduce(
-    (best, cur) => (Math.abs(cur - n) < Math.abs(best - n) ? cur : best),
-    ALLOWED_SECONDS[0]
-  );
-}
-
-const openShotJobs = new Set();
-const openPromptJobs = new Set();
-const openFailedSections = new Set();
-const rerunningJobs = new Set();
-let jobsMsgTimer = null;
-let boardJob = null;
-let boardJobId = '';
-let boardManual = null; // null | 'open' | 'closed'
+const VIDEO_ENGINE_OPTS = [
+  { value: 'auto', label: '自动', sub: 'Flow→API→H3' },
+  { value: 'flow', label: 'Flow', sub: 'Omni 1.2 Flash' },
+  { value: 'api', label: 'Gemini API', sub: 'Omni 1.2 Flash' },
+  { value: 'h3', label: 'H3 GPU', sub: 'Colab 显卡' }
+];
+const IMAGE_ENGINE_OPTS = [
+  { value: 'auto', label: '自动', sub: 'Flow→Gemini→OpenAI' },
+  { value: 'flow', label: 'Flow', sub: 'Nano Banana' },
+  { value: 'gemini', label: 'Gemini API', sub: 'Nano Banana' },
+  { value: 'openai', label: 'OpenAI', sub: 'GPT Image' }
+];
+const ENGINE_BADGES = {
+  flow: '指定 Flow',
+  api: '指定 Gemini API',
+  h3: '指定 H3 GPU',
+  gemini: '指定 Gemini API',
+  openai: '指定 OpenAI'
+};
 
 const states = {
   planning: '创作中',
@@ -74,6 +77,202 @@ const aspectLabels = {
   square: '方幅'
 };
 
+let topics = [];
+let activeTopicId = '';
+let trayOpen = false;
+let exploringBusy = false;
+const openSteerDirs = new Set();
+const steerDrafts = new Map();
+const openPromptDirs = new Set();
+const busyDirActions = new Set();
+
+const openShotJobs = new Set();
+const openPromptJobs = new Set();
+const openFailedSections = new Set();
+const rerunningJobs = new Set();
+let jobsMsgTimer = null;
+let boardJob = null;
+let boardJobId = '';
+let boardManual = null;
+
+function localRead(k, fallback) {
+  try {
+    return JSON.parse(localStorage.getItem('frame-room:' + k)) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function localWrite(k, v) {
+  try {
+    localStorage.setItem('frame-room:' + k, JSON.stringify(v));
+  } catch {}
+}
+
+const TopicStore = (() => {
+  const DB_NAME = 'yingshi-topics';
+  const STORE = 'kv';
+  let dbPromise = null;
+  function openDb() {
+    if (dbPromise) return dbPromise;
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    dbPromise = new Promise(resolve => {
+      try {
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE);
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    return dbPromise;
+  }
+  async function load() {
+    const db = await openDb();
+    if (db) {
+      const val = await new Promise(resolve => {
+        try {
+          const req = db.transaction(STORE, 'readonly').objectStore(STORE).get('topics');
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+      if (val && Array.isArray(val.topics)) return val;
+    }
+    return localRead('topics', null);
+  }
+  async function persist(payload) {
+    // Strip heavy thumbs only for localStorage fallback if quota is tight; IndexedDB keeps full payload.
+    try {
+      localStorage.setItem('frame-room:topics', JSON.stringify(payload));
+    } catch {
+      const slim = {
+        activeId: payload.activeId,
+        topics: payload.topics.map(t => ({
+          ...t,
+          refs: (t.refs || []).map(r => ({ id: r.id, thumb: '' }))
+        }))
+      };
+      localWrite('topics', slim);
+    }
+    const db = await openDb();
+    if (!db) return;
+    await new Promise(resolve => {
+      try {
+        const t = db.transaction(STORE, 'readwrite');
+        t.objectStore(STORE).put(payload, 'topics');
+        t.oncomplete = () => resolve();
+        t.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+  return { load, persist };
+})();
+
+function snapDuration(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 15;
+  return ALLOWED_SECONDS.reduce(
+    (best, cur) => (Math.abs(cur - n) < Math.abs(best - n) ? cur : best),
+    ALLOWED_SECONDS[0]
+  );
+}
+
+function newDirection(d = {}) {
+  const sec = Number(d.recommended_seconds);
+  return {
+    id: d.id || ('dir-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7)),
+    parentId: String(d.parentId || ''),
+    tag: String(d.tag || '破局角度').trim().slice(0, 20),
+    title: String(d.title || '未命名方向').trim().slice(0, 80),
+    why_unexpected: String(d.why_unexpected || '').trim().slice(0, 600),
+    visual_metaphor: String(d.visual_metaphor || '').trim().slice(0, 1500),
+    hook_line: String(d.hook_line || '').trim().slice(0, 400),
+    recommended_seconds: sec === 10 ? 10 : 15,
+    image_prompt: String(d.image_prompt || d.visual_metaphor || '').trim().slice(0, 3000),
+    video_prompt: String(d.video_prompt || d.visual_metaphor || '').trim().slice(0, 3000),
+    starred: Boolean(d.starred),
+    imageJobs: Array.isArray(d.imageJobs)
+      ? d.imageJobs.filter(x => x?.id).slice(-8).map(x => ({ id: String(x.id), token: String(x.token || '') }))
+      : [],
+    videoJobs: Array.isArray(d.videoJobs)
+      ? d.videoJobs.filter(x => x?.id).slice(-8).map(x => ({ id: String(x.id), token: String(x.token || '') }))
+      : []
+  };
+}
+
+function newTopic(d = {}) {
+  return {
+    id: d.id || ('topic-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6)),
+    title: String(d.title || '').trim().slice(0, 60),
+    brief: String(d.brief ?? d.prompt ?? '').slice(0, 8000),
+    diagnosis: String(d.diagnosis || '').trim().slice(0, 500),
+    styleAnchor: String(d.styleAnchor ?? d.style ?? '').trim().slice(0, 1200),
+    kind: d.kind === 'image' ? 'image' : 'video',
+    videoEngine: ['auto', 'flow', 'api', 'h3'].includes(d.videoEngine) ? d.videoEngine : 'auto',
+    imageEngine: ['auto', 'flow', 'gemini', 'openai'].includes(d.imageEngine) ? d.imageEngine : 'auto',
+    aspect: ['square', 'landscape', 'portrait'].includes(d.aspect) ? d.aspect : 'landscape',
+    quality: ['hd_fast', 'hd', 'fast'].includes(d.quality) ? d.quality : 'hd_fast',
+    seconds: snapDuration(d.seconds),
+    refs: Array.isArray(d.refs)
+      ? d.refs.filter(r => r?.id).slice(0, 7).map(r => ({ id: String(r.id), thumb: String(r.thumb || '') }))
+      : [],
+    directions: Array.isArray(d.directions) ? d.directions.slice(0, 48).map(newDirection) : [],
+    updatedAt: Number(d.updatedAt) || Date.now()
+  };
+}
+
+function currentTopic() {
+  let t = topics.find(x => x.id === activeTopicId);
+  if (!t) {
+    if (!topics.length) topics.push(newTopic());
+    t = topics[0];
+    activeTopicId = t.id;
+  }
+  return t;
+}
+
+function activeEngine() {
+  return creationKind === 'image' ? imageEngine : videoEngine;
+}
+
+function engineAvailable(kind, val) {
+  if (val === 'auto') return true;
+  if (kind === 'video') {
+    if (val === 'h3') return true;
+    if (val === 'flow') return Boolean(flowInfo?.online);
+    if (val === 'api') return Boolean(flowInfo?.video_api);
+    return false;
+  }
+  if (val === 'flow') return Boolean(flowInfo?.online);
+  if (val === 'gemini') return Boolean(flowInfo?.image_gemini);
+  if (val === 'openai') return Boolean(flowInfo?.image_openai);
+  return false;
+}
+
+function combineWithStyle(style, text) {
+  const st = String(style || '').trim();
+  const body = String(text || '').trim();
+  if (!st) return body;
+  if (!body) return st;
+  return body.includes(st.slice(0, 16)) ? body : `${st}。${body}`;
+}
+
+function inferAspectFromStyle(text) {
+  const s = String(text || '');
+  if (/9:16|竖屏|竖图|portrait/i.test(s)) return 'portrait';
+  if (/1:1|方幅|方形|square/i.test(s)) return 'square';
+  if (/16:9|4:3|横屏|横图|landscape/i.test(s)) return 'landscape';
+  return '';
+}
+
 async function api(p, body) {
   const res = await fetch('api/' + p, {
     credentials: 'same-origin',
@@ -87,25 +286,15 @@ async function api(p, body) {
   return data;
 }
 
-function localRead(k, fallback) {
-  try {
-    return JSON.parse(localStorage.getItem('frame-room:' + k)) ?? fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function localWrite(k, v) {
-  localStorage.setItem('frame-room:' + k, JSON.stringify(v));
-}
-
 function rememberJobs(list) {
   if (!Array.isArray(list) || !list.length) return;
   const map = new Map(localRead('tokens', []).filter(x => x?.id && x?.token).map(x => [x.id, x.token]));
   for (const j of list) {
-    if (j?.id && j?.watch_token) map.set(j.id, j.watch_token);
+    const id = j?.id;
+    const tok = j?.watch_token || j?.token;
+    if (id && tok) map.set(id, tok);
   }
-  localWrite('tokens', [...map.entries()].slice(-24).map(([id, token]) => ({ id, token })));
+  localWrite('tokens', [...map.entries()].slice(-64).map(([id, token]) => ({ id, token })));
 }
 
 function jobToken(id) {
@@ -114,6 +303,10 @@ function jobToken(id) {
 
 function forgetJobToken(id) {
   localWrite('tokens', localRead('tokens', []).filter(x => x?.id && x.id !== id));
+}
+
+function findJobById(id) {
+  return id ? (jobs.find(x => x.id === id) || null) : null;
 }
 
 function isMobileViewport() {
@@ -137,12 +330,17 @@ function paintWorkerStatus(w) {
   const requesting = Number(w?.requesting_count) || 0;
   const limit = Boolean(w?.runtime_limit);
   const on = Boolean(w?.online || n > 0);
+  const flowOn = Boolean(flowInfo?.online || flowInfo?.video_api || flowInfo?.image_gemini || flowInfo?.image_openai);
 
-  $('gpuDot').dataset.online = on ? '1' : '0';
+  $('gpuDot').dataset.online = (on || flowOn) ? '1' : '0';
   if (on) {
     $('gpu').textContent = isMobileViewport()
       ? (n > 1 ? `${n} 卡在线` : 'GPU 在线')
       : (n > 1 ? `${n} 张 GPU 在线` : `${shortGpuName(w?.gpu)} 在线`);
+  } else if (flowInfo?.online) {
+    $('gpu').textContent = isMobileViewport() ? 'Flow 在线' : 'Flow 引擎在线';
+  } else if (flowInfo?.video_api || flowInfo?.image_gemini) {
+    $('gpu').textContent = isMobileViewport() ? 'API 就绪' : 'API 引擎就绪';
   } else if (loading > 0) {
     $('gpu').textContent = 'GPU 准备中';
   } else if (requesting > 0) {
@@ -154,12 +352,16 @@ function paintWorkerStatus(w) {
   }
 
   const tag = $('workerSeen');
-  tag.dataset.online = on ? '1' : '0';
+  tag.dataset.online = (on || flowOn) ? '1' : '0';
   if (on) {
     if (run > 0) tag.textContent = n > 1 ? `${n} 卡 · ${run} 生成中` : `${run} 个生成中`;
     else if (loading > 0) tag.textContent = `${n} 卡在线 · 新卡准备中`;
     else if (q > 0) tag.textContent = 'GPU 即将接单';
     else tag.textContent = n > 1 ? `${n} 卡就绪` : 'GPU 就绪';
+  } else if (flowInfo?.online) {
+    tag.textContent = 'Flow 就绪';
+  } else if (flowInfo?.video_api || flowInfo?.image_gemini) {
+    tag.textContent = 'API 就绪';
   } else if (loading > 0) {
     tag.textContent = loading > 1 ? `${loading} 卡准备中` : 'GPU 准备中';
   } else if (requesting > 0) {
@@ -176,79 +378,410 @@ function showRole(value) {
   logged = true;
 }
 
+// ---------- Image thumbnail compression for local persistence ----------
+function makeThumbDataUrl(blobOrUrl, maxEdge = 240) {
+  return new Promise(resolve => {
+    const img = new Image();
+    let objectUrl = '';
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || 1;
+        const h = img.naturalHeight || 1;
+        const scale = Math.min(1, maxEdge / Math.max(w, h));
+        const cw = Math.max(1, Math.round(w * scale));
+        const ch = Math.max(1, Math.round(h * scale));
+        const cv = document.createElement('canvas');
+        cv.width = cw;
+        cv.height = ch;
+        const ctx = cv.getContext('2d');
+        ctx.drawImage(img, 0, 0, cw, ch);
+        resolve(cv.toDataURL('image/jpeg', 0.78));
+      } catch {
+        resolve('');
+      } finally {
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+      }
+    };
+    img.onerror = () => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      resolve('');
+    };
+    if (typeof blobOrUrl === 'string') {
+      img.src = blobOrUrl;
+    } else {
+      objectUrl = URL.createObjectURL(blobOrUrl);
+      img.src = objectUrl;
+    }
+  });
+}
+
+// ---------- Topic tray & persistence ----------
+function topicDisplayTitle(t) {
+  return (t.title || '').trim() || (t.brief || '').trim().split('\n')[0].slice(0, 20) || '未命名主题';
+}
+
+function topicCoverSrc(t) {
+  for (const d of t.directions || []) {
+    for (const ref of d.imageJobs || []) {
+      const j = findJobById(ref.id);
+      if (j && j.state === 'done' && j.media_ready) return mediaUrl(j);
+    }
+  }
+  const firstRef = (t.refs || []).find(r => r.thumb);
+  return firstRef ? firstRef.thumb : '';
+}
+
+function renderTopicTray() {
+  const countEl = $('topicCount');
+  if (countEl) countEl.textContent = String(topics.length);
+  const toggleBtn = $('historyToggle');
+  if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(trayOpen));
+  const tray = $('topicTray');
+  if (!tray) return;
+  tray.hidden = !trayOpen;
+  if (!trayOpen) return;
+
+  const box = $('topicCards');
+  const cur = currentTopic();
+  box.replaceChildren(...topics.map(t => {
+    const card = tx('div', '', 'topicCard' + (t.id === cur.id ? ' isCurrent' : ''));
+    card.tabIndex = 0;
+    card.setAttribute('role', 'button');
+    card.onclick = e => {
+      if (e.target.closest('.topicDel')) return;
+      loadTopicIntoDom(t);
+      trayOpen = false;
+      renderTopicTray();
+      save('本地已保存');
+    };
+    card.onkeydown = e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        card.click();
+      }
+    };
+
+    const cover = tx('div', '', 'topicCover');
+    const src = topicCoverSrc(t);
+    if (src) {
+      const im = document.createElement('img');
+      im.src = src;
+      im.alt = '';
+      cover.append(im);
+    } else {
+      cover.textContent = '✦';
+    }
+
+    const meta = tx('div', '', 'topicMeta');
+    const top = tx('div', '', 'topicMetaTop');
+    top.append(tx('strong', topicDisplayTitle(t)));
+    const del = tx('button', '×', 'topicDel');
+    del.type = 'button';
+    del.title = '删除此项目记录';
+    del.setAttribute('aria-label', '删除项目 ' + topicDisplayTitle(t));
+    del.onclick = e => {
+      e.stopPropagation();
+      if (topics.length === 1 && !t.brief && !t.directions.length && !t.refs.length) return;
+      if (!confirm(`确定删除本地项目「${topicDisplayTitle(t)}」吗？`)) return;
+      topics = topics.filter(x => x.id !== t.id);
+      if (!topics.length) topics.push(newTopic());
+      if (activeTopicId === t.id) loadTopicIntoDom(topics[0]);
+      renderTopicTray();
+      save('已删除');
+    };
+    top.append(del);
+
+    const dirN = t.directions?.length || 0;
+    const mediaN = (t.directions || []).reduce((acc, d) => acc + (d.imageJobs?.length || 0) + (d.videoJobs?.length || 0), 0);
+    const refN = t.refs?.length || 0;
+    const subParts = [];
+    if (dirN) subParts.push(`${dirN} 个方向`);
+    if (mediaN) subParts.push(`${mediaN} 个视觉`);
+    if (refN) subParts.push(`${refN} 参考图`);
+    if (!subParts.length) subParts.push('空白草稿');
+    meta.append(top, tx('span', subParts.join(' · ')));
+
+    card.append(cover, meta);
+    return card;
+  }));
+}
+
+function syncActiveTopicFromDom() {
+  const t = currentTopic();
+  t.brief = $('prompt').value;
+  if ($('styleAnchorInput')) t.styleAnchor = $('styleAnchorInput').value;
+  t.kind = creationKind;
+  t.videoEngine = videoEngine;
+  t.imageEngine = imageEngine;
+  t.aspect = imageAspect;
+  t.quality = videoQuality;
+  t.seconds = snapDuration(duration);
+  t.updatedAt = Date.now();
+}
+
+function loadTopicIntoDom(t) {
+  activeTopicId = t.id;
+  creationKind = t.kind === 'image' ? 'image' : 'video';
+  videoEngine = ['auto', 'flow', 'api', 'h3'].includes(t.videoEngine) ? t.videoEngine : 'auto';
+  imageEngine = ['auto', 'flow', 'gemini', 'openai'].includes(t.imageEngine) ? t.imageEngine : 'auto';
+  imageAspect = ['square', 'landscape', 'portrait'].includes(t.aspect) ? t.aspect : 'landscape';
+  videoQuality = ['hd_fast', 'hd', 'fast'].includes(t.quality) ? t.quality : 'hd_fast';
+  duration = snapDuration(t.seconds);
+  parentId = '';
+  $('prompt').value = t.brief || '';
+  if ($('styleAnchorInput')) $('styleAnchorInput').value = t.styleAnchor || '';
+  openSteerDirs.clear();
+  steerDrafts.clear();
+  paintRefs();
+  paintMode();
+  paintReply();
+  durations();
+  syncComposerMeta();
+  renderExploreStage();
+  renderTopicTray();
+}
+
+// ---------- Engine picker & composer controls ----------
+function paintEnginePicker() {
+  const box = $('engineOptions');
+  if (!box) return;
+  const isImage = creationKind === 'image';
+  const opts = isImage ? IMAGE_ENGINE_OPTS : VIDEO_ENGINE_OPTS;
+  const cur = activeEngine();
+  box.replaceChildren(...opts.map(opt => {
+    const on = engineAvailable(creationKind, opt.value);
+    const lbl = document.createElement('label');
+    if (!on) lbl.className = 'isOffline';
+    lbl.title = opt.sub + (on ? '' : '（当前未就绪）');
+    const inp = document.createElement('input');
+    inp.type = 'radio';
+    inp.name = 'engineChoice';
+    inp.value = opt.value;
+    inp.checked = opt.value === cur;
+    inp.onchange = () => {
+      if (isImage) imageEngine = opt.value;
+      else videoEngine = opt.value;
+      paintMode();
+      renderExploreStage(true);
+      changed();
+    };
+    const wrap = tx('span', '', 'engineOptText');
+    const dot = tx('i', '', 'engDot');
+    dot.dataset.on = on ? '1' : '0';
+    wrap.append(dot, tx('span', opt.label));
+    lbl.append(inp, wrap);
+    return lbl;
+  }));
+
+  const hint = $('engineHint');
+  if (!hint) return;
+  if (isImage) {
+    if (imageEngine === 'auto') {
+      const chain = [
+        flowInfo?.online ? 'Flow Nano Banana' : 'Flow(离线)',
+        flowInfo?.image_gemini ? 'Gemini API' : 'Gemini(未配)',
+        flowInfo?.image_openai ? 'OpenAI' : 'OpenAI(未配)'
+      ].join(' → ');
+      hint.textContent = `自动顺序：${chain}`;
+    } else if (imageEngine === 'flow') {
+      hint.textContent = flowInfo?.online ? '仅使用 Google Flow · Nano Banana 2.1（不回退 API）。' : 'Flow 当前未在线，可改选「自动」、Gemini API 或 OpenAI。';
+    } else if (imageEngine === 'gemini') {
+      hint.textContent = flowInfo?.image_gemini ? '直接调用 Gemini 图像 API（Nano Banana 2.1）。' : 'Gemini 图像 API 当前未配置。';
+    } else {
+      hint.textContent = flowInfo?.image_openai ? '直接调用 OpenAI 图像 API（GPT Image）。' : 'OpenAI 图像 API 当前未配置。';
+    }
+    return;
+  }
+  if (parentId) {
+    hint.textContent = '续拍模式固定由 H3 GPU 从原片末帧接续生成。';
+  } else if (videoEngine === 'auto') {
+    const chain = [
+      flowInfo?.online ? (flowInfo.video || 'Flow') : 'Flow(未在线)',
+      flowInfo?.video_api ? 'Gemini API' : 'Gemini API(未配)',
+      'H3 GPU'
+    ].join(' → ');
+    hint.textContent = `默认自动顺序：${chain}`;
+  } else if (videoEngine === 'flow') {
+    hint.textContent = flowInfo?.online ? `仅使用 ${flowInfo.video || 'Flow Omni 1.2 Flash'}，失败时不自动切 API 或 H3。` : 'Flow 当前未在线，可改选「自动」、Gemini API 或 H3 GPU。';
+  } else if (videoEngine === 'api') {
+    hint.textContent = flowInfo?.video_api ? '直接调用 Gemini 视频 API（Omni 1.2 Flash），跳过 Flow。' : 'Gemini 视频 API 当前未配置，可改选「自动」、Flow 或 H3 GPU。';
+  } else {
+    hint.textContent = '直接使用 Colab H3 GPU，可调节下方画质档位（直接生视频时忽略参考图，发散与生概念图不受影响）。';
+  }
+}
+
+const refUse = () => document.querySelector('[name=refUse]:checked')?.value || 'frame';
+
 function paintMode() {
   const image = creationKind === 'image';
-  $('promptMeta').textContent = image ? '主体 · 构图 · 光线 · 风格' : '画面 · 动作 · 声音 · 对白';
-  // The owner's new videos (not continuations) are rendered by Flow while it is up; images always are. Display only, never a choice.
-  const videoModel = flowInfo?.online ? flowInfo.video : (flowInfo?.video_api ? 'Gemini API · Omni 1.2 Flash' : '');
-  const flowVideo = !image && role === 'owner' && !parentId ? videoModel : '';
+  const topicRefs = currentTopic().refs || [];
+  $('promptMeta').textContent = image
+    ? '投喂产品图/参考图 → 可发散破局方向，或直接生成图片'
+    : '文字需求 + 产品/参考图 → 发散破局方向，或直接生成视频';
+  paintEnginePicker();
+  const usesH3 = !image && (Boolean(parentId) || videoEngine === 'h3' || (videoEngine === 'auto' && !flowInfo?.online && !flowInfo?.video_api));
+  const usesFlowOrApi = !image && !usesH3;
   $('videoDuration').hidden = image;
-  if ($('videoQuality')) $('videoQuality').hidden = image || !!flowVideo;
+  if ($('videoQuality')) $('videoQuality').hidden = image || !usesH3;
   $('imageCanvas').hidden = !image;
-  $('refBox').hidden = !(role === 'owner' && !parentId && (image || flowVideo));
-  $('refUse').hidden = image || !refs.length;
-  $('refHint').textContent = image
-    ? (refs.length ? '已上传参考图：下方文字作为修改要求，例如“把背景换成雨夜”（最多 4 张）。' : '可选：上传参考图，再用文字写修改要求（图生图）。')
-    : (refs.length ? (refUse() === 'frame' ? '第一段从这张图开始，之后逐段无缝衔接。' : `第一段按参考图保持人物、物体与风格一致（最多 ${flowInfo?.online ? 7 : 6} 张）。`) : '可选：上传首帧图或人物/物体/风格参考图。');
+  $('refBox').hidden = Boolean(parentId);
+  $('refUse').hidden = image || !topicRefs.length || Boolean(parentId) || videoEngine === 'h3';
 
-  for (const el of document.querySelectorAll('[name=creationKind]')) {
-    el.checked = el.value === creationKind;
+  const maxVideoRefs = (videoEngine === 'api' || !flowInfo?.online) ? 6 : 7;
+  if (topicRefs.length) {
+    if (image) {
+      $('refHint').textContent = `已投喂 ${topicRefs.length} 张素材图：发散创意会自动读图；直接生图或出概念图时自动作为视觉参考（最多取前 4 张）。`;
+    } else if (videoEngine === 'h3') {
+      $('refHint').textContent = `已投喂 ${topicRefs.length} 张素材图：发散创意和出概念图均会读图；当前选了 H3 GPU，直接生视频时将仅用文字。`;
+    } else if (refUse() === 'frame') {
+      $('refHint').textContent = `已投喂 ${topicRefs.length} 张素材图：发散创意会自动读图；直接生视频时以第 1 张作为首帧。`;
+    } else {
+      $('refHint').textContent = `已投喂 ${topicRefs.length} 张素材图：发散创意会自动读图；直接生视频时按前 ${Math.min(topicRefs.length, maxVideoRefs)} 张保持人物/产品/风格一致。`;
+    }
+  } else {
+    $('refHint').textContent = '支持拖入或上传产品图、参考图（PNG/JPG）：AI 发散创意时会自动看图找切口，生图/拉样片也可直接复用。';
   }
-  for (const el of document.querySelectorAll('[name=imageAspect]')) {
-    el.checked = el.value === imageAspect;
-  }
-  for (const el of document.querySelectorAll('[name=videoQuality]')) {
-    el.checked = el.value === videoQuality;
+
+  for (const el of document.querySelectorAll('[name=creationKind]')) el.checked = el.value === creationKind;
+  for (const el of document.querySelectorAll('[name=imageAspect]')) el.checked = el.value === imageAspect;
+  for (const el of document.querySelectorAll('[name=videoQuality]')) el.checked = el.value === videoQuality;
+
+  const submitBtn = $('submit');
+  if (submitBtn && !submitBtn.dataset.busy) {
+    submitBtn.textContent = image ? '直接生成图片 →' : '直接生成视频 →';
   }
 
   const hint = $('qualityHint');
   if (hint) {
-    const wake = !image && !flowVideo && onlineModes && !onlineModes.includes('quantized') ? ' 提交后自动唤醒 GPU。' : '';
+    const wake = !image && usesH3 && onlineModes && !onlineModes.includes('quantized') ? ' 提交后自动唤醒 GPU。' : '';
     const qNote = videoQuality === 'fast'
       ? '草样 448p（8步极速，出片最快，适合先试创意）'
       : videoQuality === 'hd'
         ? '精修 768p（20步完整去噪，画质最细腻但耗时较长）'
         : '极速 768p（8步加速，保持 768p 高清同时提速 2.5×）';
     hint.textContent = image
-      ? (flowInfo?.image ? flowInfo.image + ' · ' : '') + '写下简短画面想法即可，系统会自动补全构图与光影细节。'
-      : flowVideo
-        ? flowVideo + ' · 10–120 秒，按 10/15 秒分段，段间无缝衔接 · 可写明「竖屏」。'
+      ? '不确定拍什么？点「发散破局方向」让 AI 结合文字和图片找出意想不到的商业方案；已有明确画面也可直接生图。'
+      : usesFlowOrApi
+        ? '10–120 秒无缝分段 · 推荐先「发散破局方向」看视觉概念图再拍板，或直接生成视频。'
         : qNote + ' · 可写明「竖屏」或「保留原声」。' + wake;
   }
 }
 
-const refUse = () => document.querySelector('[name=refUse]:checked')?.value || 'frame';
-
 function paintRefs() {
   const box = $('refThumbs');
-  box.replaceChildren(...refs.map((r, i) => {
+  const list = currentTopic().refs || [];
+  box.replaceChildren(...list.map((r, i) => {
     const b = document.createElement('button');
-    b.type = 'button'; b.className = 'refThumb'; b.title = '点击移除';
-    const im = document.createElement('img'); im.src = r.url; im.alt = '参考图 ' + (i + 1);
-    b.append(im);
-    b.onclick = () => { URL.revokeObjectURL(r.url); refs.splice(i, 1); paintRefs(); paintMode(); };
+    b.type = 'button';
+    b.className = 'refThumb';
+    b.title = '点击移除这张素材图';
+    if (r.thumb) {
+      const im = document.createElement('img');
+      im.src = r.thumb;
+      im.alt = '素材图 ' + (i + 1);
+      b.append(im);
+    } else {
+      const span = tx('span', `图${i + 1}`, 'micro');
+      span.style.padding = '12px 10px';
+      span.style.display = 'inline-block';
+      b.append(span);
+    }
+    b.onclick = () => {
+      currentTopic().refs.splice(i, 1);
+      paintRefs();
+      paintMode();
+      renderTopicTray();
+      changed();
+    };
     return b;
   }));
 }
 
-function dropRefs() {
-  for (const r of refs) URL.revokeObjectURL(r.url);
-  refs = []; paintRefs();
-}
-
 async function addRefs(files) {
+  const topic = currentTopic();
+  const validFiles = [...files].filter(f => f && (/^image\/(png|jpeg)$/.test(f.type || '') || /\.(png|jpe?g)$/i.test(f.name || '')));
+  if (!validFiles.length) {
+    showFormMsg('请上传 PNG 或 JPG 格式的图片。', 3500);
+    return;
+  }
   try {
-    for (const f of files) {
-      if (refs.length >= (creationKind === 'image' ? 4 : (flowInfo?.online ? 7 : 6))) throw new Error('参考图已达上限');
-      const res = await fetch('api/upload', { method: 'POST', credentials: 'same-origin', body: f });
+    const maxN = 7;
+    for (const f of validFiles) {
+      if (topic.refs.length >= maxN) throw new Error('单个主题最多投喂 7 张素材图');
+      const [res, thumb] = await Promise.all([
+        fetch('api/upload', { method: 'POST', credentials: 'same-origin', body: f }),
+        makeThumbDataUrl(f, 240)
+      ]);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || '上传失败');
-      refs.push({ id: data.id, url: URL.createObjectURL(f) });
+      topic.refs.push({ id: data.id, thumb });
     }
+    changed();
   } catch (e) {
-    showFormMsg(e.message);
+    showFormMsg(e.message, 5000);
   }
-  paintRefs(); paintMode();
+  paintRefs();
+  paintMode();
+  renderTopicTray();
+}
+
+async function addRefFromJob(j) {
+  if (!j || jobKind(j) !== 'image' || !j.media_ready) return;
+  const topic = currentTopic();
+  try {
+    if (topic.refs.length >= 7) throw new Error('当前主题参考图已达 7 张上限，请先点击上方缩略图移除不需要的图');
+    const tok = j.watch_token || jobToken(j.id);
+    const [data, thumb] = await Promise.all([
+      api('refs/from-job', { job_id: j.id, ...(tok ? { watch_token: tok } : {}) }),
+      makeThumbDataUrl(mediaUrl(j), 240)
+    ]);
+    topic.refs.push({ id: data.id, thumb: thumb || mediaUrl(j) });
+    paintRefs();
+    paintMode();
+    renderTopicTray();
+    changed();
+    showFormMsg('已将该图片加入当前主题参考图，可用于发散创意、图生图或图生视频。', 4500);
+    $('refBox').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  } catch (e) {
+    showJobsMsg(e.message);
+  }
+}
+
+function attachImageJobToDirection(j) {
+  const topic = currentTopic();
+  if (!topic.directions.length) {
+    showJobsMsg('当前主题还没有发散方向，请先点击上方「发散破局方向」。', 4000);
+    return;
+  }
+  const target = topic.directions.find(d => d.starred) || topic.directions[0];
+  const tok = j.watch_token || jobToken(j.id) || '';
+  if (!target.imageJobs.some(x => x.id === j.id)) {
+    target.imageJobs.push({ id: j.id, token: tok });
+  }
+  changed();
+  renderExploreStage();
+  renderTopicTray();
+  showFormMsg(`已将该概念图挂入方向「${target.title}」。`, 4000);
+  $('exploreStage').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function startTopicFromJob(j) {
+  const brief = (j.brief || j.prompt || '').trim();
+  const fresh = newTopic({
+    title: brief.slice(0, 18),
+    brief,
+    kind: jobKind(j),
+    videoEngine,
+    imageEngine,
+    aspect: inferAspectFromJob(j),
+    quality: videoQuality,
+    seconds: jobKind(j) === 'image' ? 15 : snapDuration(j.seconds)
+  });
+  topics.unshift(fresh);
+  loadTopicIntoDom(fresh);
+  save('已新建主题');
+  showFormMsg('已用该作品的创意新建主题，点击「发散破局方向」即可延伸更多方案。', 4500);
+  $('desk').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 function durations() {
@@ -263,7 +796,7 @@ function durations() {
 
 function syncComposerMeta() {
   const len = $('prompt').value.length;
-  $('count').textContent = len + ' / 4000';
+  $('count').textContent = len + ' / 8000';
   $('clearPrompt').hidden = !len && !parentId;
 }
 
@@ -289,6 +822,759 @@ function showJobsMsg(text, autoHideMs = 4500) {
   }
 }
 
+// ---------- Creative Exploration & Branching Tree ----------
+async function exploreDirections(parentDir = null, steerText = '') {
+  if (exploringBusy) return;
+  const topic = currentTopic();
+  const brief = $('prompt').value.trim();
+  const refIds = (topic.refs || []).map(r => r.id).slice(0, 4);
+  if (!brief && !parentDir && !refIds.length) {
+    showFormMsg('先输入客户需求、主题文字，或拖入/上传产品参考图，再点「发散破局方向」。', 4500);
+    $('prompt').focus();
+    return;
+  }
+
+  const busyKey = parentDir ? 'branch:' + parentDir.id : 'root';
+  exploringBusy = true;
+  busyDirActions.add(busyKey);
+
+  const mainBtn = $('exploreBtn');
+  const moreBtn = $('exploreMoreBtn');
+  if (mainBtn) {
+    mainBtn.disabled = true;
+    mainBtn.dataset.busy = '1';
+    if (!parentDir) mainBtn.textContent = 'AI 正在读图与构思破局方向…';
+  }
+  if (moreBtn) moreBtn.disabled = true;
+  if (parentDir) renderExploreStage();
+
+  try {
+    const existingTitles = (topic.directions || []).map(d => d.title).filter(Boolean).slice(-24);
+    const payload = {
+      brief,
+      style: ($('styleAnchorInput')?.value || topic.styleAnchor || '').trim(),
+      refs: refIds,
+      existing_titles: existingTitles,
+      ...(steerText ? { steer: steerText.trim() } : {}),
+      ...(parentDir ? {
+        parent_angle: {
+          title: parentDir.title,
+          why_unexpected: parentDir.why_unexpected,
+          visual_metaphor: parentDir.visual_metaphor,
+          hook_line: parentDir.hook_line
+        }
+      } : {})
+    };
+    const res = await api('inspire', payload);
+    if (!parentDir) {
+      if (res.topic_title && !topic.title) topic.title = res.topic_title;
+      else if (res.topic_title && !topic.directions.length) topic.title = res.topic_title;
+      if (res.diagnosis) topic.diagnosis = res.diagnosis;
+      if (res.style_anchor && !topic.styleAnchor) {
+        topic.styleAnchor = res.style_anchor;
+        if ($('styleAnchorInput')) $('styleAnchorInput').value = res.style_anchor;
+      }
+    }
+    const created = (res.directions || []).map(item => newDirection({
+      ...item,
+      parentId: parentDir ? parentDir.id : ''
+    }));
+    if (!created.length) throw new Error('未能产出新的创意方向，请再试一次。');
+    topic.directions.push(...created);
+    if (parentDir) {
+      openSteerDirs.delete(parentDir.id);
+      steerDrafts.delete(parentDir.id);
+    }
+    changed();
+    renderExploreStage();
+    renderTopicTray();
+    showFormMsg(
+      parentDir
+        ? `已顺着「${parentDir.title}」延展出 ${created.length} 个新方向，可直接出概念图或动态样片。`
+        : `已产出 ${created.length} 个破局方向！点击卡片即可「出概念图」「出动态样片」或「顺着往下拓」。`,
+      5500
+    );
+    if (parentDir) {
+      const branchEl = document.querySelector(`[data-branch-of="${parentDir.id}"]`);
+      if (branchEl) branchEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } else {
+      $('exploreStage').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  } catch (e) {
+    showFormMsg(e.message || '创意发散失败，请重试。', 6000);
+  } finally {
+    exploringBusy = false;
+    busyDirActions.delete(busyKey);
+    if (mainBtn) {
+      mainBtn.disabled = false;
+      delete mainBtn.dataset.busy;
+      mainBtn.textContent = '✦ 发散破局方向 →';
+    }
+    if (moreBtn) moreBtn.disabled = false;
+    renderExploreStage();
+  }
+}
+
+async function generateDirectionImage(dir) {
+  const key = 'img:' + dir.id;
+  if (busyDirActions.has(key)) return;
+  const topic = currentTopic();
+  const basePrompt = (dir.image_prompt || dir.visual_metaphor || dir.title || '').trim();
+  if (!basePrompt) {
+    showFormMsg('这个方向缺少画面描述。', 3500);
+    return;
+  }
+  const fullPrompt = combineWithStyle(topic.styleAnchor, basePrompt).slice(0, 8000);
+  const aspect = inferAspectFromStyle(topic.styleAnchor + ' ' + basePrompt) || imageAspect;
+  const refIds = (topic.refs || []).map(r => r.id).slice(0, 4);
+
+  busyDirActions.add(key);
+  patchExploreMediaOnly();
+  renderExploreStage(true);
+  try {
+    let r;
+    let droppedExpiredRefs = false;
+    try {
+      r = await api('create', {
+        prompt: fullPrompt,
+        kind: 'image',
+        engine: imageEngine,
+        aspect,
+        seconds: 0,
+        ...(refIds.length ? { refs: refIds } : {}),
+        request_id: crypto.randomUUID()
+      });
+    } catch (err) {
+      if (refIds.length && String(err?.message || '').includes('参考图无效或已过期')) {
+        droppedExpiredRefs = true;
+        r = await api('create', {
+          prompt: fullPrompt,
+          kind: 'image',
+          engine: imageEngine,
+          aspect,
+          seconds: 0,
+          request_id: crypto.randomUUID()
+        });
+      } else {
+        throw err;
+      }
+    }
+    rememberJobs([r.job]);
+    dir.imageJobs.push({ id: r.job.id, token: r.job.watch_token || '' });
+    changed();
+    setWorkKind('image', true);
+    showFormMsg(
+      droppedExpiredRefs
+        ? `原参考图已超过有效期，已按文字描述为「${dir.title}」提交概念图生成。`
+        : `已为「${dir.title}」提交概念图，生成后将直接展示在方向卡片中。`,
+      5000
+    );
+    watchJob(r.job);
+    await refresh();
+  } catch (e) {
+    showFormMsg(e.message, 5500);
+  } finally {
+    busyDirActions.delete(key);
+    renderExploreStage(true);
+  }
+}
+
+async function generateDirectionVideo(dir, specificImgJob = null) {
+  const key = 'vid:' + dir.id;
+  if (busyDirActions.has(key)) return;
+  const topic = currentTopic();
+  const basePrompt = (dir.video_prompt || dir.visual_metaphor || dir.title || '').trim();
+  if (!basePrompt) {
+    showFormMsg('这个方向缺少动态画面描述。', 3500);
+    return;
+  }
+  const fullPrompt = combineWithStyle(topic.styleAnchor, basePrompt).slice(0, 8000);
+  const sec = dir.recommended_seconds === 10 ? 10 : 15;
+
+  busyDirActions.add(key);
+  renderExploreStage(true);
+  try {
+    let frameId = '';
+    const candidateImg = specificImgJob || (() => {
+      for (const ref of [...(dir.imageJobs || [])].reverse()) {
+        const j = findJobById(ref.id);
+        if (j && j.state === 'done' && j.media_ready) return j;
+      }
+      return null;
+    })();
+
+    if (candidateImg && videoEngine !== 'h3') {
+      const tok = candidateImg.watch_token || jobToken(candidateImg.id);
+      try {
+        const refRes = await api('refs/from-job', { job_id: candidateImg.id, ...(tok ? { watch_token: tok } : {}) });
+        frameId = refRes.id;
+      } catch {
+        frameId = '';
+      }
+    }
+
+    const r = await api('create', {
+      prompt: fullPrompt,
+      kind: 'video',
+      engine: videoEngine,
+      quality: videoQuality,
+      precision: modelMode,
+      seconds: sec,
+      shots: [{ seconds: sec, prompt: fullPrompt, ...(frameId ? { frame: frameId } : {}) }],
+      request_id: crypto.randomUUID()
+    });
+    rememberJobs([r.job]);
+    dir.videoJobs.push({ id: r.job.id, token: r.job.watch_token || '' });
+    changed();
+    setWorkKind('video', true);
+    showFormMsg(
+      frameId
+        ? `已基于概念帧为「${dir.title}」提交 ${sec} 秒动态样片！`
+        : `已为「${dir.title}」提交 ${sec} 秒动态样片！`,
+      5000
+    );
+    watchJob(r.job);
+    await refresh();
+  } catch (e) {
+    showFormMsg(e.message, 5500);
+  } finally {
+    busyDirActions.delete(key);
+    renderExploreStage(true);
+  }
+}
+
+function buildDirectionMedia(dir) {
+  const wrap = tx('div', '', 'cardMedia');
+  wrap.dataset.dirMedia = dir.id;
+  const imgList = dir.imageJobs || [];
+  const vidList = dir.videoJobs || [];
+  if (!imgList.length && !vidList.length) return null;
+
+  for (let idx = 0; idx < imgList.length; idx++) {
+    const ref = imgList[idx];
+    const j = findJobById(ref.id);
+    const tile = tx('div', '', 'mediaTile');
+    if (j && j.state === 'done' && j.media_ready) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mediaThumbBtn';
+      btn.title = '点击放大查看概念图';
+      const im = document.createElement('img');
+      im.src = mediaUrl(j);
+      im.alt = dir.title + ' 概念图';
+      btn.append(im);
+      btn.onclick = () => openPreview(j);
+
+      const foot = tx('div', '', 'mediaTileFoot');
+      foot.append(tx('span', '概念帧', 'micro'));
+      const acts = tx('span', '');
+      acts.style.display = 'inline-flex';
+      acts.style.gap = '4px';
+      acts.style.alignItems = 'center';
+      if (videoEngine !== 'h3') {
+        const animBtn = tx('button', busyDirActions.has('vid:' + dir.id) ? '提交中…' : '▶ 拉动样片', 'mediaTileBtn');
+        animBtn.type = 'button';
+        animBtn.disabled = busyDirActions.has('vid:' + dir.id);
+        animBtn.title = '以这张概念帧为首帧生成动态样片';
+        animBtn.onclick = () => generateDirectionVideo(dir, j);
+        acts.append(animBtn);
+      }
+      const rm = tx('button', '×', 'topicDel');
+      rm.type = 'button';
+      rm.title = '从卡片移除';
+      rm.onclick = () => {
+        dir.imageJobs.splice(idx, 1);
+        changed();
+        renderExploreStage(true);
+        renderTopicTray();
+      };
+      acts.append(rm);
+      foot.append(acts);
+      tile.append(btn, foot);
+    } else {
+      const pend = tx('div', '', 'mediaPending');
+      const st = j ? (states[j.state] || j.state) : '同步中';
+      const detail = j?.state === 'failed'
+        ? (j.message || '生成未完成')
+        : j?.state === 'running'
+          ? `生成概念图中${j.progress ? ' ' + j.progress + '%' : '…'}`
+          : `概念图 · ${st}`;
+      pend.append(tx('span', detail));
+      const foot = tx('div', '', 'mediaTileFoot');
+      foot.append(tx('span', '概念帧', 'micro'));
+      const rm = tx('button', '×', 'topicDel');
+      rm.type = 'button';
+      rm.title = '移除记录';
+      rm.onclick = () => {
+        dir.imageJobs.splice(idx, 1);
+        changed();
+        renderExploreStage(true);
+      };
+      foot.append(rm);
+      tile.append(pend, foot);
+    }
+    wrap.append(tile);
+  }
+
+  for (let idx = 0; idx < vidList.length; idx++) {
+    const ref = vidList[idx];
+    const j = findJobById(ref.id);
+    const tile = tx('div', '', 'mediaTile');
+    if (j && j.state === 'done' && j.media_ready) {
+      const pend = tx('div', '', 'mediaPending');
+      const play = tx('button', `▶ 播放样片 · ${j.seconds || dir.recommended_seconds}秒`, 'mediaVideoBadge');
+      play.type = 'button';
+      play.onclick = () => openPreview(j);
+      pend.append(play);
+      const foot = tx('div', '', 'mediaTileFoot');
+      foot.append(tx('span', j.gpu || '动态样片', 'micro'));
+      const acts = tx('span', '');
+      acts.style.display = 'inline-flex';
+      acts.style.gap = '6px';
+      acts.style.alignItems = 'center';
+      const rawUrl = mediaUrl(j);
+      const dl = tx('a', '下载', 'mediaTileBtn');
+      dl.href = rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'download=1';
+      dl.download = `映室-${dir.title.slice(0, 12)}-${j.id.slice(0, 6)}.mp4`;
+      const rm = tx('button', '×', 'topicDel');
+      rm.type = 'button';
+      rm.title = '从卡片移除';
+      rm.onclick = () => {
+        dir.videoJobs.splice(idx, 1);
+        changed();
+        renderExploreStage(true);
+        renderTopicTray();
+      };
+      acts.append(dl, rm);
+      foot.append(acts);
+      tile.append(pend, foot);
+    } else {
+      const pend = tx('div', '', 'mediaPending');
+      const st = j ? (states[j.state] || j.state) : '同步中';
+      const detail = j?.state === 'failed'
+        ? (j.message || '样片未完成')
+        : j?.state === 'running'
+          ? `生成样片中${j.progress ? ' ' + j.progress + '%' : '…'}`
+          : `动态样片 · ${st}`;
+      pend.append(tx('span', detail));
+      const foot = tx('div', '', 'mediaTileFoot');
+      foot.append(tx('span', `${dir.recommended_seconds}秒样片`, 'micro'));
+      const rm = tx('button', '×', 'topicDel');
+      rm.type = 'button';
+      rm.title = '移除记录';
+      rm.onclick = () => {
+        dir.videoJobs.splice(idx, 1);
+        changed();
+        renderExploreStage(true);
+      };
+      foot.append(rm);
+      tile.append(pend, foot);
+    }
+    wrap.append(tile);
+  }
+
+  return wrap;
+}
+
+function patchExploreMediaOnly() {
+  const topic = currentTopic();
+  const dirMap = new Map((topic.directions || []).map(d => [d.id, d]));
+  for (const card of document.querySelectorAll('.angleCard[data-dir-id]')) {
+    const dir = dirMap.get(card.dataset.dirId);
+    if (!dir) continue;
+    const oldMedia = card.querySelector('.cardMedia');
+    const nextMedia = buildDirectionMedia(dir);
+    if (oldMedia && nextMedia) oldMedia.replaceWith(nextMedia);
+    else if (oldMedia && !nextMedia) oldMedia.remove();
+    else if (!oldMedia && nextMedia) {
+      const fold = card.querySelector('.anglePromptFold');
+      if (fold) card.insertBefore(nextMedia, fold);
+      else card.append(nextMedia);
+    }
+  }
+}
+
+function removeDirectionWithDescendants(topic, id) {
+  const toDelete = new Set([id]);
+  let growing = true;
+  while (growing) {
+    growing = false;
+    for (const d of topic.directions) {
+      if (!toDelete.has(d.id) && toDelete.has(d.parentId)) {
+        toDelete.add(d.id);
+        growing = true;
+      }
+    }
+  }
+  topic.directions = topic.directions.filter(d => !toDelete.has(d.id));
+  for (const x of toDelete) {
+    openSteerDirs.delete(x);
+    openPromptDirs.delete(x);
+    steerDrafts.delete(x);
+  }
+}
+
+function buildAngleCard(dir, childCount) {
+  const topic = currentTopic();
+  const card = tx('article', '', 'angleCard' + (dir.starred ? ' isStarred' : ''));
+  card.dataset.dirId = dir.id;
+
+  const head = tx('div', '', 'angleHead');
+  const tags = tx('div', '', 'angleTags');
+  tags.append(tx('span', dir.tag || '破局角度', 'angleTag'));
+  tags.append(tx('span', `${dir.recommended_seconds || 15}秒样片`, 'angleSec'));
+  if (childCount > 0) tags.append(tx('span', `已延展 ${childCount} 支`, 'angleSec'));
+
+  const tools = tx('div', '', 'angleHeadTools');
+  const starBtn = tx('button', dir.starred ? '★ 已选入提案' : '☆ 选入提案', 'starBtn');
+  starBtn.type = 'button';
+  starBtn.setAttribute('aria-pressed', String(Boolean(dir.starred)));
+  starBtn.onclick = () => {
+    dir.starred = !dir.starred;
+    changed();
+    renderExploreStage();
+  };
+  const delBtn = tx('button', '×', 'topicDel');
+  delBtn.type = 'button';
+  delBtn.title = '移除此方向';
+  delBtn.onclick = () => {
+    removeDirectionWithDescendants(topic, dir.id);
+    changed();
+    renderExploreStage();
+    renderTopicTray();
+  };
+  tools.append(starBtn, delBtn);
+  head.append(tags, tools);
+  card.append(head);
+
+  card.append(tx('h4', dir.title, 'angleTitle'));
+  if (dir.why_unexpected) card.append(tx('p', dir.why_unexpected, 'angleWhy'));
+
+  const block = tx('div', '', 'angleBlock');
+  const visRow = tx('div', '', 'angleBlockRow');
+  visRow.append(tx('b', '标志性视觉画面'), tx('span', dir.visual_metaphor));
+  block.append(visRow);
+  if (dir.hook_line) {
+    const hookRow = tx('div', '', 'angleBlockRow');
+    hookRow.append(tx('b', '开场 5 秒金句 / 旁白'), tx('span', `“${dir.hook_line}”`, 'hookQuote'));
+    block.append(hookRow);
+  }
+  card.append(block);
+
+  const mediaEl = buildDirectionMedia(dir);
+  if (mediaEl) card.append(mediaEl);
+
+  const fold = document.createElement('details');
+  fold.className = 'anglePromptFold';
+  fold.open = openPromptDirs.has(dir.id);
+  fold.ontoggle = () => {
+    if (fold.open) openPromptDirs.add(dir.id);
+    else openPromptDirs.delete(dir.id);
+  };
+  fold.append(tx('summary', '微调生图 / 样片提示词'));
+  const foldBody = tx('div', '', 'anglePromptBody');
+  const imgLbl = tx('label', '概念图提示词');
+  const imgTa = document.createElement('textarea');
+  imgTa.rows = 2;
+  imgTa.value = dir.image_prompt || '';
+  imgTa.oninput = () => { dir.image_prompt = imgTa.value; changed(); };
+  const vidLbl = tx('label', '动态样片提示词');
+  const vidTa = document.createElement('textarea');
+  vidTa.rows = 2;
+  vidTa.value = dir.video_prompt || '';
+  vidTa.oninput = () => { dir.video_prompt = vidTa.value; changed(); };
+  foldBody.append(imgLbl, imgTa, vidLbl, vidTa);
+  fold.append(foldBody);
+  card.append(fold);
+
+  if (openSteerDirs.has(dir.id)) {
+    const steerBox = tx('div', '', 'steerBox');
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.placeholder = '指定延展方向（例如：更克制冷峻 / 加入人物互动；留空自动深挖）';
+    inp.value = steerDrafts.get(dir.id) || '';
+    inp.oninput = () => steerDrafts.set(dir.id, inp.value);
+    const go = tx('button', busyDirActions.has('branch:' + dir.id) ? '延展中…' : '生成子分支 →', 'primary compactBtn');
+    go.type = 'button';
+    go.disabled = exploringBusy;
+    go.onclick = () => exploreDirections(dir, inp.value);
+    inp.onkeydown = e => {
+      if (e.key === 'Enter' && !exploringBusy) {
+        e.preventDefault();
+        go.click();
+      }
+    };
+    steerBox.append(inp, go);
+    card.append(steerBox);
+  }
+
+  const acts = tx('div', '', 'angleActions');
+  const imgBusy = busyDirActions.has('img:' + dir.id);
+  const imgBtn = tx('button', imgBusy ? '提交概念图中…' : (dir.imageJobs.length ? '再出概念图' : '出概念图'), 'actBtn actPrimary');
+  imgBtn.type = 'button';
+  imgBtn.disabled = imgBusy;
+  imgBtn.onclick = () => generateDirectionImage(dir);
+
+  const readyImg = [...(dir.imageJobs || [])].reverse().map(x => findJobById(x.id)).find(j => j && j.state === 'done' && j.media_ready);
+  const vidBusy = busyDirActions.has('vid:' + dir.id);
+  const vidLabel = vidBusy
+    ? '提交样片中…'
+    : (readyImg && videoEngine !== 'h3' ? '以此帧拉动样片' : '出动态样片');
+  const vidBtn = tx('button', vidLabel, 'actBtn');
+  vidBtn.type = 'button';
+  vidBtn.disabled = vidBusy;
+  vidBtn.onclick = () => generateDirectionVideo(dir, readyImg || null);
+
+  const branchBusy = busyDirActions.has('branch:' + dir.id);
+  const branchBtn = tx('button', branchBusy ? '延展中…' : (openSteerDirs.has(dir.id) ? '收起延展' : '顺着往下拓'), 'actBtn');
+  branchBtn.type = 'button';
+  branchBtn.disabled = branchBusy;
+  branchBtn.onclick = () => {
+    if (openSteerDirs.has(dir.id)) openSteerDirs.delete(dir.id);
+    else openSteerDirs.add(dir.id);
+    renderExploreStage();
+    if (openSteerDirs.has(dir.id)) {
+      const inp = document.querySelector(`.angleCard[data-dir-id="${dir.id}"] .steerBox input`);
+      if (inp) inp.focus();
+    }
+  };
+
+  acts.append(imgBtn, vidBtn, branchBtn);
+  card.append(acts);
+  return card;
+}
+
+function renderBranchGroup(items, byParent, depth = 0) {
+  const group = tx('div', '', 'branchGroup');
+  const grid = tx('div', '', 'branchGrid');
+  for (const d of items) {
+    const kids = byParent.get(d.id) || [];
+    grid.append(buildAngleCard(d, kids.length));
+  }
+  group.append(grid);
+
+  for (const d of items) {
+    const kids = byParent.get(d.id) || [];
+    if (!kids.length) continue;
+    const sub = tx('div', '', 'branchChildren');
+    sub.dataset.branchOf = d.id;
+    sub.append(tx('div', `↳ 延展自「${d.title}」（${kids.length} 个子方向）`, 'branchCrumb'));
+    sub.append(renderBranchGroup(kids, byParent, depth + 1));
+    group.append(sub);
+  }
+  return group;
+}
+
+function renderExploreStage(fromPoll = false) {
+  const topic = currentTopic();
+  const stage = $('exploreStage');
+  const tree = $('branchTree');
+  const hasDirs = (topic.directions || []).length > 0;
+  const showStage = hasDirs || Boolean(topic.diagnosis);
+
+  stage.hidden = !showStage;
+  if ($('exportPitchBtn')) $('exportPitchBtn').hidden = !hasDirs;
+  if ($('exportPitchBtn2')) $('exportPitchBtn2').hidden = !hasDirs;
+
+  if (!showStage) {
+    tree.replaceChildren();
+    return;
+  }
+
+  $('topicHeading').textContent = topicDisplayTitle(topic);
+  $('diagnosisText').textContent = topic.diagnosis || '已基于投喂需求拆解出破局方向，可继续出概念图、动态样片或顺着任意卡片往下拓展。';
+  if ($('styleAnchorInput') && document.activeElement !== $('styleAnchorInput')) {
+    $('styleAnchorInput').value = topic.styleAnchor || '';
+  }
+
+  const starredN = topic.directions.filter(d => d.starred).length;
+  const pitchLabel = starredN ? `导出甲方提案页（已选 ${starredN} 个）→` : '导出甲方提案页 →';
+  if ($('exportPitchBtn')) $('exportPitchBtn').textContent = starredN ? `导出甲方提案页 (${starredN})` : '导出甲方提案页';
+  if ($('exportPitchBtn2')) $('exportPitchBtn2').textContent = pitchLabel;
+
+  if (fromPoll && tree.contains(document.activeElement)) {
+    patchExploreMediaOnly();
+    return;
+  }
+
+  const idSet = new Set(topic.directions.map(d => d.id));
+  const byParent = new Map();
+  const roots = [];
+  for (const d of topic.directions) {
+    if (!d.parentId || !idSet.has(d.parentId)) {
+      roots.push(d);
+    } else {
+      if (!byParent.has(d.parentId)) byParent.set(d.parentId, []);
+      byParent.get(d.parentId).push(d);
+    }
+  }
+  tree.replaceChildren(roots.length ? renderBranchGroup(roots, byParent, 0) : tx('div', '点击上方「✦ 发散破局方向」生成破局创意卡片。', 'empty'));
+}
+
+// ---------- Client Pitch Standalone HTML Export ----------
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function fetchImageAsDataUrl(url) {
+  try {
+    const res = await fetch(url, { credentials: 'same-origin' });
+    if (!res.ok) return '';
+    const blob = await res.blob();
+    return await new Promise(resolve => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(typeof fr.result === 'string' ? fr.result : '');
+      fr.onerror = () => resolve('');
+      fr.readAsDataURL(blob);
+    });
+  } catch {
+    return '';
+  }
+}
+
+function downloadTextFile(filename, text, mime = 'text/plain;charset=utf-8') {
+  const blob = new Blob([text], { type: mime });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2500);
+}
+
+async function exportPitchHtml() {
+  const topic = currentTopic();
+  if (!topic.directions.length) {
+    showFormMsg('先发散出至少一个创意方向，再导出甲方提案页。', 3500);
+    return;
+  }
+  const btns = [$('exportPitchBtn'), $('exportPitchBtn2')].filter(Boolean);
+  for (const b of btns) b.disabled = true;
+  showFormMsg('正在打包视觉概念帧与提案页…');
+  try {
+    const starred = topic.directions.filter(d => d.starred);
+    const chosen = starred.length ? starred : topic.directions;
+    const dirMap = new Map(topic.directions.map(d => [d.id, d]));
+
+    const sectionsHtml = [];
+    for (let i = 0; i < chosen.length; i++) {
+      const d = chosen[i];
+      const parent = d.parentId ? dirMap.get(d.parentId) : null;
+      const imgsHtml = [];
+      for (const ref of d.imageJobs || []) {
+        const j = findJobById(ref.id);
+        if (!j || j.state !== 'done' || !j.media_ready) continue;
+        const abs = new URL(mediaUrl(j), location.href).href;
+        const dataUrl = await fetchImageAsDataUrl(mediaUrl(j));
+        imgsHtml.push(`<figure class="frame"><img src="${escapeHtml(dataUrl || abs)}" alt="${escapeHtml(d.title)} 概念帧"><figcaption>视觉概念帧</figcaption></figure>`);
+      }
+      const vidsHtml = [];
+      for (const ref of d.videoJobs || []) {
+        const j = findJobById(ref.id);
+        if (!j || j.state !== 'done' || !j.media_ready) continue;
+        const abs = new URL(mediaUrl(j), location.href).href;
+        vidsHtml.push(`<div class="videoCard"><video controls playsinline preload="metadata" src="${escapeHtml(abs)}"></video><div class="videoFoot"><span>${j.seconds || d.recommended_seconds} 秒动态概念样片</span><a href="${escapeHtml(abs)}" target="_blank" rel="noopener">打开 / 下载原片 ↗</a></div></div>`);
+      }
+
+      sectionsHtml.push(`
+        <article class="card">
+          <div class="cardTop">
+            <span class="num">${String(i + 1).padStart(2, '0')}</span>
+            <span class="pill">${escapeHtml(d.tag || '破局方向')}</span>
+            <span class="sec">${d.recommended_seconds || 15}s 建议样片</span>
+            ${parent ? `<span class="crumb">延展自：${escapeHtml(parent.title)}</span>` : ''}
+          </div>
+          <h2>${escapeHtml(d.title)}</h2>
+          ${d.why_unexpected ? `<p class="why">${escapeHtml(d.why_unexpected)}</p>` : ''}
+          <div class="grid2">
+            <div class="box"><h3>标志性视觉画面</h3><p>${escapeHtml(d.visual_metaphor)}</p></div>
+            ${d.hook_line ? `<div class="box"><h3>开场 5 秒旁白 / 金句</h3><p class="quote">“${escapeHtml(d.hook_line)}”</p></div>` : ''}
+          </div>
+          ${imgsHtml.length ? `<div class="mediaGrid">${imgsHtml.join('')}</div>` : ''}
+          ${vidsHtml.length ? `<div class="videoList">${vidsHtml.join('')}</div>` : ''}
+        </article>
+      `);
+    }
+
+    const title = topicDisplayTitle(topic);
+    const today = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const html = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(title)} · 创意视觉提案</title>
+<style>
+  :root{--bg:#101310;--panel:#171c18;--line:#2e382d;--ink:#eff1e8;--dim:#9ca899;--accent:#dff49c;--accent-ink:#1f2d11;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.68 -apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans CJK SC",sans-serif;padding:32px 20px 64px}
+  main{max-width:960px;margin:0 auto;display:grid;gap:22px}
+  header{border:1px solid #3c4a38;border-radius:16px;padding:28px 30px;background:linear-gradient(135deg,#1a2319,#121712)}
+  .kicker{font-size:12px;letter-spacing:.12em;color:var(--accent);text-transform:uppercase;margin-bottom:8px}
+  h1{margin:0 0 10px;font-size:32px;line-height:1.25;font-family:"Songti SC","Noto Serif CJK SC",serif}
+  .meta{color:var(--dim);font-size:13px}
+  .diag{margin-top:16px;padding:14px 16px;border-radius:10px;background:#111611;border-left:3px solid var(--accent)}
+  .diag b{display:block;font-size:12px;color:var(--accent);margin-bottom:4px}
+  .card{border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:24px 26px;break-inside:avoid}
+  .cardTop{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+  .num{font:12px ui-monospace,monospace;color:var(--accent-ink);background:var(--accent);padding:2px 8px;border-radius:6px;font-weight:700}
+  .pill{font-size:12px;color:var(--accent);background:#222e1d;border:1px solid #3e5533;padding:2px 9px;border-radius:999px}
+  .sec,.crumb{font-size:12px;color:var(--dim)}
+  .card h2{margin:0 0 8px;font-size:22px;line-height:1.35}
+  .why{margin:0 0 14px;color:#d1dcc9}
+  .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+  .box{background:#121712;border:1px solid #263025;border-radius:10px;padding:12px 14px}
+  .box h3{margin:0 0 4px;font-size:12px;color:#93a68c;font-weight:600}
+  .box p{margin:0;font-size:14px}
+  .quote{color:#ebf7cc;font-style:italic}
+  .mediaGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:16px}
+  .frame{margin:0;border:1px solid #2d382c;border-radius:10px;overflow:hidden;background:#0b0e0b}
+  .frame img{width:100%;display:block;aspect-ratio:16/10;object-fit:cover}
+  .frame figcaption{padding:7px 10px;font-size:12px;color:var(--dim)}
+  .videoList{display:grid;gap:12px;margin-top:14px}
+  .videoCard{border:1px solid #2d382c;border-radius:10px;overflow:hidden;background:#0d100d}
+  .videoCard video{width:100%;max-height:420px;display:block;background:#000}
+  .videoFoot{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;font-size:12.5px;color:var(--dim)}
+  .videoFoot a{color:var(--accent);text-decoration:none}
+  footer{text-align:center;color:#72806f;font-size:12px;margin-top:10px}
+  @media print{
+    body{background:#fff;color:#111;padding:0}
+    header,.card,.box,.diag,.frame{background:#fff!important;color:#111!important;border-color:#d5dbd3!important}
+    .why,.meta,.sec,.crumb,.frame figcaption{color:#444!important}
+    .pill,.num{background:#1f2d11!important;color:#fff!important}
+    .quote{color:#1f2d11!important}
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="kicker">FRAME ROOM · 商业创意与视觉提案</div>
+    <h1>${escapeHtml(title)}</h1>
+    <div class="meta">提案日期：${escapeHtml(today)} · 共 ${chosen.length} 套精选创意方向${topic.styleAnchor ? ' · 视觉基调：' + escapeHtml(topic.styleAnchor) : ''}</div>
+    ${topic.diagnosis ? `<div class="diag"><b>策略破局诊断</b>${escapeHtml(topic.diagnosis)}</div>` : ''}
+  </header>
+  ${sectionsHtml.join('\n')}
+  <footer>由映室（Frame Room）商业创意工作台生成 · 可直接浏览器打印为 PDF 交付客户</footer>
+</main>
+</body>
+</html>`;
+
+    const safeName = (title.replace(/[\\/:*?"<>|]/g, '_') || '映室创意提案') + '_商业提案.html';
+    downloadTextFile(safeName, html, 'text/html;charset=utf-8');
+    showFormMsg(`已导出甲方提案页（含 ${chosen.length} 个创意方向与离线概念图），可直接发给客户或打印为 PDF。`, 5500);
+  } catch (e) {
+    showFormMsg('导出提案页失败：' + (e?.message || '请重试'), 5000);
+  } finally {
+    for (const b of btns) b.disabled = false;
+  }
+}
+
+// ---------- Live direct-job storyboard (#boardCard) ----------
 function renderShotRows(container, list, isImage = false, writing = false) {
   container.replaceChildren();
   for (const [i, shot] of list.entries()) {
@@ -321,15 +1607,22 @@ function renderShots(j = boardJob) {
   const card = $('boardCard');
   const c = $('shots');
   const toggle = $('toggleShots');
+
   const view = cur?.shots || [];
   const writing = cur?.state === 'planning';
   const failed = cur?.state === 'failed';
   const isImage = cur ? cur.kind === 'image' : creationKind === 'image';
-  const empty = !writing && !view.length && !failed;
+  const hasExplore = (currentTopic().directions || []).length > 0;
+  const shouldShow = Boolean(cur && (writing || failed || (view.length && (isActiveState(cur.state) || !hasExplore))));
 
-  $('boardHeading').textContent = isImage ? '画面设计' : '分镜脚本';
-  card.dataset.empty = empty ? '1' : '0';
+  card.hidden = !shouldShow;
+  card.dataset.empty = shouldShow ? '0' : '1';
+  if (!shouldShow) {
+    c.replaceChildren();
+    return;
+  }
 
+  $('boardHeading').textContent = isImage ? '实时画面设计' : '实时分镜';
   $('shotLabel').textContent = writing
     ? '创作中'
     : view.length
@@ -347,14 +1640,9 @@ function renderShots(j = boardJob) {
     hint.textContent = isImage
       ? '正在扩写构图、光线、材质与细节…'
       : (view.length ? `已写出 ${view.length} 段分镜，正在继续丰富细节…` : '导演正在拆解并丰富分镜…');
-  } else if (view.length) {
+  } else {
     hint.hidden = true;
     hint.textContent = '';
-  } else {
-    hint.hidden = false;
-    hint.textContent = isImage
-      ? '提交简短创意，系统会补全完整画面描述。'
-      : '提交后，分镜会在这里逐段出现。';
   }
 
   const mobile = isMobileViewport();
@@ -367,9 +1655,7 @@ function renderShots(j = boardJob) {
   card.dataset.collapsed = collapsed ? '1' : '0';
   toggle.hidden = !canCollapse;
   if (canCollapse) {
-    toggle.textContent = collapsed
-      ? (isImage ? '展开描述' : `展开 ${view.length} 镜`)
-      : '收起';
+    toggle.textContent = collapsed ? (isImage ? '展开描述' : `展开 ${view.length} 镜`) : '收起';
   }
 
   renderShotRows(c, view, isImage, writing);
@@ -398,20 +1684,22 @@ async function watchJob(j) {
     }
     if (ticket !== watchToken) return;
     const idx = jobs.findIndex(x => x.id === j.id);
-    if (idx >= 0) {
-      jobs[idx] = j;
-      renderJobs();
-    }
+    if (idx >= 0) jobs[idx] = j;
+    else jobs.unshift(j);
+    renderJobs();
     renderShots(j);
+    renderExploreStage(true);
   }
   if (ticket === watchToken) await refresh();
 }
 
-function save(doneLabel = '草稿已保存') {
-  if (!logged) return Promise.resolve();
+function save(doneLabel = '本地已保存') {
   const v = version;
-  const data = {
+  syncActiveTopicFromDom();
+  const cur = currentTopic();
+  const draftData = {
     kind: creationKind,
+    engine: activeEngine(),
     aspect: imageAspect,
     precision: modelMode,
     quality: videoQuality,
@@ -423,11 +1711,14 @@ function save(doneLabel = '草稿已保存') {
   saveChain = saveChain.catch(() => {}).then(async () => {
     if (v < version) return;
     try {
-      if (role === 'owner') await api('draft', data);
-      else localWrite('draft', data);
+      await TopicStore.persist({ activeId: cur.id, topics });
+      localWrite('draft', draftData);
+      if (logged && role === 'owner') {
+        api('draft', draftData).catch(() => {});
+      }
       if (v === version) $('draftStatus').textContent = doneLabel;
     } catch {
-      if (v === version) $('draftStatus').textContent = '保存失败 · 请检查网络';
+      if (v === version) $('draftStatus').textContent = '本地保存受限';
     }
   });
   return saveChain;
@@ -437,9 +1728,10 @@ function changed() {
   requestId = null;
   version++;
   syncComposerMeta();
+  syncActiveTopicFromDom();
   $('draftStatus').textContent = '正在保存…';
   clearTimeout(timer);
-  timer = setTimeout(() => save('草稿已保存'), 550);
+  timer = setTimeout(() => save('本地已保存'), 350);
 }
 
 function clearComposer(statusLabel = '已清空', focusInput = true) {
@@ -456,20 +1748,7 @@ function clearComposer(statusLabel = '已清空', focusInput = true) {
   if (focusInput) $('prompt').focus();
 }
 
-function paintPrompt(d) {
-  creationKind = d?.kind === 'image' ? 'image' : 'video';
-  imageAspect = ['square', 'landscape', 'portrait'].includes(d?.aspect) ? d.aspect : 'landscape';
-  videoQuality = ['hd_fast', 'hd', 'fast'].includes(d?.quality) ? d.quality : 'hd_fast';
-  paintMode();
-  parentId = creationKind === 'image' ? '' : (d?.parent || '');
-  paintReply();
-  $('prompt').value = d?.brief || d?.prompt || '';
-  duration = snapDuration(d?.seconds);
-  syncComposerMeta();
-  durations();
-  if (d?.shots?.length) renderShots(d);
-}
-
+// ---------- Bottom Works Library ----------
 function detailDate(ts) {
   const n = Number(ts);
   if (!Number.isFinite(n) || n <= 0) return '';
@@ -489,7 +1768,10 @@ function fmtEta(sec) {
 }
 
 function conciseQueueMsg(j) {
-  if (j.renderer === 'flow') return '等待 Flow 生成…';
+  if (j.renderer === 'flow') {
+    const label = { api: 'Gemini API', gemini: 'Gemini API', openai: 'OpenAI' }[j.engine] || 'Flow';
+    return `等待 ${label} 生成…`;
+  }
   const msg = String(j.message || '');
   const prefix = j.recovering ? 'GPU 断线自动恢复 · ' : '';
   const pos = j.queue_position ? `第 ${j.queue_position} 位 · ` : '';
@@ -510,7 +1792,7 @@ function conciseRunStage(j) {
   if (j.recovering) return '任务回报中断，正在检查并自动恢复…';
   if (j.kind === 'image') {
     if (j.progress >= 92) return '正在保存图片…';
-    if (s.includes('领取任务')) return 'Flow 已接单，即将开始生图…';
+    if (s.includes('领取任务')) return '已接单，即将开始生图…';
     return '正在生成图片…';
   }
   const m = /^生成第 (\d+)\/(\d+) 镜$/.exec(s);
@@ -720,15 +2002,9 @@ function inferAspectFromJob(j) {
 }
 
 function buildPageItems(page, totalPages) {
-  if (totalPages <= 7) {
-    return Array.from({ length: totalPages }, (_, i) => i + 1);
-  }
-  if (page <= 4) {
-    return [1, 2, 3, 4, 5, '…', totalPages];
-  }
-  if (page >= totalPages - 3) {
-    return [1, '…', totalPages - 4, totalPages - 3, totalPages - 2, totalPages - 1, totalPages];
-  }
+  if (totalPages <= 7) return Array.from({ length: totalPages }, (_, i) => i + 1);
+  if (page <= 4) return [1, 2, 3, 4, 5, '…', totalPages];
+  if (page >= totalPages - 3) return [1, '…', totalPages - 4, totalPages - 3, totalPages - 2, totalPages - 1, totalPages];
   return [1, '…', page - 1, page, page + 1, '…', totalPages];
 }
 
@@ -788,7 +2064,6 @@ function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
   }
 
   controls.replaceChildren();
-
   const prev = tx('button', '上一页', 'pageBtn');
   prev.type = 'button';
   prev.disabled = page <= 1;
@@ -804,11 +2079,8 @@ function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
       const b = tx('button', String(item), 'pageBtn pageNum' + (item === page ? ' isCurrent' : ''));
       b.type = 'button';
       b.setAttribute('aria-label', `第 ${item} 页`);
-      if (item === page) {
-        b.setAttribute('aria-current', 'page');
-      } else {
-        b.onclick = () => goToPage(item);
-      }
+      if (item === page) b.setAttribute('aria-current', 'page');
+      else b.onclick = () => goToPage(item);
       controls.append(b);
     }
   }
@@ -821,15 +2093,11 @@ function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
 }
 
 function emptyLibraryText(isImage, curFilter) {
-  if (curFilter === 'active') {
-    return isImage ? '当前没有进行中的图片任务。' : '当前没有进行中的视频任务。';
-  }
-  if (curFilter === 'done') {
-    return isImage ? '还没有已完成的图片作品。' : '还没有已完成的视频成片。';
-  }
+  if (curFilter === 'active') return isImage ? '当前没有进行中的图片任务。' : '当前没有进行中的视频任务。';
+  if (curFilter === 'done') return isImage ? '还没有已完成的图片作品。' : '还没有已完成的视频成片。';
   return isImage
-    ? '还没有图片作品。在上方创作台选择「图片」写下创意，生成的图片会独立保存在这里。'
-    : '还没有视频成片。在上方创作台选择「视频」写下创意，生成的短片会独立保存在这里。';
+    ? '还没有图片作品。可以在创意方向卡中点「出概念图」，或在上方直接生图。'
+    : '还没有视频成片。可以在创意方向卡中点「出动态样片」，或在上方直接生成视频。';
 }
 
 async function rerunJob(j) {
@@ -844,6 +2112,7 @@ async function rerunJob(j) {
     const r = await api('create', {
       prompt: brief,
       kind: isImage ? 'image' : 'video',
+      engine: j.engine || 'auto',
       aspect: isImage ? inferAspectFromJob(j) : 'landscape',
       precision: modelMode,
       ...(isImage ? {} : { quality: ['hd_fast', 'hd', 'fast'].includes(j.quality) ? j.quality : videoQuality }),
@@ -886,7 +2155,7 @@ function fillComposerFromJob(j) {
   }
   $('prompt').value = brief;
   changed();
-  showFormMsg('已填入创意，可修改后重新提交。', 4000);
+  showFormMsg('已填入创意，可修改后重新发散或直接生成。', 4000);
   $('prompt').scrollIntoView({ behavior: 'smooth', block: 'center' });
   $('prompt').focus();
 }
@@ -898,34 +2167,34 @@ function buildJobCard(j) {
   const card = tx('div', '', 'job' + (expanded ? ' isExpanded' : '') + (failed ? ' isFailed' : ''));
   card.dataset.jobId = j.id;
 
-  // 1. Top row: state pill + timestamp
   const head = tx('div', '', 'jobHead');
   const pill = tx('span', j.recovering ? '自动恢复' : (states[j.state] || j.state), 'pill');
   pill.dataset.state = j.recovering ? 'queued' : j.state;
   head.append(pill, tx('span', detailDate(j.created), 'jobTime'));
   card.append(head);
 
-  // 2. Compact spec row
   const metaRow = tx('div', '', 'jobMetaRow');
   if (!isImage && j.parent) metaRow.append(tx('span', '续拍', 'seqBadge'));
   const specs = tx('span', '', 'specGroup');
-  const sh0 = j.shots?.[0];
   const specItems = isImage
     ? [
         aspectLabels[inferAspectFromJob(j)] || '横图',
+        j.engine && j.engine !== 'auto' ? ENGINE_BADGES[j.engine] : '',
         j.renderer === 'flow' && j.gpu ? j.gpu : ''
       ].filter(Boolean)
     : [
         (j.total_seconds || j.seconds) + ' 秒',
         j.shots?.length ? j.shots.length + ' 镜' : '',
         j.precision === 'bf16' ? 'BF16' : '',
-        j.renderer === 'flow' ? (j.gpu || '') : (j.quality === 'hd_fast' ? '极速 768p' : j.quality === 'fast' ? '草样 448p' : j.quality === 'hd' ? '精修 768p' : '')
+        j.engine && j.engine !== 'auto' ? ENGINE_BADGES[j.engine] : '',
+        j.renderer === 'flow'
+          ? (j.gpu || (j.engine === 'api' ? 'Gemini API' : 'Flow'))
+          : (j.quality === 'hd_fast' ? 'H3 · 极速 768p' : j.quality === 'fast' ? 'H3 · 草样 448p' : j.quality === 'hd' ? 'H3 · 精修 768p' : 'H3 GPU')
       ].filter(Boolean);
   for (const item of specItems) specs.append(tx('span', item, 'spec'));
   metaRow.append(specs);
   card.append(metaRow);
 
-  // 3. Prompt text (clamped to 2 lines, tap to expand/collapse)
   const fullTitle = j.brief || j.prompt || '未命名创意';
   const promptEl = tx('p', fullTitle, 'jobPrompt' + (openPromptJobs.has(j.id) ? ' isOpen' : ''));
   promptEl.title = '点击展开或收起完整提示词';
@@ -936,7 +2205,6 @@ function buildJobCard(j) {
   };
   card.append(promptEl);
 
-  // 3b. What Flow will cost (known once the director has split the video) and anything worth knowing: a fallback to the GPU, the seam check
   const segs = (j.shots || []).map(x => x.seconds).filter(n => n > 0);
   if (j.renderer === 'flow' && flowInfo?.online && !j.gpu?.startsWith('Gemini API') && !isImage && j.credits > 0 && (j.state === 'queued' || j.state === 'running')) {
     const n10 = segs.filter(n => n <= 10).length;
@@ -947,7 +2215,6 @@ function buildJobCard(j) {
     card.append(tx('p', line, 'statusLine' + (/回退|改用|跳变|未能/.test(line) ? ' statusWarn' : '')));
   }
 
-  // 4. Clean live progress / GPU preparation / status block
   if (j.preparation?.length && !j.sampling?.length && j.state !== 'planning') {
     preparationDetail(j.preparation, card);
   } else {
@@ -955,20 +2222,17 @@ function buildJobCard(j) {
     if (live) card.append(live);
   }
 
-  // 5. Optional inline storyboard / visual description view
   if (expanded && j.shots?.length) {
     const shotBox = tx('div', '', 'jobShots');
     renderShotRows(shotBox, j.shots, isImage, j.state === 'planning');
     card.append(shotBox);
   }
 
-  // 6. Action buttons (anchored to card bottom)
   const actions = tx('div', '', 'jobActions');
 
   if (j.state === 'done') {
     if (j.media_ready) {
-      const label = isImage ? '▶ 查看' : '▶ 播放';
-      const pb = tx('button', label, 'actBtn actPrimary');
+      const pb = tx('button', isImage ? '▶ 查看' : '▶ 播放', 'actBtn actPrimary');
       pb.type = 'button';
       pb.onclick = () => openPreview(j);
       actions.append(pb);
@@ -984,10 +2248,26 @@ function buildJobCard(j) {
 
     if (j.media_ready) {
       const rawUrl = mediaUrl(j);
-      const dl = tx('a', isImage ? '下载' : '下载', 'actBtn');
+      const dl = tx('a', '下载', 'actBtn');
       dl.href = rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'download=1';
       dl.download = '映室-' + j.id.slice(0, 8) + (isImage ? '.png' : '.mp4');
       actions.append(dl);
+    }
+
+    if (isImage && j.media_ready) {
+      const useRef = tx('button', '设为参考', 'actBtn');
+      useRef.type = 'button';
+      useRef.title = '加入当前主题素材图，用于发散创意、图生图或图生视频';
+      useRef.onclick = () => addRefFromJob(j);
+      actions.append(useRef);
+
+      if ((currentTopic().directions || []).length) {
+        const pinBtn = tx('button', '挂入当前方向', 'actBtn');
+        pinBtn.type = 'button';
+        pinBtn.title = '把这张图挂进当前创意方向卡里';
+        pinBtn.onclick = () => attachImageJobToDirection(j);
+        actions.append(pinBtn);
+      }
     }
 
     if (!isImage && j.media_ready) {
@@ -1025,9 +2305,7 @@ function buildJobCard(j) {
   }
 
   if (j.shots?.length) {
-    const btnText = isImage
-      ? (expanded ? '收起' : '描述')
-      : (expanded ? '收起' : `分镜(${j.shots.length})`);
+    const btnText = isImage ? (expanded ? '收起' : '描述') : (expanded ? '收起' : `分镜(${j.shots.length})`);
     const sb = tx('button', btnText, 'actBtn');
     sb.type = 'button';
     sb.onclick = () => {
@@ -1036,6 +2314,11 @@ function buildJobCard(j) {
       renderJobs();
     };
     actions.append(sb);
+
+    const toTopic = tx('button', '作为新主题发散', 'actBtn');
+    toTopic.type = 'button';
+    toTopic.onclick = () => startTopicFromJob(j);
+    actions.append(toTopic);
   }
 
   if (j.state === 'queued') {
@@ -1143,22 +2426,30 @@ function renderJobs() {
   const startIdx = (page - 1) * PAGE_SIZE;
   const pageItems = seen.slice(startIdx, startIdx + PAGE_SIZE);
 
-  for (const j of pageItems) {
-    c.append(buildJobCard(j));
-  }
-
+  for (const j of pageItems) c.append(buildJobCard(j));
   renderPager(seen.length, page, totalPages, startIdx, pageItems.length);
 }
 
 async function recoverGuestJobs(current) {
   const known = new Set(current.map(j => j.id));
-  const missing = localRead('tokens', []).filter(x => x?.id && x?.token && !known.has(x.id)).slice(-6);
+  const wanted = new Map();
+  for (const x of localRead('tokens', []).slice(-12)) {
+    if (x?.id && x?.token && !known.has(x.id)) wanted.set(x.id, x.token);
+  }
+  const cur = currentTopic();
+  for (const d of cur.directions || []) {
+    for (const ref of [...(d.imageJobs || []), ...(d.videoJobs || [])]) {
+      const tok = ref.token || jobToken(ref.id);
+      if (ref.id && tok && !known.has(ref.id)) wanted.set(ref.id, tok);
+    }
+  }
+  const missing = [...wanted.entries()].slice(0, 16);
   if (!missing.length) return current;
-  const found = await Promise.all(missing.map(async x => {
+  const found = await Promise.all(missing.map(async ([id, tok]) => {
     try {
-      return (await api('creation/' + encodeURIComponent(x.id) + '?token=' + encodeURIComponent(x.token))).job;
+      return (await api('creation/' + encodeURIComponent(id) + '?token=' + encodeURIComponent(tok))).job;
     } catch (e) {
-      if (String(e?.message || '').includes('没有此任务')) forgetJobToken(x.id);
+      if (String(e?.message || '').includes('没有此任务')) forgetJobToken(id);
       return null;
     }
   }));
@@ -1205,11 +2496,16 @@ async function refresh(first = false) {
     }
 
     if (first || prev !== role) {
-      const local = localRead('draft', null);
-      const draft = owner ? (d.draft || (local ? { ...local, parent: '' } : null)) : local;
-      paintPrompt(draft);
-      $('draftStatus').textContent = (draft?.brief || draft?.prompt) ? '草稿已恢复' : '自动保存草稿';
-      if (owner && !d.draft && draft) changed();
+      if (!topics.length) {
+        const local = localRead('draft', null);
+        const draft = owner ? (d.draft || (local ? { ...local, parent: '' } : null)) : local;
+        topics = [newTopic(draft || {})];
+        loadTopicIntoDom(topics[0]);
+      } else if (first) {
+        loadTopicIntoDom(currentTopic());
+      }
+      const cur = currentTopic();
+      $('draftStatus').textContent = (cur.brief || cur.directions.length) ? '本地项目已恢复' : '本地自动保存';
       const current = jobs.find(j => j.state === 'planning') ||
         jobs.find(j => j.state === 'running') ||
         jobs.find(j => j.state === 'queued');
@@ -1218,7 +2514,7 @@ async function refresh(first = false) {
         const hasImages = jobs.some(j => jobKind(j) === 'image');
         const initialKind = current
           ? jobKind(current)
-          : (draft?.kind === 'image' || (!hasVideos && hasImages))
+          : (cur.kind === 'image' || (!hasVideos && hasImages))
             ? 'image'
             : 'video';
         setWorkKind(initialKind, false);
@@ -1230,6 +2526,8 @@ async function refresh(first = false) {
       if (live) renderShots(live);
     }
 
+    renderExploreStage(true);
+    renderTopicTray();
     renderJobs();
     if (previewJob) {
       const current = jobs.find(j => j.id === previewJob);
@@ -1237,18 +2535,65 @@ async function refresh(first = false) {
     }
     if (first) $('submit').disabled = false;
   } catch {
+    if (first) {
+      if (!topics.length) topics = [newTopic(localRead('draft', null) || {})];
+      loadTopicIntoDom(currentTopic());
+      $('submit').disabled = false;
+    }
     $('workerSeen').dataset.online = '0';
     $('workerSeen').textContent = '重连中…';
   }
 }
 
-$('refInput').onchange = e => { addRefs([...e.target.files]); e.target.value = ''; };
-document.querySelectorAll('[name=refUse]').forEach(el => { el.onchange = () => { if (refUse() === 'frame' && refs.length > 1) { refs.splice(1).forEach(r => URL.revokeObjectURL(r.url)); paintRefs(); } paintMode(); }; });
+// ---------- Event Listeners ----------
+if ($('historyToggle')) {
+  $('historyToggle').onclick = () => {
+    trayOpen = !trayOpen;
+    renderTopicTray();
+  };
+}
+
+if ($('newTopicBtn')) {
+  $('newTopicBtn').onclick = () => {
+    const fresh = newTopic({ kind: creationKind, videoEngine, imageEngine, aspect: imageAspect, quality: videoQuality, seconds: duration });
+    topics.unshift(fresh);
+    trayOpen = false;
+    loadTopicIntoDom(fresh);
+    save('已新建主题');
+    $('prompt').focus();
+  };
+}
+
+const dropZone = $('feedDropZone');
+if (dropZone) {
+  dropZone.addEventListener('dragover', e => {
+    e.preventDefault();
+    dropZone.classList.add('isDragOver');
+  });
+  dropZone.addEventListener('dragleave', e => {
+    if (!dropZone.contains(e.relatedTarget)) dropZone.classList.remove('isDragOver');
+  });
+  dropZone.addEventListener('drop', e => {
+    e.preventDefault();
+    dropZone.classList.remove('isDragOver');
+    if (e.dataTransfer?.files?.length) addRefs([...e.dataTransfer.files]);
+  });
+}
+
+$('refInput').onchange = e => {
+  addRefs([...e.target.files]);
+  e.target.value = '';
+};
+
+document.querySelectorAll('[name=refUse]').forEach(el => {
+  el.onchange = () => {
+    paintMode();
+  };
+});
 
 document.querySelectorAll('[name=creationKind]').forEach(el => {
   el.onchange = () => {
     creationKind = el.value;
-    dropRefs();
     if (creationKind === 'image') parentId = '';
     setWorkKind(creationKind, true);
     paintMode();
@@ -1280,6 +2625,10 @@ $('prompt').oninput = () => {
   showFormMsg('');
   changed();
 };
+
+if ($('styleAnchorInput')) {
+  $('styleAnchorInput').oninput = () => changed();
+}
 
 $('clearPrompt').onclick = () => clearComposer('已清空', true);
 
@@ -1327,15 +2676,34 @@ $('tabs').onclick = e => {
   renderJobs();
 };
 
+if ($('exploreBtn')) {
+  $('exploreBtn').onclick = () => exploreDirections(null, '');
+}
+if ($('exploreMoreBtn')) {
+  $('exploreMoreBtn').onclick = () => exploreDirections(null, '请跳出已有方向，换一批截然不同的创意视角与视觉手法。');
+}
+if ($('exportPitchBtn')) $('exportPitchBtn').onclick = () => exportPitchHtml();
+if ($('exportPitchBtn2')) $('exportPitchBtn2').onclick = () => exportPitchHtml();
+
 $('submit').onclick = async () => {
   const b = $('submit');
-  const prompt = $('prompt').value.trim();
-  if (!prompt) {
-    showFormMsg('先写下一段创意。');
+  const topic = currentTopic();
+  const rawPrompt = $('prompt').value.trim();
+  if (!rawPrompt) {
+    showFormMsg('先写下一段画面创意或需求。');
     $('prompt').focus();
     return;
   }
-  const v = version;
+  const prompt = combineWithStyle(topic.styleAnchor, rawPrompt).slice(0, 8000);
+  const topicRefs = topic.refs || [];
+  const allowRefs = !parentId && (creationKind === 'image' || videoEngine !== 'h3');
+  const maxRefN = creationKind === 'image' ? 4 : ((videoEngine === 'api' || !flowInfo?.online) ? 6 : 7);
+  const refPayload = (!allowRefs || !topicRefs.length)
+    ? {}
+    : (creationKind === 'video' && refUse() === 'frame')
+      ? { frame: topicRefs[0].id }
+      : { refs: topicRefs.slice(0, maxRefN).map(r => r.id) };
+
   b.disabled = true;
   b.dataset.busy = '1';
   b.textContent = '正在提交…';
@@ -1344,44 +2712,49 @@ $('submit').onclick = async () => {
     const r = await api('create', {
       prompt,
       kind: creationKind,
+      engine: activeEngine(),
       aspect: imageAspect,
       precision: modelMode,
       ...(creationKind === 'image' ? {} : { quality: videoQuality }),
-      ...(!refs.length ? {} : creationKind === 'video' && refUse() === 'frame' ? { frame: refs[0].id } : { refs: refs.map(r => r.id) }),
-      seconds: snapDuration(duration),
+      ...refPayload,
+      seconds: creationKind === 'image' ? 0 : snapDuration(duration),
       parent: parentId,
       request_id: requestId
     });
     requestId = null;
     rememberJobs([r.job]);
-
-    // Clear the submitted creative immediately so the composer is ready for the next task
-    if (v === version) {
-      clearComposer('已提交', false);
-    }
-    dropRefs();
+    parentId = '';
+    paintReply();
+    save('本地已保存');
 
     setWorkKind(jobKind(r.job), true);
     if (filters[workKind] === 'done') filters[workKind] = 'all';
     pages[workKind] = 1;
     boardManual = null;
-    showFormMsg('已加入下方对应作品列表，可继续输入下一条创意。', 4500);
+    showFormMsg('已提交到下方作品列表，当前主题文字与参考图已保留。', 4500);
     watchJob(r.job);
     await refresh();
   } catch (e) {
-    showFormMsg(e.message);
+    showFormMsg(e.message, 5500);
   } finally {
     b.disabled = false;
     delete b.dataset.busy;
-    b.textContent = '提交生成 →';
+    b.textContent = creationKind === 'image' ? '直接生成图片 →' : '直接生成视频 →';
   }
 };
 
+// ---------- Boot & polling ----------
 async function boot() {
   const savedKind = localRead('work-kind', '');
   if (savedKind === 'video' || savedKind === 'image') {
     workKind = savedKind;
     workKindInitialized = true;
+  }
+  const stored = await TopicStore.load();
+  if (stored?.topics?.length) {
+    topics = stored.topics.map(newTopic);
+    activeTopicId = stored.activeId && topics.some(t => t.id === stored.activeId) ? stored.activeId : topics[0].id;
+    loadTopicIntoDom(currentTopic());
   }
   renderJobs();
   const hash = new URLSearchParams(location.hash.slice(1));
@@ -1432,6 +2805,7 @@ setInterval(() => {
   if (!document.hidden) refresh(!logged);
 }, 5000);
 
+// ---------- Preview modal & stall recovery ----------
 let previewWatch = 0;
 
 function clearPreview() {
@@ -1481,7 +2855,6 @@ function playPreview(v) {
   });
 }
 
-// Temporary playback-check instrumentation: only active through an explicit diagnostic link.
 function checkPlayback(v, j) {
   const run = new URLSearchParams(location.search).get('playback_check');
   if (!/^[a-f0-9]{16}$/.test(run || '')) return () => {};
@@ -1711,17 +3084,17 @@ $('preview').onclose = () => {
 };
 
 function paintReply() {
-  $('lengthLabel').textContent = parentId ? '新增时长' : '成片时长';
+  $('lengthLabel').textContent = parentId ? '新增时长' : '直接成片时长';
   const j = jobs.find(x => x.id === parentId);
   $('reply').hidden = !parentId;
   $('replyText').textContent = parentId
     ? '从原片结尾续拍 · ' + ((j?.brief || j?.prompt || '已保存的创意').slice(0, 42))
     : '';
   $('prompt').placeholder = creationKind === 'image'
-    ? '写下你的创意'
+    ? '写下客户需求、产品特点，或直接描述想生成的画面构图与光影…'
     : parentId
       ? '写接下来发生什么，例如：镜头靠近，两人听着雨声一起笑。'
-      : '比如：大雨敲着窗，家里的橘猫和雪纳瑞围着仙女棒聊天。让我们听见雨声和它们的对白。';
+      : '例如：帮一家主打东方茶香的精品咖啡馆拍 15 秒商业宣传片，预算有限，不想拍成普通探店，希望有让人停下来看的反差感…（也可直接写画面提示词立即生成）';
   syncComposerMeta();
 }
 
