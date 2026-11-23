@@ -96,6 +96,9 @@ def make_preview(data,r):
   with tmp.open('rb') as f:os.fsync(f.fileno())
   os.replace(tmp,dest)
   dest.with_suffix('.failed').unlink(missing_ok=True)
+  # Pre-warm poster and 6-frame storyboard strip in background so first visitor hits disk cache.
+  make_thumb(data,r,'sm')
+  make_strip(data,r)
  except (OSError,ValueError,subprocess.SubprocessError) as e:
   dest.with_suffix('.failed').touch()
   print('preview failed job=%s type=%s'%(r['id'],type(e).__name__),flush=True)
@@ -104,13 +107,20 @@ def make_preview(data,r):
 
 def run_preview_once(data,db):
  with db() as c:
-  rows=c.execute("SELECT id,media_sha,precision FROM jobs WHERE state='done' AND media_sha IS NOT NULL AND COALESCE(precision,'quantized')!='image-bf16' ORDER BY created DESC,rowid").fetchall()
+  rows=c.execute("SELECT id,media_sha,precision,seconds FROM jobs WHERE state='done' AND media_sha IS NOT NULL AND COALESCE(precision,'quantized')!='image-bf16' ORDER BY created DESC,rowid").fetchall()
  for r in rows:
   if not ready(data,r):continue
   dest=preview_path(data,r);failed=dest.with_suffix('.failed')
   if dest.is_file() or (failed.exists() and time.time()-failed.stat().st_mtime<300):continue
   make_preview(data,r)
   return True
+ # Backfill missing thumb/strip for historical videos that already have a preview file.
+ for r in rows:
+  if not ready(data,r) or not preview_path(data,r).is_file():continue
+  did=False
+  if not thumb_path(data,r,'sm').is_file() and make_thumb(data,r,'sm') is not None:did=True
+  if not strip_path(data,r).is_file() and make_strip(data,r) is not None:did=True
+  if did:return True
  return False
 
 def run_previews(data,db):

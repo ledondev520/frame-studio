@@ -62,6 +62,9 @@ def run():
                     server.media.path(server.DATA, jid).write_bytes(original)
                     c.execute('UPDATE jobs SET media_sha=? WHERE id=?', (sha, jid))
             assert server.media.run_preview_once(server.DATA, server.db)
+            # make_preview pre-warms poster and storyboard strip on disk before any HTTP request arrives.
+            assert server.media.thumb_path(server.DATA, {'id': '11111111111111111111111111111111', 'media_sha': sha}, 'sm').is_file()
+            assert server.media.strip_path(server.DATA, {'id': '11111111111111111111111111111111', 'media_sha': sha}).is_file()
             preview, head = request('preview/11111111111111111111111111111111', headers=auth)
             assert len(preview) < len(original), (len(preview), len(original))
             assert preview.index(b'moov') < preview.index(b'mdat')
@@ -121,6 +124,10 @@ def run():
             with patch('media.time.time', return_value=server.now() + 301):
                 assert server.media.run_preview_once(server.DATA, server.db)
             request('preview/33333333333333333333333333333333', headers=broken_auth)
+            # Missing strip on an already-transcoded preview is backfilled automatically once previews are caught up.
+            strip2 = server.media.strip_path(server.DATA, {'id': '22222222222222222222222222222222', 'media_sha': sha})
+            strip2.unlink()
+            assert server.media.run_preview_once(server.DATA, server.db) and strip2.is_file()
 
             saved = Path(tmp) / 'preview-check.mp4'
             saved.write_bytes(preview)
