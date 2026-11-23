@@ -19,7 +19,7 @@ ROOT=Path(__file__).resolve().parent
 DATA=Path(os.environ.get("STUDIO_DATA","/var/lib/h3-studio"))
 KEYS=Path(os.environ.get("STUDIO_KEYS","/etc/h3-studio"))
 ORIGIN=os.environ.get("STUDIO_ORIGIN","https://withkeya.com")
-PREFIX="/h3-studio"
+PREFIX=os.environ.get("STUDIO_PREFIX","/h3-studio")
 PORT=int(os.environ.get("STUDIO_PORT","18763"))
 MAX_PENDING=320
 MAX_VISITOR_PENDING=10
@@ -59,7 +59,9 @@ def setup():
   CREATE TABLE IF NOT EXISTS activations(digest TEXT PRIMARY KEY,expiry INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS sessions(digest TEXT PRIMARY KEY,expiry INTEGER);
   CREATE TABLE IF NOT EXISTS throttles(ip TEXT PRIMARY KEY,minute INTEGER,n INTEGER);
+  CREATE TABLE IF NOT EXISTS topics(id TEXT PRIMARY KEY,visitor TEXT,title TEXT,data TEXT NOT NULL,updated INTEGER NOT NULL);
   CREATE INDEX IF NOT EXISTS job_queue ON jobs(state,created);
+  CREATE INDEX IF NOT EXISTS topics_owner ON topics(visitor,updated DESC);
   """)
   c.execute('BEGIN IMMEDIATE')
   fcols={r[1] for r in c.execute('PRAGMA table_info(flow_status)')}
@@ -189,6 +191,15 @@ def jobrow(r,internal=False,c=None):
 def worker_status(wr,c=None):
  out={'online':bool(wr and now()-wr['seen']<100),'gpu':wr['gpu'] if wr else None,'seen':wr['seen'] if wr else None}
  if c is not None:out.update(fleet.cluster_summary(c,now()))
+ return out
+def load_topics(c,visitor):
+ rows=c.execute("SELECT data FROM topics WHERE (? IS NULL AND visitor IS NULL) OR visitor=? ORDER BY updated DESC LIMIT 40",(visitor,visitor)).fetchall()
+ out=[]
+ for r in rows:
+  try:
+   obj=json.loads(r['data'])
+   if isinstance(obj,dict) and obj.get('id'):out.append(obj)
+  except Exception:pass
  return out
 _purged=[0]
 def cleanup(c):
@@ -423,7 +434,7 @@ class Handler(BaseHTTPRequestHandler):
     try: self.visitor(c)
     except Problem:
      tok=secrets.token_hex(32);wr=c.execute('SELECT gpu,seen FROM workers ORDER BY seen DESC LIMIT 1').fetchone()
-     return self.send(200,{'role':'guest','jobs':[],'draft':None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c),'now':now()},hdr={'Set-Cookie':f'h3_vid={tok}; Max-Age=15552000'+cookie_attr})
+     return self.send(200,{'role':'guest','jobs':[],'topics':[],'draft':None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c),'now':now()},hdr={'Set-Cookie':f'h3_vid={tok}; Max-Age=15552000'+cookie_attr})
   if p=='/api/activate' and self.command=='POST':
    raw=s(d.get('token'),180)
    with db() as c:
@@ -453,10 +464,10 @@ class Handler(BaseHTTPRequestHandler):
    else:
     try:visitor=self.visitor(c)
     except Problem:
-     if p in ('/api/create','/api/jobs','/api/refs/from-job') and self.command=='POST':
+     if p in ('/api/create','/api/jobs','/api/refs/from-job','/api/topics/save','/api/topics/delete') and self.command=='POST':
       new_tok=secrets.token_hex(32);visitor=digest(new_tok);extra_hdr={'Set-Cookie':f'h3_vid={new_tok}; Max-Age=15552000'+cookie_attr}
      else:raise
-   public=p in ('/api/state','/api/create','/api/cancel','/api/jobs','/api/refs/from-job') or bool(mc)
+   public=p in ('/api/state','/api/create','/api/cancel','/api/jobs','/api/refs/from-job','/api/topics/save','/api/topics/delete') or bool(mc)
    if visitor and not public:fail(403,'无权执行此操作')
    cleanup(c)
    if p=='/api/state' and self.command=='GET':
@@ -467,7 +478,28 @@ class Handler(BaseHTTPRequestHandler):
     vrows=c.execute("SELECT rowid,* FROM jobs WHERE (? IS NULL OR visitor=?) AND COALESCE(precision,'quantized')!='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,visitor)).fetchall()
     irows=c.execute("SELECT rowid,* FROM jobs WHERE (? IS NULL OR visitor=?) AND precision='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,visitor)).fetchall()
     rows=sorted([*vrows,*irows],key=lambda r:(r['created'] or 0,r['rowid']),reverse=True)
-    out={'role':'guest' if visitor else 'owner','jobs':[jobrow(r,c=c) for r in rows],'job_totals':totals,'draft':json.loads(dr['data']) if dr and not visitor else None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c),'now':now()}
+    out={'role':'guest' if visitor else 'owner','jobs':[jobrow(r,c=c) for r in rows],'job_totals':totals,'topics':load_topics(c,visitor),'draft':json.loads(dr['data']) if dr and not visitor else None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c),'now':now()}
+   elif p=='/api/topics/save' and self.command=='POST':
+    topic=d.get('topic')
+    if not isinstance(topic,dict):fail(400,'主题格式有误')
+    tid=s(topic.get('id') or d.get('id'),80)
+    if not re.fullmatch(r'[A-Za-z0-9_-]{4,80}',tid):fail(400,'无效的主题编号')
+    clean={**topic,'id':tid}
+    if isinstance(clean.get('refs'),list):
+     clean['refs']=[{'id':s(r.get('id'),32),'thumb':''} for r in clean['refs'][:7] if isinstance(r,dict) and s(r.get('id'),32)]
+    blob=pack(clean)
+    if len(blob.encode())>262144:fail(413,'主题内容过大')
+    old=c.execute('SELECT visitor FROM topics WHERE id=?',(tid,)).fetchone()
+    if old and old['visitor']!=visitor:fail(403,'无权修改此主题')
+    title=s(clean.get('title'),80) or s(clean.get('brief'),40)
+    upd=int(clean.get('updatedAt') or int(time.time()*1000))
+    c.execute('INSERT INTO topics(id,visitor,title,data,updated) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,data=excluded.data,updated=excluded.updated',(tid,visitor,title,blob,upd))
+    c.execute("DELETE FROM topics WHERE ((? IS NULL AND visitor IS NULL) OR visitor=?) AND id NOT IN (SELECT id FROM topics WHERE (? IS NULL AND visitor IS NULL) OR visitor=? ORDER BY updated DESC LIMIT 60)",(visitor,visitor,visitor,visitor))
+    out={'ok':True,'id':tid}
+   elif p=='/api/topics/delete' and self.command=='POST':
+    tid=s(d.get('id'),80)
+    if tid:c.execute("DELETE FROM topics WHERE id=? AND ((? IS NULL AND visitor IS NULL) OR visitor=?)",(tid,visitor,visitor))
+    out={'ok':True}
    elif p=='/api/refs/from-job' and self.command=='POST':
     jid=s(d.get('job_id'),100)
     r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
