@@ -29,7 +29,7 @@ def _resolve_project(keys=None):
     return PROJECT
 PROJECT = _resolve_project()
 URL = f'https://aiplatform.googleapis.com/v1/projects/{PROJECT}/locations/global/publishers/google/models/{MODEL}:generateContent'
-_gate = threading.BoundedSemaphore(1)
+_gate = threading.BoundedSemaphore(4)
 ROUTES = {'continuous':'连续长镜头，不切镜；多段时保持末帧动作连贯', 'story':'叙事', 'mood':'氛围', 'dialogue':'对白'}
 BLOCKED_REASONS = frozenset({'SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'IMAGE_SAFETY', 'RECITATION'})
 REFUSAL_RE = re.compile(

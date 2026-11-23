@@ -12,7 +12,7 @@ verified session exists. The one human step is the Google sign-in:  python3 flow
 Service:      xvfb-run -a python3 flow_worker.py      (deploy/h3-flow.service)
 Quote only:   python3 flow_worker.py quote [seconds] [t2v|i2v|r2v]   (free: cap 0 refuses before anything is submitted)
 """
-import hashlib, json, os, re, secrets, shutil, signal, subprocess, sys, time
+import hashlib, json, os, re, secrets, shutil, signal, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 import checkpoints, imgapi, media, refs, server, videoapi
@@ -25,6 +25,10 @@ IMAGE_MODEL = os.environ.get('H3_FLOW_IMAGE_MODEL', 'nano2.1')     # Nano Banana
 BROWSERS = os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '/opt/h3-studio/flow-browsers')   # bundled Chromium, installed by deploy/install-flow.sh
 HOME = os.environ.get('H3_FLOW_HOME', '/var/lib/h3-flow')          # GFLOW_CLI_HOME: the persistent Google session lives here
 PROFILE = os.environ.get('H3_FLOW_PROFILE', 'studio')
+PROFILES_ENV = os.environ.get('H3_FLOW_PROFILES', '').strip()
+API_WORKERS = max(1, int(os.environ.get('H3_FLOW_API_WORKERS', '4')))
+OVERFLOW_IMAGE = os.environ.get('H3_FLOW_OVERFLOW_IMAGE', '1') != '0'
+OVERFLOW_VIDEO = os.environ.get('H3_FLOW_OVERFLOW_VIDEO', '1') != '0'
 _cap = os.environ.get('H3_FLOW_MAX_CREDITS_PER_CLIP', '100')
 CAP = int(_cap) if _cap.isdigit() else 0      # per-video-clip ceiling, enforced by gflow against Flow's own quote; 0 = refuse to render video
 CLIP_TIMEOUT = int(os.environ.get('H3_FLOW_CLIP_TIMEOUT', '900'))
@@ -97,11 +101,12 @@ def _parse_credits(text):
     m = re.search(r'(?i)\bcredits?\s*[:=]\s*([0-9][0-9,]*)', raw)
     return int(m.group(1).replace(',', '')) if m else None
 
-def check_credits():
+def check_credits(profile=None, home=None, update_db=True):
     """Read Flow's current credit balance via gflow (spends nothing) and persist it for the studio UI."""
+    prof = profile or PROFILE
     for extra in (['--json'], []):
         try:
-            code, out, err = run(['credits', 'user', '--profile', PROFILE, *extra], limit=120)
+            code, out, err = run(['credits', 'user', '--profile', prof, *extra], limit=120, home=home)
         except ClipError:
             return None
         if code == 11: return None
@@ -109,16 +114,16 @@ def check_credits():
             val = _parse_credits(out)
             if val is None: val = _parse_credits(err)
             if val is not None:
-                set_credits(val)
+                if update_db: set_credits(val)
                 return val
     return None
 
-def env():
-    return {**({'PLAYWRIGHT_BROWSERS_PATH': BROWSERS} if os.path.isdir(BROWSERS) else {}), **{k: v for k, v in os.environ.items() if k not in imgapi.SECRETS}, 'GFLOW_CLI_HOME': HOME, 'GFLOW_CLI_TELEMETRY': '0', 'DO_NOT_TRACK': '1'}
+def env(home=None):
+    return {**({'PLAYWRIGHT_BROWSERS_PATH': BROWSERS} if os.path.isdir(BROWSERS) else {}), **{k: v for k, v in os.environ.items() if k not in imgapi.SECRETS}, 'GFLOW_CLI_HOME': home or HOME, 'GFLOW_CLI_TELEMETRY': '0', 'DO_NOT_TRACK': '1'}
 
-def run(args, job=None, limit=CLIP_TIMEOUT):
+def run(args, job=None, limit=CLIP_TIMEOUT, home=None):
     """gflow in its own process group (it spawns the browser): heartbeat while waiting, kill the whole group on timeout/stop."""
-    p = subprocess.Popen([BIN, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env(), start_new_session=True)
+    p = subprocess.Popen([BIN, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env(home), start_new_session=True)
     end = time.monotonic() + limit
     try:
         while True:
@@ -142,25 +147,25 @@ def envelope(out):
     e = d.get('error') if isinstance(d, dict) and isinstance(d.get('error'), dict) else d
     return e if isinstance(e, dict) else {}
 
-def clip_args(sec, aspect, out, cap, frame=None, refs=()):
+def clip_args(sec, aspect, out, cap, frame=None, refs=(), profile=None):
     """t2v by default; i2v from a first frame; r2v from reference images ('ingredients', up to 7). A frame wins over refs."""
     a = ['video', 'i2v' if frame else 'r2v' if refs else 't2v']
     if frame: a += ['--initial-frame', str(frame)]
     else:
         for r in refs: a += ['--ref', str(r)]
-    return a + ['--model', MODEL, '--duration', str(clip_len(sec)), '--resolution', RESOLUTION, '--aspect', aspect, '--max-credits', str(cap), '--out-dir', str(out.parent), '--out-file', str(out), '--json', '--profile', PROFILE]
+    return a + ['--model', MODEL, '--duration', str(clip_len(sec)), '--resolution', RESOLUTION, '--aspect', aspect, '--max-credits', str(cap), '--out-dir', str(out.parent), '--out-file', str(out), '--json', '--profile', profile or PROFILE]
 
-def image_args(aspect, out, refs=()):
+def image_args(aspect, out, refs=(), profile=None):
     """t2i from text; i2i when reference images are given (each --ref is a local path, uploaded by gflow)."""
     a = ['image', 'i2i' if refs else 't2i']
     for r in refs: a += ['--ref', str(r)]
-    return a + ['--model', IMAGE_MODEL, '--aspect', aspect, '-n', '1', '--out-file', str(out), '--json', '--profile', PROFILE]
+    return a + ['--model', IMAGE_MODEL, '--aspect', aspect, '-n', '1', '--out-file', str(out), '--json', '--profile', profile or PROFILE]
 
-def recover_clip(job, media_id, out):
+def recover_clip(job, media_id, out, profile=None, home=None):
     if not isinstance(media_id, str) or not re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', media_id):
         raise ClipDeliveryError('Flow 已生成视频，但没有返回可用于取回原片的媒体编号')
     try:
-        rc, _, _ = run(['data', 'download', media_id, '--out', str(out.parent), '--profile', PROFILE, '--json'], job)
+        rc, _, _ = run(['data', 'download', media_id, '--out', str(out.parent), '--profile', profile or PROFILE, '--json'], job, home=home)
         recovered = out.parent / (media_id + '.mp4')
         if rc == 0:
             with recovered.open('rb') as stream:
@@ -171,14 +176,14 @@ def recover_clip(job, media_id, out):
         raise ClipDeliveryError(f'Flow 已生成视频，原片取回失败；媒体编号 {media_id}') from exc
     raise ClipDeliveryError(f'Flow 已生成视频，原片取回失败；媒体编号 {media_id}')
 
-def render(job, args, out, what):
+def render(job, args, out, what, profile=None, home=None):
     # gflow changes the requested image extension to the format returned by Flow.
     outputs = [out, out.with_suffix('.jpg'), out.with_suffix('.jpeg')] if args[0] == 'image' else [out]
     for attempt in range(3):
         if args[0] == 'image':
             for candidate in outputs:
                 candidate.unlink(missing_ok=True)
-        code, o, err = run(args, job)
+        code, o, err = run(args, job, home=home)
         if code == 0:
             for candidate in outputs:
                 if candidate.is_file():
@@ -189,7 +194,7 @@ def render(job, args, out, what):
         charged, nxt = e.get('charged', 'maybe'), e.get('next_action', 'none')
         why = imgapi.scrub(str(e.get('detail') or e.get('title') or err.strip()[-160:] or '未知错误'))[:200]
         if args[0] == 'video' and e.get('type') == 'https://gflow-cli.dev/errors/media-download' and charged == 'yes':
-            return recover_clip(job, e.get('operation_id'), out)
+            return recover_clip(job, e.get('operation_id'), out, profile=profile, home=home)
         if args[0] == 'video' and e.get('type') == 'https://gflow-cli.dev/errors/content-policy':
             raise ClipDeliveryError(f'Flow 拒绝了这段内容：{why}')
         if args[0] == 'video' and e.get('generation_status') == 'MEDIA_GENERATION_STATUS_FAILED':
@@ -223,19 +228,19 @@ def ref_files(ids):
 def api_shots(c, jid, spec):
     return {r[0] for r in c.execute('SELECT shot FROM video_api_attempts WHERE job=? AND spec=?', (jid, spec))}
 
-def render_clip(job, ix, spec, shot, out, aspect, frame=None):
+def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home=None, force_api=False, overflow_reason=''):
     eng = job_engine(job)
     if frame is None and shot.get('frame'): frame = ref_files([shot['frame']])[0]
     references = [] if frame else ref_files(shot.get('refs'))
-    def call_api(flow_why=''):
+    def call_api(flow_why='', parallel_note=''):
         with server.db() as c:
             if ix in api_shots(c, job['id'], spec):
                 raise ClipDeliveryError('此镜已有 Gemini API 提交记录，请核对结果后再生成')
         if not imgapi.gemini_key():
             raise ClipError('未配置 Gemini 视频 API', pre_charge=True)
         # Commit the reservation under the current lease before the single billed POST.
-        msg = f'Flow 不可用，正在通过 Gemini API 生成' if flow_why else '正在通过 Gemini API 生成'
-        note_line = f'Flow 不可用（{flow_why[:120]}），已自动切换 Gemini 视频 API' if flow_why else ''
+        msg = parallel_note or (f'Flow 不可用，正在通过 Gemini API 生成' if flow_why else '正在通过 Gemini API 生成')
+        note_line = parallel_note or (f'Flow 不可用（{flow_why[:120]}），已自动切换 Gemini 视频 API' if flow_why else '')
         with server.db() as c:
             if not c.execute("UPDATE jobs SET gpu=?,message=?,note=CASE WHEN ?='' THEN note ELSE COALESCE(note||char(10),'')||? END WHERE id=? AND lease=? AND state='running'",
                              (videoapi.NAME, msg, note_line, note_line, job['id'], job['lease'])).rowcount:
@@ -259,8 +264,8 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None):
         except Exception as exc:
             raise ClipDeliveryError('Gemini 视频 API 提交后中断，请核对结果') from exc
 
-    if eng == 'api':
-        call_api()
+    if eng == 'api' or force_api:
+        call_api(parallel_note=overflow_reason if force_api else '')
         return
 
     with server.db() as c:
@@ -272,10 +277,10 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None):
         if not signed_in():
             if eng == 'auto' and imgapi.gemini_key(): raise FlowUnavailable('Flow 未登录')
             if eng == 'flow': raise FlowUnavailable('Flow 未登录')
-        render(job, clip_args(shot['seconds'], aspect, out, CAP, frame, references) + ['--', shot['prompt']], out, '视频生成')
+        render(job, clip_args(shot['seconds'], aspect, out, CAP, frame, references, profile=profile) + ['--', shot['prompt']], out, '视频生成', profile=profile, home=home)
         return
     except ClipError as exc:
-        if exc.requeue: set_auth(False, str(exc))
+        if exc.requeue and not profile: set_auth(False, str(exc))
         if eng != 'auto' or isinstance(exc, ClipDeliveryError) or not exc.pre_charge:
             raise
         if job['parent'] or not imgapi.gemini_key():
@@ -340,7 +345,7 @@ def continues(job, shots, ix):
     """Same continuity rule as the GPU worker: a shot that is not a cut (and has no pinned frame) continues from the previous shot's last frame."""
     return ix > 0 and not shots[ix].get('frame') and not (shots[ix].get('cut') is True and job['route'] != 'continuous')
 
-def process_video(job, scratch):
+def process_video(job, scratch, profile=None, home=None, force_api=False, overflow_reason=''):
     jid, shots, fp = job['id'], json.loads(job['shots']), checkpoints.spec(job)
     eng = job_engine(job)
     aspect = '9:16' if re.search(r'竖屏|9:16|portrait', job['brief'] or job['prompt'], re.I) else '16:9'
@@ -349,7 +354,7 @@ def process_video(job, scratch):
         if have(job, ix, clip):
             beat(job, int(4 + 85 * (ix + 1) / len(shots)), f'已有第 {ix + 1}/{len(shots)} 镜，无需重新生成')
             continue
-        label = 'Gemini API' if eng == 'api' else 'Flow'
+        label = 'Gemini API' if (eng == 'api' or force_api) else 'Flow'
         beat(job, int(4 + 85 * ix / len(shots)), f'{label} 正在生成第 {ix + 1}/{len(shots)} 镜')
         frame = None
         if shot.get('frame'):
@@ -357,7 +362,7 @@ def process_video(job, scratch):
         elif continues(job, shots, ix):
             frame = scratch / f'{ix}.png'; last_frame(checkpoints.path(server.DATA, jid, ix - 1, fp), frame)
         out = scratch / f'{ix}.mp4'
-        render_clip(job, ix, fp, shot, out, aspect, frame)
+        render_clip(job, ix, fp, shot, out, aspect, frame, profile=profile, home=home, force_api=force_api, overflow_reason=overflow_reason)
         keep(job, ix, out)
     beat(job, 95, '正在拼接成片')
     stitch(job, fp, shots)
@@ -367,7 +372,7 @@ def signed_in():
         r = c.execute('SELECT auth FROM flow_status WHERE id=1').fetchone()
     return bool(r and r['auth'])
 
-def process_image(job, scratch):
+def process_image(job, scratch, profile=None, home=None, force_api=False, overflow_reason=''):
     shot = json.loads(job['shots'])[0]
     out = scratch / 'image.png'
     prompt = shot.get('h3_prompt') or shot['prompt']   # the director's English visual prompt, or the edit instruction; every renderer gets this same text
@@ -375,23 +380,26 @@ def process_image(job, scratch):
     aspect = RATIOS.get(job['aspect'] or 'landscape', '4:3')
     eng = job_engine(job)
     by, name, note = 'Google Flow', None, ''
-    if eng in ('gemini', 'openai'):
-        beat(job, 25, f'正在通过 {imgapi.NAMES[eng]} 生成图片')
-        try: name, trail = imgapi.render(prompt, aspect, files, out, providers=(eng,))
+    if eng in ('gemini', 'openai') or force_api:
+        providers = (eng,) if eng in ('gemini', 'openai') else ('gemini', 'openai')
+        msg = overflow_reason or f'正在通过 {imgapi.NAMES[eng]} 生成图片'
+        beat(job, 25, msg)
+        try: name, trail = imgapi.render(prompt, aspect, files, out, providers=providers)
         except imgapi.Failed as f: raise ClipError(str(f)[:340])
-        by, note = name, '；'.join(trail)
+        by = name
+        note = '；'.join([*([overflow_reason] if overflow_reason else []), *trail])
     else:
         try:
             if not signed_in(): raise ClipError('Flow 未登录')
             beat(job, 10, 'Flow 正在生成图片')
             requested = scratch / 'flow.png'
-            source = render(job, image_args(aspect, requested, files) + ['--', prompt], requested, '图片生成')
+            source = render(job, image_args(aspect, requested, files, profile=profile) + ['--', prompt], requested, '图片生成', profile=profile, home=home)
             imgapi.save_png(source, out)
         except LeaseLost: raise
         except Exception as e:
             if eng == 'flow': raise
             why = str(e) if isinstance(e, ClipError) else f'渲染出错 {type(e).__name__}'
-            if isinstance(e, ClipError) and e.requeue: set_auth(False, why)
+            if isinstance(e, ClipError) and e.requeue and not profile: set_auth(False, why)
             out.unlink(missing_ok=True)
             beat(job, 30, 'Flow 不可用，改用图像 API 生成')
             try: name, trail = imgapi.render(prompt, aspect, files, out)
@@ -408,11 +416,11 @@ def process_image(job, scratch):
     finally:
         tmp.unlink(missing_ok=True)
 
-def process(job):
+def process(job, profile=None, home=None, force_api=False, overflow_reason=''):
     scratch = server.DATA / 'flow-scratch' / job['id']
     scratch.mkdir(parents=True, mode=0o700, exist_ok=True)
     try:
-        (process_image if job['precision'] == 'image-bf16' else process_video)(job, scratch)
+        (process_image if job['precision'] == 'image-bf16' else process_video)(job, scratch, profile=profile, home=home, force_api=force_api, overflow_reason=overflow_reason)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -429,14 +437,37 @@ def release(job, state, msg):
         c.execute("UPDATE jobs SET state=?,message=?,lease=NULL,wid=NULL,deadline=NULL,updated=?,tries=CASE WHEN ?='queued' THEN MAX(COALESCE(tries,0)-1,0) ELSE tries END WHERE id=? AND lease=? AND state='running'",
                   (state, msg[:360], server.now(), state, job['id'], job['lease']))
 
-def claim(owner_images_only=False):
+def _video_refs_ok_for_api(job):
+    rl = json.loads(job['refs'] or '[]')
+    if len(rl) > 6: return False
+    for sh in json.loads(job['shots'] or '[]'):
+        if isinstance(sh, dict) and len(sh.get('refs') or []) > 6:
+            return False
+    return True
+
+def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, allow_overflow=False):
     t = server.now()
+    worker_id = wid or ('flow:api' if api_only else WID)
     with server.db() as c:
-        # Images are quick and cost nothing, so they go first; gflow's profile lock allows one generation at a time.
+        # Images are quick and cost nothing, so they go first; Flow profiles run 1 job per profile while API pool runs in parallel.
         only = ''
-        if owner_images_only:   # Flow signed out: only claim jobs that configured APIs can execute
+        has_gem, has_oai = bool(imgapi.gemini_key()), bool(imgapi.openai_keys())
+        if api_only:
             parts = []
-            has_gem, has_oai = bool(imgapi.gemini_key()), bool(imgapi.openai_keys())
+            img_engs = [e for e, ok in (('gemini', has_gem), ('openai', has_oai)) if ok]
+            if allow_overflow and OVERFLOW_IMAGE and (has_gem or has_oai):
+                img_engs.append('auto')
+            if img_engs:
+                parts.append(f"(precision='image-bf16' AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in img_engs)}))")
+            vid_engs = ['api'] if has_gem else []
+            if allow_overflow and OVERFLOW_VIDEO and has_gem:
+                vid_engs.append('auto')
+            if vid_engs:
+                parts.append(f"(COALESCE(precision,'quantized')!='image-bf16' AND parent IS NULL AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in vid_engs)}))")
+            if not parts: return None
+            only = ' AND (' + ' OR '.join(parts) + ')'
+        elif owner_images_only:   # Flow signed out: only claim jobs that configured APIs can execute
+            parts = []
             img_engs = [e for e, ok in (('gemini', has_gem), ('openai', has_oai), ('auto', has_gem or has_oai)) if ok]
             if img_engs:
                 parts.append(f"(precision='image-bf16' AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in img_engs)}))")
@@ -444,7 +475,15 @@ def claim(owner_images_only=False):
                 parts.append("(COALESCE(precision,'quantized')!='image-bf16' AND parent IS NULL AND COALESCE(engine,'auto') IN ('auto','api'))")
             if not parts: return None
             only = ' AND (' + ' OR '.join(parts) + ')'
-        r = c.execute("SELECT * FROM jobs WHERE state='queued' AND renderer='flow'" + only + " ORDER BY precision='image-bf16' DESC,created,id LIMIT 1").fetchone()
+        elif flow_only:
+            only = " AND COALESCE(engine,'auto') IN ('auto','flow')"
+        rows = c.execute("SELECT * FROM jobs WHERE state='queued' AND renderer='flow'" + only + " ORDER BY precision='image-bf16' DESC,created,id LIMIT 16").fetchall()
+        r = None
+        for cand in rows:
+            if api_only and cand['precision'] != 'image-bf16' and not _video_refs_ok_for_api(cand):
+                continue
+            r = cand
+            break
         if not r: return None
         eng = job_engine(r)
         if (r['tries'] or 0) >= MAX_TRIES:
@@ -452,34 +491,43 @@ def claim(owner_images_only=False):
             if not (gpu_ok(r) and eng == 'auto'): c.execute("UPDATE jobs SET state='failed',message=?,updated=? WHERE id=?", (n + '；请重新提交。', t, r['id']))
             else: c.execute(TO_GPU + 'WHERE id=?', (n + '，已自动回退 H3 GPU', n + '，已自动回退 H3 GPU', t, r['id']))
             return None
-        gpu_label = (imgapi.NAMES[eng] if eng in ('gemini', 'openai') else IMAGE_NAME) if r['precision'] == 'image-bf16' else (videoapi.NAME if eng == 'api' else VIDEO_NAME)
+        if api_only and eng == 'auto':
+            gpu_label = (imgapi.NAMES['gemini'] if has_gem else imgapi.NAMES['openai']) if r['precision'] == 'image-bf16' else videoapi.NAME
+        else:
+            gpu_label = (imgapi.NAMES[eng] if eng in ('gemini', 'openai') else IMAGE_NAME) if r['precision'] == 'image-bf16' else (videoapi.NAME if eng == 'api' else VIDEO_NAME)
         c.execute("UPDATE jobs SET state='running',message=?,progress=0,wid=?,gpu=?,lease=?,deadline=?,updated=?,tries=tries+1 WHERE id=? AND state='queued' AND renderer='flow'",
-                  (f'{gpu_label} 已领取任务', WID, gpu_label, secrets.token_urlsafe(24), t + 900, t, r['id']))
-        if not c.execute('SELECT 1 FROM jobs WHERE id=? AND lease IS NOT NULL AND wid=?', (r['id'], WID)).fetchone(): return None
+                  (f'{gpu_label} 已领取任务', worker_id, gpu_label, secrets.token_urlsafe(24), t + 900, t, r['id']))
+        if not c.execute('SELECT 1 FROM jobs WHERE id=? AND lease IS NOT NULL AND wid=?', (r['id'], worker_id)).fetchone(): return None
         return c.execute('SELECT * FROM jobs WHERE id=?', (r['id'],)).fetchone()
 
-def probe():
+def probe(profile=None, home=None):
     """(True|False|None, why). None: another gflow process holds the profile (e.g. the owner is signing in): no verdict."""
     try:
-        code, out, err = run(['auth', 'status', '--profile', PROFILE], limit=120)
+        code, out, err = run(['auth', 'status', '--profile', profile or PROFILE], limit=120, home=home)
     except ClipError:
         return False, '登录状态检查超时'
     if code == 11: return None, ''
     return code == 0, '' if code == 0 else ((out or err).strip().splitlines() or ['未登录'])[-1]
 
 renewed = float('-inf')
-def check_auth():
+def check_auth(profile=None, home=None, update_db=True, slot=None):
     """Keep the saved Google session alive without anyone: probe, renew when due or failing, record the verdict."""
     global renewed
-    ok, why = probe()
+    prof = profile or PROFILE
+    ok, why = probe(prof, home)
     if ok is None: return None
-    if time.monotonic() - renewed > (RENEW_EVERY if ok else RENEW_RETRY):
-        renewed = time.monotonic()
-        try: run(['auth', 'renew', '--profile', PROFILE], limit=300)   # free; a revoked session still needs the one-time sign-in
+    last_ren = slot.renewed if slot is not None else renewed
+    if time.monotonic() - last_ren > (RENEW_EVERY if ok else RENEW_RETRY):
+        if slot is not None: slot.renewed = time.monotonic()
+        else: renewed = time.monotonic()
+        try: run(['auth', 'renew', '--profile', prof], limit=300, home=home)   # free; a revoked session still needs the one-time sign-in
         except ClipError: pass
-        ok, why = probe()
+        ok, why = probe(prof, home)
         if ok is None: return None
-    set_auth(ok, why)
+    if slot is not None:
+        slot.signed_in, slot.msg = ok, why
+    if update_db:
+        set_auth(ok, why)
     return ok
 
 def gpu_ok(job):
@@ -488,17 +536,19 @@ def gpu_ok(job):
         return False
     return not any(isinstance(sh, dict) and (sh.get('frame') or sh.get('refs')) for sh in json.loads(job['shots'] or '[]'))
 
-def work(job):
+def work(job, profile=None, home=None, force_api=False, overflow_reason='', slot=None):
     eng = job_engine(job)
     video = gpu_ok(job) and eng == 'auto'
     try:
-        process(job)
+        process(job, profile=profile, home=home, force_api=force_api, overflow_reason=overflow_reason)
     except LeaseLost:
         print('lease lost', job['id'], flush=True)
     except ClipDeliveryError as e:
         release(job, 'failed', str(e))
     except ClipError as e:
-        if e.requeue: set_auth(False, str(e))
+        if e.requeue:
+            if slot is not None: slot.signed_in, slot.msg = False, str(e)
+            else: set_auth(False, str(e))
         if video: fall_back(job, str(e))
         else: release(job, 'queued' if e.requeue and eng == 'auto' else 'failed', str(e))
     except SystemExit:   # SIGTERM mid-job: a clip may be billed but undelivered, so Flow never re-runs it; an auto video goes to the GPU
@@ -515,35 +565,170 @@ def work(job):
         elif video: fall_back(job, f'渲染出错 {type(e).__name__}')
         else: release(job, 'failed', 'Flow 渲染失败，请稍后重新提交。')
 
-def lock_home():
+class FlowSlot:
+    def __init__(self, name, home):
+        self.name = name
+        self.home = home
+        self.signed_in = False
+        self.busy = False
+        self.credits = None
+        self.msg = ''
+        self.renewed = float('-inf')
+
+def discover_slots():
+    """Primary Flow profile plus any extra profiles from H3_FLOW_PROFILES or <HOME>/accounts/<name>/."""
+    specs = []
+    seen = set()
+    def add(name, home):
+        name, home = name.strip(), str(home).strip()
+        if not name or (name, home) in seen: return
+        seen.add((name, home)); specs.append((name, home))
+    if PROFILES_ENV:
+        for tok in PROFILES_ENV.split(','):
+            tok = tok.strip()
+            if not tok: continue
+            if '@' in tok:
+                n, h = tok.split('@', 1); add(n, h)
+            else:
+                h = HOME if tok == PROFILE else str(Path(HOME) / 'accounts' / tok)
+                add(tok, h)
+    else:
+        add(PROFILE, HOME)
+    acct_root = Path(HOME) / 'accounts'
+    if acct_root.is_dir():
+        for d in sorted(acct_root.iterdir()):
+            if not d.is_dir() or d.name.startswith('.'): continue
+            if (d / f'profile_{d.name}').is_dir() or any(d.glob('profile_*')):
+                add(d.name, str(d))
+    return specs
+
+_slots_lock = threading.Lock()
+
+def sync_slots(slots):
+    with _slots_lock:
+        snap = [(s.name, bool(s.signed_in), s.credits, s.msg) for s in slots]
+    any_ok = any(ok for _, ok, _, _ in snap)
+    msgs = [m for _, ok, _, m in snap if not ok and m]
+    known = [cr for _, ok, cr, _ in snap if ok and cr is not None]
+    total_cr = sum(known) if known else None
+    accts = [{'name': n, 'online': ok, 'credits': cr} for n, ok, cr, _ in snap]
+    t = server.now()
+    with server.db() as c:
+        c.execute(
+            'UPDATE flow_status SET auth=?,message=?,accounts=? WHERE id=1',
+            (int(any_ok), ('' if any_ok else (msgs[0] if msgs else '未登录'))[:200], json.dumps(accts, ensure_ascii=False)),
+        )
+        if total_cr is not None:
+            c.execute('UPDATE flow_status SET credits=?,credits_seen=? WHERE id=1', (int(total_cr), t))
+
+def lock_home(target=None):
     """The saved Google session is owner-only, even if a profile was copied in with the Mac's modes."""
-    subprocess.run(['chmod', '-R', 'go-rwx', HOME], check=False)
+    subprocess.run(['chmod', '-R', 'go-rwx', target or HOME], check=False)
 
 def main():
     if 'DISPLAY' not in os.environ and not os.environ.get('H3_FLOW_BIN'): sys.exit('需要显示环境：xvfb-run -a python3 flow_worker.py')
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    stopping = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
     imgapi.hold_keys()   # the API keys stay in this process only: gflow, Chromium and ffmpeg children never inherit them
     lock_home()
     server.setup()
-    print(f'flow worker: video={MODEL} cap={CAP}/clip image={IMAGE_MODEL} profile={PROFILE} home={HOME}', flush=True)
-    next_auth, next_credits, signed_in = 0, 0, False
-    while True:
+    beat()
+
+    slots = []
+    slot_keys = set()
+    threads = []
+
+    def all_flow_busy():
+        with _slots_lock:
+            signed = [s for s in slots if s.signed_in]
+            return (not signed) or all(s.busy for s in signed)
+
+    def flow_slot_loop(slot):
+        next_auth, next_credits = 0.0, 0.0
+        while not stopping.is_set():
+            try:
+                now_m = time.monotonic()
+                if now_m >= next_auth:
+                    res = check_auth(slot.name, slot.home, update_db=False, slot=slot)
+                    if res is not None:
+                        sync_slots(slots)
+                    next_auth = time.monotonic() + (AUTH_EVERY if slot.signed_in else SIGNED_OUT_EVERY)
+                if slot.signed_in and time.monotonic() >= next_credits:
+                    got = check_credits(slot.name, slot.home, update_db=False)
+                    if got is not None:
+                        slot.credits = got
+                        sync_slots(slots)
+                    next_credits = time.monotonic() + (CREDITS_EVERY if got is not None else CREDITS_RETRY)
+                if slot.signed_in:
+                    job = claim(wid=f'flow:{slot.name}', flow_only=True)
+                    if job:
+                        slot.busy = True
+                        try:
+                            work(job, profile=slot.name, home=slot.home, slot=slot)
+                        finally:
+                            slot.busy = False
+                            sync_slots(slots)
+                        if slot.signed_in and job['precision'] != 'image-bf16':
+                            next_credits = 0.0
+                        continue
+            except Exception as exc:
+                print(f'flow slot {slot.name} error:', type(exc).__name__, imgapi.scrub(exc), flush=True)
+            stopping.wait(1.2)
+
+    def api_loop(idx):
+        wid = f'flow:api-{idx}'
+        while not stopping.is_set():
+            try:
+                overflow = all_flow_busy()
+                job = claim(wid=wid, api_only=True, allow_overflow=overflow)
+                if job:
+                    eng = job_engine(job)
+                    is_img = job['precision'] == 'image-bf16'
+                    force = (eng == 'auto')
+                    reason = (
+                        'Flow 正忙，已并行走图像 API 极速生成' if (force and is_img)
+                        else 'Flow 正忙，已并行走 Gemini 视频 API 极速生成' if force else ''
+                    )
+                    work(job, force_api=force, overflow_reason=reason)
+                    continue
+            except Exception as exc:
+                print(f'api worker {idx} error:', type(exc).__name__, imgapi.scrub(exc), flush=True)
+            stopping.wait(1.0)
+
+    def ensure_slots():
+        for name, home in discover_slots():
+            if (name, home) in slot_keys: continue
+            lock_home(home)
+            slot = FlowSlot(name, home)
+            with _slots_lock:
+                slots.append(slot)
+                slot_keys.add((name, home))
+            t = threading.Thread(target=flow_slot_loop, args=(slot,), name=f'flow-{name}', daemon=True)
+            t.start()
+            threads.append(t)
+            print(f'flow slot started: profile={name} home={home}', flush=True)
+
+    ensure_slots()
+    for i in range(API_WORKERS):
+        t = threading.Thread(target=api_loop, args=(i + 1,), name=f'api-{i + 1}', daemon=True)
+        t.start()
+        threads.append(t)
+    print(f'flow worker: video={MODEL} cap={CAP}/clip image={IMAGE_MODEL} slots={[s.name for s in slots]} api_workers={API_WORKERS} overflow_img={OVERFLOW_IMAGE} overflow_vid={OVERFLOW_VIDEO}', flush=True)
+
+    next_scan = time.monotonic() + 30
+    while not stopping.is_set():
         beat()
-        if time.monotonic() >= next_auth:
-            signed_in = check_auth() or False
-            next_auth = time.monotonic() + (AUTH_EVERY if signed_in else SIGNED_OUT_EVERY)
-        if signed_in and time.monotonic() >= next_credits:
-            got = check_credits()
-            next_credits = time.monotonic() + (CREDITS_EVERY if got is not None else CREDITS_RETRY)
-        with server.db() as c:
-            row = c.execute('SELECT auth FROM flow_status WHERE id=1').fetchone()
-        job = claim(owner_images_only=not (row and row['auth']))   # never claim video (never spend credits) without a verified session
-        if job:
-            work(job)
-            if signed_in and job['precision'] != 'image-bf16': next_credits = 0   # refresh balance right after a Flow video finishes
-        else:
-            if Path(sys.argv[0]).resolve().parent != RELEASE: sys.exit(0)   # a new release was deployed: systemd restarts us into it
-            time.sleep(5)
+        if time.monotonic() >= next_scan:
+            ensure_slots()
+            next_scan = time.monotonic() + 30
+        if Path(sys.argv[0]).resolve().parent != RELEASE:
+            if not any(s.busy for s in slots):
+                stopping.set()
+                break
+        stopping.wait(5)
+    for t in threads:
+        t.join(timeout=20)
+    sys.exit(0)
 
 def quote(seconds=8, kind='t2v'):
     """Free: cap 0 makes gflow refuse right after reading Flow's own quote, before anything is submitted.

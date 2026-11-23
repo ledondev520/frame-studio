@@ -81,8 +81,7 @@ let topics = [];
 let activeTopicId = '';
 let studioMode = 'pitch';
 let trayOpen = false;
-let exploringBusy = false;
-let streamState = null;
+const streamTasks = new Map();
 let streamTickTimer = null;
 const openSteerDirs = new Set();
 const steerDrafts = new Map();
@@ -341,10 +340,15 @@ function paintWorkerStatus(w) {
 
   const credits = Number.isFinite(flowInfo?.credits) ? flowInfo.credits : null;
   const fmtCredits = credits !== null ? credits.toLocaleString('en-US') : '';
+  const onlineAccts = Array.isArray(flowInfo?.accounts) ? flowInfo.accounts.filter(a => a && a.online) : [];
+  const flowLabel = onlineAccts.length > 1 ? `Flow ×${onlineAccts.length}` : 'Flow';
   const gpuPill = $('gpu')?.parentElement;
   if (gpuPill) {
+    const acctDetail = onlineAccts.length > 1
+      ? ' [' + onlineAccts.map(a => `${a.name}: ${Number.isFinite(a.credits) ? a.credits.toLocaleString('en-US') : '?'}`).join(' / ') + ']'
+      : '';
     gpuPill.title = credits !== null
-      ? `Google Flow 剩余 ${fmtCredits} Credits（10 秒约 30 积分 / 15 秒约 60 积分）`
+      ? `Google ${flowLabel} 剩余 ${fmtCredits} Credits${acctDetail}（10 秒约 30 积分 / 15 秒约 60 积分）`
       : '';
   }
 
@@ -356,8 +360,8 @@ function paintWorkerStatus(w) {
       : gpuBase;
   } else if (flowInfo?.online) {
     $('gpu').textContent = credits !== null
-      ? (isMobileViewport() ? `Flow · ${fmtCredits}` : `Flow · ${fmtCredits} 积分`)
-      : 'Flow 在线';
+      ? (isMobileViewport() ? `${flowLabel} · ${fmtCredits}` : `${flowLabel} · ${fmtCredits} 积分`)
+      : `${flowLabel} 在线`;
   } else if (flowInfo?.video_api || flowInfo?.image_gemini) {
     $('gpu').textContent = 'API 就绪';
   } else if (loading > 0) {
@@ -824,17 +828,22 @@ function showJobsMsg(text, autoHideMs = 4500) {
   }
 }
 
-// ---------- Creative Exploration & Branching Tree (Streaming) ----------
+// ---------- Creative Exploration & Branching Tree (Parallel Streaming) ----------
 function updateStreamBar() {
   const bar = $('streamBar');
   if (!bar) return;
-  if (!streamState) {
+  const active = [...streamTasks.values()];
+  if (!active.length) {
     bar.hidden = true;
     return;
   }
   bar.hidden = false;
-  const elapsed = Math.max(0, Math.floor((Date.now() - streamState.startedAt) / 1000));
-  if ($('streamText')) $('streamText').textContent = streamState.status || '正在流式生成创意方向…';
+  const earliest = Math.min(...active.map(s => s.startedAt));
+  const elapsed = Math.max(0, Math.floor((Date.now() - earliest) / 1000));
+  const msg = active.length > 1
+    ? `正在并行流式生成 ${active.length} 路创意方向…`
+    : (active[0].status || '正在流式生成创意方向…');
+  if ($('streamText')) $('streamText').textContent = msg;
   if ($('streamElapsed')) $('streamElapsed').textContent = `${elapsed}s`;
 }
 
@@ -883,18 +892,17 @@ function buildStreamingCard(item, idx, isLast) {
 }
 
 function renderStreamingPreview() {
-  if (!streamState || studioMode !== 'pitch') return;
+  if (!streamTasks.size || studioMode !== 'pitch') return;
   const topic = currentTopic();
   const stage = $('exploreStage');
   const tree = $('branchTree');
   stage.hidden = false;
   updateStreamBar();
 
-  const p = streamState.partial || {};
-  const isRoot = !streamState.parentId;
   const diagBar = $('diagnosisBar');
-
-  if (isRoot) {
+  const rootTask = streamTasks.get('root');
+  if (rootTask) {
+    const p = rootTask.partial || {};
     const showDiag = Boolean(p.topic_title || p.diagnosis || p.style_anchor || topic.diagnosis || topic.directions.length);
     if (diagBar) diagBar.hidden = !showDiag;
     if (showDiag) {
@@ -911,52 +919,55 @@ function renderStreamingPreview() {
     diagBar.hidden = false;
   }
 
-  const dirs = Array.isArray(p.directions) && p.directions.length
-    ? p.directions
-    : [{ tag: '构思中', title: '', why_unexpected: '' }];
+  for (const task of streamTasks.values()) {
+    const p = task.partial || {};
+    const dirs = Array.isArray(p.directions) && p.directions.length
+      ? p.directions
+      : [{ tag: '构思中', title: '', why_unexpected: '' }];
 
-  const streamBox = tx('div', '', 'branchGrid');
-  streamBox.dataset.streamGrid = '1';
-  dirs.forEach((item, idx) => {
-    streamBox.append(buildStreamingCard(item, idx, idx === dirs.length - 1));
-  });
+    const streamBox = tx('div', '', 'branchGrid');
+    streamBox.dataset.streamGrid = '1';
+    dirs.forEach((item, idx) => {
+      streamBox.append(buildStreamingCard(item, idx, idx === dirs.length - 1));
+    });
 
-  if (streamState.parentId) {
-    const parentCard = tree.querySelector(`.angleCard[data-dir-id="${streamState.parentId}"]`);
-    let container = tree.querySelector(`[data-stream-branch="${streamState.parentId}"]`);
-    if (!container) {
-      container = tx('div', '', 'branchChildren');
-      container.dataset.streamBranch = streamState.parentId;
-      const existingSub = tree.querySelector(`[data-branch-of="${streamState.parentId}"]`);
-      if (existingSub) {
-        existingSub.append(container);
-      } else if (parentCard && parentCard.parentElement) {
-        parentCard.parentElement.after(container);
-      } else {
-        tree.append(container);
+    if (task.parentId) {
+      const parentCard = tree.querySelector(`.angleCard[data-dir-id="${task.parentId}"]`);
+      let container = tree.querySelector(`[data-stream-branch="${task.parentId}"]`);
+      if (!container) {
+        container = tx('div', '', 'branchChildren');
+        container.dataset.streamBranch = task.parentId;
+        const existingSub = tree.querySelector(`[data-branch-of="${task.parentId}"]`);
+        if (existingSub) {
+          existingSub.append(container);
+        } else if (parentCard && parentCard.parentElement) {
+          parentCard.parentElement.after(container);
+        } else {
+          tree.append(container);
+        }
       }
-    }
-    const parentDir = topic.directions.find(d => d.id === streamState.parentId);
-    container.replaceChildren(
-      tx('div', `↳ 正在延展「${parentDir?.title || '该方向'}」…`, 'branchCrumb'),
-      streamBox
-    );
-    if (!streamState.scrolled) {
-      streamState.scrolled = true;
-      container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
-  } else {
-    let holder = tree.querySelector('[data-stream-root="1"]');
-    if (!holder) {
-      holder = tx('div', '', 'branchGroup');
-      holder.dataset.streamRoot = '1';
-      if (topic.directions.length) tree.append(holder);
-      else tree.replaceChildren(holder);
-    }
-    holder.replaceChildren(streamBox);
-    if (!streamState.scrolled) {
-      streamState.scrolled = true;
-      stage.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const parentDir = topic.directions.find(d => d.id === task.parentId);
+      container.replaceChildren(
+        tx('div', `↳ 正在延展「${parentDir?.title || '该方向'}」…`, 'branchCrumb'),
+        streamBox
+      );
+      if (!task.scrolled) {
+        task.scrolled = true;
+        container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    } else {
+      let holder = tree.querySelector('[data-stream-root="1"]');
+      if (!holder) {
+        holder = tx('div', '', 'branchGroup');
+        holder.dataset.streamRoot = '1';
+        if (topic.directions.length) tree.append(holder);
+        else tree.replaceChildren(holder);
+      }
+      holder.replaceChildren(streamBox);
+      if (!task.scrolled) {
+        task.scrolled = true;
+        stage.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
     }
   }
 }
@@ -1016,7 +1027,8 @@ async function consumeInspireStream(payload, onEvent) {
 }
 
 async function exploreDirections(parentDir = null, steerText = '') {
-  if (exploringBusy) return;
+  const taskKey = parentDir ? parentDir.id : 'root';
+  if (streamTasks.has(taskKey)) return;
   if (studioMode !== 'pitch') setStudioMode('pitch');
   const topic = currentTopic();
   const brief = $('prompt').value.trim();
@@ -1028,27 +1040,30 @@ async function exploreDirections(parentDir = null, steerText = '') {
   }
 
   const busyKey = parentDir ? 'branch:' + parentDir.id : 'root';
-  exploringBusy = true;
   busyDirActions.add(busyKey);
-  streamState = {
+  const task = {
+    key: taskKey,
     parentId: parentDir ? parentDir.id : '',
     status: parentDir ? `正在沿「${parentDir.title.slice(0, 14)}」深挖细分方向…` : '正在分析需求并构思破局切口…',
     startedAt: Date.now(),
     partial: null,
     scrolled: false
   };
-  clearInterval(streamTickTimer);
-  streamTickTimer = setInterval(updateStreamBar, 1000);
+  streamTasks.set(taskKey, task);
+  if (!streamTickTimer) streamTickTimer = setInterval(updateStreamBar, 1000);
 
   const mainBtn = $('exploreBtn');
   const moreBtn = $('exploreMoreBtn');
-  if (mainBtn) {
-    mainBtn.disabled = true;
-    mainBtn.dataset.busy = '1';
-    if (!parentDir) mainBtn.textContent = '流式发散中…';
+  if (!parentDir) {
+    if (mainBtn) {
+      mainBtn.disabled = true;
+      mainBtn.dataset.busy = '1';
+      mainBtn.textContent = '流式发散中…';
+    }
+    if (moreBtn) moreBtn.disabled = true;
+  } else {
+    renderExploreStage();
   }
-  if (moreBtn) moreBtn.disabled = true;
-  if (parentDir) renderExploreStage();
   renderStreamingPreview();
 
   try {
@@ -1069,19 +1084,19 @@ async function exploreDirections(parentDir = null, steerText = '') {
       } : {})
     };
     const res = await consumeInspireStream(payload, ev => {
-      if (!streamState) return;
+      if (!streamTasks.has(taskKey)) return;
       if (ev.type === 'status' && ev.message) {
-        streamState.status = ev.message;
+        task.status = ev.message;
         updateStreamBar();
       } else if (ev.type === 'partial' && ev.data) {
-        streamState.partial = ev.data;
+        task.partial = ev.data;
         const n = Array.isArray(ev.data.directions) ? ev.data.directions.length : 0;
         if (n > 0) {
-          streamState.status = parentDir
-            ? `正在流式生成第 ${n} 个延展子方向…`
+          task.status = parentDir
+            ? `正在流式生成「${parentDir.title.slice(0, 10)}」第 ${n} 个子方向…`
             : `已锁定破局切口，正在流式输出第 ${n} 个创意方向…`;
         } else if (ev.data.diagnosis) {
-          streamState.status = '已产出避坑诊断与视觉基调，即将生成方向卡片…';
+          task.status = '已产出避坑诊断与视觉基调，即将生成方向卡片…';
         }
         renderStreamingPreview();
       }
@@ -1105,7 +1120,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
       openSteerDirs.delete(parentDir.id);
       steerDrafts.delete(parentDir.id);
     }
-    streamState = null;
+    streamTasks.delete(taskKey);
     changed();
     renderExploreStage();
     renderTopicTray();
@@ -1122,22 +1137,52 @@ async function exploreDirections(parentDir = null, steerText = '') {
       $('exploreStage').scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   } catch (e) {
-    streamState = null;
+    streamTasks.delete(taskKey);
     showFormMsg(e.message || '创意发散失败，请重试。', 6000);
   } finally {
-    clearInterval(streamTickTimer);
-    streamTickTimer = null;
-    streamState = null;
-    updateStreamBar();
-    exploringBusy = false;
+    streamTasks.delete(taskKey);
     busyDirActions.delete(busyKey);
-    if (mainBtn) {
-      mainBtn.disabled = false;
-      delete mainBtn.dataset.busy;
-      mainBtn.textContent = '✦ 发散破局方向';
+    if (!streamTasks.size) {
+      clearInterval(streamTickTimer);
+      streamTickTimer = null;
     }
-    if (moreBtn) moreBtn.disabled = false;
+    updateStreamBar();
+    if (!streamTasks.has('root')) {
+      if (mainBtn) {
+        mainBtn.disabled = false;
+        delete mainBtn.dataset.busy;
+        mainBtn.textContent = '✦ 发散破局方向';
+      }
+      if (moreBtn) moreBtn.disabled = false;
+    }
     renderExploreStage();
+  }
+}
+
+async function batchGenerateImages() {
+  const topic = currentTopic();
+  const dirs = topic.directions || [];
+  if (!dirs.length) return;
+  const starred = dirs.filter(d => d.starred);
+  const pool = starred.length ? starred : dirs.filter(d => !d.parentId);
+  const targets = (pool.length ? pool : dirs).filter(d => {
+    if (busyDirActions.has('img:' + d.id)) return false;
+    return !(d.imageJobs || []).some(ref => {
+      const j = findJobById(ref.id);
+      return j && (j.state === 'done' || isActiveState(j.state));
+    });
+  }).slice(0, 6);
+  if (!targets.length) {
+    showFormMsg('当前方向都已有概念图或在生成中。', 3000);
+    return;
+  }
+  const btn = $('batchImagesBtn');
+  if (btn) { btn.disabled = true; btn.textContent = `并行提交 (${targets.length})…`; }
+  try {
+    await Promise.all(targets.map(d => generateDirectionImage(d)));
+    showFormMsg(`已并行提交 ${targets.length} 张概念图，Flow 与 API 通道将同时渲染。`, 4500);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '批量出图'; }
   }
 }
 
@@ -1609,12 +1654,13 @@ function buildAngleCard(dir, childCount) {
     inp.placeholder = '输入细分方向（留空自动深挖）';
     inp.value = steerDrafts.get(dir.id) || '';
     inp.oninput = () => steerDrafts.set(dir.id, inp.value);
-    const go = tx('button', busyDirActions.has('branch:' + dir.id) ? '延展中…' : '延展', 'primary compactBtn');
+    const dirStreaming = streamTasks.has(dir.id);
+    const go = tx('button', dirStreaming ? '延展中…' : '延展', 'primary compactBtn');
     go.type = 'button';
-    go.disabled = exploringBusy;
+    go.disabled = dirStreaming;
     go.onclick = () => exploreDirections(dir, inp.value);
     inp.onkeydown = e => {
-      if (e.key === 'Enter' && !exploringBusy) {
+      if (e.key === 'Enter' && !streamTasks.has(dir.id)) {
         e.preventDefault();
         go.click();
       }
@@ -1686,7 +1732,7 @@ function exploreStructKey(topic) {
   return [
     topic.id,
     videoEngine,
-    exploringBusy ? 1 : 0,
+    [...streamTasks.keys()].sort().join(','),
     ...(topic.directions || []).map(d => `${d.id}:${d.parentId}:${d.starred ? 1 : 0}:${openSteerDirs.has(d.id) ? 1 : 0}:${busyDirActions.has('img:' + d.id) ? 1 : 0}:${busyDirActions.has('vid:' + d.id) ? 1 : 0}:${busyDirActions.has('branch:' + d.id) ? 1 : 0}`)
   ].join('|');
 }
@@ -1699,17 +1745,18 @@ function renderExploreStage(fromPoll = false) {
     stage.hidden = true;
     return;
   }
-  if (streamState && fromPoll) {
+  if (streamTasks.size && fromPoll) {
     patchExploreMediaOnly();
     return;
   }
   const hasDirs = (topic.directions || []).length > 0;
-  const showStage = hasDirs || Boolean(topic.diagnosis) || Boolean(streamState);
+  const showStage = hasDirs || Boolean(topic.diagnosis) || streamTasks.size > 0;
 
   stage.hidden = !showStage;
   updateStreamBar();
   if ($('exportPitchBtn')) $('exportPitchBtn').hidden = true;
   if ($('exportPitchBtn2')) $('exportPitchBtn2').hidden = !hasDirs;
+  if ($('batchImagesBtn')) $('batchImagesBtn').hidden = !hasDirs;
 
   if (!showStage) {
     lastExploreStructKey = '';
@@ -1717,7 +1764,8 @@ function renderExploreStage(fromPoll = false) {
     return;
   }
 
-  if ($('diagnosisBar')) $('diagnosisBar').hidden = !hasDirs && !topic.diagnosis && !streamState?.partial;
+  const rootTask = streamTasks.get('root');
+  if ($('diagnosisBar')) $('diagnosisBar').hidden = !hasDirs && !topic.diagnosis && !rootTask?.partial;
   $('topicHeading').textContent = topicDisplayTitle(topic);
   $('diagnosisText').textContent = topic.diagnosis || '';
   $('diagnosisText').hidden = !topic.diagnosis;
@@ -1750,7 +1798,7 @@ function renderExploreStage(fromPoll = false) {
     }
   }
   tree.replaceChildren(roots.length ? renderBranchGroup(roots, byParent, 0) : tx('div', '点击上方「✦ 发散破局方向」生成创意卡片。', 'empty'));
-  if (streamState) renderStreamingPreview();
+  if (streamTasks.size) renderStreamingPreview();
 }
 
 // ---------- Client Pitch Standalone HTML Export ----------
@@ -3124,6 +3172,9 @@ $('tabs').onclick = e => {
 
 if ($('exploreBtn')) {
   $('exploreBtn').onclick = () => exploreDirections(null, '');
+}
+if ($('batchImagesBtn')) {
+  $('batchImagesBtn').onclick = () => batchGenerateImages();
 }
 if ($('exploreMoreBtn')) {
   $('exploreMoreBtn').onclick = () => exploreDirections(null, '请跳出已有方向，换一批截然不同的创意视角与视觉手法。');

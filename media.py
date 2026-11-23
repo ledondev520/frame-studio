@@ -6,6 +6,8 @@ from urllib.parse import parse_qs, urlsplit
 MAX=512*1024*1024
 SLOTS=threading.BoundedSemaphore(2)
 PREVIEW_WAKE=threading.Event()
+_PREVIEW_LOCK=threading.Lock()
+_PREVIEW_ACTIVE=set()
 def initialize(data):
  directory=data/'media';directory.mkdir(mode=0o700,exist_ok=True)
  (data/'previews').mkdir(mode=0o700,exist_ok=True)
@@ -112,14 +114,25 @@ def run_preview_once(data,db):
   if not ready(data,r):continue
   dest=preview_path(data,r);failed=dest.with_suffix('.failed')
   if dest.is_file() or (failed.exists() and time.time()-failed.stat().st_mtime<300):continue
-  make_preview(data,r)
+  with _PREVIEW_LOCK:
+   if r['id'] in _PREVIEW_ACTIVE:continue
+   _PREVIEW_ACTIVE.add(r['id'])
+  try:make_preview(data,r)
+  finally:
+   with _PREVIEW_LOCK:_PREVIEW_ACTIVE.discard(r['id'])
   return True
  # Backfill missing thumb/strip for historical videos that already have a preview file.
  for r in rows:
   if not ready(data,r) or not preview_path(data,r).is_file():continue
-  did=False
-  if not thumb_path(data,r,'sm').is_file() and make_thumb(data,r,'sm') is not None:did=True
-  if not strip_path(data,r).is_file() and make_strip(data,r) is not None:did=True
+  with _PREVIEW_LOCK:
+   if r['id'] in _PREVIEW_ACTIVE:continue
+   _PREVIEW_ACTIVE.add(r['id'])
+  try:
+   did=False
+   if not thumb_path(data,r,'sm').is_file() and make_thumb(data,r,'sm') is not None:did=True
+   if not strip_path(data,r).is_file() and make_strip(data,r) is not None:did=True
+  finally:
+   with _PREVIEW_LOCK:_PREVIEW_ACTIVE.discard(r['id'])
   if did:return True
  return False
 

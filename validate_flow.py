@@ -98,7 +98,7 @@ def run():
             data = r.read(); assert r.code == status, (path, r.code, status, data[:200]); return data
         req = lambda n, **k: {'prompt': '海边的猫', 'seconds': 15, 'request_id': 'flow-req-%014d' % n, **k}
         health = lambda: json.loads(urllib.request.urlopen(base + 'health', timeout=10).read())
-        assert json.loads(api('state'))['flow'] == {'online': False, 'video_api': False, 'image_gemini': False, 'image_openai': False, 'credits': None, 'credits_seen': None, 'video': None, 'image': None} and health()['flow'] == 'off'
+        assert json.loads(api('state'))['flow'] == {'online': False, 'video_api': False, 'image_gemini': False, 'image_openai': False, 'credits': None, 'credits_seen': None, 'accounts': [], 'video': None, 'image': None} and health()['flow'] == 'off'
         j1 = json.loads(api('create', req(1)))['job']
         assert j1['renderer'] == 'h3' and j1['engine'] == 'auto' and 'Flow 未启用' in j1['note'] and '改用 H3 GPU' in j1['note'], j1
         for bad in (5, 12, 125, 0): api('create', req(20 + bad, seconds=bad), status=400)  # 10..120 s in 5 s steps only
@@ -109,7 +109,7 @@ def run():
         api('create', req(3, kind='image', aspect='square'), status=503)
         fw.set_auth(True); assert health()['flow'] == 'ok'
         st = json.loads(api('state'))['flow']
-        assert st == {'online': True, 'video_api': False, 'image_gemini': False, 'image_openai': False, 'credits': None, 'credits_seen': None, 'video': 'Flow Omni 1.2 Flash', 'image': 'Flow Nano Banana 2.1'}, st
+        assert st == {'online': True, 'video_api': False, 'image_gemini': False, 'image_openai': False, 'credits': None, 'credits_seen': None, 'accounts': [], 'video': 'Flow Omni 1.2 Flash', 'image': 'Flow Nano Banana 2.1'}, st
         assert json.loads(api('state', owner=False))['flow'] == st
         # Explicit engine picker works; unknown engine rejected with 400.
         api('create', req(39, engine='bogus'), status=400)
@@ -600,6 +600,31 @@ def run():
                 raise AssertionError('Expected 304 on matching ETag')
             except urllib.error.HTTPError as e304:
                 assert e304.code == 304
+            # Multi-account Flow discovery + busy-overflow parallel API claiming.
+            acct_root = root / 'multi-home'
+            (acct_root / 'accounts' / 'huangxiuqing051' / 'profile_huangxiuqing051').mkdir(parents=True)
+            with patch.object(fw, 'HOME', str(acct_root)), patch.object(fw, 'PROFILE', 'studio-server'), patch.object(fw, 'PROFILES_ENV', ''):
+                found_slots = fw.discover_slots()
+                assert [n for n, _ in found_slots] == ['studio-server', 'huangxiuqing051'], found_slots
+            s1, s2 = fw.FlowSlot('studio-server', str(acct_root)), fw.FlowSlot('huangxiuqing051', str(acct_root / 'accounts' / 'huangxiuqing051'))
+            s1.signed_in, s1.credits = True, 24000
+            s2.signed_in, s2.credits = True, 12000
+            fw.sync_slots([s1, s2])
+            st_multi = json.loads(api('state'))['flow']
+            assert st_multi['credits'] == 36000 and len(st_multi['accounts']) == 2, st_multi
+            # When Flow is idle (allow_overflow=False), API pool skips engine='auto' and only claims explicit API jobs; when Flow is busy (allow_overflow=True), API pool overflows engine='auto' but never engine='flow'.
+            os.environ['GEMINI_API_KEY'] = GKEY
+            img('ov-flow-only', engine='flow')
+            img('ov-auto', engine='auto')
+            assert fw.claim(api_only=True, allow_overflow=False) is None
+            ov_job = fw.claim(api_only=True, allow_overflow=True)
+            assert ov_job and ov_job['id'] == 'ov-auto' and ov_job['wid'] == 'flow:api', dict(ov_job or {})
+            assert fw.claim(api_only=True, allow_overflow=True) is None, 'explicit engine=flow must never overflow to API'
+            prev_gem = am['gemini']
+            am['gemini'] = 'ok'; fw.work(ov_job, force_api=True, overflow_reason='Flow 正忙，已并行走图像 API 极速生成')
+            am['gemini'] = prev_gem
+            assert row('ov-auto')['state'] == 'done' and '并行走图像 API' in (row('ov-auto')['note'] or ''), dict(row('ov-auto'))
+            with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='ov-flow-only'")
             # SQLite topics persistence & visitor isolation (/api/topics/save, /api/state, /api/topics/delete).
             t_guest = {'id': 'topic-guest-1', 'title': '宠物零食', 'brief': '60秒宠物零食主题', 'directions': [{'id': 'd1', 'title': '毛孩子视角'}], 'refs': [{'id': a_id, 'thumb': 'data:image/jpeg;base64,AAA'}], 'updatedAt': 1700000000000}
             assert json.loads(api('topics/save', {'topic': t_guest}, owner=False))['ok'] is True

@@ -69,6 +69,7 @@ def setup():
    if k not in fcols:c.execute(f'ALTER TABLE flow_status ADD COLUMN {k} INTEGER NOT NULL DEFAULT 0')
   for k in ('credits','credits_seen'):
    if k not in fcols:c.execute(f'ALTER TABLE flow_status ADD COLUMN {k} INTEGER')
+  if 'accounts' not in fcols:c.execute('ALTER TABLE flow_status ADD COLUMN accounts TEXT')
   c.execute(sampling.TABLE)
   c.execute(preparation.TABLE)
   c.execute(shot_tasks.TABLE)
@@ -97,6 +98,12 @@ def flow_state(c):
  r=c.execute('SELECT * FROM flow_status WHERE id=1').fetchone()
  alive=bool(r and now()-r['seen']<120)
  cols=set(r.keys()) if r else set()
+ accts=[]
+ if r and 'accounts' in cols and r['accounts']:
+  try:
+   parsed=json.loads(r['accounts'])
+   if isinstance(parsed,list):accts=parsed
+  except Exception:pass
  return {
   'online':bool(alive and r['auth']),
   'video_api':bool(alive and r['video_api']),
@@ -104,6 +111,7 @@ def flow_state(c):
   'image_openai':bool(alive and ('image_openai' in cols and r['image_openai'])),
   'credits':r['credits'] if (r and 'credits' in cols and r['credits'] is not None) else None,
   'credits_seen':r['credits_seen'] if (r and 'credits_seen' in cols and r['credits_seen'] is not None) else None,
+  'accounts':accts if alive else [],
   'video':r['model'] if r else None,
   'image':r['image_model'] if r else None,
  }
@@ -211,10 +219,17 @@ def cleanup(c):
  fleet.requeue_expired(c,now());flow_fallback(c)
  if now()-_purged[0]>3600:_purged[0]=now();refs.purge(DATA)
 plan_wake=threading.Event()
+_plan_lock=threading.Lock()
+_plan_active=set()
 def run_planner(images=False):
  while True:
   with db() as c:
-   r=c.execute("SELECT id,visitor,brief,prompt,seconds,precision,quality,audio_mode,aspect,renderer,engine,frame,refs FROM jobs WHERE state='planning' AND (COALESCE(precision,'quantized')='image-bf16')=? ORDER BY created,rowid LIMIT 1",(images,)).fetchone()
+   with _plan_lock:busy=tuple(_plan_active)
+   r=None
+   for cand in c.execute("SELECT id,visitor,brief,prompt,seconds,precision,quality,audio_mode,aspect,renderer,engine,frame,refs FROM jobs WHERE state='planning' AND (COALESCE(precision,'quantized')='image-bf16')=? ORDER BY created,rowid LIMIT 16",(images,)):
+    if cand['id'] not in busy:
+     with _plan_lock:
+      if cand['id'] not in _plan_active:_plan_active.add(cand['id']);r=cand;break
    avoid=[]
    if r:
     for pr in c.execute("SELECT shots FROM jobs WHERE state='done' AND id!=? AND COALESCE(brief,prompt)=? AND (COALESCE(precision,'quantized')='image-bf16')=? AND ((? IS NULL AND visitor IS NULL) OR visitor=?) ORDER BY created DESC LIMIT 2",(r['id'],r['brief'] or r['prompt'],images,r['visitor'],r['visitor'])):
@@ -224,52 +239,55 @@ def run_planner(images=False):
      except Exception:pass
   if not r:
    plan_wake.wait(2);plan_wake.clear();continue
-  start=time.monotonic(); first=None; last=0
-  def progress(parts):
-   nonlocal first,last
-   t=time.monotonic()
-   if first is None:first=round(t-start,3)
-   if t-last<.30:return
-   last=t
-   shots=[{'prompt':parts[0],'h3_prompt':parts[1] if len(parts)>1 else '','seconds':0}] if images else [{'prompt':x,'seconds':0} for x in parts]
-   message='正在创作' if images else '正在写第 '+str(len(parts))+' 段分镜'
-   with db() as c:c.execute("UPDATE jobs SET shots=?,updated=?,message=? WHERE id=? AND state='planning'",(pack(shots),now(),message,r['id']))
   try:
-   plan_in={**dict(r),'avoid':avoid}
-   result=image_director.plan(plan_in,KEYS,fail,progress) if images else director.plan(plan_in,KEYS,fail,progress)
-   qual='hd' if r['precision']=='bf16' else (r['quality'] or result['quality'])
-   eng=(r['engine'] if 'engine' in r.keys() else None) or 'auto'
-   wait_target={'api':'Gemini API','gemini':'Gemini API','openai':'OpenAI','h3':'GPU'}.get(eng,'Flow' if r['renderer']=='flow' else 'GPU')
-   with db() as c:c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route=?,director_model=?,state='queued',updated=?,message=? WHERE id=? AND state='planning'",(pack(result['shots']),qual,result['route'],result['model'],now(),'创作描述已完成，等待 '+wait_target,r['id']))
-   print('director model=%s first_s=%s total_s=%.3f shots=%d'%(result['model'],first,time.monotonic()-start,len(result['shots'])),flush=True)
-  except Exception as e:
-   code=e.code if isinstance(e,Problem) else 500
-   msg=str(e) if isinstance(e,Problem) else '分镜生成失败，请重新提交。'
-   if isinstance(e,Problem) and code in (503,504):
+   start=time.monotonic(); first=None; last=0
+   def progress(parts):
+    nonlocal first,last
+    t=time.monotonic()
+    if first is None:first=round(t-start,3)
+    if t-last<.30:return
+    last=t
+    shots=[{'prompt':parts[0],'h3_prompt':parts[1] if len(parts)>1 else '','seconds':0}] if images else [{'prompt':x,'seconds':0} for x in parts]
+    message='正在创作' if images else '正在写第 '+str(len(parts))+' 段分镜'
+    with db() as c:c.execute("UPDATE jobs SET shots=?,updated=?,message=? WHERE id=? AND state='planning'",(pack(shots),now(),message,r['id']))
+   try:
+    plan_in={**dict(r),'avoid':avoid}
+    result=image_director.plan(plan_in,KEYS,fail,progress) if images else director.plan(plan_in,KEYS,fail,progress)
+    qual='hd' if r['precision']=='bf16' else (r['quality'] or result['quality'])
     eng=(r['engine'] if 'engine' in r.keys() else None) or 'auto'
     wait_target={'api':'Gemini API','gemini':'Gemini API','openai':'OpenAI','h3':'GPU'}.get(eng,'Flow' if r['renderer']=='flow' else 'GPU')
-    if images:
-     w,h=image_director.SIZES.get(r['aspect'] or 'landscape',(2048,1536))
-     fb_shots=[{'prompt':r['brief'] or r['prompt'],'h3_prompt':r['prompt'],'width':w,'height':h,'seconds':0}]
-     fb_note='提示词扩写遇限流，已直接使用原画面描述生成'
-     with db() as c:c.execute("UPDATE jobs SET shots=?,quality='standard',audio_mode='original',route='image',director_model='direct-fallback',state='queued',note=CASE WHEN COALESCE(note,'')='' THEN ? ELSE note||char(10)||? END,updated=?,message=? WHERE id=? AND state='planning'",(pack(fb_shots),fb_note,fb_note,now(),'已直连 '+wait_target+' 生成',r['id']))
+    with db() as c:c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route=?,director_model=?,state='queued',updated=?,message=? WHERE id=? AND state='planning'",(pack(result['shots']),qual,result['route'],result['model'],now(),'创作描述已完成，等待 '+wait_target,r['id']))
+    print('director model=%s first_s=%s total_s=%.3f shots=%d'%(result['model'],first,time.monotonic()-start,len(result['shots'])),flush=True)
+   except Exception as e:
+    code=e.code if isinstance(e,Problem) else 500
+    msg=str(e) if isinstance(e,Problem) else '分镜生成失败，请重新提交。'
+    if isinstance(e,Problem) and code in (503,504):
+     eng=(r['engine'] if 'engine' in r.keys() else None) or 'auto'
+     wait_target={'api':'Gemini API','gemini':'Gemini API','openai':'OpenAI','h3':'GPU'}.get(eng,'Flow' if r['renderer']=='flow' else 'GPU')
+     if images:
+      w,h=image_director.SIZES.get(r['aspect'] or 'landscape',(2048,1536))
+      fb_shots=[{'prompt':r['brief'] or r['prompt'],'h3_prompt':r['prompt'],'width':w,'height':h,'seconds':0}]
+      fb_note='提示词扩写遇限流，已直接使用原画面描述生成'
+      with db() as c:c.execute("UPDATE jobs SET shots=?,quality='standard',audio_mode='original',route='image',director_model='direct-fallback',state='queued',note=CASE WHEN COALESCE(note,'')='' THEN ? ELSE note||char(10)||? END,updated=?,message=? WHERE id=? AND state='planning'",(pack(fb_shots),fb_note,fb_note,now(),'已直连 '+wait_target+' 生成',r['id']))
+     else:
+      segs=director.flow_split(r['seconds']) if r['renderer']=='flow' else ([r['seconds']] if r['seconds']<=15 else director.flow_split(r['seconds']))
+      fb_shots=[{'prompt':r['prompt'],'h3_prompt':r['prompt'],'seconds':sec} for sec in segs]
+      if r['renderer']=='flow':
+       if r['frame']:fb_shots[0]['frame']=r['frame']
+       if r['refs']:
+        try:rlist=json.loads(r['refs'])
+        except Exception:rlist=[]
+        if rlist:
+         for sh in fb_shots:sh['refs']=list(rlist)
+      qual='hd' if r['precision']=='bf16' else (r['quality'] or 'hd_fast')
+      fb_note='分镜扩写遇限流，已直接使用原创意分段生成'
+      with db() as c:c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route='story',director_model='direct-fallback',state='queued',note=CASE WHEN COALESCE(note,'')='' THEN ? ELSE note||char(10)||? END,updated=?,message=? WHERE id=? AND state='planning'",(pack(fb_shots),qual,fb_note,fb_note,now(),'已直连 '+wait_target+' 生成',r['id']))
+     print('director fallback-queued job=%s kind=%s code=%d total_s=%.3f msg=%s'%(r['id'],'image' if images else 'video',code,time.monotonic()-start,msg),flush=True)
     else:
-     segs=director.flow_split(r['seconds']) if r['renderer']=='flow' else ([r['seconds']] if r['seconds']<=15 else director.flow_split(r['seconds']))
-     fb_shots=[{'prompt':r['prompt'],'h3_prompt':r['prompt'],'seconds':sec} for sec in segs]
-     if r['renderer']=='flow':
-      if r['frame']:fb_shots[0]['frame']=r['frame']
-      if r['refs']:
-       try:rlist=json.loads(r['refs'])
-       except Exception:rlist=[]
-       if rlist:
-        for sh in fb_shots:sh['refs']=list(rlist)
-     qual='hd' if r['precision']=='bf16' else (r['quality'] or 'hd_fast')
-     fb_note='分镜扩写遇限流，已直接使用原创意分段生成'
-     with db() as c:c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route='story',director_model='direct-fallback',state='queued',note=CASE WHEN COALESCE(note,'')='' THEN ? ELSE note||char(10)||? END,updated=?,message=? WHERE id=? AND state='planning'",(pack(fb_shots),qual,fb_note,fb_note,now(),'已直连 '+wait_target+' 生成',r['id']))
-    print('director fallback-queued job=%s kind=%s code=%d total_s=%.3f msg=%s'%(r['id'],'image' if images else 'video',code,time.monotonic()-start,msg),flush=True)
-   else:
-    with db() as c:c.execute("UPDATE jobs SET state='failed',shots='[]',message=?,updated=? WHERE id=? AND state='planning'",(msg,now(),r['id']))
-    print('director failed job=%s kind=%s code=%d total_s=%.3f msg=%s'%(r['id'],'image' if images else 'video',code,time.monotonic()-start,msg),flush=True)
+     with db() as c:c.execute("UPDATE jobs SET state='failed',shots='[]',message=?,updated=? WHERE id=? AND state='planning'",(msg,now(),r['id']))
+     print('director failed job=%s kind=%s code=%d total_s=%.3f msg=%s'%(r['id'],'image' if images else 'video',code,time.monotonic()-start,msg),flush=True)
+  finally:
+   with _plan_lock:_plan_active.discard(r['id'])
 
 def worker_fields(d):
  wid=s(d.get('worker_id'),120);gpu=s(d.get('gpu'),120)
@@ -702,8 +720,8 @@ class Handler(BaseHTTPRequestHandler):
 if __name__=='__main__':
  import signal
  setup()
- for images in (False,True):threading.Thread(target=run_planner,args=(images,),daemon=True).start()
- threading.Thread(target=media.run_previews,args=(DATA,db),daemon=True).start()
+ for images in (False,False,True,True):threading.Thread(target=run_planner,args=(images,),daemon=True).start()
+ for _ in range(2):threading.Thread(target=media.run_previews,args=(DATA,db),daemon=True).start()
  srv=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
  for sig in (signal.SIGTERM,signal.SIGINT):
   signal.signal(sig,lambda *_:threading.Thread(target=srv.shutdown,daemon=True).start())
