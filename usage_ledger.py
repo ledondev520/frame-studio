@@ -17,16 +17,19 @@ CST = timezone(timedelta(hours=8))
 # Video API: billed per rendered second @720p (includes native audio).
 # Image API (Nano Banana 2.1): $1.50/1M input + $30.00/1M image-output tokens (~$0.0336 1K / $0.0504 2K).
 # Image API (OpenAI gpt-image-2.6-sunburst): $5/1M text-in, $8/1M image-in, $30/1M image-out.
-# Text / Director / Inspire (Vertex/Gemini 2026 rates): 3.8-flash $0.75/$3.75 per 1M; 3.5-flash $1.50/$9.00 per 1M.
+# Text / Director / Inspire (Vertex Global 2026 rates, thinking tokens billed as output):
+# 4-neon $3.00/$15.00; 4-hydrogen $1.50/$7.50; 4-argon $2.00/$10.00 (intro through 2026-11-30, $4.00/$20.00 from 2026-12-01);
+# 3.8-flash $0.75/$3.75 (promo through 2026-12-31, $1.50/$7.50 from 2027-01-01); 3.5-flash $1.50/$9.00 per 1M.
 VIDEO_PER_SEC_USD = {
     'gemini-omni-1.2-flash': 0.07,
     'gemini-omni-1.1-flash': 0.07,
     'gemini-omni-flash-preview': 0.07,
 }
 TEXT_PER_1M_USD = {
+    'gemini-4-neon': (3.00, 15.00),
+    'gemini-4-hydrogen': (1.50, 7.50),
+    'gemini-4-argon': (2.00, 10.00),
     'gemini-3.8-flash': (0.75, 3.75),
-    'gemini-4-argon': (0.75, 3.75),
-    'gemini-4-hydrogen': (0.75, 3.75),
     'gemini-3-flash-preview': (0.75, 3.75),
     'gemini-3.5-flash': (1.50, 9.00),
 }

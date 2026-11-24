@@ -35,6 +35,9 @@ def run():
         assert ul.estimate_cost('gemini', 'gemini-omni-1.2-flash', duration_sec=15) == 1.05
         assert ul.estimate_cost('gemini', 'gemini-nano-banana-2.1', input_tokens=0, output_tokens=1680, image_count=1) == 0.0504
         assert ul.estimate_cost('openai', 'gpt-image-2.6-sunburst', input_tokens=1000, image_input_tokens=500, image_output_tokens=1000, image_count=1) == 0.039
+        assert ul.estimate_cost('vertex', 'gemini-4-neon', input_tokens=10000, output_tokens=2000) == 0.06
+        assert ul.estimate_cost('vertex', 'gemini-4-hydrogen', input_tokens=10000, output_tokens=2000) == 0.03
+        assert ul.estimate_cost('vertex', 'gemini-4-argon', input_tokens=10000, output_tokens=2000) == 0.04
         assert ul.estimate_cost('vertex', 'gemini-3.8-flash', input_tokens=10000, output_tokens=2000) == 0.015
         assert ul.estimate_cost('flow', 'omni-1.2-flash', duration_sec=15) == 0.0
 
