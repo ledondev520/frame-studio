@@ -212,6 +212,20 @@ def run():
                 os.utime(p_, (old_ts, old_ts))
             removed = refs.purge(root, days=1, keep={rid2})
             assert rid1 in removed and refs.path(root, rid1) is None and refs.path(root, rid2) is not None
+            # Auto-reclaim oldest ~50% refs when reaching 90% cap (never 507-rejects user upload; protects active refs)
+            r_ids = []
+            for idx_r in range(4):
+                rid_x = refs.save_bytes(png_bytes, root, server.fail)['id']
+                os.utime(refs.path(root, rid_x), (time.time() - (4 - idx_r) * 100, time.time() - (4 - idx_r) * 100))
+                r_ids.append(rid_x)
+            sz_one = len(png_bytes)
+            with patch.object(refs, 'MAX_DIR_BYTES', sz_one * 5), \
+                 patch.object(refs, 'EVICT_TRIGGER_BYTES', sz_one * 4), \
+                 patch.object(refs, 'EVICT_TARGET_BYTES', sz_one * 2):
+                rid_new = refs.save_bytes(png_bytes, root, server.fail, keep={r_ids[0]})['id']
+            assert refs.path(root, rid_new) is not None
+            assert refs.path(root, r_ids[0]) is not None  # active job ref protected
+            assert refs.path(root, r_ids[1]) is None      # oldest non-active evicted without rejecting upload
             # Anonymous /api/director rate limit works
             with patch.object(server, 'MAX_IP_DIRECTOR', 1), patch.object(server.director, 'plan', return_value={'shots': [{'prompt': 'p', 'seconds': 10}], 'route': 'story', 'model': 'm', 'quality': 'standard'}):
                 st_d1, _, _ = post_raw('/api/director', json.dumps({'prompt': 'hi', 'seconds': 10}).encode(),

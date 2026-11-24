@@ -428,7 +428,8 @@ class Handler(BaseHTTPRequestHandler):
      new_tok=secrets.token_hex(32);visitor=digest(new_tok);extra_hdr={'Set-Cookie':f'h3_vid={new_tok}; Max-Age=15552000'+cookie_attr}
     if visitor is not None:
      _throttle(c,'upload',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_UPLOADS,'本小时上传参考图较多，请稍后再试。')
-   out=refs.save(self,DATA,fail)
+    keep_refs=_active_refs(c)
+   out=refs.save(self,DATA,fail,keep=keep_refs)
    with db() as c:_bind_ref(c,out.get('id'),visitor)
    return self.send(200,out,hdr=extra_hdr)
   if self.command=='POST':
@@ -653,7 +654,7 @@ class Handler(BaseHTTPRequestHandler):
     if r['precision']!='image-bf16' or r['state']!='done' or not media.ready(DATA,r,KEYS):fail(409,'图片尚未就绪')
     src=media.ensure_local(DATA,r,KEYS)
     if not src:fail(409,'图片尚未就绪')
-    out=refs.copy_file(src,DATA,fail)
+    out=refs.copy_file(src,DATA,fail,keep=_active_refs(c))
     _bind_ref(c,out.get('id'),visitor)
    elif p=='/api/devices/link' and self.command=='POST':
     token=secrets.token_urlsafe(36);exp=now()+600
