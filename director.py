@@ -668,7 +668,7 @@ def inspire(d, keys, fail, data=None, emit=None):
         'hook_line（开场前5秒可直接念给甲方听的抓人旁白或金句）、'
         'recommended_seconds（推荐样片秒数，整数 10 或 15）、'
         'image_prompt（用于立刻生成概念关键帧的详细中文画面描述：写清主体、构图留白、景别、光影、材质与色调，无乱码文字和水印）、'
-        'video_prompt（用于把该画面拉动为10-15秒动态概念样片的连续镜头描述：写清起幅动作、运镜轨迹、物理微变化与环境声景）。'
+        'video_prompt（用于把该画面拉动为10-15秒动态概念样片的连续镜头描述：写清起幅动作、运镜轨迹、物理微变化与环境声景，并必须把该方向的 hook_line 原文用引号自然融入开场原声旁白或角色台词中，注明说话人音色与情绪节奏，画面不加文字字幕）。'
         + ('请用精炼地道的商业广告英语（English）输出上述全部 JSON 文本字段内容（包括 topic_title、diagnosis、style_anchor、tag、title、why_unexpected、visual_metaphor、hook_line、image_prompt、video_prompt）；其中 tag 限 2-3 个英文词以内，title 限 8 个英文词以内。' if lang == 'en' else '')
         + '只输出合法 JSON 对象，不要 Markdown 代码块。'
     )

@@ -564,6 +564,39 @@ function shortGpuName(raw) {
   return 'GPU';
 }
 
+function displayModelName(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  s = s
+    .replace(/^(?:Google\s+)?(?:Gemini\s+API|OpenAI(?:\s+API)?|Flow)\s*(?:[·•:：/-]\s*|\s+)/i, '')
+    .replace(/\s*[·•]\s*(?:primary|secondary|key\d+|acct\d+|backup|studio)$/i, '')
+    .replace(/\bGPT Image 2\.6 Sunburst\b/i, 'GPT Image 2.6')
+    .trim();
+  return /^(?:Flow|Gemini\s+API|OpenAI|API)$/i.test(s) ? '' : s;
+}
+
+function cleanUserStatus(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^(?:已直连|等待)\s*(?:Flow|Gemini\s*API|OpenAI|图像\s*API)\s*生成/i.test(s)) {
+    return L('排队生成中…', 'Queued…');
+  }
+  if (/^(?:创作描述已完成|分镜已就绪)[，,]\s*等待\s*(?:Flow|Gemini\s*API|OpenAI)/i.test(s)) {
+    return L('分镜已就绪，排队生成中…', 'Storyboard ready, queued…');
+  }
+  if (/^Flow\s*正在生成图片/i.test(s)) return L('正在生成图片…', 'Rendering image…');
+  if (/^Flow\s*不可用[，,]?\s*改用图像\s*API\s*生成/i.test(s)) return L('正在生成图片…', 'Rendering image…');
+  s = s
+    .replace(/(?:Google\s+)?(?:Gemini\s*(?:视频\s*)?API|OpenAI(?:\s+API)?)\s*[·•]\s*/gi, '')
+    .replace(/\bGPT Image 2\.6 Sunburst\b/gi, 'GPT Image 2.6')
+    .replace(/^Flow\s*拒绝了这段内容[：:]/i, L('内容未通过安全审核：', 'Blocked by safety filter: '))
+    .replace(/^Flow\s*(?:渲染|生成)失败/i, L('生成失败', 'Generation failed'))
+    .replace(/\b(?:Google\s+)?Flow\s*/gi, '')
+    .replace(/\b(?:Gemini\s*(?:视频\s*)?API|OpenAI\s*API|图像\s*API)\s*/gi, '')
+    .trim();
+  return s;
+}
+
 let lastWorkerState = null;
 
 function paintWorkerStatus(w) {
@@ -623,10 +656,8 @@ function paintWorkerStatus(w) {
     else if (loading > 0) tag.textContent = L(`${n} 卡在线 · 新卡准备中`, `${n} GPUs · warming`);
     else if (q > 0) tag.textContent = L('GPU 即将接单', 'GPU picking up');
     else tag.textContent = n > 1 ? L(`${n} 卡就绪`, `${n} GPUs Ready`) : L('GPU 就绪', 'GPU Ready');
-  } else if (flowInfo?.online) {
-    tag.textContent = L('Flow 就绪', 'Flow Ready');
-  } else if (flowInfo?.video_api || flowInfo?.image_gemini) {
-    tag.textContent = L('API 就绪', 'API Ready');
+  } else if (flowInfo?.online || flowInfo?.video_api || flowInfo?.image_gemini || flowInfo?.image_openai) {
+    tag.textContent = L('就绪', 'Ready');
   } else if (loading > 0) {
     tag.textContent = loading > 1 ? L(`${loading} 卡准备中`, `${loading} GPUs loading`) : L('GPU 准备中', 'GPU Loading');
   } else if (requesting > 0) {
@@ -1438,7 +1469,7 @@ async function batchGenerateImages() {
   if (btn) { btn.disabled = true; btn.textContent = L(`并行提交 (${targets.length})…`, `Submitting (${targets.length})…`); }
   try {
     await Promise.all(targets.map(d => generateDirectionImage(d)));
-    showFormMsg(L(`已并行提交 ${targets.length} 张概念图，Flow 与 API 通道将同时渲染。`, `Submitted ${targets.length} concept frames in parallel across Flow and API channels.`), 4500);
+    showFormMsg(L(`已并行提交 ${targets.length} 张概念图，正在同时生成。`, `Submitted ${targets.length} concept frames, rendering in parallel.`), 4500);
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = L('批量出图', 'Batch Images'); }
   }
@@ -1512,6 +1543,19 @@ async function generateDirectionImage(dir) {
   }
 }
 
+function attachHookLine(promptText, hookLine) {
+  const base = String(promptText || '').trim();
+  const hook = String(hookLine || '').trim().replace(/^[“"「『]+|[”"」』]+$/g, '').trim();
+  if (!hook) return base;
+  const norm = s => s.toLowerCase().replace(/[\s“”"‘’'「」『』，。！？,.!?:：;；—\-…]/g, '');
+  if (norm(base).includes(norm(hook))) return base;
+  const cue = L(
+    `开场旁白/台词（原声自然念出，语气契合画面情绪，画面不叠加文字字幕）：“${hook}”`,
+    `Opening spoken voiceover (delivered naturally in matching tone, no on-screen captions): "${hook}"`
+  );
+  return base ? `${base}\n${cue}` : cue;
+}
+
 async function generateDirectionVideo(dir, specificImgJob = null) {
   const key = 'vid:' + dir.id;
   if (busyDirActions.has(key)) return;
@@ -1521,8 +1565,11 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
     showFormMsg(L('这个方向缺少动态画面描述。', 'This angle is missing a video prompt.'), 3500);
     return;
   }
-  const fullPrompt = combineWithStyle(topic.styleAnchor, basePrompt).slice(0, 8000);
+  const withVoice = attachHookLine(basePrompt, dir.hook_line);
+  const fullPrompt = combineWithStyle(topic.styleAnchor, withVoice).slice(0, 8000);
   const sec = dir.recommended_seconds === 10 ? 10 : 15;
+  const maxRefN = flowInfo?.online ? 7 : 6;
+  const topicRefIds = (topic.refs || []).map(r => r.id).filter(Boolean).slice(0, maxRefN);
 
   busyDirActions.add(key);
   renderExploreStage(true);
@@ -1546,7 +1593,8 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
       }
     }
 
-    const r = await api('create', {
+    const useTopicRefs = !frameId && videoEngine !== 'h3' && topicRefIds.length > 0;
+    const makePayload = includeRefs => ({
       prompt: fullPrompt,
       kind: 'video',
       engine: videoEngine,
@@ -1554,9 +1602,26 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
       precision: modelMode,
       seconds: sec,
       ...(dir.slug ? { slug: dir.slug } : {}),
-      shots: [{ seconds: sec, prompt: fullPrompt, ...(frameId ? { frame: frameId } : {}) }],
+      shots: [{
+        seconds: sec,
+        prompt: fullPrompt,
+        ...(frameId ? { frame: frameId } : includeRefs ? { refs: topicRefIds } : {})
+      }],
       request_id: crypto.randomUUID()
     });
+
+    let r;
+    let droppedExpiredRefs = false;
+    try {
+      r = await api('create', makePayload(useTopicRefs));
+    } catch (err) {
+      if (useTopicRefs && String(err?.message || '').includes('参考图无效或已过期')) {
+        droppedExpiredRefs = true;
+        r = await api('create', makePayload(false));
+      } else {
+        throw err;
+      }
+    }
     rememberJobs([r.job]);
     dir.videoJobs.push({ id: r.job.id, token: r.job.watch_token || '' });
     changed();
@@ -1564,7 +1629,11 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
     showFormMsg(
       frameId
         ? L(`已基于概念帧为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel from frame for "${dir.title}".`)
-        : L(`已为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel for "${dir.title}".`),
+        : useTopicRefs && !droppedExpiredRefs
+          ? L(`已结合参考图为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel using reference images for "${dir.title}".`)
+          : droppedExpiredRefs
+            ? L(`原参考图已超过有效期，已按文字描述为「${dir.title}」提交 ${sec} 秒动态样片。`, `Expired reference dropped. Submitted ${sec}s concept reel for "${dir.title}" from text.`)
+            : L(`已为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel for "${dir.title}".`),
       5000
     );
     watchJob(r.job);
@@ -1578,7 +1647,7 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
 }
 
 function makeTileKey(kind, refId, j, extra = '') {
-  return `${lang}:${kind}:${refId}:${j ? `${j.state}:${j.media_ready ? 1 : 0}:${j.progress || 0}:${j.message || ''}` : 'sync'}:${extra}`;
+  return `${lang}:${kind}:${refId}:${j ? `${j.state}:${j.media_ready ? 1 : 0}:${j.progress || 0}:${j.gpu || ''}:${j.message || ''}` : 'sync'}:${extra}`;
 }
 
 function buildDirectionMedia(dir, prevMedia = null) {
@@ -1656,10 +1725,10 @@ function buildDirectionMedia(dir, prevMedia = null) {
       const pend = tx('div', '', 'mediaPending');
       const st = j ? stateLabel(j.state) : L('同步中', 'Syncing');
       const detail = j?.state === 'failed'
-        ? (j.message || L('生成未完成', 'Generation failed'))
+        ? (cleanUserStatus(j.message) || L('生成未完成', 'Generation failed'))
         : j?.state === 'running'
           ? L(`生成概念图中${j.progress ? ' ' + j.progress + '%' : '…'}`, `Rendering image${j.progress ? ' ' + j.progress + '%' : '…'}`)
-          : (j?.message || L(`概念图 · ${st}`, `Image · ${st}`));
+          : (cleanUserStatus(j?.message) || L(`概念图 · ${st}`, `Image · ${st}`));
       pend.append(tx('span', detail));
       const foot = tx('div', '', 'mediaTileFoot');
       foot.append(tx('span', L('概念帧', 'Concept'), 'micro'));
@@ -1713,7 +1782,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
       bindHoverWarm(posterWrap, j);
       posterWrap.append(poster, play);
       const foot = tx('div', '', 'mediaTileFoot');
-      foot.append(tx('span', j.gpu || L('动态样片', 'Concept Reel'), 'micro'));
+      foot.append(tx('span', displayModelName(j.gpu) || L('动态样片', 'Concept Reel'), 'micro'));
       const acts = tx('span', '');
       acts.style.display = 'inline-flex';
       acts.style.gap = '6px';
@@ -1732,10 +1801,10 @@ function buildDirectionMedia(dir, prevMedia = null) {
       const pend = tx('div', '', 'mediaPending');
       const st = j ? stateLabel(j.state) : L('同步中', 'Syncing');
       const detail = j?.state === 'failed'
-        ? (j.message || L('样片未完成', 'Video failed'))
+        ? (cleanUserStatus(j.message) || L('样片未完成', 'Video failed'))
         : j?.state === 'running'
           ? L(`生成样片中${j.progress ? ' ' + j.progress + '%' : '…'}`, `Rendering video${j.progress ? ' ' + j.progress + '%' : '…'}`)
-          : (j?.message || L(`动态样片 · ${st}`, `Reel · ${st}`));
+          : (cleanUserStatus(j?.message) || L(`动态样片 · ${st}`, `Reel · ${st}`));
       pend.append(tx('span', detail));
       const foot = tx('div', '', 'mediaTileFoot');
       foot.append(tx('span', L(`${dir.recommended_seconds}秒样片`, `${dir.recommended_seconds}s Reel`), 'micro'));
@@ -1943,7 +2012,7 @@ function buildAngleCard(dir, childCount) {
     renderExploreStage();
     if (openSteerDirs.has(dir.id)) {
       const inp = document.querySelector(`.angleCard[data-dir-id="${dir.id}"] .steerBox input`);
-      if (inp) inp.focus();
+      if (inp) inp.focus({ preventScroll: true });
     }
   };
 
@@ -2597,8 +2666,7 @@ function fmtEta(sec) {
 
 function conciseQueueMsg(j) {
   if (j.renderer === 'flow') {
-    const label = { api: 'Gemini API', gemini: 'Gemini API', openai: 'OpenAI' }[j.engine] || 'Flow';
-    return L(`等待 ${label} 生成…`, `Queued on ${label}…`);
+    return L('排队生成中…', 'Queued…');
   }
   const msg = String(j.message || '');
   const prefix = j.recovering ? L('GPU 断线自动恢复 · ', 'GPU recovering · ') : '';
@@ -2760,7 +2828,7 @@ function buildLiveBox(j) {
 
   if (j.state === 'failed' && j.message) {
     const box = tx('div', '', 'jobLive');
-    box.append(tx('p', j.message, 'statusLine statusErr'));
+    box.append(tx('p', cleanUserStatus(j.message) || L('生成未完成，请重试。', 'Generation failed, please retry.'), 'statusLine statusErr'));
     return box;
   }
 
@@ -3026,15 +3094,15 @@ function buildJobCard(j) {
   const specItems = isImage
     ? [
         aspectLabel(inferAspectFromJob(j)),
-        j.renderer === 'flow' && j.gpu ? j.gpu : ''
+        j.renderer === 'flow' ? displayModelName(j.gpu) : ''
       ].filter(Boolean)
     : [
         L((j.total_seconds || j.seconds) + ' 秒', (j.total_seconds || j.seconds) + 's'),
         j.shots?.length ? L(j.shots.length + ' 镜', j.shots.length + (j.shots.length === 1 ? ' shot' : ' shots')) : '',
         j.precision === 'bf16' ? 'BF16' : '',
         j.renderer === 'flow'
-          ? (j.gpu || 'Flow')
-          : (j.quality === 'hd_fast' ? L('H3 · 极速 768p', 'H3 · Fast 768p') : j.quality === 'fast' ? L('H3 · 草样 448p', 'H3 · Draft 448p') : j.quality === 'hd' ? L('H3 · 精修 768p', 'H3 · Fine 768p') : 'H3 GPU')
+          ? displayModelName(j.gpu || flowInfo?.video)
+          : (j.quality === 'hd_fast' ? 'H3 · 768p' : j.quality === 'fast' ? 'H3 · 448p' : j.quality === 'hd' ? 'H3 · 768p' : 'H3')
       ].filter(Boolean);
   for (const item of specItems) specs.append(tx('span', item, 'spec'));
   metaRow.append(specs);
@@ -3063,7 +3131,10 @@ function buildJobCard(j) {
       ? L(`图生图 · ${j.refs} 张参考图`, `Image-to-Image · ${j.refs} refs`)
       : (j.frame ? L('图生视频 · 首帧图', 'Image-to-Video · First frame') : L(`参考图生视频 · ${j.refs} 张参考图`, `Ref-to-Video · ${j.refs} refs`)), 'statusLine'));
   }
-  for (const line of String(j.note || '').split('\n').filter(Boolean)) {
+  for (const rawLine of String(j.note || '').split('\n').filter(Boolean)) {
+    if (j.state !== 'failed' && (/^Flow\s*(?:正忙|不可用|未登录|未启用|未响应)/i.test(rawLine) || /并行走.*API/i.test(rawLine))) continue;
+    const line = cleanUserStatus(rawLine);
+    if (!line) continue;
     card.append(tx('p', line, 'statusLine' + (/回退|改用|跳变|未能/.test(line) ? ' statusWarn' : '')));
   }
 
