@@ -502,15 +502,19 @@ def run():
         r_ov1 = row('ov-vid-1')
         assert r_ov1['state'] == 'queued' and r_ov1['renderer'] == 'flow' and fw.signed_in(), 'API 429 must not mark Flow signed-out'
         assert fw.claim(api_only=True, allow_overflow=True, allow_video=False) is None, 'video cooldown skips video claims in API pool'
-        # Multi-key Gemini rotation on 429 for video API (primary 429 -> key2 succeeds without double-billing).
+        # Multi-key Gemini round-robin + failover on 429 for video API (primary 429 -> key2 succeeds without double-billing).
         GKEY2 = 'gem-secret-key-2-0123456789'
         os.environ['GEMINI_API_KEY_2'] = GKEY2
+        imgapi._gemini_rr = 0
         am['video'] = {GKEY: 'quota', GKEY2: 'ok'}
         seen_req.clear()
         j_ov2 = fw.claim(api_only=True, allow_overflow=True)
         assert j_ov2 and j_ov2['id'] == 'ov-vid-2', 'requeued ov-vid-1 moved to tail behind fresher ov-vid-2'
         fw.work(j_ov2, force_api=True)
         assert row('ov-vid-2')['state'] == 'done' and [x[1]['x-goog-api-key'] for x in seen_req] == [GKEY, GKEY2], (dict(row('ov-vid-2')), seen_req)
+        # Round-robin advances so the next call starts with key2 directly (even load across accounts/projects).
+        assert [k for _, k in imgapi.rotated_gemini_keys()] == [GKEY2, GKEY]
+        assert [k for _, k in imgapi.rotated_gemini_keys()] == [GKEY, GKEY2]
         os.environ.pop('GEMINI_API_KEY_2', None)
         with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='ov-vid-1'")
         # Auto video: Flow cap exceeded -> Gemini API returns HTTP 500 -> requeues to flow tail (not dead H3 GPU), reservation cleared.

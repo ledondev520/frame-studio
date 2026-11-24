@@ -13,7 +13,7 @@ NAME = 'Gemini API · Omni 1.2 Flash'
 
 
 def render(prompt, seconds, aspect, resolution, frame, references, out):
-    keys = imgapi.gemini_keys()
+    keys = imgapi.rotated_gemini_keys()
     if not keys:
         raise imgapi.Unavailable('未配置 Gemini 视频 API')
     if len(references) > 6:

@@ -168,7 +168,7 @@ def _call_vertex_fallbacks(keys, body, on_raw=None, on_thought=None):
 
 def _call_gemini_text(body, on_raw=None, on_thought=None):
     import imgapi
-    keys = imgapi.gemini_keys()
+    keys = imgapi.rotated_gemini_keys()
     if not keys: return None
     gmodel = os.environ.get('H3_INSPIRE_MODEL', 'gemini-3.8-flash')
     suffix = ':streamGenerateContent?alt=sse' if on_raw else ':generateContent'

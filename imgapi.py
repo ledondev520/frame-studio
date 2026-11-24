@@ -1,7 +1,7 @@
 """Image fallbacks behind Flow Nano Banana: Gemini API, then OpenAI (primary key, then secondary key). The same prompt and the same
 reference images go to every step. Keys come from the environment or their env files, travel only as request headers, and are
 scrubbed from every message that leaves here; the job records at most 'primary' or 'secondary'."""
-import base64, json, os, re, subprocess, time, urllib.error, urllib.request, uuid
+import base64, json, os, re, subprocess, threading, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 
 GEMINI_MODEL = 'gemini-nano-banana-2.1'
@@ -23,6 +23,8 @@ class Failed(Exception):
 GEMINI_KEY_NAMES = ('GEMINI_API_KEY', 'GEMINI_API_KEY_2', 'GEMINI_API_KEY_3', 'GEMINI_API_KEY_4')
 SECRETS = (*GEMINI_KEY_NAMES, 'H3_OPENAI_API_KEY', 'H3_OPENAI_API_KEY_2')   # primary and secondary keys
 _held = {}
+_rr_lock = threading.Lock()
+_gemini_rr = 0
 
 def secret(name, path):
     """A key from this process (see hold_keys), the environment, or its env file. Never logged, never in a URL or a command line."""
@@ -51,6 +53,16 @@ def gemini_keys():
             out.append(('primary' if i == 0 else f'key{i + 1}', k))
     return out
 
+def rotated_gemini_keys():
+    """Round-robin starting offset across configured Gemini project keys so load & billing rate limits spread evenly."""
+    global _gemini_rr
+    keys = gemini_keys()
+    if len(keys) <= 1: return keys
+    with _rr_lock:
+        start = _gemini_rr % len(keys)
+        _gemini_rr += 1
+    return keys[start:] + keys[:start]
+
 def gemini_key():
     keys = gemini_keys()
     return keys[0][1] if keys else ''
@@ -61,7 +73,7 @@ def scrub(text):
     text = str(text)
     for k in [*(k for _, k in gemini_keys()), *(k for _, k in openai_keys())]:
         if k: text = text.replace(k, '***')
-    return re.sub(r'\b(?:sk-[A-Za-z0-9_*-]{4,}|AIza[0-9A-Za-z_*-]{8,})', '***', text)   # OpenAI echoes a masked key (prefix + last 4) on a 401
+    return re.sub(r'\b(?:sk-[A-Za-z0-9_*-]{4,}|AIza[0-9A-Za-z_*-]{8,}|AQ\.[A-Za-z0-9_*-]{8,})', '***', text)   # OpenAI/Google key prefixes
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k): return None   # urllib would replay the key header on the redirect target
@@ -100,7 +112,7 @@ def gemini_once(key, prompt, aspect, refs):
     raise Failed('没有返回图片（可能被安全策略拦截）')
 
 def gemini(prompt, aspect, refs):
-    keys = gemini_keys()
+    keys = rotated_gemini_keys()
     if not keys: raise Unavailable('未配置 GEMINI_API_KEY')
     notes = []
     for n, (label, key) in enumerate(keys):
