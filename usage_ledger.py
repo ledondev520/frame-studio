@@ -17,25 +17,25 @@ CST = timezone(timedelta(hours=8))
 # Video API: billed per rendered second @720p (includes native audio).
 # Image API (Nano Banana 2.1): $1.50/1M input + $30.00/1M image-output tokens (~$0.0336 1K / $0.0504 2K).
 # Image API (OpenAI gpt-image-2.6-sunburst): $5/1M text-in, $8/1M image-in, $30/1M image-out.
-# Text / Director / Inspire (Vertex Global 2026 rates, thinking tokens billed as output):
-# 4-neon $3.00/$15.00; 4-hydrogen $1.50/$7.50; 4-argon $2.00/$10.00 (intro through 2026-11-30, $4.00/$20.00 from 2026-12-01);
-# 3.8-flash $0.75/$3.75 (promo through 2026-12-31, $1.50/$7.50 from 2027-01-01); 3.5-flash $1.50/$9.00 per 1M.
+# Text / Director / Inspire (Vertex Global 2026 rates: input, cached_input, output incl. thinking per 1M):
+# 4-neon $3.00/$0.15/$15.00; 4-hydrogen $1.50/$0.075/$7.50; 4-argon $2.00/$0.10/$10.00 (intro through 2026-11-30, $4/$0.20/$20 from 2026-12-01);
+# 3.8-flash $0.75/$0.075/$3.75 (promo through 2026-12-31, $1.50/$0.15/$7.50 from 2027-01-01); 3.5-flash $1.50/$0.15/$9.00.
 VIDEO_PER_SEC_USD = {
     'gemini-omni-1.2-flash': 0.07,
     'gemini-omni-1.1-flash': 0.07,
     'gemini-omni-flash-preview': 0.07,
 }
 TEXT_PER_1M_USD = {
-    'gemini-4-neon': (3.00, 15.00),
-    'gemini-4-hydrogen': (1.50, 7.50),
-    'gemini-4-argon': (2.00, 10.00),
-    'gemini-3.8-flash': (0.75, 3.75),
-    'gemini-3-flash-preview': (0.75, 3.75),
-    'gemini-3.5-flash': (1.50, 9.00),
+    'gemini-4-neon': (3.00, 0.15, 15.00),
+    'gemini-4-hydrogen': (1.50, 0.075, 7.50),
+    'gemini-4-argon': (2.00, 0.10, 10.00),
+    'gemini-3.8-flash': (0.75, 0.075, 3.75),
+    'gemini-3-flash-preview': (0.75, 0.075, 3.75),
+    'gemini-3.5-flash': (1.50, 0.15, 9.00),
 }
-IMAGE_GEMINI_PER_1M_USD = (1.50, 30.00)
+IMAGE_GEMINI_PER_1M_USD = (1.50, 0.15, 30.00)            # input, cached_input, image_out
 IMAGE_GEMINI_FALLBACK_USD = 0.0504
-IMAGE_OPENAI_PER_1M_USD = (5.00, 8.00, 30.00)   # text_in, image_in, image_out
+IMAGE_OPENAI_PER_1M_USD = (5.00, 1.25, 8.00, 2.00, 30.00)  # text_in, cached_text_in, image_in, cached_image_in, image_out
 IMAGE_OPENAI_FALLBACK_USD = 0.04
 
 
@@ -67,6 +67,7 @@ def setup(c):
       model TEXT NOT NULL,
       key_label TEXT,
       input_tokens INTEGER NOT NULL DEFAULT 0,
+      cached_input_tokens INTEGER NOT NULL DEFAULT 0,
       output_tokens INTEGER NOT NULL DEFAULT 0,
       image_input_tokens INTEGER NOT NULL DEFAULT 0,
       image_output_tokens INTEGER NOT NULL DEFAULT 0,
@@ -79,6 +80,9 @@ def setup(c):
     CREATE INDEX IF NOT EXISTS usage_actor_idx ON usage_events(user_id, client_ip, day);
     CREATE INDEX IF NOT EXISTS usage_visitor_idx ON usage_events(visitor);
     """)
+    ecols = {r[1] for r in c.execute('PRAGMA table_info(usage_events)')}
+    if 'cached_input_tokens' not in ecols:
+        c.execute('ALTER TABLE usage_events ADD COLUMN cached_input_tokens INTEGER NOT NULL DEFAULT 0')
     jcols = {r[1] for r in c.execute('PRAGMA table_info(jobs)')}
     for k in ('client_ip', 'user_id'):
         if k not in jcols:
@@ -129,7 +133,7 @@ def verify_admin(keys_dir, username, password):
     return False
 
 
-def estimate_cost(provider, model, *, input_tokens=0, output_tokens=0, image_input_tokens=0, image_output_tokens=0, duration_sec=0, image_count=0):
+def estimate_cost(provider, model, *, input_tokens=0, cached_input_tokens=0, output_tokens=0, image_input_tokens=0, cached_image_input_tokens=0, image_output_tokens=0, duration_sec=0, image_count=0):
     prov = str(provider or '').lower()
     mod = str(model or '').lower()
     if prov == 'flow':
@@ -137,33 +141,43 @@ def estimate_cost(provider, model, *, input_tokens=0, output_tokens=0, image_inp
     if duration_sec > 0 and prov in ('gemini', 'vertex'):
         rate = VIDEO_PER_SEC_USD.get(mod, 0.07)
         return round(duration_sec * rate, 6)
+    in_tok = max(0, int(input_tokens or 0))
+    cached_in = min(in_tok, max(0, int(cached_input_tokens or 0)))
+    uncached_in = in_tok - cached_in
+    img_in = max(0, int(image_input_tokens or 0))
+    cached_img_in = min(img_in, max(0, int(cached_image_input_tokens or 0)))
+    uncached_img_in = img_in - cached_img_in
+    out_tok = max(0, int(output_tokens or 0))
+    img_out = max(0, int(image_output_tokens or 0))
     if image_count > 0:
         if prov == 'openai':
-            if input_tokens or image_input_tokens or image_output_tokens or output_tokens:
-                ti, ii, io_rate = IMAGE_OPENAI_PER_1M_USD
-                out_tok = image_output_tokens or output_tokens
-                return round((input_tokens * ti + image_input_tokens * ii + out_tok * io_rate) / 1_000_000.0, 6)
+            if in_tok or img_in or img_out or out_tok:
+                ti, cti, ii, cii, io_rate = IMAGE_OPENAI_PER_1M_USD
+                bill_out = img_out or out_tok
+                return round((uncached_in * ti + cached_in * cti + uncached_img_in * ii + cached_img_in * cii + bill_out * io_rate) / 1_000_000.0, 6)
             return round(IMAGE_OPENAI_FALLBACK_USD * image_count, 6)
         if prov in ('gemini', 'vertex'):
-            if output_tokens or image_output_tokens:
-                in_r, out_r = IMAGE_GEMINI_PER_1M_USD
-                out_tok = image_output_tokens or output_tokens
-                return round((input_tokens * in_r + out_tok * out_r) / 1_000_000.0, 6)
+            if out_tok or img_out:
+                in_r, c_in_r, out_r = IMAGE_GEMINI_PER_1M_USD
+                bill_out = img_out or out_tok
+                return round((uncached_in * in_r + cached_in * c_in_r + bill_out * out_r) / 1_000_000.0, 6)
             return round(IMAGE_GEMINI_FALLBACK_USD * image_count, 6)
-    in_r, out_r = TEXT_PER_1M_USD.get(mod, (0.75, 3.75))
-    return round((input_tokens * in_r + output_tokens * out_r) / 1_000_000.0, 6)
+    in_r, c_in_r, out_r = TEXT_PER_1M_USD.get(mod, (0.75, 0.075, 3.75))
+    return round((uncached_in * in_r + cached_in * c_in_r + out_tok * out_r) / 1_000_000.0, 6)
 
 
 def record(c, *, action, provider, model, key_label='', visitor=None, client_ip=None, user_id=None, job_id=None,
-           input_tokens=0, output_tokens=0, image_input_tokens=0, image_output_tokens=0,
+           input_tokens=0, cached_input_tokens=0, output_tokens=0, image_input_tokens=0, cached_image_input_tokens=0, image_output_tokens=0,
            duration_sec=0, image_count=0, flow_credits=0, cost_usd=None, ts=None):
     t = int(time.time() if ts is None else ts)
     if cost_usd is None:
         cost_usd = estimate_cost(
             provider, model,
             input_tokens=int(input_tokens or 0),
+            cached_input_tokens=int(cached_input_tokens or 0),
             output_tokens=int(output_tokens or 0),
             image_input_tokens=int(image_input_tokens or 0),
+            cached_image_input_tokens=int(cached_image_input_tokens or 0),
             image_output_tokens=int(image_output_tokens or 0),
             duration_sec=int(duration_sec or 0),
             image_count=int(image_count or 0),
@@ -171,17 +185,18 @@ def record(c, *, action, provider, model, key_label='', visitor=None, client_ip=
     ip = str(client_ip or '').strip()[:80] or None
     vis = str(visitor or '').strip()[:80] or None
     uid = str(user_id or '').strip()[:80] or None
+    cached_total = max(0, int(cached_input_tokens or 0)) + max(0, int(cached_image_input_tokens or 0))
     c.execute(
         """INSERT INTO usage_events(
              ts, day, visitor, client_ip, user_id, action, job_id, provider, model, key_label,
-             input_tokens, output_tokens, image_input_tokens, image_output_tokens,
+             input_tokens, cached_input_tokens, output_tokens, image_input_tokens, image_output_tokens,
              duration_sec, image_count, flow_credits, cost_usd
-           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             t, day_str(t), vis, ip, uid, str(action or 'other')[:40],
             str(job_id or '')[:80] or None,
             str(provider or 'unknown')[:32], str(model or 'unknown')[:80], str(key_label or '')[:48] or None,
-            int(input_tokens or 0), int(output_tokens or 0),
+            int(input_tokens or 0), cached_total, int(output_tokens or 0),
             int(image_input_tokens or 0), int(image_output_tokens or 0),
             int(duration_sec or 0), int(image_count or 0), int(flow_credits or 0),
             round(float(cost_usd or 0.0), 6),
@@ -214,7 +229,7 @@ def _agg_row(r):
     if not r:
         return {'cost_usd': 0.0, 'requests': 0, 'videos': 0, 'videos_flow': 0, 'videos_api': 0,
                 'images': 0, 'images_flow': 0, 'images_api': 0, 'inspires': 0, 'plans': 0,
-                'flow_credits': 0, 'input_tokens': 0, 'output_tokens': 0, 'unique_actors': 0}
+                'flow_credits': 0, 'input_tokens': 0, 'cached_input_tokens': 0, 'output_tokens': 0, 'unique_actors': 0}
     return {
         'cost_usd': round(float(r['cost_usd'] or 0.0), 4),
         'requests': int(r['requests'] or 0),
@@ -228,6 +243,7 @@ def _agg_row(r):
         'plans': int(r['plans'] or 0),
         'flow_credits': int(r['flow_credits'] or 0),
         'input_tokens': int(r['input_tokens'] or 0),
+        'cached_input_tokens': int(r['cached_input_tokens'] or 0),
         'output_tokens': int(r['output_tokens'] or 0),
         'unique_actors': int(r['unique_actors'] or 0),
     }
@@ -246,6 +262,7 @@ _AGG_SQL = """
     SUM(CASE WHEN e.action IN ('plan_video','plan_image') THEN 1 ELSE 0 END) AS plans,
     COALESCE(SUM(e.flow_credits), 0) AS flow_credits,
     COALESCE(SUM(e.input_tokens + e.image_input_tokens), 0) AS input_tokens,
+    COALESCE(SUM(e.cached_input_tokens), 0) AS cached_input_tokens,
     COALESCE(SUM(e.output_tokens + e.image_output_tokens), 0) AS output_tokens,
     COUNT(DISTINCT COALESCE(u.username, NULLIF(e.client_ip, ''), NULLIF(e.visitor, ''), 'unknown')) AS unique_actors
 """
@@ -336,7 +353,7 @@ def summary(c, days=7, day=None, actor=None):
     for r in c.execute(
         f"""SELECT
               e.id, e.ts, e.day, e.action, e.job_id, e.provider, e.model, e.key_label,
-              e.input_tokens, e.output_tokens, e.image_input_tokens, e.image_output_tokens,
+              e.input_tokens, e.cached_input_tokens, e.output_tokens, e.image_input_tokens, e.image_output_tokens,
               e.duration_sec, e.image_count, e.flow_credits, e.cost_usd,
               COALESCE(u.username, NULLIF(e.client_ip, ''), '未知来源') AS actor,
               CASE WHEN u.username IS NOT NULL THEN 'user' ELSE 'ip' END AS actor_type
@@ -358,6 +375,7 @@ def summary(c, days=7, day=None, actor=None):
             'model': r['model'],
             'key_label': r['key_label'] or '',
             'input_tokens': int(r['input_tokens'] or 0) + int(r['image_input_tokens'] or 0),
+            'cached_input_tokens': int(r['cached_input_tokens'] or 0),
             'output_tokens': int(r['output_tokens'] or 0) + int(r['image_output_tokens'] or 0),
             'duration_sec': int(r['duration_sec'] or 0),
             'image_count': int(r['image_count'] or 0),
@@ -383,11 +401,11 @@ def export_csv(c, days=7, day=None, actor=None):
         params = [*params, actor]
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(['时间(UTC+8)', '日期', '主体(IP/用户名)', '身份类型', '操作类型', '渠道', '模型', 'Key槽位', '输入Token', '输出Token', '视频秒数', '图片数', 'Flow积分', '核算费用(USD)', '任务ID'])
+    w.writerow(['时间(UTC+8)', '日期', '主体(IP/用户名)', '身份类型', '操作类型', '渠道', '模型', 'Key槽位', '输入Token', '缓存命中Token', '输出Token', '视频秒数', '图片数', 'Flow积分', '核算费用(USD)', '任务ID'])
     for r in c.execute(
         f"""SELECT
               e.ts, e.day, e.action, e.job_id, e.provider, e.model, e.key_label,
-              e.input_tokens, e.output_tokens, e.image_input_tokens, e.image_output_tokens,
+              e.input_tokens, e.cached_input_tokens, e.output_tokens, e.image_input_tokens, e.image_output_tokens,
               e.duration_sec, e.image_count, e.flow_credits, e.cost_usd,
               COALESCE(u.username, NULLIF(e.client_ip, ''), '未知来源') AS actor,
               CASE WHEN u.username IS NOT NULL THEN '用户' ELSE '访客IP' END AS actor_type
@@ -402,6 +420,7 @@ def export_csv(c, days=7, day=None, actor=None):
             ts_fmt, r['day'], r['actor'], r['actor_type'], r['action'], r['provider'], r['model'],
             r['key_label'] or '',
             int(r['input_tokens'] or 0) + int(r['image_input_tokens'] or 0),
+            int(r['cached_input_tokens'] or 0),
             int(r['output_tokens'] or 0) + int(r['image_output_tokens'] or 0),
             int(r['duration_sec'] or 0), int(r['image_count'] or 0), int(r['flow_credits'] or 0),
             f"{float(r['cost_usd'] or 0.0):.6f}", r['job_id'] or '',
@@ -411,9 +430,11 @@ def export_csv(c, days=7, day=None, actor=None):
 
 def pricing_guide():
     return [
+        {'label': 'Vertex 创意发散（Gemini 4 Neon · HIGH）', 'rate': '$3.00/1M 入（缓存 $0.15）+ $15.00/1M 出（含思考）'},
+        {'label': 'Vertex 分镜与图片提示词（Gemini 4 Hydrogen · MEDIUM）', 'rate': '$1.50/1M 入（缓存 $0.075）+ $7.50/1M 出（含思考）'},
+        {'label': 'Vertex 兜底文本（Gemini 3.8 Flash）', 'rate': '$0.75/1M 入（缓存 $0.075）+ $3.75/1M 出'},
         {'label': 'Gemini 视频 API（Omni 1.2 Flash 720p）', 'rate': '$0.07 / 秒（10s≈$0.70，15s≈$1.05）'},
-        {'label': 'Gemini 生图 API（Nano Banana 2.1）', 'rate': '$1.50/1M 入 + $30/1M 图出（约 $0.0336～$0.0504 / 张）'},
-        {'label': 'OpenAI 生图 API（GPT Image 2.6 Sunburst）', 'rate': '$5/1M 文入 + $8/1M 图入 + $30/1M 图出'},
-        {'label': 'Vertex / Gemini 文本发散与编排（3.8 Flash）', 'rate': '$0.75/1M 入 + $3.75/1M 出（3.5 Flash 为 $1.50/$9.00）'},
+        {'label': 'OpenAI 生图 API（GPT Image 2.6 Sunburst）', 'rate': '$5/1M 文入（缓存 $1.25）+ $8/1M 图入（缓存 $2.00）+ $30/1M 图出'},
+        {'label': 'Gemini 生图 API（Nano Banana 2.1）', 'rate': '$1.50/1M 入（缓存 $0.15）+ $30/1M 图出（约 $0.0336～$0.0504 / 张）'},
         {'label': 'Google Flow 账号池', 'rate': '$0.00 API 账单（消耗账号积分：10s 30 分 / 15s 60 分）'},
     ]

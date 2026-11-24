@@ -119,9 +119,11 @@ def gemini_once(key, prompt, aspect, refs, key_label='primary'):
             inline = part.get('inlineData') or part.get('inline_data') or {}
             if inline.get('data'):
                 um = d.get('usageMetadata') if isinstance(d.get('usageMetadata'), dict) else {}
+                in_tok = int(um.get('promptTokenCount') or 0)
                 _set_usage({
                     'provider': 'gemini', 'model': GEMINI_MODEL, 'key_label': key_label,
-                    'input_tokens': int(um.get('promptTokenCount') or 0),
+                    'input_tokens': in_tok,
+                    'cached_input_tokens': min(in_tok, max(0, int(um.get('cachedContentTokenCount') or 0))),
                     'output_tokens': int(um.get('candidatesTokenCount') or 0) + int(um.get('thoughtsTokenCount') or 0),
                     'image_count': 1,
                 })
@@ -154,10 +156,16 @@ def openai_once(key, prompt, aspect, refs, key_label='primary'):
     if not item.get('b64_json'): raise Failed('没有返回图片')
     u = d.get('usage') if isinstance(d.get('usage'), dict) else {}
     det = u.get('input_tokens_details') if isinstance(u.get('input_tokens_details'), dict) else {}
+    txt_det = det.get('text_tokens_details') if isinstance(det.get('text_tokens_details'), dict) else {}
+    img_det = det.get('image_tokens_details') if isinstance(det.get('image_tokens_details'), dict) else {}
+    txt_in = int(det.get('text_tokens') or u.get('input_tokens') or 0)
+    img_in = int(det.get('image_tokens') or 0)
     _set_usage({
         'provider': 'openai', 'model': OPENAI_MODEL, 'key_label': key_label,
-        'input_tokens': int(det.get('text_tokens') or u.get('input_tokens') or 0),
-        'image_input_tokens': int(det.get('image_tokens') or 0),
+        'input_tokens': txt_in,
+        'cached_input_tokens': min(txt_in, max(0, int(txt_det.get('cached_tokens') or det.get('cached_tokens') or 0))),
+        'image_input_tokens': img_in,
+        'cached_image_input_tokens': min(img_in, max(0, int(img_det.get('cached_tokens') or 0))),
         'image_output_tokens': int(u.get('output_tokens') or 0),
         'image_count': 1,
     })

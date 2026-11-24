@@ -256,7 +256,10 @@ function renderEvents(rows) {
     if (e.duration_sec > 0) usageParts.push(`${e.duration_sec}s`);
     if (e.image_count > 0) usageParts.push(`${e.image_count} 张`);
     if (e.flow_credits > 0) usageParts.push(`${e.flow_credits} 积分`);
-    if (e.input_tokens || e.output_tokens) usageParts.push(`${fmtNum(e.input_tokens)}/${fmtNum(e.output_tokens)} tok`);
+    if (e.input_tokens || e.output_tokens) {
+      const cacheNote = e.cached_input_tokens > 0 ? `（含缓存 ${fmtNum(e.cached_input_tokens)}）` : '';
+      usageParts.push(`${fmtNum(e.input_tokens)}/${fmtNum(e.output_tokens)} tok${cacheNote}`);
+    }
     tr.append(
       tx('td', fmtTime(e.ts)),
       tx('td', e.actor),

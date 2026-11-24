@@ -35,8 +35,11 @@ def run():
         assert ul.estimate_cost('gemini', 'gemini-omni-1.2-flash', duration_sec=15) == 1.05
         assert ul.estimate_cost('gemini', 'gemini-nano-banana-2.1', input_tokens=0, output_tokens=1680, image_count=1) == 0.0504
         assert ul.estimate_cost('openai', 'gpt-image-2.6-sunburst', input_tokens=1000, image_input_tokens=500, image_output_tokens=1000, image_count=1) == 0.039
+        assert ul.estimate_cost('openai', 'gpt-image-2.6-sunburst', input_tokens=1000, cached_input_tokens=800, image_input_tokens=500, cached_image_input_tokens=400, image_output_tokens=1000, image_count=1) == 0.0336
         assert ul.estimate_cost('vertex', 'gemini-4-neon', input_tokens=10000, output_tokens=2000) == 0.06
+        assert ul.estimate_cost('vertex', 'gemini-4-neon', input_tokens=10000, cached_input_tokens=8000, output_tokens=2000) == 0.0372
         assert ul.estimate_cost('vertex', 'gemini-4-hydrogen', input_tokens=10000, output_tokens=2000) == 0.03
+        assert ul.estimate_cost('vertex', 'gemini-4-hydrogen', input_tokens=10000, cached_input_tokens=8000, output_tokens=2000) == 0.0186
         assert ul.estimate_cost('vertex', 'gemini-4-argon', input_tokens=10000, output_tokens=2000) == 0.04
         assert ul.estimate_cost('vertex', 'gemini-3.8-flash', input_tokens=10000, output_tokens=2000) == 0.015
         assert ul.estimate_cost('flow', 'omni-1.2-flash', duration_sec=15) == 0.0
@@ -123,12 +126,15 @@ def run():
                 ]
             }, ensure_ascii=False)
             def fake_text(*a, **kw):
-                director._set_usage('vertex', 'gemini-3.8-flash', 'vertex', {'promptTokenCount': 1200, 'candidatesTokenCount': 800})
+                director._set_usage('vertex', 'gemini-4-neon', 'vertex', {'promptTokenCount': 5000, 'cachedContentTokenCount': 4000, 'candidatesTokenCount': 800, 'thoughtsTokenCount': 200})
                 return inspire_mock
             with patch('director._call_text_model', side_effect=fake_text):
                 call('/api/inspire', {'brief': '测试发散计费'}, cookie='h3_vid=' + 'c' * 64, extra={'X-Real-IP': '198.51.100.99'})
             usage_after = json.loads(call('/api/admin/usage?days=7', cookie=sid)[0])
-            assert any(x['actor'] == '198.51.100.99' and x['inspires'] == 1 for x in usage_after['by_actor']), usage_after['by_actor']
+            rec = next((x for x in usage_after['by_actor'] if x['actor'] == '198.51.100.99'), None)
+            assert rec and rec['inspires'] == 1 and rec['cached_input_tokens'] == 4000, usage_after['by_actor']
+            ev = next((x for x in usage_after['events'] if x['actor'] == '198.51.100.99'), None)
+            assert ev and ev['cached_input_tokens'] == 4000 and ev['cost_usd'] == 0.0186, ev
         finally:
             http.shutdown()
             http.server_close()

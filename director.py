@@ -37,12 +37,14 @@ _usage_tls = threading.local()
 def _set_usage(provider, model, key_label, meta=None):
     m = meta if isinstance(meta, dict) else {}
     in_tok = int(m.get('promptTokenCount') or 0)
+    cached_tok = min(in_tok, max(0, int(m.get('cachedContentTokenCount') or 0)))
     out_tok = int(m.get('candidatesTokenCount') or 0) + int(m.get('thoughtsTokenCount') or 0)
     _usage_tls.last = {
         'provider': provider,
         'model': model,
         'key_label': key_label,
         'input_tokens': in_tok,
+        'cached_input_tokens': cached_tok,
         'output_tokens': out_tok,
     }
 
@@ -305,7 +307,8 @@ def plan(d, keys, fail, emit=None):
     )
     if flow:instructions+=FLOW_RULES
     context,skill_sources=h3_guidance.guidance(brief)
-    instructions+='\n'+context+(
+    static_ctx,sep,dyn_ctx=context.partition('\n可能相关的专项原文（不适用时忽略）：\n')
+    instructions+='\n'+static_ctx+(
         '\n以上只作写作参考。最终交付仍为扁平 JSON 字符串数组，前两项不变，后续每项格式改为：'
         '秒数|中文分镜|||英文画面时间线|||英文场内声景|||英文画外配乐。每项必须有四个非空内容字段；无配乐填 N/A。'
         '英文画面时间线写完整可见动作和说话人，包含原语言的逐字台词、歌词或可见文字；'
@@ -313,6 +316,8 @@ def plan(d, keys, fail, emit=None):
         '每个片段从本地 0 秒开始，后续连续片段从上一段末帧的确切姿势、人物位置和机位继续。'
         '同一首配乐跨段保持速度、乐器与节拍；无音乐/仅环境声要求优先。'
         '中文分镜与英文多模态描述均不限制字数和词数，请按叙事与画面张力充分展开、持续增补丰富细节，保留画幅、声音与人物约束。')
+    if sep and dyn_ctx.strip():
+        instructions+=sep+dyn_ctx
     payload={'创意':brief,'总秒数':total,'参考时长':suggested}
     if d.get('avoid'):
         payload['同创意焕新要求']='用户点击重试希望用同一核心创意生成全新一版。请在忠实保留用户主体与核心设定前提下，更换全新的构图视角、运镜切入点、场景调度与提示词细节，避免复刻此前版本。'
@@ -654,11 +659,11 @@ def inspire(d, keys, fail, data=None, emit=None):
         '你是顶级商业广告与视觉导演工作室的创意总监。客户会给你一段模糊的商业需求/主题，以及可选的产品图或视觉参考图。'
         '你的目标不是写平铺直叙的流水账，而是帮工作室在比稿阶段快速找到「意想不到（unexpected）、有反差钩子、甲方一眼想点开看」的破局方向。'
         '请仔细观察文字需求和附图里的产品形态、色彩、材质、场景线索（如有附图，务必把画面里看得见的视觉特征融入创意和提示词，绝不胡编图中没有的品牌文字或数据）。'
-        f'请输出严格 JSON 对象，包含：'
+        '请输出严格 JSON 对象，包含：'
         'topic_title（16字以内的项目短标题）、'
         'diagnosis（一句话犀利避坑诊断：常规拍法容易陷入什么俗套，本案真正的破局切口是什么）、'
         'style_anchor（一句全片统一的视觉质感与声音基调，如画幅、光影、色温、材质、节奏与禁忌项，供后续生图和生片统一画风）、'
-        f'directions（数组，包含 {count_hint}）。'
+        'directions（数组，按用户输入中的方向数量要求输出 3 到 4 个方向）。'
         '每个方向包含字段：'
         'tag（4字以内的切口标签，如「反差切口」「视觉隐喻」「情绪钩子」「微距物证」「跨界叙事」）、'
         'title（让人停下来看的短片标题/核心钩子，18字以内）、'
@@ -672,7 +677,7 @@ def inspire(d, keys, fail, data=None, emit=None):
         + ('请用精炼地道的商业广告英语（English）输出上述全部 JSON 文本字段内容（包括 topic_title、diagnosis、style_anchor、tag、title、why_unexpected、visual_metaphor、hook_line、image_prompt、video_prompt）；其中 tag 限 2-3 个英文词以内，title 限 8 个英文词以内。' if lang == 'en' else '')
         + '只输出合法 JSON 对象，不要 Markdown 代码块。'
     )
-    payload = {'项目原始需求': brief or '(基于附图与父方向继续延展)'}
+    payload = {'项目原始需求': brief or '(基于附图与父方向继续延展)', '方向数量要求': count_hint}
     if style:
         payload['已有视觉基调'] = style
     if image_parts:
