@@ -2377,6 +2377,9 @@ footer {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
 }
 .brandLogo {
   width: 34px;

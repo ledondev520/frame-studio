@@ -4257,3 +4257,18 @@ $('newIdea').onclick = () => {
   paintReply();
   changed();
 };
+
+(() => {
+  const logo = document.querySelector('.brandLogoWrap');
+  if (!logo) return;
+  let taps = [];
+  logo.addEventListener('click', () => {
+    const now = Date.now();
+    taps = taps.filter(t => now - t < 1200);
+    taps.push(now);
+    if (taps.length >= 3) {
+      taps = [];
+      location.href = location.pathname.replace(/\/(?:index\.html)?$/, '') + '/admin';
+    }
+  });
+})();
