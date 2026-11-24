@@ -22,8 +22,8 @@ def streaming():
  assert any(len(x)>1 and x[1]!=prompt for x in seen)
  assert all('private thought fixture' not in str(x) for x in seen)
  assert ':streamGenerateContent?alt=sse' in requests[0].full_url and '/gemini-4-hydrogen:' in requests[0].full_url
- assert json.loads(requests[0].data)['generationConfig']['thinkingConfig']=={'thinkingLevel':'LOW'}
- print('PASS Hydrogen LOW SSE, partial Chinese/English, escaped text, thought filtering and final validation')
+ assert json.loads(requests[0].data)['generationConfig']['thinkingConfig']=={'thinkingLevel':'MEDIUM'}
+ print('PASS Hydrogen MEDIUM SSE, partial Chinese/English, escaped text, thought filtering and final validation')
 
 def independent(slow_image):
  with tempfile.TemporaryDirectory() as tmp:
@@ -136,8 +136,9 @@ def safety_and_recovery():
   with patch('urllib.request.urlopen',side_effect=seq_resp),patch('director.time.sleep'):
    out=director.plan({'id':'job123','prompt':'清晨茶馆泡茶','seconds':15},keys,server.fail,lambda *_:None)
  assert len(seen_bodies)==3
+ assert seen_bodies[0]['generationConfig']['thinkingConfig']=={'thinkingLevel':'MEDIUM'}
  assert seen_bodies[2]['generationConfig']['maxOutputTokens']>seen_bodies[1]['generationConfig']['maxOutputTokens']
- assert out['route']=='story' and out['quality']=='hd' and out.get('slug')=='tea-pour' and sum(x['seconds'] for x in out['shots'])==15
+ assert out['model']=='gemini-4-hydrogen' and out['route']=='story' and out['quality']=='hd' and out.get('slug')=='tea-pour' and sum(x['seconds'] for x in out['shots'])==15
  img_with_slug=image_director.validate({'description':'茶馆','prompt':'A detailed wooden mountain teahouse in dawn mist. '*6,'slug':'Tea House!'},'landscape')
  assert img_with_slug.get('slug')=='tea-house',img_with_slug
  # 4. run_planner degrades 503/429 (e.g. Hydrogen 429) to queued direct-fallback instead of killing the job, while 422 safety still fails.

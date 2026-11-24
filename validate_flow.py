@@ -598,8 +598,8 @@ def run():
             with patch.object(director, 'PROJECT', 'prod-live-proj'), patch.dict(os.environ, {'GEMINI_API_KEY': ''}, clear=False), patch('director.generate', side_effect=lambda url_, kp_, b_, em_: (seen_vertex.append((url_, kp_, b_)), inspire_mock)[1]):
                 insp_v = director.inspire({'brief': '测试正式环境 Vertex 路由'}, root, server.fail, data=root)
             assert insp_v['topic_title'] == '一杯咖啡的房租' and len(seen_vertex) == 1
-            assert '/projects/prod-live-proj/' in seen_vertex[0][0] and seen_vertex[0][1] == root / 'vertex-api-key'
-            assert seen_vertex[0][2]['generationConfig'].get('thinkingConfig') == {'thinkingLevel': 'MEDIUM'}
+            assert '/projects/prod-live-proj/' in seen_vertex[0][0] and '/models/gemini-4-neon:' in seen_vertex[0][0] and seen_vertex[0][1] == root / 'vertex-api-key'
+            assert seen_vertex[0][2]['generationConfig'].get('thinkingConfig') == {'thinkingLevel': 'HIGH'}
             # Streaming NDJSON /api/inspire emits status -> partial -> done events cleanly.
             sse_chunks = [
                 '{"topic_title":"黑五宠食","diagnosis":"跳出打折叫卖，',

@@ -20,7 +20,7 @@ def plan(d,keys,fail,emit=None):
         payload['variation_instruction']='The user clicked retry on the same creative brief and wants a distinctly different visual prompt, composition angle, lighting mood, and detail phrasing while staying faithful to the brief. Do not repeat these prior versions:'
         payload['previous_versions']=d['avoid']
     base_parts=[{'text':json.dumps(payload,ensure_ascii=False)}]
-    gen_cfg={'responseMimeType':'application/json','responseSchema':{'type':'ARRAY','items':{'type':'STRING'},'minItems':2,'maxItems':3},'thinkingConfig':{'thinkingLevel':'LOW'},'maxOutputTokens':16384}
+    gen_cfg={'responseMimeType':'application/json','responseSchema':{'type':'ARRAY','items':{'type':'STRING'},'minItems':2,'maxItems':3},'thinkingConfig':{'thinkingLevel':'MEDIUM'},'maxOutputTokens':16384}
     if d.get('avoid'):gen_cfg['temperature']=0.95
     body={'systemInstruction':{'parts':[{'text':
         'You are an art director writing one precise prompt for a text-to-image model (Nano Banana). '

@@ -1,4 +1,4 @@
-"""Gemini 4 Argon plans timing, direction and H3 rendering mode."""
+"""Gemini 4 Hydrogen plans timing/direction and Gemini 4 Neon handles creative inspiration."""
 import json
 import h3_guidance
 import media
@@ -11,7 +11,8 @@ import os
 import re
 from pathlib import Path
 
-MODEL = 'gemini-4-argon'
+MODEL = 'gemini-4-hydrogen'
+INSPIRE_MODEL = 'gemini-4-neon'
 VERTEX_FALLBACKS = (
     ('global', 'gemini-3.8-flash', True),
     ('global', 'gemini-3.5-flash', False),
@@ -317,7 +318,7 @@ def plan(d, keys, fail, emit=None):
         payload['同创意焕新要求']='用户点击重试希望用同一核心创意生成全新一版。请在忠实保留用户主体与核心设定前提下，更换全新的构图视角、运镜切入点、场景调度与提示词细节，避免复刻此前版本。'
         payload['此前已生成版本摘要']=d['avoid']
     base_parts=[{'text':json.dumps(payload,ensure_ascii=False)}]
-    gen_cfg={'responseMimeType':'application/json','responseSchema':{'type':'ARRAY','items':{'type':'STRING'},'minItems':3,'maxItems':14},'thinkingConfig':{'thinkingLevel':'LOW'},'maxOutputTokens':16384}
+    gen_cfg={'responseMimeType':'application/json','responseSchema':{'type':'ARRAY','items':{'type':'STRING'},'minItems':3,'maxItems':14},'thinkingConfig':{'thinkingLevel':'MEDIUM'},'maxOutputTokens':16384}
     if d.get('avoid'):gen_cfg['temperature']=0.95
     body={'systemInstruction':{'parts':[{'text':instructions}]},'contents':[{'role':'user','parts':list(base_parts)}],
           'generationConfig':gen_cfg}
@@ -361,7 +362,7 @@ def plan(d, keys, fail, emit=None):
                                 fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None)
                                 if fb is not None:raw=fb;break
                             except Exception:pass
-                        fail(503,f'Argon 请求未成功（{e.code}），请稍后重试。')
+                        fail(503,f'Hydrogen 请求未成功（{e.code}），请稍后重试。')
                     except StreamTransientError as e:
                         if e.code in (429,500,502,503,504) and retry<2:
                             time.sleep((3,8)[retry]);continue
@@ -370,10 +371,10 @@ def plan(d, keys, fail, emit=None):
                                 fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None)
                                 if fb is not None:raw=fb;break
                             except Exception:pass
-                        fail(503,'Argon 输出流中断，请稍后重试。')
+                        fail(503,'Hydrogen 输出流中断，请稍后重试。')
                     except (TimeoutError,urllib.error.URLError):
                         if retry<1:time.sleep(2);continue
-                        fail(504,'Argon 暂时未响应，请重试。')
+                        fail(504,'Hydrogen 暂时未响应，请重试。')
                 arr=json.loads(raw)
                 if not isinstance(arr,list):raise ValueError('返回结果不是数组')
                 if not arr:
@@ -414,12 +415,12 @@ def plan(d, keys, fail, emit=None):
                 print(f'director blocked model={MODEL} reason={e.reason}',flush=True)
                 fail(422,SAFETY_MSG)
             except TruncatedError:
-                if attempt:fail(502,'Argon 分镜内容过长被截断，没有提交到 GPU；请重试。')
+                if attempt:fail(502,'Hydrogen 分镜内容过长被截断，没有提交到 GPU；请重试。')
                 body['generationConfig']['maxOutputTokens']=min(65536,int(body['generationConfig']['maxOutputTokens']*1.6))
                 body['contents'][0]['parts']=base_parts+[{'text':f'上次输出未闭合（MAX_TOKENS）。请保持丰富细节并完整闭合 JSON 数组，严格使用参考时长 {suggested}。'}]
             except (KeyError,TypeError,IndexError,AttributeError,ValueError) as e:
                 reason= 'JSON 解析失败' if isinstance(e,json.JSONDecodeError) else (str(e) or '格式不符')
-                if attempt:fail(502,f'Argon 的镜头安排未通过校验（{reason}），没有提交到 GPU；请重试或微调描述。')
+                if attempt:fail(502,f'Hydrogen 的镜头安排未通过校验（{reason}），没有提交到 GPU；请重试或微调描述。')
                 body['contents'][0]['parts']=base_parts+[{'text':f'上次输出未通过校验：{reason}。每段严格用 秒数|中文分镜|||英文画面|||英文场内声|||英文配乐（无配乐填 N/A，不写引用编号或 <Picture 1> 标签）；请直接使用参考时长 {suggested}（总和 {total} 秒），并确保前两项为有效路线与 hd/fast。'}]
     finally:_gate.release()
 
@@ -523,7 +524,7 @@ def _call_text_model(keys, body, on_raw=None, on_thought=None):
     proj = _resolve_project(keys)
     if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
         try:
-            return _call_vertex_model(proj, key_path, MODEL, body, on_raw, on_thought, with_thinking=True, thinking_level='MEDIUM')
+            return _call_vertex_model(proj, key_path, INSPIRE_MODEL, body, on_raw, on_thought, with_thinking=True, thinking_level='HIGH')
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503, 504):
                 fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought)
