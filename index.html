@@ -6,15 +6,65 @@
   <meta name="theme-color" content="#101310">
   <meta name="description" content="映室 · 商业创意发散与影像生成工作台">
   <title>映室</title>
-  <link rel="icon" type="image/png" href="logo.png?v=clean21">
-  <link rel="apple-touch-icon" href="logo.png?v=clean21">
-  <link rel="stylesheet" href="style.css?v=clean21">
-  <script src="app.js?v=clean21" defer></script>
+  <link rel="icon" type="image/png" href="logo.png?v=clean22">
+  <link rel="apple-touch-icon" href="logo.png?v=clean22">
+  <link rel="stylesheet" href="style.css?v=clean22">
+  <script src="app.js?v=clean22" defer></script>
 </head>
 <body>
   <header class="top">
     <div class="brand">
-      <img class="brandLogo" src="logo.png?v=clean21" width="34" height="34" alt="" aria-hidden="true">
+      <span class="brandLogoWrap" aria-hidden="true">
+        <img class="brandLogo brandLogoNight" src="logo.png?v=clean22" width="34" height="34" alt="">
+        <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="34" height="34" fill="none">
+          <defs>
+            <radialGradient id="sproutSunGlow" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="#fde047" stop-opacity=".95"/>
+              <stop offset="55%" stop-color="#fbbf24" stop-opacity=".42"/>
+              <stop offset="100%" stop-color="#fbbf24" stop-opacity="0"/>
+            </radialGradient>
+            <linearGradient id="sproutBodyDay" x1="25%" y1="15%" x2="75%" y2="95%">
+              <stop offset="0%" stop-color="#34d399"/>
+              <stop offset="48%" stop-color="#1ca885"/>
+              <stop offset="100%" stop-color="#12896c"/>
+            </linearGradient>
+            <linearGradient id="sproutLeafDay" x1="15%" y1="90%" x2="88%" y2="12%">
+              <stop offset="0%" stop-color="#18a37f"/>
+              <stop offset="100%" stop-color="#4ade80"/>
+            </linearGradient>
+          </defs>
+          <!-- Warm morning sun peeking behind top-right -->
+          <circle cx="97" cy="21" r="22" fill="url(#sproutSunGlow)"/>
+          <circle cx="97" cy="21" r="9.5" fill="#fbbf24"/>
+          <g stroke="#f59e0b" stroke-width="2.5" stroke-linecap="round">
+            <path d="M97 5V8.5"/>
+            <path d="M113 21H109.5"/>
+            <path d="M108.5 9.5L106 12"/>
+            <path d="M85.5 9.5L88 12"/>
+            <path d="M108.5 32.5L106 30"/>
+          </g>
+          <!-- Ground shadow -->
+          <ellipse cx="55" cy="109" rx="28" ry="4.5" fill="#14523f" opacity=".88"/>
+          <!-- Left smaller dark leaf -->
+          <path d="M50 45C45 31 31 25 17 31C17 45 30 53 46 49Z" fill="#145b46"/>
+          <path d="M45 46C38 40 30 37 23 36" stroke="#f7f9f2" stroke-width="2.1" stroke-linecap="round" opacity=".92"/>
+          <!-- Right larger sunlit leaf -->
+          <path d="M55 46C50 25 63 10 88 12C92 31 79 47 59 49Z" fill="url(#sproutLeafDay)"/>
+          <path d="M58 45C64 34 71 27 80 21" stroke="#f7f9f2" stroke-width="2.5" stroke-linecap="round" opacity=".94"/>
+          <!-- Plump teardrop sprout body -->
+          <path d="M57 44C75 45 86 67 82 88C79 103 67 110 53 109C37 108 26 96 29 77C32 58 43 43 57 44Z" fill="url(#sproutBodyDay)"/>
+          <!-- Soft sunlit rim highlight -->
+          <path d="M62 49C74 53 80 68 77 84" stroke="#a7f3d0" stroke-width="2.8" stroke-linecap="round" opacity=".55"/>
+          <!-- Rosy happy cheeks -->
+          <ellipse cx="42" cy="81" rx="6.2" ry="3.8" transform="rotate(-10 42 81)" fill="#fb923c" opacity=".52"/>
+          <ellipse cx="71" cy="74" rx="6.2" ry="3.8" transform="rotate(-10 71 74)" fill="#fb923c" opacity=".52"/>
+          <!-- Happy squinting smiling eyes (^ ^) -->
+          <path d="M40 73C42.5 66.5 49.5 65 53 70.5" stroke="#0d3b2e" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M59 68.5C61.5 62 68.5 60.5 72 66" stroke="#0d3b2e" stroke-width="3.6" stroke-linecap="round"/>
+          <!-- Tiny joyful open smile -->
+          <path d="M52 77.5C54.5 82.5 61.5 81 62.5 75.5" stroke="#0d3b2e" stroke-width="3.2" stroke-linecap="round"/>
+        </svg>
+      </span>
       <span id="brandName" class="brandName">映室</span>
     </div>
     <div class="topRight">
@@ -49,6 +99,65 @@
     </section>
 
     <section class="hero">
+      <svg class="heroArt" viewBox="0 0 1240 380" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+        <defs>
+          <linearGradient id="heroBgDark" x2="1" y2=".3">
+            <stop stop-color="#111315"/><stop offset=".49" stop-color="#1a2220"/><stop offset=".78" stop-color="#354336"/><stop offset="1" stop-color="#161c1b"/>
+          </linearGradient>
+          <linearGradient id="heroBgLight" x2="1" y2=".3">
+            <stop stop-color="#f7f9f2"/><stop offset=".48" stop-color="#edf3e4"/><stop offset=".78" stop-color="#dce9cc"/><stop offset="1" stop-color="#edf4e4"/>
+          </linearGradient>
+          <radialGradient id="heroGlowDark">
+            <stop stop-color="#fffce2"/><stop offset=".14" stop-color="#f6df9b"/><stop offset=".38" stop-color="#b8c779" stop-opacity=".75"/><stop offset=".8" stop-color="#7a9e65" stop-opacity=".08"/><stop offset="1" stop-color="#5f846e" stop-opacity="0"/>
+          </radialGradient>
+          <radialGradient id="heroGlowLight">
+            <stop stop-color="#ffffff"/><stop offset=".24" stop-color="#fef5c8"/><stop offset=".54" stop-color="#d7ecac" stop-opacity=".86"/><stop offset=".82" stop-color="#9cc677" stop-opacity=".35"/><stop offset="1" stop-color="#7aa85e" stop-opacity="0"/>
+          </radialGradient>
+          <linearGradient id="heroBladeDark" x2=".2" y2="1">
+            <stop stop-color="#172420"/><stop offset=".75" stop-color="#3d4d3b"/><stop offset="1" stop-color="#adba83"/>
+          </linearGradient>
+          <linearGradient id="heroBladeLight" x2=".2" y2="1">
+            <stop stop-color="#e5eed9"/><stop offset=".68" stop-color="#cbdcb9"/><stop offset="1" stop-color="#9cb980"/>
+          </linearGradient>
+          <linearGradient id="heroEdgeDark" x2="1" y2=".8">
+            <stop stop-color="#ebefb2"/><stop offset=".36" stop-color="#9daa75"/><stop offset=".7" stop-color="#3b685a"/><stop offset="1" stop-color="#181f1b"/>
+          </linearGradient>
+          <linearGradient id="heroEdgeLight" x2="1" y2=".8">
+            <stop stop-color="#5d7e47"/><stop offset=".48" stop-color="#8ca676"/><stop offset="1" stop-color="#c4d3b4"/>
+          </linearGradient>
+          <clipPath id="heroLensClip"><circle r="159"/></clipPath>
+        </defs>
+        <rect class="heroBgRect heroBgDarkRect" width="1240" height="380" fill="url(#heroBgDark)"/>
+        <rect class="heroBgRect heroBgLightRect" width="1240" height="380" fill="url(#heroBgLight)"/>
+        <path class="heroBeam" d="M967 188L460 380H160L845 55Z"/>
+        <g transform="translate(967 188) rotate(-19) scale(1.55)">
+          <circle class="heroGlow heroGlowDarkCircle" r="148" fill="url(#heroGlowDark)"/>
+          <circle class="heroGlow heroGlowLightCircle" r="158" fill="url(#heroGlowLight)"/>
+          <!-- Optical glass coating rings visible when aperture opens in day mode -->
+          <g class="heroLensGlass">
+            <circle r="102" fill="none" stroke="#ffffff" stroke-opacity=".62" stroke-width="1.2"/>
+            <circle r="76" fill="none" stroke="#f5d56a" stroke-opacity=".42" stroke-width="2.2"/>
+            <circle r="44" fill="#fffdf2" fill-opacity=".55"/>
+            <circle cx="-28" cy="-26" r="14" fill="#ffffff" fill-opacity=".68"/>
+            <circle cx="38" cy="30" r="7" fill="#fde68a" fill-opacity=".55"/>
+          </g>
+          <!-- 6 camera aperture blades: closed in dark mode, wide open in light mode -->
+          <g clip-path="url(#heroLensClip)">
+            <g transform="rotate(0)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
+            <g transform="rotate(60)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
+            <g transform="rotate(120)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
+            <g transform="rotate(180)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
+            <g transform="rotate(240)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
+            <g transform="rotate(300)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
+          </g>
+          <!-- Outer precision lens barrel rings -->
+          <circle class="heroRingInner" r="160" fill="none" stroke-width=".8"/>
+          <circle class="heroRingTrack" r="172" fill="none" stroke-width="8"/>
+          <circle class="heroRingRim" r="173" fill="none" stroke-width=".6"/>
+          <circle class="heroRingOuter" r="184" fill="none" stroke-width="3"/>
+          <circle class="heroRingTicks" r="192" fill="none" stroke-width=".8" stroke-dasharray="1 3"/>
+        </g>
+      </svg>
       <div class="heroText">
         <h1 id="heroTitle">从想法，到样片<span>。</span></h1>
         <p id="heroSub">发散创意方向，出图成片。</p>
