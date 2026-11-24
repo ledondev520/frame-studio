@@ -41,13 +41,13 @@ def _row_val(r,key,default=''):
  if isinstance(r,dict):return r.get(key,default)
  return r[key] if key in r.keys() else default
 
-def sanitize_slug(raw,max_words=5,max_len=44):
+def sanitize_slug(raw,max_words=3,max_len=24):
  if not isinstance(raw,str):return ''
  tokens=re.findall(r'[a-z0-9]+',raw.lower())
  out=[];seen=set()
  for tok in tokens:
   if tok in seen or (len(tok)==1 and not tok.isdigit()):continue
-  if len(tok)>18:tok=tok[:18]
+  if len(tok)>14:tok=tok[:14]
   cand='-'.join([*out,tok])
   if len(cand)>max_len:
    if not out:out.append(tok[:max_len])
@@ -57,14 +57,14 @@ def sanitize_slug(raw,max_words=5,max_len=44):
  slug='-'.join(out).strip('-')
  return slug if re.search(r'[a-z]',slug) else ''
 
-def _extract_words(text,stop,max_words=5,max_len=44):
+def _extract_words(text,stop,max_words=3,max_len=24):
  tokens=re.findall(r'[a-z0-9]+',text.lower())
  picked=[];seen=set()
  for tok in tokens:
   if tok in stop or tok in seen:continue
   if len(tok)==1:continue
   if tok.isdigit() and not picked:continue
-  if len(tok)>18:tok=tok[:18]
+  if len(tok)>14:tok=tok[:14]
   cand='-'.join([*picked,tok])
   if len(cand)>max_len:
    if not picked:picked.append(tok[:max_len])
@@ -127,7 +127,7 @@ def topic_slug(r):
    if slug:return slug
  # Mixed Chinese + recognizable English product/brand keywords fallback (e.g. "Porsche 911 雨夜广告").
  txt=_clean_brief(r)
- kw=_extract_words(txt,_BRIEF_STOP,max_words=4,max_len=36)
+ kw=_extract_words(txt,_BRIEF_STOP,max_words=3,max_len=24)
  if kw and any(len(p)>=3 and re.search(r'[a-z]',p) for p in kw.split('-')) and len(kw.split('-'))>=2:
   return kw
  return ''
@@ -140,16 +140,16 @@ def needs_llm_slug(r):
 
 def download_name(r):
  jid=str(_row_val(r,'id') or 'media')
- short_id=re.sub(r'[^A-Za-z0-9_-]','',jid)[:8] or 'media'
+ short_id=re.sub(r'[^A-Za-z0-9_-]','',jid)[:4] or 'file'
  ext='.png' if image_job(r) else '.mp4'
  slug=topic_slug(r)
- return f'{slug}-{short_id}{ext}' if slug else f'frame-{short_id}{ext}'
+ return f'{slug}{ext}' if slug else f'frame-{short_id}{ext}'
 
 def bundle_name(rows):
  slugs={s for r in rows if (s:=topic_slug(r))}
  if len(slugs)==1:
-  one=next(iter(slugs))[:36].strip('-')
-  if one:return f'frame-{one}-bundle.zip'
+  one=next(iter(slugs))[:24].strip('-')
+  if one:return f'{one}.zip'
  return 'frame-bundle.zip'
 def initialize(data):
  directory=data/'media';directory.mkdir(mode=0o700,exist_ok=True)

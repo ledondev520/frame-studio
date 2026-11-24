@@ -296,7 +296,7 @@ def plan(d, keys, fail, emit=None):
     instructions=(
         '你是 H3 视频导演，用户只提供创意与总秒数。你必须选择镜头走向、渲染模式、每个镜头的秒数和可执行的中文分镜脚本。'
         '只输出一个 JSON 字符串数组。第一项为 continuous/story/dialogue/mood 四者之一。第二项为“hd|英文短主题名”或“fast|英文短主题名”'
-        '（竖线后用 2–5 个小写英文单词连字符概括视频核心主题作下载文件名，如 hd|mountain-teahouse-pour），'
+        '（竖线后用 2–3 个简短小写英文词连字符概括核心主题作下载文件名，24字符内，如 hd|tea-pour），'
         '默认选 hd 高清成片，适合复杂动作或细节；fast 用于草样或明确追求速度。随后每项形如“15|镜头提示词”，'
         '竖线前为整数秒。1 到 12 段，每段 1–15 秒，总和严格等于总秒数。可采用参考时长，也可以按叙事节奏自行规划。'
         '只有当镜头切换到新场景、新时间点、新机位角度或空镜/反应镜头（不需要严格接续上一镜最后一帧像素）时，在镜头提示词开头标 [CUT]（多镜短片合理使用 [CUT] 可让多张 GPU 并行加速）；同一人物连续动作、同一机位一镜到底或 continuous 路线不要标。'
@@ -556,16 +556,16 @@ def has_text_key(keys=None):
 
 
 def make_english_slug(brief, keys=None):
-    """Turn a brief into a concise 2-5 word lowercase English filename slug; returns '' on failure."""
+    """Turn a brief into a short 2-3 word lowercase English filename slug; returns '' on failure."""
     text = str(brief or '').strip()[:500]
     if not text or not has_text_key(keys):
         return ''
     body = {
         'systemInstruction': {'parts': [{'text':
-            'Output only a concise 2-5 word lowercase English hyphenated filename slug (a-z and hyphens only, e.g. mountain-teahouse-tea-pour) '
+            'Output only a short 2-3 word lowercase English hyphenated filename slug (max 24 chars, a-z and hyphens only, e.g. tea-pour) '
             'capturing the core visual subject of the user brief. No quotes, no file extension, no explanation.'}]},
         'contents': [{'role': 'user', 'parts': [{'text': text}]}],
-        'generationConfig': {'maxOutputTokens': 48, 'temperature': 0.2},
+        'generationConfig': {'maxOutputTokens': 32, 'temperature': 0.2},
     }
     try:
         raw = ''
@@ -661,7 +661,7 @@ def inspire(d, keys, fail, data=None, emit=None):
         '每个方向包含字段：'
         'tag（4字以内的切口标签，如「反差切口」「视觉隐喻」「情绪钩子」「微距物证」「跨界叙事」）、'
         'title（让人停下来看的短片标题/核心钩子，18字以内）、'
-        'slug（2-5个小写英文词用连字符拼接的主题下载文件名提示，仅含 a-z 和连字符，如 mountain-teahouse-pour）、'
+        'slug（2-3个简短小写英文词用连字符拼接的下载文件名提示，24字符内，仅含 a-z 和连字符，如 tea-pour）、'
         'why_unexpected（1-2句犀利说明：为什么这个角度反常规、能打动甲方和观众）、'
         'visual_metaphor（最抓人的核心标志性画面设想，具体到主体、材质、光线与构图）、'
         'hook_line（开场前5秒可直接念给甲方听的抓人旁白或金句）、'

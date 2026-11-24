@@ -119,7 +119,7 @@ def safety_and_recovery():
  assert s2['seconds']==7 and s2.get('cut') is True and s2['prompt']=='老人微笑醒来'
 
  # 3. Transient SSE stream error + MAX_TOKENS truncation + minor duration drift self-repair cleanly, and optional hd|slug parses cleanly.
- valid_arr=['STORY','HD|mountain-teahouse-pour',
+ valid_arr=['STORY','HD|tea-pour',
   '8s|第一镜中文|||A calm wide shot of a sunlit courtyard.|||Birds chirping softly.',
   '[CUT] 6秒|第二镜中文|||Close-up of tea pouring into a ceramic cup.|||Warm water pouring|||N/A']
  attempt_Payloads=[
@@ -137,9 +137,9 @@ def safety_and_recovery():
    out=director.plan({'id':'job123','prompt':'清晨茶馆泡茶','seconds':15},keys,server.fail,lambda *_:None)
  assert len(seen_bodies)==3
  assert seen_bodies[2]['generationConfig']['maxOutputTokens']>seen_bodies[1]['generationConfig']['maxOutputTokens']
- assert out['route']=='story' and out['quality']=='hd' and out.get('slug')=='mountain-teahouse-pour' and sum(x['seconds'] for x in out['shots'])==15
- img_with_slug=image_director.validate({'description':'茶馆','prompt':'A detailed wooden mountain teahouse in dawn mist. '*6,'slug':'Morning Teahouse!'},'landscape')
- assert img_with_slug.get('slug')=='morning-teahouse',img_with_slug
+ assert out['route']=='story' and out['quality']=='hd' and out.get('slug')=='tea-pour' and sum(x['seconds'] for x in out['shots'])==15
+ img_with_slug=image_director.validate({'description':'茶馆','prompt':'A detailed wooden mountain teahouse in dawn mist. '*6,'slug':'Tea House!'},'landscape')
+ assert img_with_slug.get('slug')=='tea-house',img_with_slug
  # 4. run_planner degrades 503/429 (e.g. Hydrogen 429) to queued direct-fallback instead of killing the job, while 422 safety still fails.
  with tempfile.TemporaryDirectory() as tmp:
   server.DATA=server.KEYS=Path(tmp);server.setup()

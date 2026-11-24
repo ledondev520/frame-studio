@@ -24,7 +24,7 @@ def plan(d,keys,fail,emit=None):
     if d.get('avoid'):gen_cfg['temperature']=0.95
     body={'systemInstruction':{'parts':[{'text':
         'You are an art director writing one precise prompt for a text-to-image model (Nano Banana). '
-        'Return one JSON array with three strings: first a rich, detailed readable Chinese description without character count limits, second a thorough, richly elaborated coherent English visual prompt without word count limits, and third a concise 2-5 word lowercase English hyphenated filename slug summarizing the core visual subject (a-z and hyphens only, e.g. mountain-teahouse-dawn). '
+        'Return one JSON array with three strings: first a rich, detailed readable Chinese description without character count limits, second a thorough, richly elaborated coherent English visual prompt without word count limits, and third a short 2-3 word lowercase English hyphenated filename slug (max 24 chars, a-z and hyphens only, e.g. tea-house). '
         'Preserve the user’s subject, count, relationships, style, setting and constraints. Elaborate subject appearance and action, '
         'spatial arrangement, foreground/background, composition, viewpoint, lighting, color palette, material texture and atmosphere. '
         'Describe one still image, not a video or shot sequence. Use concrete visible details rather than quality-tag lists. '

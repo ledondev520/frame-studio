@@ -435,7 +435,7 @@ function newDirection(d = {}) {
     parentId: String(d.parentId || ''),
     tag: String(d.tag || L('破局角度', 'Angle')).trim().slice(0, 20),
     title: String(d.title || L('未命名方向', 'Untitled Angle')).trim().slice(0, 80),
-    slug: String(d.slug || '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '').slice(0, 48),
+    slug: String(d.slug || '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '').slice(0, 24),
     why_unexpected: String(d.why_unexpected || '').trim().slice(0, 600),
     visual_metaphor: String(d.visual_metaphor || '').trim().slice(0, 1500),
     hook_line: String(d.hook_line || '').trim().slice(0, 400),
@@ -2142,10 +2142,10 @@ async function fetchBlobWithProgress(url, onPct) {
 }
 
 function mediaDownloadName(j) {
-  if (j && typeof j.download_name === 'string' && /^[a-z0-9][a-z0-9._-]{1,80}$/i.test(j.download_name)) {
+  if (j && typeof j.download_name === 'string' && /^[a-z0-9][a-z0-9._-]{1,48}$/i.test(j.download_name)) {
     return j.download_name;
   }
-  return 'frame-' + String(j?.id || 'media').slice(0, 8) + (jobKind(j) === 'image' ? '.png' : '.mp4');
+  return 'frame-' + String(j?.id || 'file').slice(0, 4) + (jobKind(j) === 'image' ? '.png' : '.mp4');
 }
 
 async function saveMediaToPhotos(j, btn, notify) {
