@@ -411,7 +411,7 @@ class Handler(BaseHTTPRequestHandler):
   if m and self.command=='PUT':return media.put(self,m[1],DATA,db,self.worker_auth,fail)
   if self.command in ('GET','HEAD') and p in ('/colab-worker.py','/colab-worker.ipynb','/colab-worker-bf16.ipynb'):
    return self.send(200,(ROOT/p[1:]).read_bytes(),'application/octet-stream',{'Content-Disposition':'attachment; filename="'+p[1:]+'"'})
-  if self.command in ('GET','HEAD') and p in ('/','/index.html','/app.js','/style.css','/studio-art.svg','/logo.png'):
+  if self.command in ('GET','HEAD') and p in ('/','/index.html','/theme.js','/app.js','/style.css','/studio-art.svg','/logo.png'):
    name='index.html' if p in ('/','/index.html') else p[1:]
    cc='no-cache' if name=='index.html' else ('public, max-age=31536000, immutable' if qver else 'public, max-age=3600')
    return self.send(200,(ROOT/name).read_bytes(),{'html':'text/html; charset=utf-8','js':'application/javascript; charset=utf-8','css':'text/css; charset=utf-8','svg':'image/svg+xml','png':'image/png'}[name.split('.')[-1]],{'Cache-Control':cc})

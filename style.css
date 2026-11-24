@@ -2190,6 +2190,38 @@ footer {
   padding: 5px 8px; display: flex; align-items: center; justify-content: space-between; gap: 5px; flex-wrap: wrap;
   border-top: 1px solid #222b21; font-size: 11px;
 }
+.aspectDock {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.aspectOpt {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.aspectGlyph {
+  display: inline-block;
+  border: 1.5px solid currentColor;
+  border-radius: 2px;
+  opacity: .82;
+  flex-shrink: 0;
+}
+
+.aspectGlyph43 { width: 14px; height: 10px; }
+.aspectGlyph34 { width: 10px; height: 14px; }
+.aspectGlyph11 { width: 12px; height: 12px; }
+
+.aspectHint {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
 .actBtn,
 .primary,
 .ghostBtn,

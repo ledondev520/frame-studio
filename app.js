@@ -90,11 +90,31 @@ let previewJob = '';
 let stopPlaybackCheck = () => {};
 let copiedJobId = '';
 
-// ---------- Theme (Night / Day) & Language (ZH / EN) ----------
-let theme = localRead('theme', '') === 'light' ? 'light' : 'dark';
-let lang = localRead('lang', '') === 'en' ? 'en' : 'zh';
+// ---------- Theme (Night / Day), Language (ZH / EN) & Saved User Prefs ----------
+const savedTheme = localRead('theme', '');
+let theme = savedTheme === 'light' || savedTheme === 'dark'
+  ? savedTheme
+  : (window.matchMedia?.('(prefers-color-scheme: light)')?.matches ? 'light' : 'dark');
+const savedLang = localRead('lang', '');
+let lang = savedLang === 'en' || savedLang === 'zh'
+  ? savedLang
+  : (/^zh\b/i.test(navigator.language || '') ? 'zh' : (navigator.language ? 'en' : 'zh'));
 const L = (zh, en) => (lang === 'en' ? en : zh);
 let draftStatusKey = '';
+
+function readPrefs() {
+  const p = localRead('prefs', {}) || {};
+  return {
+    kind: p.kind === 'image' ? 'image' : 'video',
+    aspect: ['square', 'landscape', 'portrait'].includes(p.aspect) ? p.aspect : 'landscape',
+    seconds: ALLOWED_SECONDS.includes(Number(p.seconds)) ? Number(p.seconds) : 15,
+    refUse: p.refUse === 'refs' ? 'refs' : 'frame'
+  };
+}
+
+function savePrefs(patch) {
+  localWrite('prefs', { ...readPrefs(), ...patch });
+}
 
 function setDraftStatus(key) {
   draftStatusKey = key || '';
@@ -212,10 +232,8 @@ function applyStaticI18n() {
   setSelText('#refUse input[value="frame"] + span', '首帧', 'First frame');
   setSelText('#refUse input[value="refs"] + span', '参考', 'Style ref');
 
-  setAttr('imageCanvas', 'aria-label', '图片画幅', 'Image aspect ratio');
-  setSelText('#imageCanvas input[value="landscape"] + span', '横图', 'Landscape');
-  setSelText('#imageCanvas input[value="portrait"] + span', '竖图', 'Portrait');
-  setSelText('#imageCanvas input[value="square"] + span', '方幅', 'Square');
+  setAttr('imageCanvas', 'aria-label', '图片比例', 'Image aspect ratio');
+  updateAspectHint();
 
   setAttr('durationStops', 'aria-label', '成片时长', 'Video duration');
   setAttr('duration', 'aria-label', '视频时长', 'Video duration');
@@ -284,10 +302,21 @@ const stateLabel = st => ({
 }[st] || st);
 
 const aspectLabel = a => ({
-  landscape: L('横图', 'Landscape'),
-  portrait: L('竖图', 'Portrait'),
-  square: L('方幅', 'Square')
-}[a] || L('横图', 'Landscape'));
+  landscape: '4:3',
+  portrait: '3:4',
+  square: '1:1'
+}[a] || '4:3');
+
+function updateAspectHint() {
+  const el = $('aspectHint');
+  if (!el) return;
+  const hints = {
+    landscape: L('横版 · 封面 / 提案', 'Landscape · Cover / Slides'),
+    portrait: L('竖版 · 小红书 / 海报', 'Portrait · Xiaohongshu / Poster'),
+    square: L('方形 · 头像 / 社媒', 'Square · Avatar / Feed')
+  };
+  el.textContent = hints[imageAspect] || hints.landscape;
+}
 
 let topics = [];
 let activeTopicId = '';
@@ -423,6 +452,7 @@ function newDirection(d = {}) {
 }
 
 function newTopic(d = {}) {
+  const prefs = readPrefs();
   return {
     id: d.id || ('topic-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6)),
     title: String(d.title || '').trim().slice(0, 60),
@@ -430,12 +460,12 @@ function newTopic(d = {}) {
     directPrompt: String(d.directPrompt || '').slice(0, 8000),
     diagnosis: String(d.diagnosis || '').trim().slice(0, 500),
     styleAnchor: String(d.styleAnchor ?? d.style ?? '').trim().slice(0, 1200),
-    kind: d.kind === 'image' ? 'image' : 'video',
+    kind: d.kind === 'image' || d.kind === 'video' ? d.kind : prefs.kind,
     videoEngine: 'auto',
     imageEngine: 'auto',
-    aspect: ['square', 'landscape', 'portrait'].includes(d.aspect) ? d.aspect : 'landscape',
+    aspect: ['square', 'landscape', 'portrait'].includes(d.aspect) ? d.aspect : prefs.aspect,
     quality: ['hd_fast', 'hd', 'fast'].includes(d.quality) ? d.quality : 'hd_fast',
-    seconds: snapDuration(d.seconds),
+    seconds: snapDuration(d.seconds ?? prefs.seconds),
     refs: Array.isArray(d.refs)
       ? d.refs.filter(r => r?.id).slice(0, 7).map(r => ({ id: String(r.id), thumb: String(r.thumb || '') }))
       : [],
@@ -806,7 +836,8 @@ function paintMode() {
 
   if ($('kindSeg')) $('kindSeg').hidden = isPitch;
   $('videoDuration').hidden = isPitch || image;
-  $('imageCanvas').hidden = isPitch || !image;
+  if ($('imageCanvasWrap')) $('imageCanvasWrap').hidden = isPitch || !image;
+  updateAspectHint();
   $('refBox').hidden = !isPitch && Boolean(parentId);
   $('refUse').hidden = isPitch || image || !topicRefs.length || Boolean(parentId);
   if ($('exploreBtn')) $('exploreBtn').hidden = !isPitch;
@@ -3456,6 +3487,7 @@ $('refInput').onchange = e => {
 
 document.querySelectorAll('[name=refUse]').forEach(el => {
   el.onchange = () => {
+    savePrefs({ refUse: el.value });
     paintMode();
   };
 });
@@ -3463,6 +3495,7 @@ document.querySelectorAll('[name=refUse]').forEach(el => {
 document.querySelectorAll('[name=creationKind]').forEach(el => {
   el.onchange = () => {
     creationKind = el.value;
+    savePrefs({ kind: creationKind });
     if (creationKind === 'image') parentId = '';
     setWorkKind(creationKind, true);
     paintMode();
@@ -3478,6 +3511,8 @@ document.querySelectorAll('[name=creationKind]').forEach(el => {
 document.querySelectorAll('[name=imageAspect]').forEach(el => {
   el.onchange = () => {
     imageAspect = el.value;
+    savePrefs({ aspect: imageAspect });
+    updateAspectHint();
     changed();
   };
 });
@@ -3503,6 +3538,7 @@ $('clearPrompt').onclick = () => clearComposer('cleared', true);
 
 $('duration').oninput = () => {
   duration = snapDuration($('duration').value);
+  savePrefs({ seconds: duration });
   durations();
   changed();
 };
@@ -3513,6 +3549,7 @@ $('durationStops').onclick = e => {
   const next = snapDuration(b.dataset.sec);
   if (next === duration) return;
   duration = next;
+  savePrefs({ seconds: duration });
   durations();
   changed();
 };
@@ -3622,6 +3659,12 @@ $('submit').onclick = async () => {
 async function boot() {
   applyTheme(theme, false);
   applyStaticI18n();
+  const prefs = readPrefs();
+  creationKind = prefs.kind;
+  imageAspect = prefs.aspect;
+  duration = prefs.seconds;
+  for (const el of document.querySelectorAll('[name=refUse]')) el.checked = el.value === prefs.refUse;
+  durations();
   const savedMode = localRead('studio-mode', 'pitch');
   studioMode = savedMode === 'direct' ? 'direct' : 'pitch';
   const savedKind = localRead('work-kind', '');
