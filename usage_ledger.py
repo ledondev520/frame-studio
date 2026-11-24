@@ -74,15 +74,28 @@ def setup(c):
       duration_sec INTEGER NOT NULL DEFAULT 0,
       image_count INTEGER NOT NULL DEFAULT 0,
       flow_credits INTEGER NOT NULL DEFAULT 0,
-      cost_usd REAL NOT NULL DEFAULT 0.0
+      cost_usd REAL NOT NULL DEFAULT 0.0,
+      saved_usd REAL NOT NULL DEFAULT 0.0
     );
     CREATE INDEX IF NOT EXISTS usage_day_idx ON usage_events(day, ts DESC);
     CREATE INDEX IF NOT EXISTS usage_actor_idx ON usage_events(user_id, client_ip, day);
     CREATE INDEX IF NOT EXISTS usage_visitor_idx ON usage_events(visitor);
+    CREATE TABLE IF NOT EXISTS prompt_cache(
+      cache_key TEXT PRIMARY KEY,
+      action TEXT NOT NULL,
+      response_json TEXT NOT NULL,
+      est_saved_usd REAL NOT NULL DEFAULT 0.0,
+      hits INTEGER NOT NULL DEFAULT 0,
+      created INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS prompt_cache_exp_idx ON prompt_cache(expires_at);
     """)
     ecols = {r[1] for r in c.execute('PRAGMA table_info(usage_events)')}
     if 'cached_input_tokens' not in ecols:
         c.execute('ALTER TABLE usage_events ADD COLUMN cached_input_tokens INTEGER NOT NULL DEFAULT 0')
+    if 'saved_usd' not in ecols:
+        c.execute('ALTER TABLE usage_events ADD COLUMN saved_usd REAL NOT NULL DEFAULT 0.0')
     jcols = {r[1] for r in c.execute('PRAGMA table_info(jobs)')}
     for k in ('client_ip', 'user_id'):
         if k not in jcols:
@@ -166,12 +179,71 @@ def estimate_cost(provider, model, *, input_tokens=0, cached_input_tokens=0, out
     return round((uncached_in * in_r + cached_in * c_in_r + out_tok * out_r) / 1_000_000.0, 6)
 
 
+def estimate_saved(provider, model, *, input_tokens=0, cached_input_tokens=0, image_input_tokens=0, cached_image_input_tokens=0, image_count=0):
+    prov = str(provider or '').lower()
+    mod = str(model or '').lower()
+    if prov in ('flow', 'cache'):
+        return 0.0
+    c_in = min(max(0, int(input_tokens or 0)), max(0, int(cached_input_tokens or 0)))
+    c_img = min(max(0, int(image_input_tokens or 0)), max(0, int(cached_image_input_tokens or 0)))
+    if not c_in and not c_img:
+        return 0.0
+    if image_count > 0:
+        if prov == 'openai':
+            ti, cti, ii, cii, _ = IMAGE_OPENAI_PER_1M_USD
+            return round((c_in * (ti - cti) + c_img * (ii - cii)) / 1_000_000.0, 6)
+        if prov in ('gemini', 'vertex'):
+            in_r, c_in_r, _ = IMAGE_GEMINI_PER_1M_USD
+            return round((c_in * (in_r - c_in_r)) / 1_000_000.0, 6)
+    in_r, c_in_r, _ = TEXT_PER_1M_USD.get(mod, (0.75, 0.075, 3.75))
+    return round((c_in * (in_r - c_in_r)) / 1_000_000.0, 6)
+
+
+def cache_get(c, cache_key, now_ts=None):
+    """Return (parsed_response, est_saved_usd) if an unexpired prompt_cache entry exists."""
+    if not cache_key:
+        return None
+    t = int(time.time() if now_ts is None else now_ts)
+    row = c.execute(
+        'SELECT response_json, est_saved_usd FROM prompt_cache WHERE cache_key=? AND expires_at>?',
+        (cache_key, t),
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        obj = json.loads(row['response_json'])
+    except ValueError:
+        return None
+    c.execute('UPDATE prompt_cache SET hits=hits+1 WHERE cache_key=?', (cache_key,))
+    return obj, float(row['est_saved_usd'] or 0.0)
+
+
+def cache_put(c, cache_key, action, obj, est_saved_usd=0.0, ttl=1200, now_ts=None):
+    """Store a short-TTL prompt response in SQLite and prune expired / excess rows."""
+    if not cache_key or obj is None:
+        return
+    t = int(time.time() if now_ts is None else now_ts)
+    payload = json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
+    c.execute(
+        """INSERT INTO prompt_cache(cache_key, action, response_json, est_saved_usd, hits, created, expires_at)
+           VALUES(?,?,?,?,0,?,?)
+           ON CONFLICT(cache_key) DO UPDATE SET
+             response_json=excluded.response_json,
+             est_saved_usd=excluded.est_saved_usd,
+             created=excluded.created,
+             expires_at=excluded.expires_at""",
+        (cache_key, str(action or 'other')[:40], payload, round(float(est_saved_usd or 0.0), 6), t, t + max(60, int(ttl))),
+    )
+    c.execute('DELETE FROM prompt_cache WHERE expires_at<=?', (t,))
+    c.execute('DELETE FROM prompt_cache WHERE cache_key NOT IN (SELECT cache_key FROM prompt_cache ORDER BY created DESC LIMIT 400)')
+
+
 def record(c, *, action, provider, model, key_label='', visitor=None, client_ip=None, user_id=None, job_id=None,
            input_tokens=0, cached_input_tokens=0, output_tokens=0, image_input_tokens=0, cached_image_input_tokens=0, image_output_tokens=0,
-           duration_sec=0, image_count=0, flow_credits=0, cost_usd=None, ts=None):
+           duration_sec=0, image_count=0, flow_credits=0, cost_usd=None, saved_usd=None, ts=None):
     t = int(time.time() if ts is None else ts)
     if cost_usd is None:
-        cost_usd = estimate_cost(
+        cost_usd = 0.0 if str(provider or '').lower() == 'cache' else estimate_cost(
             provider, model,
             input_tokens=int(input_tokens or 0),
             cached_input_tokens=int(cached_input_tokens or 0),
@@ -182,6 +254,15 @@ def record(c, *, action, provider, model, key_label='', visitor=None, client_ip=
             duration_sec=int(duration_sec or 0),
             image_count=int(image_count or 0),
         )
+    if saved_usd is None:
+        saved_usd = estimate_saved(
+            provider, model,
+            input_tokens=int(input_tokens or 0),
+            cached_input_tokens=int(cached_input_tokens or 0),
+            image_input_tokens=int(image_input_tokens or 0),
+            cached_image_input_tokens=int(cached_image_input_tokens or 0),
+            image_count=int(image_count or 0),
+        )
     ip = str(client_ip or '').strip()[:80] or None
     vis = str(visitor or '').strip()[:80] or None
     uid = str(user_id or '').strip()[:80] or None
@@ -190,8 +271,8 @@ def record(c, *, action, provider, model, key_label='', visitor=None, client_ip=
         """INSERT INTO usage_events(
              ts, day, visitor, client_ip, user_id, action, job_id, provider, model, key_label,
              input_tokens, cached_input_tokens, output_tokens, image_input_tokens, image_output_tokens,
-             duration_sec, image_count, flow_credits, cost_usd
-           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             duration_sec, image_count, flow_credits, cost_usd, saved_usd
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             t, day_str(t), vis, ip, uid, str(action or 'other')[:40],
             str(job_id or '')[:80] or None,
@@ -199,9 +280,10 @@ def record(c, *, action, provider, model, key_label='', visitor=None, client_ip=
             int(input_tokens or 0), cached_total, int(output_tokens or 0),
             int(image_input_tokens or 0), int(image_output_tokens or 0),
             int(duration_sec or 0), int(image_count or 0), int(flow_credits or 0),
-            round(float(cost_usd or 0.0), 6),
+            round(float(cost_usd or 0.0), 6), round(float(saved_usd or 0.0), 6),
         ),
     )
+    return round(float(cost_usd or 0.0), 6)
 
 
 def claim_visitor(c, visitor, user_id):
@@ -227,11 +309,13 @@ def _range_where(days=7, day=None):
 
 def _agg_row(r):
     if not r:
-        return {'cost_usd': 0.0, 'requests': 0, 'videos': 0, 'videos_flow': 0, 'videos_api': 0,
+        return {'cost_usd': 0.0, 'saved_usd': 0.0, 'requests': 0, 'videos': 0, 'videos_flow': 0, 'videos_api': 0,
                 'images': 0, 'images_flow': 0, 'images_api': 0, 'inspires': 0, 'plans': 0,
-                'flow_credits': 0, 'input_tokens': 0, 'cached_input_tokens': 0, 'output_tokens': 0, 'unique_actors': 0}
+                'flow_credits': 0, 'input_tokens': 0, 'cached_input_tokens': 0, 'output_tokens': 0,
+                'cache_hits': 0, 'app_cache_hits': 0, 'unique_actors': 0}
     return {
         'cost_usd': round(float(r['cost_usd'] or 0.0), 4),
+        'saved_usd': round(float(r['saved_usd'] or 0.0), 4),
         'requests': int(r['requests'] or 0),
         'videos': int(r['videos'] or 0),
         'videos_flow': int(r['videos_flow'] or 0),
@@ -245,12 +329,15 @@ def _agg_row(r):
         'input_tokens': int(r['input_tokens'] or 0),
         'cached_input_tokens': int(r['cached_input_tokens'] or 0),
         'output_tokens': int(r['output_tokens'] or 0),
+        'cache_hits': int(r['cache_hits'] or 0),
+        'app_cache_hits': int(r['app_cache_hits'] or 0),
         'unique_actors': int(r['unique_actors'] or 0),
     }
 
 
 _AGG_SQL = """
     COALESCE(SUM(e.cost_usd), 0.0) AS cost_usd,
+    COALESCE(SUM(e.saved_usd), 0.0) AS saved_usd,
     COUNT(*) AS requests,
     SUM(CASE WHEN e.action='render_video' THEN 1 ELSE 0 END) AS videos,
     SUM(CASE WHEN e.action='render_video' AND e.provider='flow' THEN 1 ELSE 0 END) AS videos_flow,
@@ -264,6 +351,8 @@ _AGG_SQL = """
     COALESCE(SUM(e.input_tokens + e.image_input_tokens), 0) AS input_tokens,
     COALESCE(SUM(e.cached_input_tokens), 0) AS cached_input_tokens,
     COALESCE(SUM(e.output_tokens + e.image_output_tokens), 0) AS output_tokens,
+    SUM(CASE WHEN e.cached_input_tokens > 0 OR e.provider='cache' THEN 1 ELSE 0 END) AS cache_hits,
+    SUM(CASE WHEN e.provider='cache' THEN 1 ELSE 0 END) AS app_cache_hits,
     COUNT(DISTINCT COALESCE(u.username, NULLIF(e.client_ip, ''), NULLIF(e.visitor, ''), 'unknown')) AS unique_actors
 """
 
@@ -354,7 +443,7 @@ def summary(c, days=7, day=None, actor=None):
         f"""SELECT
               e.id, e.ts, e.day, e.action, e.job_id, e.provider, e.model, e.key_label,
               e.input_tokens, e.cached_input_tokens, e.output_tokens, e.image_input_tokens, e.image_output_tokens,
-              e.duration_sec, e.image_count, e.flow_credits, e.cost_usd,
+              e.duration_sec, e.image_count, e.flow_credits, e.cost_usd, e.saved_usd,
               COALESCE(u.username, NULLIF(e.client_ip, ''), '未知来源') AS actor,
               CASE WHEN u.username IS NOT NULL THEN 'user' ELSE 'ip' END AS actor_type
             FROM usage_events e LEFT JOIN users u ON u.id=e.user_id
@@ -381,6 +470,7 @@ def summary(c, days=7, day=None, actor=None):
             'image_count': int(r['image_count'] or 0),
             'flow_credits': int(r['flow_credits'] or 0),
             'cost_usd': round(float(r['cost_usd'] or 0.0), 6),
+            'saved_usd': round(float(r['saved_usd'] or 0.0), 6),
         })
 
     return {
@@ -401,12 +491,12 @@ def export_csv(c, days=7, day=None, actor=None):
         params = [*params, actor]
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(['时间(UTC+8)', '日期', '主体(IP/用户名)', '身份类型', '操作类型', '渠道', '模型', 'Key槽位', '输入Token', '缓存命中Token', '输出Token', '视频秒数', '图片数', 'Flow积分', '核算费用(USD)', '任务ID'])
+    w.writerow(['时间(UTC+8)', '日期', '主体(IP/用户名)', '身份类型', '操作类型', '渠道', '模型', 'Key槽位', '输入Token', '缓存命中Token', '输出Token', '视频秒数', '图片数', 'Flow积分', '核算费用(USD)', '缓存节省(USD)', '任务ID'])
     for r in c.execute(
         f"""SELECT
               e.ts, e.day, e.action, e.job_id, e.provider, e.model, e.key_label,
               e.input_tokens, e.cached_input_tokens, e.output_tokens, e.image_input_tokens, e.image_output_tokens,
-              e.duration_sec, e.image_count, e.flow_credits, e.cost_usd,
+              e.duration_sec, e.image_count, e.flow_credits, e.cost_usd, e.saved_usd,
               COALESCE(u.username, NULLIF(e.client_ip, ''), '未知来源') AS actor,
               CASE WHEN u.username IS NOT NULL THEN '用户' ELSE '访客IP' END AS actor_type
             FROM usage_events e LEFT JOIN users u ON u.id=e.user_id
@@ -423,7 +513,7 @@ def export_csv(c, days=7, day=None, actor=None):
             int(r['cached_input_tokens'] or 0),
             int(r['output_tokens'] or 0) + int(r['image_output_tokens'] or 0),
             int(r['duration_sec'] or 0), int(r['image_count'] or 0), int(r['flow_credits'] or 0),
-            f"{float(r['cost_usd'] or 0.0):.6f}", r['job_id'] or '',
+            f"{float(r['cost_usd'] or 0.0):.6f}", f"{float(r['saved_usd'] or 0.0):.6f}", r['job_id'] or '',
         ])
     return ('\ufeff' + buf.getvalue()).encode('utf-8')
 

@@ -25,6 +25,7 @@ SECRETS = (*GEMINI_KEY_NAMES, 'H3_OPENAI_API_KEY', 'H3_OPENAI_API_KEY_2')   # pr
 _held = {}
 _rr_lock = threading.Lock()
 _gemini_rr = 0
+_gemini_cool = {}
 _usage_tls = threading.local()
 
 def _set_usage(info):
@@ -71,6 +72,22 @@ def rotated_gemini_keys():
         start = _gemini_rr % len(keys)
         _gemini_rr += 1
     return keys[start:] + keys[:start]
+
+def cool_gemini_key(label, sec=60):
+    """Temporarily deprioritize a Gemini API key after 429/401/403 so sticky text traffic moves cleanly to the next healthy key."""
+    if not label: return
+    with _rr_lock:
+        _gemini_cool[label] = time.monotonic() + max(5, int(sec or 60))
+
+def sticky_gemini_keys():
+    """Stable key order (healthy primary first, cooled keys last) to maximize per-project implicit prompt cache hits."""
+    keys = gemini_keys()
+    if len(keys) <= 1: return keys
+    now = time.monotonic()
+    with _rr_lock:
+        hot = [(l, k) for l, k in keys if _gemini_cool.get(l, 0) <= now]
+        cool = [(l, k) for l, k in keys if _gemini_cool.get(l, 0) > now]
+    return hot + cool
 
 def gemini_key():
     keys = gemini_keys()

@@ -98,12 +98,18 @@ function renderKpis(data) {
   const t = data.totals.today;
   const all = data.totals.all_time;
   const flowCr = data.flow?.credits;
+  const cachePct = r.input_tokens > 0 ? Math.round((r.cached_input_tokens / r.input_tokens) * 100) : 0;
   const cards = [
     {
       label: selectedDay ? `${selectedDay} 估算费用` : (currentDays === 1 ? '今日估算费用' : currentDays === 0 ? '累计估算费用' : `近 ${currentDays} 天估算费用`),
       val: usd(r.cost_usd),
       accent: true,
       sub: `今日 ${usd(t.cost_usd)} · 历史累计 ${usd(all.cost_usd)}`
+    },
+    {
+      label: '缓存命中与节省',
+      val: `省 ${usd(r.saved_usd)}`,
+      sub: `前缀缓存 ${cachePct}%（${fmtNum(r.cached_input_tokens)} tok）· 结果秒回 ${fmtNum(r.app_cache_hits)} 次`
     },
     {
       label: '视频生成',
@@ -256,7 +262,9 @@ function renderEvents(rows) {
     if (e.duration_sec > 0) usageParts.push(`${e.duration_sec}s`);
     if (e.image_count > 0) usageParts.push(`${e.image_count} 张`);
     if (e.flow_credits > 0) usageParts.push(`${e.flow_credits} 积分`);
-    if (e.input_tokens || e.output_tokens) {
+    if (e.provider === 'cache') {
+      usageParts.push(e.saved_usd > 0 ? `结果缓存命中（省 ${usd(e.saved_usd)}）` : '结果缓存命中');
+    } else if (e.input_tokens || e.output_tokens) {
       const cacheNote = e.cached_input_tokens > 0 ? `（含缓存 ${fmtNum(e.cached_input_tokens)}）` : '';
       usageParts.push(`${fmtNum(e.input_tokens)}/${fmtNum(e.output_tokens)} tok${cacheNote}`);
     }

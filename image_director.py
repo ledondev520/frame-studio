@@ -65,7 +65,7 @@ def plan(d,keys,fail,emit=None):
                 fail(422,'创意触发了模型安全策略限制（如露骨或敏感描写），未生成画面描述；请调整措辞后重试。')
             if e.code==429:
                 try:
-                    fb=director._call_vertex_fallbacks(keys,body,(lambda r_:partial(director.preview(r_))) if emit else None)
+                    fb=director._call_vertex_fallbacks(keys,body,(lambda r_:partial(director.preview(r_))) if emit else None,preferred_model=MODEL,thinking_level='MEDIUM')
                     if fb:
                         values=json.loads(fb)
                         if isinstance(values,list) and 2<=len(values)<=3:
@@ -78,7 +78,7 @@ def plan(d,keys,fail,emit=None):
                 time.sleep(max(1,delay));continue
             if e.code in (429,500,502,503,504):
                 try:
-                    fb=director._call_vertex_fallbacks(keys,body,(lambda r_:partial(director.preview(r_))) if emit else None)
+                    fb=director._call_vertex_fallbacks(keys,body,(lambda r_:partial(director.preview(r_))) if emit else None,preferred_model=MODEL,thinking_level='MEDIUM')
                     if fb:
                         values=json.loads(fb)
                         if isinstance(values,list) and 2<=len(values)<=3:
@@ -90,7 +90,7 @@ def plan(d,keys,fail,emit=None):
             if e.code in (429,500,502,503,504) and attempt<2:time.sleep((3,8)[attempt]);continue
             if e.code in (429,500,502,503,504):
                 try:
-                    fb=director._call_vertex_fallbacks(keys,body,(lambda r_:partial(director.preview(r_))) if emit else None)
+                    fb=director._call_vertex_fallbacks(keys,body,(lambda r_:partial(director.preview(r_))) if emit else None,preferred_model=MODEL,thinking_level='MEDIUM')
                     if fb:
                         values=json.loads(fb)
                         if isinstance(values,list) and 2<=len(values)<=3:

@@ -394,6 +394,39 @@ def project_data(d):
  if sum(i['seconds'] for i in shots)!=sec:fail(400,'各镜时长之和与成片不一致。')
  return prompt,shots,sec
 def digest(tok):return hashlib.sha256(tok.encode()).hexdigest()
+PROMPT_CACHE_TTL=int(os.environ.get('H3_PROMPT_CACHE_TTL','1200'))
+def _prompt_cache_key(action,d,data=None):
+ if not isinstance(d,dict) or d.get('force') or d.get('avoid'):return None
+ if action=='inspire':
+  if d.get('existing_titles'):return None
+  raw_refs=[s(x,32) for x in (d.get('refs') or [])[:4] if s(x,32)]
+  ref_digests=[]
+  for rid in raw_refs:
+   p=refs.path(data,rid) if data else None
+   if p and p.is_file():ref_digests.append(hashlib.sha256(p.read_bytes()).hexdigest()[:24])
+   else:ref_digests.append(rid)
+  parent=d.get('parent_angle') if isinstance(d.get('parent_angle'),dict) else None
+  key_obj={
+   'v':2,'action':'inspire','model':director.INSPIRE_MODEL,
+   'brief':str(d.get('brief') or d.get('idea') or '').strip(),
+   'style':str(d.get('style') or '').strip(),
+   'steer':str(d.get('steer') or '').strip(),
+   'lang':'en' if str(d.get('lang') or '').strip().lower().startswith('en') else 'zh',
+   'parent':{k:str(parent.get(k) or '').strip() for k in ('title','why_unexpected','visual_metaphor','hook_line')} if parent else None,
+   'refs':ref_digests,
+  }
+ elif action=='plan_video':
+  key_obj={
+   'v':2,'action':'plan_video','model':director.MODEL,
+   'prompt':str(d.get('prompt') or '').strip(),
+   'seconds':d.get('seconds'),
+   'renderer':str(d.get('renderer') or ''),
+   'frame':str(d.get('frame') or ''),
+   'refs':d.get('refs') or [],
+  }
+ else:
+  return None
+ return hashlib.sha256(json.dumps(key_obj,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode('utf-8')).hexdigest()
 class Handler(BaseHTTPRequestHandler):
  server_version="H3Studio"
  def log_message(self,*args):pass
@@ -568,10 +601,25 @@ class Handler(BaseHTTPRequestHandler):
      try:dir_vis=self.visitor(c)
      except Problem:dir_vis=None
      _throttle(c,'director',req_ip,MAX_IP_DIRECTOR,'本小时分镜编排次数较多，请稍后再试。')
+   ck=_prompt_cache_key('plan_video',d,DATA)
+   hit=None
+   if ck:
+    with db() as c:hit=usage_ledger.cache_get(c,ck)
+   if hit is not None:
+    res_cached,est_saved=hit
+    try:
+     with db() as c:usage_ledger.record(c,action='plan_video',provider='cache',model='prompt_cache',key_label='sqlite',visitor=dir_vis,client_ip=req_ip,cost_usd=0.0,saved_usd=est_saved)
+    except Exception:pass
+    if self.headers.get('Accept')!='application/x-ndjson':return self.send(200,res_cached)
+    self.send_response(200);self.send_header('Content-Type','application/x-ndjson; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Accel-Buffering','no');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Connection','close');self.end_headers();self.close_connection=True
+    self.wfile.write((pack({'type':'done',**res_cached})+'\n').encode());self.wfile.flush()
+    return
    def _log_dir(res):
     u=director.pop_usage() or {'provider':'vertex','model':res.get('model') or 'vertex','key_label':'vertex'}
     try:
-     with db() as c:usage_ledger.record(c,action='plan_video',visitor=dir_vis,client_ip=req_ip,**u)
+     with db() as c:
+      cost=usage_ledger.record(c,action='plan_video',visitor=dir_vis,client_ip=req_ip,**u)
+      if ck:usage_ledger.cache_put(c,ck,'plan_video',res,est_saved_usd=cost,ttl=PROMPT_CACHE_TTL)
     except Exception:pass
    if self.headers.get('Accept')!='application/x-ndjson':
     director.pop_usage();res=director.plan(d,KEYS,fail);_log_dir(res);return self.send(200,res)
@@ -608,13 +656,28 @@ class Handler(BaseHTTPRequestHandler):
     if any(not _ref_allowed(c,s(x,32),None if visitor is None else visitor) for x in raw_refs[:4] if s(x,32)):
      fail(400,'参考图无效或已过期，请重新上传')
    vis_log=None if visitor in (None,'__anon__') else visitor
-   def _log_inspire():
+   ck=_prompt_cache_key('inspire',d,DATA)
+   hit=None
+   if ck:
+    with db() as c:hit=usage_ledger.cache_get(c,ck)
+   if hit is not None:
+    res_cached,est_saved=hit
+    try:
+     with db() as c:usage_ledger.record(c,action='inspire',provider='cache',model='prompt_cache',key_label='sqlite',visitor=vis_log,client_ip=req_ip,cost_usd=0.0,saved_usd=est_saved)
+    except Exception:pass
+    if self.headers.get('Accept')!='application/x-ndjson':return self.send(200,res_cached)
+    self.send_response(200);self.send_header('Content-Type','application/x-ndjson; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Accel-Buffering','no');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Connection','close');self.end_headers();self.close_connection=True
+    self.wfile.write((pack({'type':'done','data':res_cached})+'\n').encode());self.wfile.flush()
+    return
+   def _log_inspire(res):
     u=director.pop_usage() or {'provider':'vertex','model':'gemini-3.8-flash','key_label':'vertex'}
     try:
-     with db() as c:usage_ledger.record(c,action='inspire',visitor=vis_log,client_ip=req_ip,**u)
+     with db() as c:
+      cost=usage_ledger.record(c,action='inspire',visitor=vis_log,client_ip=req_ip,**u)
+      if ck:usage_ledger.cache_put(c,ck,'inspire',res,est_saved_usd=cost,ttl=PROMPT_CACHE_TTL)
     except Exception:pass
    if self.headers.get('Accept')!='application/x-ndjson':
-    director.pop_usage();res=director.inspire(d,KEYS,fail,data=DATA);_log_inspire();return self.send(200,res)
+    director.pop_usage();res=director.inspire(d,KEYS,fail,data=DATA);_log_inspire(res);return self.send(200,res)
    started=False
    def event(obj):
     nonlocal started
@@ -624,7 +687,7 @@ class Handler(BaseHTTPRequestHandler):
    try:
     director.pop_usage()
     result=director.inspire(d,KEYS,fail,data=DATA,emit=event)
-    _log_inspire()
+    _log_inspire(result)
     event({'type':'done','data':result})
    except (ConnectionResetError,BrokenPipeError):pass
    except Exception as e:

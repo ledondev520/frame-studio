@@ -3988,21 +3988,25 @@ function stripUrl(j) {
 }
 
 const PREVIEW_CACHE_MAX_BYTES = 1.5 * 1024 * 1024;
+const IMAGE_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 const PreviewCache = (() => {
   const NAME = 'yingshi-preview-v2';
-  const MAX_DISK = 24;
-  const MAX_MEM = 12;
+  const MAX_DISK = 48;
+  const MAX_MEM = 24;
   const mem = new Map();
-  function keyFor(j) {
-    return new URL('api/preview/' + encodeURIComponent(j.id) + '?v=' + encodeURIComponent(j.media_ver || 'v2'), location.href).href;
+  function keyFor(j, kind = 'video') {
+    const path = kind === 'image'
+      ? 'api/thumb/' + encodeURIComponent(j.id) + '?size=lg&v=' + encodeURIComponent(j.media_ver || 'v2')
+      : 'api/preview/' + encodeURIComponent(j.id) + '?v=' + encodeURIComponent(j.media_ver || 'v2');
+    return new URL(path, location.href).href;
   }
   function touchMem(k, blob) {
     mem.delete(k);
     mem.set(k, blob);
     while (mem.size > MAX_MEM) mem.delete(mem.keys().next().value);
   }
-  async function get(j) {
-    const k = keyFor(j);
+  async function get(j, kind = 'video') {
+    const k = keyFor(j, kind);
     if (mem.has(k)) return mem.get(k);
     if (typeof caches === 'undefined') return null;
     try {
@@ -4017,14 +4021,16 @@ const PreviewCache = (() => {
     } catch {}
     return null;
   }
-  async function put(j, blob) {
-    if (!blob || blob.size <= 0 || blob.size > PREVIEW_CACHE_MAX_BYTES) return;
-    const k = keyFor(j);
+  async function put(j, blob, kind = 'video') {
+    const limit = kind === 'image' ? IMAGE_CACHE_MAX_BYTES : PREVIEW_CACHE_MAX_BYTES;
+    if (!blob || blob.size <= 0 || blob.size > limit) return;
+    const k = keyFor(j, kind);
     touchMem(k, blob);
     if (typeof caches === 'undefined') return;
     try {
       const box = await caches.open(NAME);
-      await box.put(k, new Response(blob, { headers: { 'Content-Type': 'video/mp4' } }));
+      const ctype = blob.type || (kind === 'image' ? 'image/jpeg' : 'video/mp4');
+      await box.put(k, new Response(blob, { headers: { 'Content-Type': ctype } }));
       const keys = await box.keys();
       if (keys.length > MAX_DISK) {
         await Promise.all(keys.slice(0, keys.length - MAX_DISK).map(old => box.delete(old)));
@@ -4221,6 +4227,7 @@ function renderPreview(j, forceReload = false) {
   if (image) {
     const img = document.createElement('img');
     const lightUrl = thumbUrl(j, 'lg');
+    img.alt = j.brief || L('生成图片', 'Generated image');
     $('previewStatus').textContent = L('加载中…', 'Loading…');
     img.onload = () => {
       if (gen !== previewLoadGen) return;
@@ -4238,9 +4245,37 @@ function renderPreview(j, forceReload = false) {
       $('retryPreview').hidden = false;
       $('retryPreview').textContent = L('重试', 'Retry');
     };
-    img.src = lightUrl + (forceReload ? '&r=' + Date.now() : '');
-    img.alt = j.brief || L('生成图片', 'Generated image');
     frame.replaceChildren(img);
+    (async () => {
+      if (!forceReload) {
+        const cached = await PreviewCache.get(j, 'image');
+        if (gen !== previewLoadGen || previewJob !== j.id) return;
+        if (cached) {
+          const blobUrl = URL.createObjectURL(cached);
+          previewBlobUrl = blobUrl;
+          img.src = blobUrl;
+          return;
+        }
+      }
+      const ctrl = new AbortController();
+      previewAbort = ctrl;
+      try {
+        const res = await fetch(lightUrl + (forceReload ? '&r=' + Date.now() : ''), { credentials: 'same-origin', signal: ctrl.signal });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const blob = await res.blob();
+        if (gen !== previewLoadGen || previewJob !== j.id) return;
+        if (blob.size > 0) {
+          PreviewCache.put(j, blob, 'image');
+          const blobUrl = URL.createObjectURL(blob);
+          previewBlobUrl = blobUrl;
+          img.src = blobUrl;
+          return;
+        }
+      } catch {
+        if (gen !== previewLoadGen || previewJob !== j.id) return;
+      }
+      img.src = lightUrl + (forceReload ? '&r=' + Date.now() : '');
+    })();
     return;
   }
 

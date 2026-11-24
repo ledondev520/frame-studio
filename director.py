@@ -190,7 +190,16 @@ def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought
         _set_usage('vertex', model_name, 'vertex', meta)
         return out
 
-def _call_vertex_fallbacks(keys, body, on_raw=None, on_thought=None):
+def _call_vertex_fallbacks(keys, body, on_raw=None, on_thought=None, preferred_model=None, thinking_level=None):
+    # First try the exact same Gemini 4 model on Gemini Developer API (sticky key preserves implicit prefix cache)
+    # before downgrading quality to Gemini 3.x fallback models on Vertex.
+    if preferred_model:
+        try:
+            same = _call_gemini_text(body, on_raw, on_thought, model_name=preferred_model, thinking_level=thinking_level)
+            if same is not None:
+                return same
+        except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
+            pass
     key_path = Path(keys) / 'vertex-api-key'
     proj = _resolve_project(keys)
     if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
@@ -201,14 +210,17 @@ def _call_vertex_fallbacks(keys, body, on_raw=None, on_thought=None):
                 continue
     return _call_gemini_text(body, on_raw, on_thought)
 
-def _call_gemini_text(body, on_raw=None, on_thought=None):
+def _call_gemini_text(body, on_raw=None, on_thought=None, model_name=None, thinking_level=None):
     import imgapi
-    keys = imgapi.rotated_gemini_keys()
+    keys = imgapi.sticky_gemini_keys()
     if not keys: return None
-    gmodel = os.environ.get('H3_INSPIRE_MODEL', 'gemini-3.8-flash')
+    gmodel = model_name or os.environ.get('H3_INSPIRE_MODEL', 'gemini-3.8-flash')
     suffix = ':streamGenerateContent?alt=sse' if on_raw else ':generateContent'
     url = f'{imgapi.GEMINI_BASE}/models/{gmodel}{suffix}'
-    gbody = {**body, 'generationConfig': {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}}
+    gcfg = {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}
+    if thinking_level:
+        gcfg['thinkingConfig'] = {'thinkingLevel': thinking_level}
+    gbody = {**body, 'generationConfig': gcfg}
     payload = json.dumps(gbody).encode()
     last_err = None
     for idx, (label, gkey) in enumerate(keys):
@@ -228,8 +240,10 @@ def _call_gemini_text(body, on_raw=None, on_thought=None):
                 return text
         except urllib.error.HTTPError as e:
             last_err = e
-            if idx + 1 < len(keys) and e.code in (401, 403, 429):
-                continue
+            if e.code in (401, 403, 429):
+                imgapi.cool_gemini_key(label, 300 if e.code in (401, 403) else 60)
+                if idx + 1 < len(keys):
+                    continue
             raise
     if last_err: raise last_err
     return None
@@ -305,7 +319,6 @@ def plan(d, keys, fail, emit=None):
         '只有当镜头切换到新场景、新时间点、新机位角度或空镜/反应镜头（不需要严格接续上一镜最后一帧像素）时，在镜头提示词开头标 [CUT]（多镜短片合理使用 [CUT] 可让多张 GPU 并行加速）；同一人物连续动作、同一机位一镜到底或 continuous 路线不要标。'
         '分镜脚本不要限制字数，请尽可能丰富、详尽地展开和不断增补细节：充分描写景别与运镜轨迹、人物神态与肢体微动作演进、前中后景空间调度、光影色温与材质细节、环境声效层次以及自然完整的对白语气，保持人物与时空连贯，并完整保留用户指定内容。'
     )
-    if flow:instructions+=FLOW_RULES
     context,skill_sources=h3_guidance.guidance(brief)
     static_ctx,sep,dyn_ctx=context.partition('\n可能相关的专项原文（不适用时忽略）：\n')
     instructions+='\n'+static_ctx+(
@@ -316,6 +329,7 @@ def plan(d, keys, fail, emit=None):
         '每个片段从本地 0 秒开始，后续连续片段从上一段末帧的确切姿势、人物位置和机位继续。'
         '同一首配乐跨段保持速度、乐器与节拍；无音乐/仅环境声要求优先。'
         '中文分镜与英文多模态描述均不限制字数和词数，请按叙事与画面张力充分展开、持续增补丰富细节，保留画幅、声音与人物约束。')
+    if flow:instructions+=FLOW_RULES
     if sep and dyn_ctx.strip():
         instructions+=sep+dyn_ctx
     payload={'创意':brief,'总秒数':total,'参考时长':suggested}
@@ -355,7 +369,7 @@ def plan(d, keys, fail, emit=None):
                             raise BlockedError('HTTP_400_SAFETY')
                         if e.code == 429:
                             try:
-                                fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None)
+                                fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None,preferred_model=MODEL,thinking_level='MEDIUM')
                                 if fb is not None:raw=fb;break
                             except Exception:pass
                         if e.code in (429,500,502,503,504) and retry<2:
@@ -364,7 +378,7 @@ def plan(d, keys, fail, emit=None):
                             time.sleep(max(1,delay));continue
                         if e.code in (429,500,502,503,504):
                             try:
-                                fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None)
+                                fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None,preferred_model=MODEL,thinking_level='MEDIUM')
                                 if fb is not None:raw=fb;break
                             except Exception:pass
                         fail(503,f'Hydrogen 请求未成功（{e.code}），请稍后重试。')
@@ -373,7 +387,7 @@ def plan(d, keys, fail, emit=None):
                             time.sleep((3,8)[retry]);continue
                         if e.code in (429,500,502,503,504):
                             try:
-                                fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None)
+                                fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None,preferred_model=MODEL,thinking_level='MEDIUM')
                                 if fb is not None:raw=fb;break
                             except Exception:pass
                         fail(503,'Hydrogen 输出流中断，请稍后重试。')
@@ -532,17 +546,21 @@ def _call_text_model(keys, body, on_raw=None, on_thought=None):
             return _call_vertex_model(proj, key_path, INSPIRE_MODEL, body, on_raw, on_thought, with_thinking=True, thinking_level='HIGH')
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503, 504):
-                fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought)
+                fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level='HIGH')
                 if fb is not None:
                     return fb
             raise
         except StreamTransientError as e:
             if e.code in (429, 500, 502, 503, 504):
-                fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought)
+                fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level='HIGH')
                 if fb is not None:
                     return fb
             raise
-    fb = _call_gemini_text(body, on_raw, on_thought)
+    fb = None
+    try:
+        fb = _call_gemini_text(body, on_raw, on_thought, model_name=INSPIRE_MODEL, thinking_level='HIGH')
+    except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
+        fb = _call_gemini_text(body, on_raw, on_thought)
     if fb is None:
         raise FileNotFoundError('未配置 Vertex 或 Gemini API 密钥，无法使用 AI 灵感扩写')
     return fb

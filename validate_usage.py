@@ -125,16 +125,33 @@ def run():
                      'hook_line': '金句2', 'recommended_seconds': 10, 'image_prompt': '图2', 'video_prompt': '片2'},
                 ]
             }, ensure_ascii=False)
+            calls_text = []
             def fake_text(*a, **kw):
+                calls_text.append(1)
                 director._set_usage('vertex', 'gemini-4-neon', 'vertex', {'promptTokenCount': 5000, 'cachedContentTokenCount': 4000, 'candidatesTokenCount': 800, 'thoughtsTokenCount': 200})
                 return inspire_mock
             with patch('director._call_text_model', side_effect=fake_text):
-                call('/api/inspire', {'brief': '测试发散计费'}, cookie='h3_vid=' + 'c' * 64, extra={'X-Real-IP': '198.51.100.99'})
+                r1 = json.loads(call('/api/inspire', {'brief': '测试发散计费'}, cookie='h3_vid=' + 'c' * 64, extra={'X-Real-IP': '198.51.100.99'})[0])
+                # Second identical call hits SQLite prompt_cache (<50ms, $0, does NOT call upstream LLM again)!
+                r2 = json.loads(call('/api/inspire', {'brief': '测试发散计费'}, cookie='h3_vid=' + 'c' * 64, extra={'X-Real-IP': '198.51.100.99'})[0])
+                # Call with existing_titles bypasses cache cleanly.
+                call('/api/inspire', {'brief': '测试发散计费', 'existing_titles': ['方向一']}, cookie='h3_vid=' + 'c' * 64, extra={'X-Real-IP': '198.51.100.99'})
+            assert r1 == r2 and len(calls_text) == 2, len(calls_text)
             usage_after = json.loads(call('/api/admin/usage?days=7', cookie=sid)[0])
             rec = next((x for x in usage_after['by_actor'] if x['actor'] == '198.51.100.99'), None)
-            assert rec and rec['inspires'] == 1 and rec['cached_input_tokens'] == 4000, usage_after['by_actor']
-            ev = next((x for x in usage_after['events'] if x['actor'] == '198.51.100.99'), None)
-            assert ev and ev['cached_input_tokens'] == 4000 and ev['cost_usd'] == 0.0186, ev
+            assert rec and rec['inspires'] == 3 and rec['cached_input_tokens'] == 8000 and rec['app_cache_hits'] == 1, rec
+            assert rec['saved_usd'] > 0.03, rec
+            ev_cache = next((x for x in usage_after['events'] if x['actor'] == '198.51.100.99' and x['provider'] == 'cache'), None)
+            assert ev_cache and ev_cache['cost_usd'] == 0.0 and ev_cache['saved_usd'] == 0.0186, ev_cache
+            # Sticky Gemini key order stays pinned to primary until cooled down on 429, preserving per-project implicit cache.
+            import imgapi
+            with patch.object(imgapi, 'gemini_keys', return_value=[('primary', 'k1'), ('key2', 'k2')]):
+                imgapi._gemini_cool.clear()
+                assert [l for l, _ in imgapi.sticky_gemini_keys()] == ['primary', 'key2']
+                assert [l for l, _ in imgapi.sticky_gemini_keys()] == ['primary', 'key2']
+                imgapi.cool_gemini_key('primary', 60)
+                assert [l for l, _ in imgapi.sticky_gemini_keys()] == ['key2', 'primary']
+                imgapi._gemini_cool.clear()
         finally:
             http.shutdown()
             http.server_close()
