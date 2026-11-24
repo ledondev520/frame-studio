@@ -1985,7 +1985,7 @@ async function saveMediaToPhotos(j, btn, notify) {
       return;
     }
     btn.textContent = defaultLabel;
-    say((e?.message || '调起系统存相册失败') + '，可点预览里的「存文件」保存。');
+    say((e?.message || '拉取原片失败') + '，请稍后重试。');
   }
 }
 
@@ -3735,10 +3735,11 @@ function renderPreview(j, forceReload = false) {
     saveBtn.textContent = '存相册';
     saveBtn.onclick = canSave ? () => saveMediaToPhotos(j, saveBtn, m => { $('previewStatus').textContent = m; }) : null;
   }
+  $('downloadFilm').hidden = canSave;
   $('downloadFilm').href = rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'download=1';
   $('downloadFilm').download = '映室-' + j.id.slice(0, 8) + (image ? '.png' : '.mp4');
   $('previewHeading').textContent = image ? '图片预览' : '成片预览';
-  $('downloadFilm').textContent = canSave ? '存文件' : (image ? '下载原图' : '下载高清原片');
+  $('downloadFilm').textContent = image ? '下载原图' : '下载高清原片';
 
   if (image) {
     const img = document.createElement('img');
