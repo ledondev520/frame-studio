@@ -8,8 +8,8 @@
   <title>映室</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23dff49c'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%231f2d11' stroke-width='2.4'/%3E%3Ccircle cx='16' cy='16' r='3.4' fill='%231f2d11'/%3E%3C/svg%3E">
   <script>(function(){try{var t=JSON.parse(localStorage.getItem('frame-room:theme'));if(t==='light'){document.documentElement.dataset.theme='light';var m=document.querySelector('meta[name="theme-color"]');if(m)m.content='#f4f5ef';}var l=JSON.parse(localStorage.getItem('frame-room:lang'));if(l==='en'){document.documentElement.lang='en';}}catch(e){}})();</script>
-  <link rel="stylesheet" href="style.css?v=clean18">
-  <script src="app.js?v=clean18" defer></script>
+  <link rel="stylesheet" href="style.css?v=clean19">
+  <script src="app.js?v=clean19" defer></script>
 </head>
 <body>
   <header class="top">
@@ -83,7 +83,7 @@
 
         <div id="reply" hidden>
           <span id="replyText"></span>
-          <button id="newIdea" type="button">取消续拍 ×</button>
+          <button id="newIdea" type="button" aria-label="取消续拍" title="取消续拍">×</button>
         </div>
 
         <textarea id="prompt" maxlength="8000" aria-label="主题、需求或画面描述" placeholder="输入客户需求、产品卖点或创意想法，流式发散破局方向…"></textarea>
@@ -126,7 +126,7 @@
           </div>
 
           <div class="composerBtns">
-            <button id="exploreBtn" type="button" class="primary">✦ 发散破局方向</button>
+            <button id="exploreBtn" type="button" class="primary">✦ 发散方向</button>
             <button id="submit" disabled class="primary directSubmitBtn" hidden>生成视频</button>
             <button id="exportPitchBtn" type="button" class="ghostBtn" hidden>导出提案</button>
           </div>
@@ -217,16 +217,16 @@
 
     <dialog id="preview" tabindex="-1">
       <div class="playerHead">
-        <strong id="previewHeading">预览</strong>
-        <button id="closePreview" type="button" aria-label="关闭预览">关闭 ×</button>
+        <strong id="previewHeading">视频</strong>
+        <button id="closePreview" type="button" aria-label="关闭">×</button>
       </div>
       <div id="frame"></div>
       <div class="playerFoot">
         <p id="previewStatus" role="status"></p>
         <div class="playerActions">
-          <button id="retryPreview" type="button" class="secondary downloadBtn" hidden>播放／重试</button>
+          <button id="retryPreview" type="button" class="secondary downloadBtn" hidden>重试</button>
           <button id="saveToPhotos" type="button" class="actPrimary downloadBtn" hidden>存相册</button>
-          <a id="downloadFilm" class="secondary downloadBtn" href="#" download>下载原片</a>
+          <a id="downloadFilm" class="secondary downloadBtn" href="#" download>下载高清</a>
         </div>
       </div>
     </dialog>

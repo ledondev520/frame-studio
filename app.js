@@ -129,7 +129,9 @@ function applyStaticI18n() {
   setSelText('#kindSeg input[value="video"] + span', '视频', 'Video');
   setSelText('#kindSeg input[value="image"] + span', '图片', 'Image');
   setText('clearPrompt', '清空', 'Clear');
-  setText('newIdea', '取消续拍 ×', 'Cancel sequel ×');
+  setText('newIdea', '×', '×');
+  setAttr('newIdea', 'aria-label', '取消续拍', 'Cancel sequel');
+  setAttr('newIdea', 'title', '取消续拍', 'Cancel sequel');
   setAttr('prompt', 'aria-label', '主题、需求或画面描述', 'Topic, brief, or visual description');
 
   setSelText('#refBox label.chipBtn', '＋ 参考图', '+ Reference');
@@ -145,7 +147,7 @@ function applyStaticI18n() {
   setAttr('durationStops', 'aria-label', '成片时长', 'Video duration');
   setAttr('duration', 'aria-label', '视频时长', 'Video duration');
 
-  if ($('exploreBtn') && !$('exploreBtn').dataset.busy) setText('exploreBtn', '✦ 发散破局方向', '✦ Explore Angles');
+  if ($('exploreBtn') && !$('exploreBtn').dataset.busy) setText('exploreBtn', '✦ 发散方向', '✦ Explore');
 
   setAttr('exploreStage', 'aria-label', '创意提案', 'Creative pitch');
   setSelText('.styleAnchorRow label', '基调', 'Tone');
@@ -161,8 +163,8 @@ function applyStaticI18n() {
   setAttr('preparation', 'aria-label', 'GPU 准备进度', 'GPU preparation progress');
   setAttr('jobPager', 'aria-label', '分页', 'Pagination');
 
-  setText('closePreview', '关闭 ×', 'Close ×');
-  setAttr('closePreview', 'aria-label', '关闭预览', 'Close preview');
+  setText('closePreview', '×', '×');
+  setAttr('closePreview', 'aria-label', '关闭', 'Close');
   setText('footerBrand', '映室', 'Frame Room');
 
   if (draftStatusKey) setDraftStatus(draftStatusKey);
@@ -937,7 +939,7 @@ function startTopicFromJob(j) {
   setStudioMode('pitch');
   loadTopicIntoDom(fresh, true);
   save('created');
-  showFormMsg(L('已用该作品的创意新建主题，点击「发散破局方向」即可延伸更多方案。', 'Created a new project from this work. Click "Explore Angles" to branch further.'), 4500);
+  showFormMsg(L('已新建主题，点「发散方向」即可延伸更多方案', 'Created a new project. Click "Explore" to branch further.'), 4000);
   $('desk').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
@@ -1305,7 +1307,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
       if (mainBtn) {
         mainBtn.disabled = false;
         delete mainBtn.dataset.busy;
-        mainBtn.textContent = L('✦ 发散破局方向', '✦ Explore Angles');
+        mainBtn.textContent = L('✦ 发散方向', '✦ Explore');
       }
       if (moreBtn) moreBtn.disabled = false;
     }
@@ -1603,7 +1605,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
       poster.decoding = 'async';
       poster.alt = '';
       poster.onerror = () => poster.remove();
-      const play = tx('button', L(`▶ 播放样片 · ${j.seconds || dir.recommended_seconds}秒`, `▶ Play · ${j.seconds || dir.recommended_seconds}s`), 'mediaVideoBadge');
+      const play = tx('button', `▶ ${j.seconds || dir.recommended_seconds}s`, 'mediaVideoBadge');
       play.type = 'button';
       play.onclick = () => openPreview(j);
       bindHoverWarm(posterWrap, j);
@@ -1948,7 +1950,7 @@ function renderExploreStage(fromPoll = false) {
       byParent.get(d.parentId).push(d);
     }
   }
-  tree.replaceChildren(roots.length ? renderBranchGroup(roots, byParent, 0) : tx('div', L('点击上方「✦ 发散破局方向」生成创意卡片。', 'Click "✦ Explore Angles" above to generate creative cards.'), 'empty'));
+  tree.replaceChildren(roots.length ? renderBranchGroup(roots, byParent, 0) : tx('div', L('点击上方「✦ 发散方向」生成创意卡片', 'Click "✦ Explore" above to generate creative cards.'), 'empty'));
   if (streamTasks.size) renderStreamingPreview();
 }
 
@@ -3000,7 +3002,7 @@ function buildJobCard(j) {
       actions.append(useRef);
 
       if ((currentTopic().directions || []).length) {
-        const pinBtn = tx('button', L('挂入当前方向', 'Attach to Angle'), 'actBtn');
+        const pinBtn = tx('button', L('挂入方向', 'Attach'), 'actBtn');
         pinBtn.type = 'button';
         pinBtn.title = L('把这张图挂进当前创意方向卡里', 'Attach this frame to the active creative angle');
         pinBtn.onclick = () => attachImageJobToDirection(j);
@@ -3056,7 +3058,7 @@ function buildJobCard(j) {
     };
     actions.append(sb);
 
-    const toTopic = tx('button', L('作为新主题发散', 'Pitch as New'), 'actBtn');
+    const toTopic = tx('button', L('发散', 'Pitch'), 'actBtn');
     toTopic.type = 'button';
     toTopic.onclick = () => startTopicFromJob(j);
     actions.append(toTopic);
@@ -3848,11 +3850,11 @@ function checkPlayback(v, j) {
 
 function syncPreviewChrome(j) {
   const image = j.kind === 'image';
-  $('previewHeading').textContent = image ? L('图片预览', 'Image Preview') : L('成片预览', 'Video Preview');
-  $('downloadFilm').textContent = image ? L('下载原图', 'Download Image') : L('下载高清原片', 'Download HD Video');
+  $('previewHeading').textContent = image ? L('图片', 'Image') : L('视频', 'Video');
+  $('downloadFilm').textContent = image ? L('下载原图', 'Download') : L('下载高清', 'Download HD');
   const saveBtn = $('saveToPhotos');
   if (saveBtn && !saveBtn.disabled) saveBtn.textContent = L('存相册', 'Save to Photos');
-  if (!$('retryPreview').hidden) $('retryPreview').textContent = L('播放／重试', 'Play / Retry');
+  if (!$('retryPreview').hidden) $('retryPreview').textContent = L('重试', 'Retry');
 }
 
 function renderPreview(j, forceReload = false) {
@@ -3866,7 +3868,7 @@ function renderPreview(j, forceReload = false) {
   clearPreview();
   const gen = previewLoadGen;
   $('retryPreview').hidden = true;
-  $('retryPreview').textContent = L('播放／重试', 'Play / Retry');
+  $('retryPreview').textContent = L('重试', 'Retry');
 
   const rawUrl = mediaUrl(j);
   const canSave = canShareMediaFile(image);
@@ -3880,8 +3882,8 @@ function renderPreview(j, forceReload = false) {
   $('downloadFilm').hidden = canSave;
   $('downloadFilm').href = rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'download=1';
   $('downloadFilm').download = L('映室-', 'frame-room-') + j.id.slice(0, 8) + (image ? '.png' : '.mp4');
-  $('previewHeading').textContent = image ? L('图片预览', 'Image Preview') : L('成片预览', 'Video Preview');
-  $('downloadFilm').textContent = image ? L('下载原图', 'Download Image') : L('下载高清原片', 'Download HD Video');
+  $('previewHeading').textContent = image ? L('图片', 'Image') : L('视频', 'Video');
+  $('downloadFilm').textContent = image ? L('下载原图', 'Download') : L('下载高清', 'Download HD');
 
   if (image) {
     const img = document.createElement('img');
@@ -4079,6 +4081,13 @@ $('retryPreview').onclick = () => {
 };
 
 $('closePreview').onclick = () => $('preview').close();
+$('preview').addEventListener('click', e => {
+  const dlg = $('preview');
+  if (e.target !== dlg) return;
+  const r = dlg.getBoundingClientRect();
+  const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+  if (!inside) dlg.close();
+});
 $('preview').onclose = () => {
   previewJob = '';
   clearPreview();
