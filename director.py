@@ -515,11 +515,12 @@ def inspire(d, keys, fail, data=None, emit=None):
     brief = str(d.get('brief') or d.get('idea') or '').strip()[:8000]
     style = str(d.get('style') or '').strip()[:1500]
     steer = str(d.get('steer') or '').strip()[:1000]
+    lang = 'en' if str(d.get('lang') or '').strip().lower().startswith('en') else 'zh'
     parent = d.get('parent_angle') if isinstance(d.get('parent_angle'), dict) else None
     existing = [str(x).strip()[:80] for x in (d.get('existing_titles') or [])[:24] if str(x).strip()]
     ref_ids = [str(x).strip()[:32] for x in (d.get('refs') or [])[:4] if str(x).strip()]
     if not brief and not parent and not ref_ids:
-        fail(400, '先输入客户需求、主题文字或上传参考图，再开始发散创意方向。')
+        fail(400, 'Enter a brief, topic, or reference image first.' if lang == 'en' else '先输入客户需求、主题文字或上传参考图，再开始发散创意方向。')
 
     image_parts = []
     if data and ref_ids:
@@ -557,7 +558,8 @@ def inspire(d, keys, fail, data=None, emit=None):
         'recommended_seconds（推荐样片秒数，整数 10 或 15）、'
         'image_prompt（用于立刻生成概念关键帧的详细中文画面描述：写清主体、构图留白、景别、光影、材质与色调，无乱码文字和水印）、'
         'video_prompt（用于把该画面拉动为10-15秒动态概念样片的连续镜头描述：写清起幅动作、运镜轨迹、物理微变化与环境声景）。'
-        '只输出合法 JSON 对象，不要 Markdown 代码块。'
+        + ('请用精炼地道的商业广告英语（English）输出上述全部 JSON 文本字段内容（包括 topic_title、diagnosis、style_anchor、tag、title、why_unexpected、visual_metaphor、hook_line、image_prompt、video_prompt）；其中 tag 限 2-3 个英文词以内，title 限 8 个英文词以内。' if lang == 'en' else '')
+        + '只输出合法 JSON 对象，不要 Markdown 代码块。'
     )
     payload = {'项目原始需求': brief or '(基于附图与父方向继续延展)'}
     if style:
@@ -621,12 +623,12 @@ def inspire(d, keys, fail, data=None, emit=None):
         last_emit = 0.0
         thought_sent = False
         if emit:
-            emit({'type': 'status', 'stage': 'thinking', 'message': '正在分析需求并构思破局切口…'})
+            emit({'type': 'status', 'stage': 'thinking', 'message': 'Analyzing brief and crafting fresh angles…' if lang == 'en' else '正在分析需求并构思破局切口…'})
         def on_thought():
             nonlocal thought_sent
             if emit and not thought_sent:
                 thought_sent = True
-                emit({'type': 'status', 'stage': 'thinking', 'message': '正在推演反常规创意方向…'})
+                emit({'type': 'status', 'stage': 'thinking', 'message': 'Exploring unconventional creative directions…' if lang == 'en' else '正在推演反常规创意方向…'})
         def on_raw(cur_raw):
             nonlocal last_snap, last_emit
             now_m = time.monotonic()
@@ -675,7 +677,7 @@ def inspire(d, keys, fail, data=None, emit=None):
             sec = item.get('recommended_seconds')
             sec = sec if type(sec) is int and sec in (10, 15) else 15
             directions.append({
-                'tag': str(item.get('tag') or '破局角度').strip()[:20],
+                'tag': str(item.get('tag') or ('Angle' if lang == 'en' else '破局角度')).strip()[:20],
                 'title': title,
                 'why_unexpected': str(item.get('why_unexpected') or '').strip()[:600],
                 'visual_metaphor': vis or img_p[:300],
@@ -687,7 +689,7 @@ def inspire(d, keys, fail, data=None, emit=None):
         if not directions:
             raise ValueError('empty directions')
         return {
-            'topic_title': str(obj.get('topic_title') or brief[:18] or '新创意主题').strip()[:60],
+            'topic_title': str(obj.get('topic_title') or brief[:18] or ('New Topic' if lang == 'en' else '新创意主题')).strip()[:60],
             'diagnosis': str(obj.get('diagnosis') or '').strip()[:500],
             'style_anchor': str(obj.get('style_anchor') or style).strip()[:1200],
             'directions': directions,

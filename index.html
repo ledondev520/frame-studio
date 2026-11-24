@@ -7,31 +7,40 @@
   <meta name="description" content="映室 · 商业创意发散与影像生成工作台">
   <title>映室</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23dff49c'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%231f2d11' stroke-width='2.4'/%3E%3Ccircle cx='16' cy='16' r='3.4' fill='%231f2d11'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="style.css?v=clean17">
-  <script src="app.js?v=clean17" defer></script>
+  <script>(function(){try{var t=JSON.parse(localStorage.getItem('frame-room:theme'));if(t==='light'){document.documentElement.dataset.theme='light';var m=document.querySelector('meta[name="theme-color"]');if(m)m.content='#f4f5ef';}var l=JSON.parse(localStorage.getItem('frame-room:lang'));if(l==='en'){document.documentElement.lang='en';}}catch(e){}})();</script>
+  <link rel="stylesheet" href="style.css?v=clean18">
+  <script src="app.js?v=clean18" defer></script>
 </head>
 <body>
   <header class="top">
     <div class="brand">
       <i class="brandmark" aria-hidden="true">◉</i>
-      <span class="brandName">映室</span>
+      <span id="brandName" class="brandName">映室</span>
     </div>
     <div class="topRight">
       <button id="historyToggle" type="button" class="topPillBtn" aria-expanded="false" aria-controls="topicTray">
-        <span>项目</span>
+        <span id="historyLabel">项目</span>
         <b id="topicCount">1</b>
       </button>
       <div class="topend" role="status" aria-live="polite">
         <span id="gpuDot" class="pulse" aria-hidden="true">●</span>
         <span id="gpu">就绪</span>
       </div>
+      <button id="themeToggle" type="button" class="topPillBtn topToggleBtn" aria-label="切换至白天模式" title="切换至白天模式">
+        <svg class="themeIcon iconSun" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="3.1"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>
+        <svg class="themeIcon iconMoon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 9.8A5.4 5.4 0 0 1 6.2 2.8a5.4 5.4 0 1 0 7 7Z"/></svg>
+        <span id="themeLabel" class="toggleLabel">白天</span>
+      </button>
+      <button id="langToggle" type="button" class="topPillBtn topToggleBtn langToggleBtn" aria-label="Switch to English" title="中 / EN">
+        <span class="langOpt" data-lang-opt="zh" data-active="1">中</span><span class="langSep" aria-hidden="true">/</span><span class="langOpt" data-lang-opt="en">EN</span>
+      </button>
     </div>
   </header>
 
   <main>
     <section id="topicTray" class="topicTray" hidden aria-label="项目列表">
       <div class="trayHead">
-        <strong>项目</strong>
+        <strong id="trayTitle">项目</strong>
         <button id="newTopicBtn" type="button" class="ghostBtn">＋ 新建</button>
       </div>
       <div id="topicCards" class="topicCards"></div>
@@ -39,8 +48,8 @@
 
     <section class="hero">
       <div class="heroText">
-        <h1>从想法，到样片<span>。</span></h1>
-        <p>发散创意方向，出图成片。</p>
+        <h1 id="heroTitle">从想法，到样片<span>。</span></h1>
+        <p id="heroSub">发散创意方向，出图成片。</p>
       </div>
     </section>
 
@@ -49,12 +58,12 @@
     <div id="desk" data-mode="pitch">
       <nav id="studioModeSwitch" class="modeSwitch" role="tablist" aria-label="工作模式">
         <button id="modePitchTab" type="button" role="tab" data-studio-mode="pitch" aria-selected="true">
-          <span class="modeTabTitle">✦ 创意提案</span>
-          <small class="modeTabSub">流式发散 · 概念帧 · 导出提案</small>
+          <span id="pitchTabTitle" class="modeTabTitle">✦ 创意提案</span>
+          <small id="pitchTabSub" class="modeTabSub">流式发散 · 概念帧 · 导出提案</small>
         </button>
         <button id="modeDirectTab" type="button" role="tab" data-studio-mode="direct" aria-selected="false">
-          <span class="modeTabTitle">▶ 直接生成 <i id="directActiveBadge" class="segActiveDot" hidden></i></span>
-          <small class="modeTabSub">直出视频 / 图片 · 作品库</small>
+          <span class="modeTabTitle"><span id="directTabText">▶ 直接生成</span> <i id="directActiveBadge" class="segActiveDot" hidden></i></span>
+          <small id="directTabSub" class="modeTabSub">直出视频 / 图片 · 作品库</small>
         </button>
       </nav>
 
@@ -223,7 +232,7 @@
     </dialog>
 
     <footer>
-      <span>映室</span>
+      <span id="footerBrand">映室</span>
     </footer>
   </main>
 </body>

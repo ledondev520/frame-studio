@@ -41,21 +41,178 @@ let previewJob = '';
 let stopPlaybackCheck = () => {};
 let copiedJobId = '';
 
-const states = {
-  planning: '创作中',
-  local: '本机方案',
-  queued: '排队中',
-  running: '生成中',
-  done: '已完成',
-  failed: '未完成',
-  cancelled: '已取消'
-};
+// ---------- Theme (Night / Day) & Language (ZH / EN) ----------
+let theme = localRead('theme', '') === 'light' ? 'light' : 'dark';
+let lang = localRead('lang', '') === 'en' ? 'en' : 'zh';
+const L = (zh, en) => (lang === 'en' ? en : zh);
+let draftStatusKey = '';
 
-const aspectLabels = {
-  landscape: '横图',
-  portrait: '竖图',
-  square: '方幅'
-};
+function setDraftStatus(key) {
+  draftStatusKey = key || '';
+  const el = $('draftStatus');
+  if (!el) return;
+  const map = {
+    saving: L('保存中', 'Saving'),
+    saved: L('已保存', 'Saved'),
+    synced: L('已同步', 'Synced'),
+    local: L('本地已保存', 'Saved locally'),
+    limited: L('保存受限', 'Save limited'),
+    cleared: L('已清空', 'Cleared'),
+    created: L('已新建主题', 'Project created')
+  };
+  el.textContent = map[draftStatusKey] || draftStatusKey;
+}
+
+function updateThemeButton() {
+  const btn = $('themeToggle');
+  const lbl = $('themeLabel');
+  const isLight = theme === 'light';
+  if (lbl) lbl.textContent = isLight ? L('黑夜', 'Night') : L('白天', 'Day');
+  if (btn) {
+    const tip = isLight
+      ? L('切换至黑夜模式', 'Switch to Night mode')
+      : L('切换至白天模式', 'Switch to Day mode');
+    btn.title = tip;
+    btn.setAttribute('aria-label', tip);
+    btn.setAttribute('aria-pressed', String(isLight));
+  }
+}
+
+function updateLangButton() {
+  const btn = $('langToggle');
+  if (!btn) return;
+  for (const opt of btn.querySelectorAll('[data-lang-opt]')) {
+    opt.dataset.active = opt.dataset.langOpt === lang ? '1' : '0';
+  }
+  const tip = lang === 'en' ? '切换为中文' : 'Switch to English';
+  btn.title = tip;
+  btn.setAttribute('aria-label', tip);
+}
+
+function applyTheme(next, persist = true) {
+  theme = next === 'light' ? 'light' : 'dark';
+  if (theme === 'light') document.documentElement.dataset.theme = 'light';
+  else delete document.documentElement.dataset.theme;
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) metaTheme.content = theme === 'light' ? '#f4f5ef' : '#101310';
+  if (persist) localWrite('theme', theme);
+  updateThemeButton();
+}
+
+function applyStaticI18n() {
+  const setText = (id, zh, en) => { const el = $(id); if (el) el.textContent = L(zh, en); };
+  const setAttr = (id, attr, zh, en) => { const el = $(id); if (el) el.setAttribute(attr, L(zh, en)); };
+  const setSelText = (sel, zh, en) => { const el = document.querySelector(sel); if (el) el.textContent = L(zh, en); };
+
+  document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
+  document.title = L('映室', 'Frame Room');
+  const desc = document.querySelector('meta[name="description"]');
+  if (desc) desc.content = L('映室 · 商业创意发散与影像生成工作台', 'Frame Room · Commercial Creative Pitch & Visual Generation Studio');
+
+  setText('brandName', '映室', 'Frame Room');
+  setText('historyLabel', '项目', 'Projects');
+  setAttr('topicTray', 'aria-label', '项目列表', 'Projects');
+  setText('trayTitle', '项目', 'Projects');
+  setText('newTopicBtn', '＋ 新建', '+ New');
+
+  const h1 = $('heroTitle');
+  if (h1) h1.replaceChildren(L('从想法，到样片', 'From idea, to film'), tx('span', L('。', '.')));
+  setText('heroSub', '发散创意方向，出图成片。', 'Explore creative angles, visualize frames, render films.');
+
+  setAttr('studioModeSwitch', 'aria-label', '工作模式', 'Workspace mode');
+  setText('pitchTabTitle', '✦ 创意提案', '✦ Creative Pitch');
+  setText('pitchTabSub', '流式发散 · 概念帧 · 导出提案', 'Live angles · Concept frames · Export deck');
+  setText('directTabText', '▶ 直接生成', '▶ Direct Studio');
+  setText('directTabSub', '直出视频 / 图片 · 作品库', 'Direct video & image · Library');
+
+  setAttr('kindSeg', 'aria-label', '创作类型', 'Creation type');
+  setSelText('#kindSeg input[value="video"] + span', '视频', 'Video');
+  setSelText('#kindSeg input[value="image"] + span', '图片', 'Image');
+  setText('clearPrompt', '清空', 'Clear');
+  setText('newIdea', '取消续拍 ×', 'Cancel sequel ×');
+  setAttr('prompt', 'aria-label', '主题、需求或画面描述', 'Topic, brief, or visual description');
+
+  setSelText('#refBox label.chipBtn', '＋ 参考图', '+ Reference');
+  setAttr('refUse', 'aria-label', '参考图用途', 'Reference usage');
+  setSelText('#refUse input[value="frame"] + span', '首帧', 'First frame');
+  setSelText('#refUse input[value="refs"] + span', '参考', 'Style ref');
+
+  setAttr('imageCanvas', 'aria-label', '图片画幅', 'Image aspect ratio');
+  setSelText('#imageCanvas input[value="landscape"] + span', '横图', 'Landscape');
+  setSelText('#imageCanvas input[value="portrait"] + span', '竖图', 'Portrait');
+  setSelText('#imageCanvas input[value="square"] + span', '方幅', 'Square');
+
+  setAttr('durationStops', 'aria-label', '成片时长', 'Video duration');
+  setAttr('duration', 'aria-label', '视频时长', 'Video duration');
+
+  if ($('exploreBtn') && !$('exploreBtn').dataset.busy) setText('exploreBtn', '✦ 发散破局方向', '✦ Explore Angles');
+
+  setAttr('exploreStage', 'aria-label', '创意提案', 'Creative pitch');
+  setSelText('.styleAnchorRow label', '基调', 'Tone');
+  setAttr('styleAnchorInput', 'placeholder', '画面与声音基调', 'Visual & audio tone');
+  if ($('batchImagesBtn') && !$('batchImagesBtn').disabled) setText('batchImagesBtn', '批量出图', 'Batch Images');
+  setText('exploreMoreBtn', '换一批', 'More Angles');
+
+  setAttr('workLibrary', 'aria-label', '作品列表', 'Works library');
+  setAttr('workSwitch', 'aria-label', '作品类型', 'Media type');
+  setSelText('#kindVideoTab > span', '视频', 'Videos');
+  setSelText('#kindImageTab > span', '图片', 'Images');
+  setAttr('tabs', 'aria-label', '筛选状态', 'Filter status');
+  setAttr('preparation', 'aria-label', 'GPU 准备进度', 'GPU preparation progress');
+  setAttr('jobPager', 'aria-label', '分页', 'Pagination');
+
+  setText('closePreview', '关闭 ×', 'Close ×');
+  setAttr('closePreview', 'aria-label', '关闭预览', 'Close preview');
+  setText('footerBrand', '映室', 'Frame Room');
+
+  if (draftStatusKey) setDraftStatus(draftStatusKey);
+  updateThemeButton();
+  updateLangButton();
+}
+
+function applyLang(next, persist = true) {
+  lang = next === 'en' ? 'en' : 'zh';
+  if (persist) localWrite('lang', lang);
+  applyStaticI18n();
+  paintMode();
+  paintReply();
+  paintRefs();
+  durations();
+  if (lastWorkerState !== null) paintWorkerStatus(lastWorkerState);
+  else {
+    if ($('gpu')) $('gpu').textContent = L('就绪', 'Ready');
+    if ($('workerSeen')) $('workerSeen').textContent = L('就绪', 'Ready');
+  }
+  renderTopicTray();
+  lastExploreStructKey = '';
+  renderExploreStage(false);
+  if (streamTasks.size) {
+    updateStreamBar();
+    renderStreamingPreview();
+  }
+  renderShots();
+  renderJobs();
+  if (previewJob) {
+    const cur = findJobById(previewJob);
+    if (cur) syncPreviewChrome(cur);
+  }
+}
+
+const stateLabel = st => ({
+  planning: L('创作中', 'Planning'),
+  local: L('本机方案', 'Local'),
+  queued: L('排队中', 'Queued'),
+  running: L('生成中', 'Rendering'),
+  done: L('已完成', 'Done'),
+  failed: L('未完成', 'Failed'),
+  cancelled: L('已取消', 'Cancelled')
+}[st] || st);
+
+const aspectLabel = a => ({
+  landscape: L('横图', 'Landscape'),
+  portrait: L('竖图', 'Portrait'),
+  square: L('方幅', 'Square')
+}[a] || L('横图', 'Landscape'));
 
 let topics = [];
 let activeTopicId = '';
@@ -172,8 +329,8 @@ function newDirection(d = {}) {
   return {
     id: d.id || ('dir-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7)),
     parentId: String(d.parentId || ''),
-    tag: String(d.tag || '破局角度').trim().slice(0, 20),
-    title: String(d.title || '未命名方向').trim().slice(0, 80),
+    tag: String(d.tag || L('破局角度', 'Angle')).trim().slice(0, 20),
+    title: String(d.title || L('未命名方向', 'Untitled Angle')).trim().slice(0, 80),
     why_unexpected: String(d.why_unexpected || '').trim().slice(0, 600),
     visual_metaphor: String(d.visual_metaphor || '').trim().slice(0, 1500),
     hook_line: String(d.hook_line || '').trim().slice(0, 400),
@@ -247,10 +404,10 @@ async function readJson(res, fallback) {
   let data = null;
   try { data = text ? JSON.parse(text) : {}; } catch {}
   if (!res.ok) {
-    if (res.status === 413) throw new Error(data?.error || '文件或内容体积过大，参考图需小于 32 MB');
-    throw new Error(data?.error || `${fallback}（HTTP ${res.status}）`);
+    if (res.status === 413) throw new Error(data?.error || L('文件或内容体积过大，参考图需小于 32 MB', 'Payload too large. Reference images must be under 32 MB.'));
+    throw new Error(data?.error || L(`${fallback}（HTTP ${res.status}）`, `${fallback} (HTTP ${res.status})`));
   }
-  if (data === null) throw new Error(`${fallback}（服务返回异常，请稍后重试）`);
+  if (data === null) throw new Error(L(`${fallback}（服务返回异常，请稍后重试）`, `${fallback} (unexpected server response, please retry)`));
   return data;
 }
 
@@ -262,7 +419,7 @@ async function api(p, body) {
     headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body)
   });
-  return await readJson(res, '请求失败');
+  return await readJson(res, L('请求失败', 'Request failed'));
 }
 
 function rememberJobs(list) {
@@ -324,51 +481,54 @@ function paintWorkerStatus(w) {
       ? ' [' + onlineAccts.map(a => `${a.name}: ${Number.isFinite(a.credits) ? a.credits.toLocaleString('en-US') : '?'}`).join(' / ') + ']'
       : '';
     gpuPill.title = credits !== null
-      ? `Google ${flowLabel} 剩余 ${fmtCredits} Credits${acctDetail}（10 秒约 30 积分 / 15 秒约 60 积分）`
+      ? L(
+          `Google ${flowLabel} 剩余 ${fmtCredits} Credits${acctDetail}（10 秒约 30 积分 / 15 秒约 60 积分）`,
+          `Google ${flowLabel}: ${fmtCredits} Credits left${acctDetail} (~30 credits / 10s, ~60 credits / 15s)`
+        )
       : '';
   }
 
   $('gpuDot').dataset.online = (on || flowOn) ? '1' : '0';
   if (on) {
-    const gpuBase = n > 1 ? `${n} 卡在线` : `${shortGpuName(w?.gpu)}`;
+    const gpuBase = n > 1 ? L(`${n} 卡在线`, `${n} GPUs`) : `${shortGpuName(w?.gpu)}`;
     $('gpu').textContent = (flowInfo?.online && credits !== null)
-      ? (isMobileViewport() ? `${gpuBase} · ${fmtCredits}` : `${gpuBase} · ${fmtCredits} 积分`)
+      ? (isMobileViewport() ? `${gpuBase} · ${fmtCredits}` : L(`${gpuBase} · ${fmtCredits} 积分`, `${gpuBase} · ${fmtCredits} cr`))
       : gpuBase;
   } else if (flowInfo?.online) {
     $('gpu').textContent = credits !== null
-      ? (isMobileViewport() ? `${flowLabel} · ${fmtCredits}` : `${flowLabel} · ${fmtCredits} 积分`)
-      : `${flowLabel} 在线`;
+      ? (isMobileViewport() ? `${flowLabel} · ${fmtCredits}` : L(`${flowLabel} · ${fmtCredits} 积分`, `${flowLabel} · ${fmtCredits} cr`))
+      : L(`${flowLabel} 在线`, `${flowLabel} Online`);
   } else if (flowInfo?.video_api || flowInfo?.image_gemini) {
-    $('gpu').textContent = 'API 就绪';
+    $('gpu').textContent = L('API 就绪', 'API Ready');
   } else if (loading > 0) {
-    $('gpu').textContent = 'GPU 准备中';
+    $('gpu').textContent = L('GPU 准备中', 'GPU Loading');
   } else if (requesting > 0) {
-    $('gpu').textContent = '申请 GPU';
+    $('gpu').textContent = L('申请 GPU', 'Starting GPU');
   } else if (limit) {
-    $('gpu').textContent = '等待空闲卡';
+    $('gpu').textContent = L('等待空闲卡', 'Waiting GPU');
   } else {
-    $('gpu').textContent = '按需唤醒';
+    $('gpu').textContent = L('按需唤醒', 'On-Demand');
   }
 
   const tag = $('workerSeen');
   tag.dataset.online = (on || flowOn) ? '1' : '0';
   if (on) {
-    if (run > 0) tag.textContent = n > 1 ? `${n} 卡 · ${run} 生成中` : `${run} 个生成中`;
-    else if (loading > 0) tag.textContent = `${n} 卡在线 · 新卡准备中`;
-    else if (q > 0) tag.textContent = 'GPU 即将接单';
-    else tag.textContent = n > 1 ? `${n} 卡就绪` : 'GPU 就绪';
+    if (run > 0) tag.textContent = n > 1 ? L(`${n} 卡 · ${run} 生成中`, `${n} GPUs · ${run} active`) : L(`${run} 个生成中`, `${run} active`);
+    else if (loading > 0) tag.textContent = L(`${n} 卡在线 · 新卡准备中`, `${n} GPUs · warming`);
+    else if (q > 0) tag.textContent = L('GPU 即将接单', 'GPU picking up');
+    else tag.textContent = n > 1 ? L(`${n} 卡就绪`, `${n} GPUs Ready`) : L('GPU 就绪', 'GPU Ready');
   } else if (flowInfo?.online) {
-    tag.textContent = 'Flow 就绪';
+    tag.textContent = L('Flow 就绪', 'Flow Ready');
   } else if (flowInfo?.video_api || flowInfo?.image_gemini) {
-    tag.textContent = 'API 就绪';
+    tag.textContent = L('API 就绪', 'API Ready');
   } else if (loading > 0) {
-    tag.textContent = loading > 1 ? `${loading} 卡准备中` : 'GPU 准备中';
+    tag.textContent = loading > 1 ? L(`${loading} 卡准备中`, `${loading} GPUs loading`) : L('GPU 准备中', 'GPU Loading');
   } else if (requesting > 0) {
-    tag.textContent = '申请 GPU 中';
+    tag.textContent = L('申请 GPU 中', 'Requesting GPU');
   } else if (limit) {
-    tag.textContent = '等待空闲卡';
+    tag.textContent = L('等待空闲卡', 'Waiting for GPU');
   } else {
-    tag.textContent = q > 0 ? '唤醒 GPU 中' : '按需唤醒';
+    tag.textContent = q > 0 ? L('唤醒 GPU 中', 'Waking GPU') : L('按需唤醒', 'On-Demand');
   }
 }
 
@@ -416,7 +576,7 @@ function makeThumbDataUrl(blobOrUrl, maxEdge = 240) {
 
 // ---------- Topic tray & persistence ----------
 function topicDisplayTitle(t) {
-  return (t.title || '').trim() || (t.brief || '').trim().split('\n')[0].slice(0, 20) || '未命名主题';
+  return (t.title || '').trim() || (t.brief || '').trim().split('\n')[0].slice(0, 20) || L('未命名主题', 'Untitled Project');
 }
 
 function topicCoverSrc(t) {
@@ -451,7 +611,7 @@ function renderTopicTray() {
       loadTopicIntoDom(t);
       trayOpen = false;
       renderTopicTray();
-      save('本地已保存');
+      save('local');
     };
     card.onkeydown = e => {
       if (e.key === 'Enter' || e.key === ' ') {
@@ -476,12 +636,12 @@ function renderTopicTray() {
     top.append(tx('strong', topicDisplayTitle(t)));
     const del = tx('button', '×', 'topicDel');
     del.type = 'button';
-    del.title = '删除此项目记录';
-    del.setAttribute('aria-label', '删除项目 ' + topicDisplayTitle(t));
+    del.title = L('删除此项目记录', 'Delete this project');
+    del.setAttribute('aria-label', L('删除项目 ', 'Delete project ') + topicDisplayTitle(t));
     del.onclick = e => {
       e.stopPropagation();
       if (topics.length === 1 && !t.brief && !t.directions.length && !t.refs.length) return;
-      if (!confirm(`确定删除项目「${topicDisplayTitle(t)}」吗？`)) return;
+      if (!confirm(L(`确定删除项目「${topicDisplayTitle(t)}」吗？`, `Delete project "${topicDisplayTitle(t)}"?`))) return;
       api('topics/delete', { id: t.id }).catch(() => {});
       topics = topics.filter(x => x.id !== t.id);
       if (!topics.length) topics.push(newTopic());
@@ -495,10 +655,10 @@ function renderTopicTray() {
     const mediaN = (t.directions || []).reduce((acc, d) => acc + (d.imageJobs?.length || 0) + (d.videoJobs?.length || 0), 0);
     const refN = t.refs?.length || 0;
     const subParts = [];
-    if (dirN) subParts.push(`${dirN} 个方向`);
-    if (mediaN) subParts.push(`${mediaN} 个视觉`);
-    if (refN) subParts.push(`${refN} 参考图`);
-    if (!subParts.length) subParts.push('空白草稿');
+    if (dirN) subParts.push(L(`${dirN} 个方向`, `${dirN} ${dirN === 1 ? 'angle' : 'angles'}`));
+    if (mediaN) subParts.push(L(`${mediaN} 个视觉`, `${mediaN} media`));
+    if (refN) subParts.push(L(`${refN} 参考图`, `${refN} ${refN === 1 ? 'ref' : 'refs'}`));
+    if (!subParts.length) subParts.push(L('空白草稿', 'Empty draft'));
     meta.append(top, tx('span', subParts.join(' · ')));
 
     card.append(cover, meta);
@@ -583,8 +743,10 @@ function paintMode() {
   const promptEl = $('prompt');
   if (promptEl) {
     promptEl.placeholder = isPitch
-      ? '输入客户需求、产品卖点或创意想法，流式发散破局方向…'
-      : (image ? '直接描述静态画面主体、构图、光影与材质…' : '直接描述画面内容、运镜轨迹与环境声…');
+      ? L('输入客户需求、产品卖点或创意想法，流式发散破局方向…', 'Enter a client brief, product hook, or creative idea to stream fresh angles…')
+      : (image
+          ? L('直接描述静态画面主体、构图、光影与材质…', 'Describe the subject, framing, lighting, and textures…')
+          : L('直接描述画面内容、运镜轨迹与环境声…', 'Describe the scene, camera movement, and soundscape…'));
   }
 
   for (const el of document.querySelectorAll('[name=creationKind]')) el.checked = el.value === creationKind;
@@ -592,7 +754,7 @@ function paintMode() {
 
   const submitBtn = $('submit');
   if (submitBtn && !submitBtn.dataset.busy) {
-    submitBtn.textContent = image ? '生成图片' : '生成视频';
+    submitBtn.textContent = image ? L('生成图片', 'Generate Image') : L('生成视频', 'Generate Video');
   }
 }
 
@@ -603,14 +765,14 @@ function paintRefs() {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'refThumb';
-    b.title = '点击移除这张素材图';
+    b.title = L('点击移除这张素材图', 'Click to remove this reference image');
     if (r.thumb) {
       const im = document.createElement('img');
       im.src = r.thumb;
-      im.alt = '素材图 ' + (i + 1);
+      im.alt = L('素材图 ', 'Reference ') + (i + 1);
       b.append(im);
     } else {
-      const span = tx('span', `图${i + 1}`, 'micro');
+      const span = tx('span', L(`图${i + 1}`, `#${i + 1}`), 'micro');
       span.style.padding = '12px 10px';
       span.style.display = 'inline-block';
       b.append(span);
@@ -666,14 +828,14 @@ async function uploadRefBytes(bytes) {
         await new Promise(r => setTimeout(r, delays[attempt]));
         continue;
       }
-      return await readJson(res, '上传失败');
+      return await readJson(res, L('上传失败', 'Upload failed'));
     } catch (e) {
       const isNet = e?.name === 'TypeError' || /load failed|failed to fetch|network/i.test(e?.message || '');
       if (isNet && attempt < delays.length) {
         await new Promise(r => setTimeout(r, delays[attempt]));
         continue;
       }
-      if (isNet) throw new Error('网络波动，上传未完成，请重试');
+      if (isNet) throw new Error(L('网络波动，上传未完成，请重试', 'Network hiccup, upload interrupted. Please retry.'));
       throw e;
     }
   }
@@ -683,7 +845,7 @@ async function addRefs(files) {
   const topic = currentTopic();
   const validFiles = [...files].filter(f => f && (/^image\/(png|jpeg)$/.test(f.type || '') || /\.(png|jpe?g)$/i.test(f.name || '')));
   if (!validFiles.length) {
-    showFormMsg('请上传 PNG 或 JPG 图片', 3500);
+    showFormMsg(L('请上传 PNG 或 JPG 图片', 'Please upload PNG or JPG images'), 3500);
     return;
   }
   try {
@@ -691,9 +853,14 @@ async function addRefs(files) {
     const maxBytes = 32 * 1024 * 1024;
     for (let i = 0; i < validFiles.length; i++) {
       const f = validFiles[i];
-      if (topic.refs.length >= maxN) throw new Error('单个主题最多 7 张参考图');
-      if (f.size > maxBytes) throw new Error('单张图片需小于 32 MB');
-      showFormMsg(validFiles.length > 1 ? `上传中（${i + 1}/${validFiles.length}）…` : '上传中…', 15000);
+      if (topic.refs.length >= maxN) throw new Error(L('单个主题最多 7 张参考图', 'Up to 7 reference images per project'));
+      if (f.size > maxBytes) throw new Error(L('单张图片需小于 32 MB', 'Each image must be under 32 MB'));
+      showFormMsg(
+        validFiles.length > 1
+          ? L(`上传中（${i + 1}/${validFiles.length}）…`, `Uploading (${i + 1}/${validFiles.length})…`)
+          : L('上传中…', 'Uploading…'),
+        15000
+      );
       const [payload, thumb] = await Promise.all([
         prepareUploadFile(f),
         makeThumbDataUrl(f, 240)
@@ -717,7 +884,7 @@ async function addRefFromJob(j) {
   if (!j || jobKind(j) !== 'image' || !j.media_ready) return;
   const topic = currentTopic();
   try {
-    if (topic.refs.length >= 7) throw new Error('当前主题参考图已达 7 张上限，请先点击上方缩略图移除不需要的图');
+    if (topic.refs.length >= 7) throw new Error(L('当前主题参考图已达 7 张上限，请先点击上方缩略图移除不需要的图', 'This project already has 7 reference images. Remove one above first.'));
     const tok = j.watch_token || jobToken(j.id);
     const [data, thumb] = await Promise.all([
       api('refs/from-job', { job_id: j.id, ...(tok ? { watch_token: tok } : {}) }),
@@ -728,7 +895,7 @@ async function addRefFromJob(j) {
     paintMode();
     renderTopicTray();
     changed();
-    showFormMsg('已将该图片加入当前主题参考图，可用于发散创意、图生图或图生视频。', 4500);
+    showFormMsg(L('已将该图片加入当前主题参考图，可用于发散创意、图生图或图生视频。', 'Added to project references for ideation, image-to-image, or image-to-video.'), 4500);
     $('refBox').scrollIntoView({ behavior: 'smooth', block: 'center' });
   } catch (e) {
     showJobsMsg(e.message);
@@ -738,7 +905,7 @@ async function addRefFromJob(j) {
 function attachImageJobToDirection(j) {
   const topic = currentTopic();
   if (!topic.directions.length) {
-    showJobsMsg('当前主题还没有发散方向，请先切换到「创意提案」发散方向。', 4000);
+    showJobsMsg(L('当前主题还没有发散方向，请先切换到「创意提案」发散方向。', 'No creative angles yet. Switch to Creative Pitch to explore angles first.'), 4000);
     return;
   }
   const target = topic.directions.find(d => d.starred) || topic.directions[0];
@@ -750,7 +917,7 @@ function attachImageJobToDirection(j) {
   changed();
   renderExploreStage();
   renderTopicTray();
-  showFormMsg(`已将该概念图挂入方向「${target.title}」。`, 4000);
+  showFormMsg(L(`已将该概念图挂入方向「${target.title}」。`, `Attached concept frame to "${target.title}".`), 4000);
   $('exploreStage').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
@@ -769,8 +936,8 @@ function startTopicFromJob(j) {
   topics.unshift(fresh);
   setStudioMode('pitch');
   loadTopicIntoDom(fresh, true);
-  save('已新建主题');
-  showFormMsg('已用该作品的创意新建主题，点击「发散破局方向」即可延伸更多方案。', 4500);
+  save('created');
+  showFormMsg(L('已用该作品的创意新建主题，点击「发散破局方向」即可延伸更多方案。', 'Created a new project from this work. Click "Explore Angles" to branch further.'), 4500);
   $('desk').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
@@ -778,7 +945,7 @@ function durations() {
   duration = snapDuration(duration);
   $('duration').value = duration;
   $('durationText').textContent = duration + 's';
-  $('duration').setAttribute('aria-valuetext', duration + ' 秒');
+  $('duration').setAttribute('aria-valuetext', L(duration + ' 秒', duration + ' seconds'));
   for (const btn of $('durationStops').children) {
     btn.setAttribute('aria-pressed', String(Number(btn.dataset.sec) === duration));
   }
@@ -825,8 +992,8 @@ function updateStreamBar() {
   const earliest = Math.min(...active.map(s => s.startedAt));
   const elapsed = Math.max(0, Math.floor((Date.now() - earliest) / 1000));
   const msg = active.length > 1
-    ? `正在并行流式生成 ${active.length} 路创意方向…`
-    : (active[0].status || '正在流式生成创意方向…');
+    ? L(`正在并行流式生成 ${active.length} 路创意方向…`, `Streaming ${active.length} creative tracks in parallel…`)
+    : (active[0].status || L('正在流式生成创意方向…', 'Streaming creative angles…'));
   if ($('streamText')) $('streamText').textContent = msg;
   if ($('streamElapsed')) $('streamElapsed').textContent = `${elapsed}s`;
 }
@@ -835,9 +1002,9 @@ function buildStreamingCard(item, idx, isLast) {
   const card = tx('article', '', 'angleCard isStreaming');
   const head = tx('div', '', 'angleHead');
   const tags = tx('div', '', 'angleTags');
-  tags.append(tx('span', item.tag || `方向 ${idx + 1}`, 'angleTag'));
+  tags.append(tx('span', item.tag || L(`方向 ${idx + 1}`, `Angle ${idx + 1}`), 'angleTag'));
   if (item.recommended_seconds) tags.append(tx('span', `${item.recommended_seconds}s`, 'angleSec'));
-  head.append(tags, tx('span', isLast ? '生成中…' : '已成型', 'streamBadge'));
+  head.append(tags, tx('span', isLast ? L('生成中…', 'Streaming…') : L('已成型', 'Ready'), 'streamBadge'));
   card.append(head);
 
   if (item.title) {
@@ -864,7 +1031,7 @@ function buildStreamingCard(item, idx, isLast) {
       vBox.append(tx('p', item.visual_metaphor, 'angleVisual' + (isLast && !item.hook_line ? ' streamCaret' : '')));
     }
     if (item.hook_line) {
-      vBox.append(tx('blockquote', `“${item.hook_line}”`, 'angleHook' + (isLast ? ' streamCaret' : '')));
+      vBox.append(tx('blockquote', L(`“${item.hook_line}”`, `"${item.hook_line}"`), 'angleHook' + (isLast ? ' streamCaret' : '')));
     }
     card.append(vBox);
   } else if (item.why_unexpected) {
@@ -907,7 +1074,7 @@ function renderStreamingPreview() {
     const p = task.partial || {};
     const dirs = Array.isArray(p.directions) && p.directions.length
       ? p.directions
-      : [{ tag: '构思中', title: '', why_unexpected: '' }];
+      : [{ tag: L('构思中', 'Thinking'), title: '', why_unexpected: '' }];
 
     const streamBox = tx('div', '', 'branchGrid');
     streamBox.dataset.streamGrid = '1';
@@ -932,7 +1099,7 @@ function renderStreamingPreview() {
       }
       const parentDir = topic.directions.find(d => d.id === task.parentId);
       container.replaceChildren(
-        tx('div', `↳ 正在延展「${parentDir?.title || '该方向'}」…`, 'branchCrumb'),
+        tx('div', L(`↳ 正在延展「${parentDir?.title || '该方向'}」…`, `↳ Branching from "${parentDir?.title || 'this angle'}"…`), 'branchCrumb'),
         streamBox
       );
       if (!task.scrolled) {
@@ -969,7 +1136,7 @@ async function consumeInspireStream(payload, onEvent) {
   });
   const ctype = (res.headers.get('Content-Type') || '').toLowerCase();
   if (!res.ok) {
-    let errMsg = '创意发散请求未成功，请稍后重试。';
+    let errMsg = L('创意发散请求未成功，请稍后重试。', 'Creative exploration request failed. Please retry.');
     try {
       const data = await res.json();
       if (data?.error) errMsg = data.error;
@@ -993,7 +1160,7 @@ async function consumeInspireStream(payload, onEvent) {
       if (!line) continue;
       let ev;
       try { ev = JSON.parse(line); } catch { continue; }
-      if (ev.type === 'error') throw new Error(ev.error || '创意发散中断，请重试。');
+      if (ev.type === 'error') throw new Error(ev.error || L('创意发散中断，请重试。', 'Creative stream interrupted. Please retry.'));
       if (ev.type === 'done') finalData = ev.data || ev;
       else if (onEvent) onEvent(ev);
     }
@@ -1002,11 +1169,11 @@ async function consumeInspireStream(payload, onEvent) {
   if (buf.trim()) {
     try {
       const ev = JSON.parse(buf.trim());
-      if (ev.type === 'error') throw new Error(ev.error || '创意发散中断，请重试。');
+      if (ev.type === 'error') throw new Error(ev.error || L('创意发散中断，请重试。', 'Creative stream interrupted. Please retry.'));
       if (ev.type === 'done') finalData = ev.data || ev;
     } catch {}
   }
-  if (!finalData) throw new Error('创意流式输出未完整结束，请重试。');
+  if (!finalData) throw new Error(L('创意流式输出未完整结束，请重试。', 'Creative stream ended unexpectedly. Please retry.'));
   return finalData;
 }
 
@@ -1018,7 +1185,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
   const brief = $('prompt').value.trim();
   const refIds = (topic.refs || []).map(r => r.id).slice(0, 4);
   if (!brief && !parentDir && !refIds.length) {
-    showFormMsg('先输入客户需求、主题或上传参考图。', 3500);
+    showFormMsg(L('先输入客户需求、主题或上传参考图。', 'Enter a brief, topic, or upload a reference image first.'), 3500);
     $('prompt').focus();
     return;
   }
@@ -1028,7 +1195,9 @@ async function exploreDirections(parentDir = null, steerText = '') {
   const task = {
     key: taskKey,
     parentId: parentDir ? parentDir.id : '',
-    status: parentDir ? `正在沿「${parentDir.title.slice(0, 14)}」深挖细分方向…` : '正在分析需求并构思破局切口…',
+    status: parentDir
+      ? L(`正在沿「${parentDir.title.slice(0, 14)}」深挖细分方向…`, `Branching deeper from "${parentDir.title.slice(0, 20)}"…`)
+      : L('正在分析需求并构思破局切口…', 'Analyzing brief and crafting fresh angles…'),
     startedAt: Date.now(),
     partial: null,
     scrolled: false
@@ -1042,7 +1211,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
     if (mainBtn) {
       mainBtn.disabled = true;
       mainBtn.dataset.busy = '1';
-      mainBtn.textContent = '流式发散中…';
+      mainBtn.textContent = L('流式发散中…', 'Exploring…');
     }
     if (moreBtn) moreBtn.disabled = true;
   } else {
@@ -1054,6 +1223,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
     const existingTitles = (topic.directions || []).map(d => d.title).filter(Boolean).slice(-24);
     const payload = {
       brief,
+      lang,
       style: ($('styleAnchorInput')?.value || topic.styleAnchor || '').trim(),
       refs: refIds,
       existing_titles: existingTitles,
@@ -1077,10 +1247,10 @@ async function exploreDirections(parentDir = null, steerText = '') {
         const n = Array.isArray(ev.data.directions) ? ev.data.directions.length : 0;
         if (n > 0) {
           task.status = parentDir
-            ? `正在流式生成「${parentDir.title.slice(0, 10)}」第 ${n} 个子方向…`
-            : `已锁定破局切口，正在流式输出第 ${n} 个创意方向…`;
+            ? L(`正在流式生成「${parentDir.title.slice(0, 10)}」第 ${n} 个子方向…`, `Streaming branch #${n} for "${parentDir.title.slice(0, 16)}"…`)
+            : L(`已锁定破局切口，正在流式输出第 ${n} 个创意方向…`, `Streaming creative angle #${n}…`);
         } else if (ev.data.diagnosis) {
-          task.status = '已产出避坑诊断与视觉基调，即将生成方向卡片…';
+          task.status = L('已产出避坑诊断与视觉基调，即将生成方向卡片…', 'Diagnosis and visual tone ready, generating angle cards…');
         }
         renderStreamingPreview();
       }
@@ -1098,7 +1268,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
       ...item,
       parentId: parentDir ? parentDir.id : ''
     }));
-    if (!created.length) throw new Error('未能产出新的创意方向，请再试一次。');
+    if (!created.length) throw new Error(L('未能产出新的创意方向，请再试一次。', 'No new angles returned. Please try again.'));
     topic.directions.push(...created);
     if (parentDir) {
       openSteerDirs.delete(parentDir.id);
@@ -1110,8 +1280,8 @@ async function exploreDirections(parentDir = null, steerText = '') {
     renderTopicTray();
     showFormMsg(
       parentDir
-        ? `已延展 ${created.length} 个子方向。`
-        : `已生成 ${created.length} 个创意方向。`,
+        ? L(`已延展 ${created.length} 个子方向。`, `Expanded ${created.length} sub-angles.`)
+        : L(`已生成 ${created.length} 个创意方向。`, `Generated ${created.length} creative angles.`),
       3500
     );
     if (parentDir) {
@@ -1122,7 +1292,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
     }
   } catch (e) {
     streamTasks.delete(taskKey);
-    showFormMsg(e.message || '创意发散失败，请重试。', 6000);
+    showFormMsg(e.message || L('创意发散失败，请重试。', 'Exploration failed. Please retry.'), 6000);
   } finally {
     streamTasks.delete(taskKey);
     busyDirActions.delete(busyKey);
@@ -1135,7 +1305,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
       if (mainBtn) {
         mainBtn.disabled = false;
         delete mainBtn.dataset.busy;
-        mainBtn.textContent = '✦ 发散破局方向';
+        mainBtn.textContent = L('✦ 发散破局方向', '✦ Explore Angles');
       }
       if (moreBtn) moreBtn.disabled = false;
     }
@@ -1157,16 +1327,16 @@ async function batchGenerateImages() {
     });
   }).slice(0, 6);
   if (!targets.length) {
-    showFormMsg('当前方向都已有概念图或在生成中。', 3000);
+    showFormMsg(L('当前方向都已有概念图或在生成中。', 'All selected angles already have concept frames or are rendering.'), 3000);
     return;
   }
   const btn = $('batchImagesBtn');
-  if (btn) { btn.disabled = true; btn.textContent = `并行提交 (${targets.length})…`; }
+  if (btn) { btn.disabled = true; btn.textContent = L(`并行提交 (${targets.length})…`, `Submitting (${targets.length})…`); }
   try {
     await Promise.all(targets.map(d => generateDirectionImage(d)));
-    showFormMsg(`已并行提交 ${targets.length} 张概念图，Flow 与 API 通道将同时渲染。`, 4500);
+    showFormMsg(L(`已并行提交 ${targets.length} 张概念图，Flow 与 API 通道将同时渲染。`, `Submitted ${targets.length} concept frames in parallel across Flow and API channels.`), 4500);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = '批量出图'; }
+    if (btn) { btn.disabled = false; btn.textContent = L('批量出图', 'Batch Images'); }
   }
 }
 
@@ -1176,7 +1346,7 @@ async function generateDirectionImage(dir) {
   const topic = currentTopic();
   const basePrompt = (dir.image_prompt || dir.visual_metaphor || dir.title || '').trim();
   if (!basePrompt) {
-    showFormMsg('这个方向缺少画面描述。', 3500);
+    showFormMsg(L('这个方向缺少画面描述。', 'This angle is missing an image prompt.'), 3500);
     return;
   }
   const fullPrompt = combineWithStyle(topic.styleAnchor, basePrompt).slice(0, 8000);
@@ -1222,8 +1392,8 @@ async function generateDirectionImage(dir) {
     setWorkKind('image', true);
     showFormMsg(
       droppedExpiredRefs
-        ? `原参考图已超过有效期，已按文字描述为「${dir.title}」提交概念图生成。`
-        : `已为「${dir.title}」提交概念图，生成后将直接展示在方向卡片中。`,
+        ? L(`原参考图已超过有效期，已按文字描述为「${dir.title}」提交概念图生成。`, `Expired reference dropped. Submitted concept image for "${dir.title}" from text.`)
+        : L(`已为「${dir.title}」提交概念图，生成后将直接展示在方向卡片中。`, `Submitted concept frame for "${dir.title}". It will appear on the card when ready.`),
       5000
     );
     watchJob(r.job);
@@ -1242,7 +1412,7 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
   const topic = currentTopic();
   const basePrompt = (dir.video_prompt || dir.visual_metaphor || dir.title || '').trim();
   if (!basePrompt) {
-    showFormMsg('这个方向缺少动态画面描述。', 3500);
+    showFormMsg(L('这个方向缺少动态画面描述。', 'This angle is missing a video prompt.'), 3500);
     return;
   }
   const fullPrompt = combineWithStyle(topic.styleAnchor, basePrompt).slice(0, 8000);
@@ -1286,8 +1456,8 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
     setWorkKind('video', true);
     showFormMsg(
       frameId
-        ? `已基于概念帧为「${dir.title}」提交 ${sec} 秒动态样片！`
-        : `已为「${dir.title}」提交 ${sec} 秒动态样片！`,
+        ? L(`已基于概念帧为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel from frame for "${dir.title}".`)
+        : L(`已为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel for "${dir.title}".`),
       5000
     );
     watchJob(r.job);
@@ -1301,7 +1471,7 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
 }
 
 function makeTileKey(kind, refId, j, extra = '') {
-  return `${kind}:${refId}:${j ? `${j.state}:${j.media_ready ? 1 : 0}:${j.progress || 0}:${j.message || ''}` : 'sync'}:${extra}`;
+  return `${lang}:${kind}:${refId}:${j ? `${j.state}:${j.media_ready ? 1 : 0}:${j.progress || 0}:${j.message || ''}` : 'sync'}:${extra}`;
 }
 
 function buildDirectionMedia(dir, prevMedia = null) {
@@ -1334,12 +1504,12 @@ function buildDirectionMedia(dir, prevMedia = null) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'mediaThumbBtn';
-      btn.title = '点击放大查看概念图';
+      btn.title = L('点击放大查看概念图', 'Click to inspect concept image');
       const im = document.createElement('img');
       im.src = thumbUrl(j, 'sm');
       im.loading = 'lazy';
       im.decoding = 'async';
-      im.alt = dir.title + ' 概念图';
+      im.alt = dir.title + L(' 概念图', ' concept image');
       im.dataset.jobId = j.id;
       im.onerror = () => {
         if (im.dataset.fb) return;
@@ -1350,22 +1520,22 @@ function buildDirectionMedia(dir, prevMedia = null) {
       btn.onclick = () => openPreview(j);
 
       const foot = tx('div', '', 'mediaTileFoot');
-      foot.append(tx('span', '概念帧', 'micro'));
+      foot.append(tx('span', L('概念帧', 'Concept'), 'micro'));
       const acts = tx('span', '');
       acts.style.display = 'inline-flex';
       acts.style.gap = '4px';
       acts.style.alignItems = 'center';
       if (videoEngine !== 'h3') {
-        const animBtn = tx('button', busyDirActions.has('vid:' + dir.id) ? '提交中…' : '▶ 拉动样片', 'mediaTileBtn');
+        const animBtn = tx('button', busyDirActions.has('vid:' + dir.id) ? L('提交中…', 'Sending…') : L('▶ 拉动样片', '▶ Animate'), 'mediaTileBtn');
         animBtn.type = 'button';
         animBtn.disabled = busyDirActions.has('vid:' + dir.id);
-        animBtn.title = '以这张概念帧为首帧生成动态样片';
+        animBtn.title = L('以这张概念帧为首帧生成动态样片', 'Animate this concept frame into a video reel');
         animBtn.onclick = () => generateDirectionVideo(dir, j);
         acts.append(animBtn);
       }
       const rm = tx('button', '×', 'topicDel');
       rm.type = 'button';
-      rm.title = '从卡片移除';
+      rm.title = L('从卡片移除', 'Remove from card');
       rm.onclick = () => {
         dir.imageJobs.splice(idx, 1);
         changed();
@@ -1377,21 +1547,21 @@ function buildDirectionMedia(dir, prevMedia = null) {
       tile.append(btn, foot);
     } else {
       const pend = tx('div', '', 'mediaPending');
-      const st = j ? (states[j.state] || j.state) : '同步中';
+      const st = j ? stateLabel(j.state) : L('同步中', 'Syncing');
       const detail = j?.state === 'failed'
-        ? (j.message || '生成未完成')
+        ? (j.message || L('生成未完成', 'Generation failed'))
         : j?.state === 'running'
-          ? `生成概念图中${j.progress ? ' ' + j.progress + '%' : '…'}`
-          : (j?.message || `概念图 · ${st}`);
+          ? L(`生成概念图中${j.progress ? ' ' + j.progress + '%' : '…'}`, `Rendering image${j.progress ? ' ' + j.progress + '%' : '…'}`)
+          : (j?.message || L(`概念图 · ${st}`, `Image · ${st}`));
       pend.append(tx('span', detail));
       const foot = tx('div', '', 'mediaTileFoot');
-      foot.append(tx('span', '概念帧', 'micro'));
+      foot.append(tx('span', L('概念帧', 'Concept'), 'micro'));
       const acts = tx('span', '');
       acts.style.display = 'inline-flex';
       acts.style.gap = '4px';
       acts.style.alignItems = 'center';
       if (j?.state === 'failed') {
-        const retryBtn = tx('button', '重试', 'mediaTileBtn');
+        const retryBtn = tx('button', L('重试', 'Retry'), 'mediaTileBtn');
         retryBtn.type = 'button';
         retryBtn.onclick = () => {
           dir.imageJobs.splice(idx, 1);
@@ -1401,7 +1571,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
       }
       const rm = tx('button', '×', 'topicDel');
       rm.type = 'button';
-      rm.title = '移除记录';
+      rm.title = L('移除记录', 'Remove');
       rm.onclick = () => {
         dir.imageJobs.splice(idx, 1);
         changed();
@@ -1433,20 +1603,20 @@ function buildDirectionMedia(dir, prevMedia = null) {
       poster.decoding = 'async';
       poster.alt = '';
       poster.onerror = () => poster.remove();
-      const play = tx('button', `▶ 播放样片 · ${j.seconds || dir.recommended_seconds}秒`, 'mediaVideoBadge');
+      const play = tx('button', L(`▶ 播放样片 · ${j.seconds || dir.recommended_seconds}秒`, `▶ Play · ${j.seconds || dir.recommended_seconds}s`), 'mediaVideoBadge');
       play.type = 'button';
       play.onclick = () => openPreview(j);
       bindHoverWarm(posterWrap, j);
       posterWrap.append(poster, play);
       const foot = tx('div', '', 'mediaTileFoot');
-      foot.append(tx('span', j.gpu || '动态样片', 'micro'));
+      foot.append(tx('span', j.gpu || L('动态样片', 'Concept Reel'), 'micro'));
       const acts = tx('span', '');
       acts.style.display = 'inline-flex';
       acts.style.gap = '6px';
       acts.style.alignItems = 'center';
       const rm = tx('button', '×', 'topicDel');
       rm.type = 'button';
-      rm.title = '从卡片移除';
+      rm.title = L('从卡片移除', 'Remove from card');
       rm.onclick = () => {
         dir.videoJobs.splice(idx, 1);
         changed();
@@ -1458,21 +1628,21 @@ function buildDirectionMedia(dir, prevMedia = null) {
       tile.append(posterWrap, foot);
     } else {
       const pend = tx('div', '', 'mediaPending');
-      const st = j ? (states[j.state] || j.state) : '同步中';
+      const st = j ? stateLabel(j.state) : L('同步中', 'Syncing');
       const detail = j?.state === 'failed'
-        ? (j.message || '样片未完成')
+        ? (j.message || L('样片未完成', 'Video failed'))
         : j?.state === 'running'
-          ? `生成样片中${j.progress ? ' ' + j.progress + '%' : '…'}`
-          : (j?.message || `动态样片 · ${st}`);
+          ? L(`生成样片中${j.progress ? ' ' + j.progress + '%' : '…'}`, `Rendering video${j.progress ? ' ' + j.progress + '%' : '…'}`)
+          : (j?.message || L(`动态样片 · ${st}`, `Reel · ${st}`));
       pend.append(tx('span', detail));
       const foot = tx('div', '', 'mediaTileFoot');
-      foot.append(tx('span', `${dir.recommended_seconds}秒样片`, 'micro'));
+      foot.append(tx('span', L(`${dir.recommended_seconds}秒样片`, `${dir.recommended_seconds}s Reel`), 'micro'));
       const acts = tx('span', '');
       acts.style.display = 'inline-flex';
       acts.style.gap = '4px';
       acts.style.alignItems = 'center';
       if (j?.state === 'failed') {
-        const retryBtn = tx('button', '重试', 'mediaTileBtn');
+        const retryBtn = tx('button', L('重试', 'Retry'), 'mediaTileBtn');
         retryBtn.type = 'button';
         retryBtn.onclick = () => {
           dir.videoJobs.splice(idx, 1);
@@ -1482,7 +1652,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
       }
       const rm = tx('button', '×', 'topicDel');
       rm.type = 'button';
-      rm.title = '移除记录';
+      rm.title = L('移除记录', 'Remove');
       rm.onclick = () => {
         dir.videoJobs.splice(idx, 1);
         changed();
@@ -1535,7 +1705,7 @@ function patchExploreMediaOnly() {
         const j = findJobById(x.id);
         return j && j.state === 'done' && j.media_ready;
       });
-      vidBtn.textContent = (hasReadyImg && videoEngine !== 'h3') ? '图生样片' : '动态样片';
+      vidBtn.textContent = (hasReadyImg && videoEngine !== 'h3') ? L('图生样片', 'Animate Frame') : L('动态样片', 'Video Reel');
     }
   }
 }
@@ -1567,12 +1737,12 @@ function buildAngleCard(dir, childCount) {
 
   const head = tx('div', '', 'angleHead');
   const tags = tx('div', '', 'angleTags');
-  tags.append(tx('span', dir.tag || '方向', 'angleTag'));
+  tags.append(tx('span', dir.tag || L('方向', 'Angle'), 'angleTag'));
   tags.append(tx('span', `${dir.recommended_seconds || 15}s`, 'angleSec'));
-  if (childCount > 0) tags.append(tx('span', `${childCount} 支`, 'angleSec'));
+  if (childCount > 0) tags.append(tx('span', L(`${childCount} 支`, `${childCount} sub`), 'angleSec'));
 
   const tools = tx('div', '', 'angleHeadTools');
-  const starBtn = tx('button', dir.starred ? '★ 已选' : '☆ 提案', 'starBtn');
+  const starBtn = tx('button', dir.starred ? L('★ 已选', '★ Picked') : L('☆ 提案', '☆ Pick'), 'starBtn');
   starBtn.type = 'button';
   starBtn.setAttribute('aria-pressed', String(Boolean(dir.starred)));
   starBtn.onclick = () => {
@@ -1582,7 +1752,7 @@ function buildAngleCard(dir, childCount) {
   };
   const delBtn = tx('button', '×', 'topicDel');
   delBtn.type = 'button';
-  delBtn.title = '移除';
+  delBtn.title = L('移除', 'Remove');
   delBtn.onclick = () => {
     removeDirectionWithDescendants(topic, dir.id);
     changed();
@@ -1598,7 +1768,7 @@ function buildAngleCard(dir, childCount) {
 
   const vBox = tx('div', '', 'angleVisualBox');
   if (dir.visual_metaphor) vBox.append(tx('p', dir.visual_metaphor, 'angleVisual'));
-  if (dir.hook_line) vBox.append(tx('blockquote', `“${dir.hook_line}”`, 'angleHook'));
+  if (dir.hook_line) vBox.append(tx('blockquote', L(`“${dir.hook_line}”`, `"${dir.hook_line}"`), 'angleHook'));
   if (vBox.childElementCount) card.append(vBox);
 
   const mediaEl = buildDirectionMedia(dir);
@@ -1611,14 +1781,14 @@ function buildAngleCard(dir, childCount) {
     if (fold.open) openPromptDirs.add(dir.id);
     else openPromptDirs.delete(dir.id);
   };
-  fold.append(tx('summary', '提示词'));
+  fold.append(tx('summary', L('提示词', 'Prompts')));
   const foldBody = tx('div', '', 'anglePromptBody');
-  const imgLbl = tx('label', '生图提示词');
+  const imgLbl = tx('label', L('生图提示词', 'Image Prompt'));
   const imgTa = document.createElement('textarea');
   imgTa.rows = 2;
   imgTa.value = dir.image_prompt || '';
   imgTa.oninput = () => { dir.image_prompt = imgTa.value; changed(); };
-  const vidLbl = tx('label', '样片提示词');
+  const vidLbl = tx('label', L('样片提示词', 'Video Prompt'));
   const vidTa = document.createElement('textarea');
   vidTa.rows = 2;
   vidTa.value = dir.video_prompt || '';
@@ -1631,11 +1801,11 @@ function buildAngleCard(dir, childCount) {
     const steerBox = tx('div', '', 'steerBox');
     const inp = document.createElement('input');
     inp.type = 'text';
-    inp.placeholder = '输入细分方向（留空自动深挖）';
+    inp.placeholder = L('输入细分方向（留空自动深挖）', 'Steer sub-angles (leave blank to auto-branch)');
     inp.value = steerDrafts.get(dir.id) || '';
     inp.oninput = () => steerDrafts.set(dir.id, inp.value);
     const dirStreaming = streamTasks.has(dir.id);
-    const go = tx('button', dirStreaming ? '延展中…' : '延展', 'primary compactBtn');
+    const go = tx('button', dirStreaming ? L('延展中…', 'Branching…') : L('延展', 'Branch'), 'primary compactBtn');
     go.type = 'button';
     go.disabled = dirStreaming;
     go.onclick = () => exploreDirections(dir, inp.value);
@@ -1651,7 +1821,7 @@ function buildAngleCard(dir, childCount) {
 
   const acts = tx('div', '', 'angleActions');
   const imgBusy = busyDirActions.has('img:' + dir.id);
-  const imgBtn = tx('button', imgBusy ? '提交中…' : (dir.imageJobs.length ? '再出图' : '概念图'), 'actBtn actPrimary');
+  const imgBtn = tx('button', imgBusy ? L('提交中…', 'Sending…') : (dir.imageJobs.length ? L('再出图', 'New Frame') : L('概念图', 'Concept Frame')), 'actBtn actPrimary');
   imgBtn.type = 'button';
   imgBtn.disabled = imgBusy;
   imgBtn.onclick = () => generateDirectionImage(dir);
@@ -1659,15 +1829,15 @@ function buildAngleCard(dir, childCount) {
   const readyImg = [...(dir.imageJobs || [])].reverse().map(x => findJobById(x.id)).find(j => j && j.state === 'done' && j.media_ready);
   const vidBusy = busyDirActions.has('vid:' + dir.id);
   const vidLabel = vidBusy
-    ? '提交中…'
-    : (readyImg && videoEngine !== 'h3' ? '图生样片' : '动态样片');
+    ? L('提交中…', 'Sending…')
+    : (readyImg && videoEngine !== 'h3' ? L('图生样片', 'Animate Frame') : L('动态样片', 'Video Reel'));
   const vidBtn = tx('button', vidLabel, 'actBtn');
   vidBtn.type = 'button';
   vidBtn.disabled = vidBusy;
   vidBtn.onclick = () => generateDirectionVideo(dir, readyImg || null);
 
   const branchBusy = busyDirActions.has('branch:' + dir.id);
-  const branchBtn = tx('button', branchBusy ? '延展中…' : (openSteerDirs.has(dir.id) ? '收起' : '往下拓'), 'actBtn');
+  const branchBtn = tx('button', branchBusy ? L('延展中…', 'Branching…') : (openSteerDirs.has(dir.id) ? L('收起', 'Close') : L('往下拓', 'Branch')), 'actBtn');
   branchBtn.type = 'button';
   branchBtn.disabled = branchBusy;
   branchBtn.onclick = () => {
@@ -1699,7 +1869,7 @@ function renderBranchGroup(items, byParent, depth = 0) {
     if (!kids.length) continue;
     const sub = tx('div', '', 'branchChildren');
     sub.dataset.branchOf = d.id;
-    sub.append(tx('div', `↳ 延展自「${d.title}」（${kids.length} 个子方向）`, 'branchCrumb'));
+    sub.append(tx('div', L(`↳ 延展自「${d.title}」（${kids.length} 个子方向）`, `↳ Branched from "${d.title}" (${kids.length} sub-angles)`), 'branchCrumb'));
     sub.append(renderBranchGroup(kids, byParent, depth + 1));
     group.append(sub);
   }
@@ -1710,6 +1880,7 @@ let lastExploreStructKey = '';
 
 function exploreStructKey(topic) {
   return [
+    lang,
     topic.id,
     videoEngine,
     [...streamTasks.keys()].sort().join(','),
@@ -1755,7 +1926,7 @@ function renderExploreStage(fromPoll = false) {
   }
 
   const starredN = topic.directions.filter(d => d.starred).length;
-  const pitchLabel = starredN ? `导出提案 (${starredN})` : '导出提案';
+  const pitchLabel = starredN ? L(`导出提案 (${starredN})`, `Export Deck (${starredN})`) : L('导出提案', 'Export Deck');
   if ($('exportPitchBtn') && !$('exportPitchBtn').dataset.busy) $('exportPitchBtn').textContent = pitchLabel;
   if ($('exportPitchBtn2') && !$('exportPitchBtn2').dataset.busy) $('exportPitchBtn2').textContent = pitchLabel;
 
@@ -1777,7 +1948,7 @@ function renderExploreStage(fromPoll = false) {
       byParent.get(d.parentId).push(d);
     }
   }
-  tree.replaceChildren(roots.length ? renderBranchGroup(roots, byParent, 0) : tx('div', '点击上方「✦ 发散破局方向」生成创意卡片。', 'empty'));
+  tree.replaceChildren(roots.length ? renderBranchGroup(roots, byParent, 0) : tx('div', L('点击上方「✦ 发散破局方向」生成创意卡片。', 'Click "✦ Explore Angles" above to generate creative cards.'), 'empty'));
   if (streamTasks.size) renderStreamingPreview();
 }
 
@@ -1850,7 +2021,7 @@ function canShareMediaFile(isImage) {
 
 async function fetchBlobWithProgress(url, onPct) {
   const res = await fetch(url, { credentials: 'same-origin' });
-  if (!res.ok) throw new Error(`原片拉取失败（HTTP ${res.status}）`);
+  if (!res.ok) throw new Error(L(`原片拉取失败（HTTP ${res.status}）`, `Failed to fetch media (HTTP ${res.status})`));
   const total = Number(res.headers.get('Content-Length') || 0);
   if (!total || !res.body || typeof res.body.getReader !== 'function') return await res.blob();
   const reader = res.body.getReader();
@@ -1875,9 +2046,9 @@ async function saveMediaToPhotos(j, btn, notify) {
   const isImage = jobKind(j) === 'image';
   const ext = isImage ? '.png' : '.mp4';
   const mime = isImage ? 'image/png' : 'video/mp4';
-  const actionHint = isImage ? '「保存图像」' : '「保存视频」';
+  const actionHint = isImage ? L('「保存图像」', '"Save Image"') : L('「保存视频」', '"Save Video"');
   const cacheKey = j.id + ':' + (j.media_ver || '');
-  const defaultLabel = '存相册';
+  const defaultLabel = L('存相册', 'Save to Photos');
   const say = msg => {
     if (typeof notify === 'function') notify(msg);
     else showJobsMsg(msg, 5000);
@@ -1886,17 +2057,17 @@ async function saveMediaToPhotos(j, btn, notify) {
   try {
     if (!file) {
       btn.disabled = true;
-      btn.textContent = '准备中…';
+      btn.textContent = L('准备中…', 'Preparing…');
       let blob;
       try {
         blob = await fetchBlobWithProgress(mediaUrl(j), pct => {
-          btn.textContent = `准备中 ${pct}%`;
+          btn.textContent = L(`准备中 ${pct}%`, `Preparing ${pct}%`);
         });
       } catch (firstErr) {
         if (firstErr?.name === 'TypeError' || /load failed|failed to fetch|network/i.test(firstErr?.message || '')) {
           await new Promise(r => setTimeout(r, 350));
           blob = await fetchBlobWithProgress(mediaUrl(j), pct => {
-            btn.textContent = `准备中 ${pct}%`;
+            btn.textContent = L(`准备中 ${pct}%`, `Preparing ${pct}%`);
           });
         } else {
           throw firstErr;
@@ -1910,7 +2081,7 @@ async function saveMediaToPhotos(j, btn, notify) {
     btn.textContent = defaultLabel;
     // Pass only { files } so iOS Safari Share Sheet always surfaces "Save Video / Save Image".
     await navigator.share({ files: [file] });
-    say(isImage ? '' : '选「保存视频」存相册，微信点「照片」发即为视频');
+    say(isImage ? '' : L('选「保存视频」存相册，微信点「照片」发即为视频', 'Choose "Save Video" to keep in Photos'));
   } catch (e) {
     btn.disabled = false;
     if (e?.name === 'AbortError') {
@@ -1918,13 +2089,13 @@ async function saveMediaToPhotos(j, btn, notify) {
       return;
     }
     if (e?.name === 'NotAllowedError' && file) {
-      btn.textContent = '再点一下存相册';
-      say(`已备好，再点一下后选${actionHint}`);
+      btn.textContent = L('再点一下存相册', 'Tap again to Save');
+      say(L(`已备好，再点一下后选${actionHint}`, `Ready. Tap again then choose ${actionHint}`));
       return;
     }
     btn.textContent = defaultLabel;
     const isNet = e?.name === 'TypeError' || /load failed|failed to fetch|network/i.test(e?.message || '');
-    say(isNet ? '网络波动，请重试' : (e?.message || '保存失败，请重试'));
+    say(isNet ? L('网络波动，请重试', 'Network hiccup, please retry') : (e?.message || L('保存失败，请重试', 'Save failed, please retry')));
   }
 }
 
@@ -1940,16 +2111,16 @@ function downloadTextFile(filename, text, mime = 'text/plain;charset=utf-8') {
 async function exportPitchHtml() {
   const topic = currentTopic();
   if (!topic.directions.length) {
-    showFormMsg('先发散出至少一个创意方向，再导出提案。', 3500);
+    showFormMsg(L('先发散出至少一个创意方向，再导出提案。', 'Generate at least one creative angle before exporting.'), 3500);
     return;
   }
   const btns = [$('exportPitchBtn'), $('exportPitchBtn2')].filter(Boolean);
   for (const b of btns) {
     b.disabled = true;
     b.dataset.busy = '1';
-    b.textContent = '打包中…';
+    b.textContent = L('打包中…', 'Packing…');
   }
-  showFormMsg('正在打包视觉提案页…');
+  showFormMsg(L('正在打包视觉提案页…', 'Packaging visual pitch deck…'));
   try {
     const starred = topic.directions.filter(d => d.starred);
     const chosen = starred.length ? starred : topic.directions;
@@ -1965,29 +2136,29 @@ async function exportPitchHtml() {
         if (!j || j.state !== 'done' || !j.media_ready) continue;
         const abs = new URL(mediaUrl(j), location.href).href;
         const dataUrl = await fetchImageAsDataUrl(thumbUrl(j, 'lg'), j.id);
-        imgsHtml.push(`<figure class="frame"><img src="${escapeHtml(dataUrl || abs)}" alt="${escapeHtml(d.title)} 概念帧"><figcaption>视觉概念帧</figcaption></figure>`);
+        imgsHtml.push(`<figure class="frame"><img src="${escapeHtml(dataUrl || abs)}" alt="${escapeHtml(d.title)} ${L('概念帧', 'concept frame')}"><figcaption>${L('视觉概念帧', 'Visual Concept Frame')}</figcaption></figure>`);
       }
       const vidsHtml = [];
       for (const ref of d.videoJobs || []) {
         const j = findJobById(ref.id);
         if (!j || j.state !== 'done' || !j.media_ready) continue;
         const abs = new URL(mediaUrl(j), location.href).href;
-        vidsHtml.push(`<div class="videoCard"><video controls playsinline preload="metadata" src="${escapeHtml(abs)}"></video><div class="videoFoot"><span>${j.seconds || d.recommended_seconds} 秒动态概念样片</span><a href="${escapeHtml(abs)}" target="_blank" rel="noopener">打开 / 下载原片 ↗</a></div></div>`);
+        vidsHtml.push(`<div class="videoCard"><video controls playsinline preload="metadata" src="${escapeHtml(abs)}"></video><div class="videoFoot"><span>${L(`${j.seconds || d.recommended_seconds} 秒动态概念样片`, `${j.seconds || d.recommended_seconds}s Concept Reel`)}</span><a href="${escapeHtml(abs)}" target="_blank" rel="noopener">${L('打开 / 下载原片 ↗', 'Open / Download HD ↗')}</a></div></div>`);
       }
 
       sectionsHtml.push(`
         <article class="card">
           <div class="cardTop">
             <span class="num">${String(i + 1).padStart(2, '0')}</span>
-            <span class="pill">${escapeHtml(d.tag || '破局方向')}</span>
-            <span class="sec">${d.recommended_seconds || 15}s 建议样片</span>
-            ${parent ? `<span class="crumb">延展自：${escapeHtml(parent.title)}</span>` : ''}
+            <span class="pill">${escapeHtml(d.tag || L('破局方向', 'Angle'))}</span>
+            <span class="sec">${L(`${d.recommended_seconds || 15}s 建议样片`, `${d.recommended_seconds || 15}s reel`)}</span>
+            ${parent ? `<span class="crumb">${L('延展自：', 'Branched from: ')}${escapeHtml(parent.title)}</span>` : ''}
           </div>
           <h2>${escapeHtml(d.title)}</h2>
           ${d.why_unexpected ? `<p class="why">${escapeHtml(d.why_unexpected)}</p>` : ''}
           <div class="grid2">
-            <div class="box"><h3>标志性视觉画面</h3><p>${escapeHtml(d.visual_metaphor)}</p></div>
-            ${d.hook_line ? `<div class="box"><h3>开场 5 秒旁白 / 金句</h3><p class="quote">“${escapeHtml(d.hook_line)}”</p></div>` : ''}
+            <div class="box"><h3>${L('标志性视觉画面', 'Key Visual Frame')}</h3><p>${escapeHtml(d.visual_metaphor)}</p></div>
+            ${d.hook_line ? `<div class="box"><h3>${L('开场 5 秒旁白 / 金句', 'Opening 5s Hook / Line')}</h3><p class="quote">${L(`“${escapeHtml(d.hook_line)}”`, `"${escapeHtml(d.hook_line)}"`)}</p></div>` : ''}
           </div>
           ${imgsHtml.length ? `<div class="mediaGrid">${imgsHtml.join('')}</div>` : ''}
           ${vidsHtml.length ? `<div class="videoList">${vidsHtml.join('')}</div>` : ''}
@@ -1996,46 +2167,50 @@ async function exportPitchHtml() {
     }
 
     const title = topicDisplayTitle(topic);
-    const today = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const today = new Intl.DateTimeFormat(lang === 'en' ? 'en-US' : 'zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const lightExport = theme === 'light';
+    const exportVars = lightExport
+      ? `:root{--bg:#f4f5ef;--panel:#fcfcf9;--box:#f3f6ee;--line:#d6ddd0;--hdr-bg:linear-gradient(135deg,#f6f9f1,#edf2e6);--hdr-line:#cad6c0;--ink:#182018;--why:#3a4938;--dim:#4c5a4b;--accent:#2e4e1d;--accent-ink:#f7fcee;--pill-bg:#e5f1d3;--pill-line:#b6d196;--quote:#2b4a1b;--media-bg:#e8ede2;}`
+      : `:root{--bg:#101310;--panel:#171c18;--box:#121712;--line:#2e382d;--hdr-bg:linear-gradient(135deg,#1a2319,#121712);--hdr-line:#3c4a38;--ink:#eff1e8;--why:#d1dcc9;--dim:#9ca899;--accent:#dff49c;--accent-ink:#1f2d11;--pill-bg:#222e1d;--pill-line:#3e5533;--quote:#ebf7cc;--media-bg:#0b0e0b;}`;
     const html = `<!doctype html>
-<html lang="zh-CN">
+<html lang="${lang === 'en' ? 'en' : 'zh-CN'}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${escapeHtml(title)} · 创意视觉提案</title>
+<title>${escapeHtml(title)} · ${L('创意视觉提案', 'Creative Pitch Deck')}</title>
 <style>
-  :root{--bg:#101310;--panel:#171c18;--line:#2e382d;--ink:#eff1e8;--dim:#9ca899;--accent:#dff49c;--accent-ink:#1f2d11;}
+  ${exportVars}
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.68 -apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans CJK SC",sans-serif;padding:32px 20px 64px}
   main{max-width:960px;margin:0 auto;display:grid;gap:22px}
-  header{border:1px solid #3c4a38;border-radius:16px;padding:28px 30px;background:linear-gradient(135deg,#1a2319,#121712)}
+  header{border:1px solid var(--hdr-line);border-radius:16px;padding:28px 30px;background:var(--hdr-bg)}
   .kicker{font-size:12px;letter-spacing:.12em;color:var(--accent);text-transform:uppercase;margin-bottom:8px}
-  h1{margin:0 0 10px;font-size:32px;line-height:1.25;font-family:"Songti SC","Noto Serif CJK SC",serif}
+  h1{margin:0 0 10px;font-size:32px;line-height:1.25;font-family:"Songti SC","Noto Serif CJK SC",Georgia,serif}
   .meta{color:var(--dim);font-size:13px}
-  .diag{margin-top:16px;padding:14px 16px;border-radius:10px;background:#111611;border-left:3px solid var(--accent)}
+  .diag{margin-top:16px;padding:14px 16px;border-radius:10px;background:var(--box);border-left:3px solid var(--accent)}
   .diag b{display:block;font-size:12px;color:var(--accent);margin-bottom:4px}
   .card{border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:24px 26px;break-inside:avoid}
   .cardTop{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
   .num{font:12px ui-monospace,monospace;color:var(--accent-ink);background:var(--accent);padding:2px 8px;border-radius:6px;font-weight:700}
-  .pill{font-size:12px;color:var(--accent);background:#222e1d;border:1px solid #3e5533;padding:2px 9px;border-radius:999px}
+  .pill{font-size:12px;color:var(--accent);background:var(--pill-bg);border:1px solid var(--pill-line);padding:2px 9px;border-radius:999px}
   .sec,.crumb{font-size:12px;color:var(--dim)}
   .card h2{margin:0 0 8px;font-size:22px;line-height:1.35}
-  .why{margin:0 0 14px;color:#d1dcc9}
+  .why{margin:0 0 14px;color:var(--why)}
   .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
-  .box{background:#121712;border:1px solid #263025;border-radius:10px;padding:12px 14px}
-  .box h3{margin:0 0 4px;font-size:12px;color:#93a68c;font-weight:600}
+  .box{background:var(--box);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .box h3{margin:0 0 4px;font-size:12px;color:var(--dim);font-weight:600}
   .box p{margin:0;font-size:14px}
-  .quote{color:#ebf7cc;font-style:italic}
+  .quote{color:var(--quote);font-style:italic}
   .mediaGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:16px}
-  .frame{margin:0;border:1px solid #2d382c;border-radius:10px;overflow:hidden;background:#0b0e0b}
+  .frame{margin:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--media-bg)}
   .frame img{width:100%;display:block;aspect-ratio:16/10;object-fit:cover}
   .frame figcaption{padding:7px 10px;font-size:12px;color:var(--dim)}
   .videoList{display:grid;gap:12px;margin-top:14px}
-  .videoCard{border:1px solid #2d382c;border-radius:10px;overflow:hidden;background:#0d100d}
+  .videoCard{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--media-bg)}
   .videoCard video{width:100%;max-height:420px;display:block;background:#000}
   .videoFoot{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;font-size:12.5px;color:var(--dim)}
   .videoFoot a{color:var(--accent);text-decoration:none}
-  footer{text-align:center;color:#72806f;font-size:12px;margin-top:10px}
+  footer{text-align:center;color:var(--dim);font-size:12px;margin-top:10px}
   @media print{
     body{background:#fff;color:#111;padding:0}
     header,.card,.box,.diag,.frame{background:#fff!important;color:#111!important;border-color:#d5dbd3!important}
@@ -2048,25 +2223,25 @@ async function exportPitchHtml() {
 <body>
 <main>
   <header>
-    <div class="kicker">FRAME ROOM · 商业创意与视觉提案</div>
+    <div class="kicker">${L('FRAME ROOM · 商业创意与视觉提案', 'FRAME ROOM · CREATIVE & VISUAL PITCH')}</div>
     <h1>${escapeHtml(title)}</h1>
-    <div class="meta">提案日期：${escapeHtml(today)} · 共 ${chosen.length} 套精选创意方向${topic.styleAnchor ? ' · 视觉基调：' + escapeHtml(topic.styleAnchor) : ''}</div>
-    ${topic.diagnosis ? `<div class="diag"><b>策略破局诊断</b>${escapeHtml(topic.diagnosis)}</div>` : ''}
+    <div class="meta">${L(`提案日期：${escapeHtml(today)} · 共 ${chosen.length} 套精选创意方向${topic.styleAnchor ? ' · 视觉基调：' + escapeHtml(topic.styleAnchor) : ''}`, `Date: ${escapeHtml(today)} · ${chosen.length} curated creative angles${topic.styleAnchor ? ' · Tone: ' + escapeHtml(topic.styleAnchor) : ''}`)}</div>
+    ${topic.diagnosis ? `<div class="diag"><b>${L('策略破局诊断', 'Strategic Diagnosis')}</b>${escapeHtml(topic.diagnosis)}</div>` : ''}
   </header>
   ${sectionsHtml.join('\n')}
-  <footer>由映室（Frame Room）商业创意工作台生成 · 可直接浏览器打印为 PDF 交付客户</footer>
+  <footer>${L('由映室（Frame Room）商业创意工作台生成 · 可直接浏览器打印为 PDF 交付客户', 'Generated by Frame Room Studio · Print directly to PDF from your browser')}</footer>
 </main>
 </body>
 </html>`;
 
-    const safeName = (title.replace(/[\\/:*?"<>|]/g, '_') || '映室创意提案') + '_商业提案.html';
+    const safeName = (title.replace(/[\\/:*?"<>|]/g, '_') || L('映室创意提案', 'frame-room-pitch')) + L('_商业提案.html', '_pitch.html');
     downloadTextFile(safeName, html, 'text/html;charset=utf-8');
-    showFormMsg(`已导出甲方提案页（含 ${chosen.length} 个创意方向与离线概念图），可直接发给客户或打印为 PDF。`, 5500);
+    showFormMsg(L(`已导出甲方提案页（含 ${chosen.length} 个创意方向与离线概念图），可直接发给客户或打印为 PDF。`, `Exported pitch deck (${chosen.length} angles with offline concept frames). Ready to share or print to PDF.`), 5500);
   } catch (e) {
-    showFormMsg('导出提案页失败：' + (e?.message || '请重试'), 5000);
+    showFormMsg(L('导出提案页失败：', 'Export failed: ') + (e?.message || L('请重试', 'please retry')), 5000);
   } finally {
     const starredN = topic.directions.filter(d => d.starred).length;
-    const pitchLabel = starredN ? `导出提案 (${starredN})` : '导出提案';
+    const pitchLabel = starredN ? L(`导出提案 (${starredN})`, `Export Deck (${starredN})`) : L('导出提案', 'Export Deck');
     for (const b of btns) {
       b.disabled = false;
       delete b.dataset.busy;
@@ -2082,13 +2257,13 @@ function renderShotRows(container, list, isImage = false, writing = false) {
     const n = tx('div', '', 'shot');
     const box = tx('div', '');
     if (!isImage) {
-      box.append(tx('label', '分镜 ' + (i + 1) + (shot.seconds ? ' · ' + shot.seconds + ' 秒' : '')));
+      box.append(tx('label', L('分镜 ' + (i + 1) + (shot.seconds ? ' · ' + shot.seconds + ' 秒' : ''), 'Shot ' + (i + 1) + (shot.seconds ? ' · ' + shot.seconds + 's' : ''))));
     }
     box.append(tx('p', shot.prompt));
     if (isImage && shot.h3_prompt) {
       const details = document.createElement('details');
       details.open = writing;
-      details.append(tx('summary', writing ? '正在完善' : '完整描述'), tx('p', shot.h3_prompt));
+      details.append(tx('summary', writing ? L('正在完善', 'Refining') : L('完整描述', 'Full Prompt')), tx('p', shot.h3_prompt));
       box.append(details);
     }
     n.append(tx('span', String(i + 1).padStart(2, '0')), box);
@@ -2122,24 +2297,24 @@ function renderShots(j = boardJob) {
     return;
   }
 
-  $('boardHeading').textContent = isImage ? '实时画面设计' : '实时分镜';
+  $('boardHeading').textContent = isImage ? L('实时画面设计', 'Live Visual Plan') : L('实时分镜', 'Live Storyboard');
   $('shotLabel').textContent = writing
-    ? '创作中'
+    ? L('创作中', 'Planning')
     : view.length
-      ? (isImage ? '描述已就绪' : `${view.length} 镜 · ${cur.seconds} 秒`)
+      ? (isImage ? L('描述已就绪', 'Prompt Ready') : L(`${view.length} 镜 · ${cur.seconds} 秒`, `${view.length} ${view.length === 1 ? 'shot' : 'shots'} · ${cur.seconds}s`))
       : failed
-        ? '创作中断'
-        : '等待创意';
+        ? L('创作中断', 'Interrupted')
+        : L('等待创意', 'Waiting');
 
   const hint = $('shotHint');
   if (failed) {
     hint.hidden = false;
-    hint.textContent = cur.message || '编排失败，请重试。';
+    hint.textContent = cur.message || L('编排失败，请重试。', 'Planning failed. Please retry.');
   } else if (writing) {
     hint.hidden = false;
     hint.textContent = isImage
-      ? '正在扩写构图、光线、材质与细节…'
-      : (view.length ? `已写出 ${view.length} 段分镜，正在继续丰富细节…` : '导演正在拆解并丰富分镜…');
+      ? L('正在扩写构图、光线、材质与细节…', 'Expanding composition, lighting, and textures…')
+      : (view.length ? L(`已写出 ${view.length} 段分镜，正在继续丰富细节…`, `Drafted ${view.length} shots, refining details…`) : L('导演正在拆解并丰富分镜…', 'Directing and breaking down shots…'));
   } else {
     hint.hidden = true;
     hint.textContent = '';
@@ -2155,7 +2330,7 @@ function renderShots(j = boardJob) {
   card.dataset.collapsed = collapsed ? '1' : '0';
   toggle.hidden = !canCollapse;
   if (canCollapse) {
-    toggle.textContent = collapsed ? (isImage ? '展开描述' : `展开 ${view.length} 镜`) : '收起';
+    toggle.textContent = collapsed ? (isImage ? L('展开描述', 'Expand') : L(`展开 ${view.length} 镜`, `Show ${view.length} ${view.length === 1 ? 'shot' : 'shots'}`)) : L('收起', 'Collapse');
   }
 
   renderShotRows(c, view, isImage, writing);
@@ -2232,7 +2407,7 @@ function mergeServerTopics(serverList) {
   return changedList;
 }
 
-function save(doneLabel = '已保存') {
+function save(doneLabel = 'saved') {
   const v = version;
   syncActiveTopicFromDom();
   const cur = currentTopic();
@@ -2262,9 +2437,9 @@ function save(doneLabel = '已保存') {
       if (logged && role === 'owner') {
         api('draft', draftData).catch(() => {});
       }
-      if (v === version) $('draftStatus').textContent = doneLabel ? (synced && doneLabel === '已保存' ? '已同步' : doneLabel) : '';
+      if (v === version) setDraftStatus(doneLabel ? (synced && doneLabel === 'saved' ? 'synced' : doneLabel) : '');
     } catch {
-      if (v === version) $('draftStatus').textContent = '保存受限';
+      if (v === version) setDraftStatus('limited');
     }
   });
   return saveChain;
@@ -2275,12 +2450,12 @@ function changed() {
   version++;
   syncComposerMeta();
   syncActiveTopicFromDom();
-  $('draftStatus').textContent = '保存中';
+  setDraftStatus('saving');
   clearTimeout(timer);
-  timer = setTimeout(() => save('已保存'), 400);
+  timer = setTimeout(() => save('saved'), 400);
 }
 
-function clearComposer(statusLabel = '已清空', focusInput = true) {
+function clearComposer(statusLabel = 'cleared', focusInput = true) {
   requestId = null;
   version++;
   clearTimeout(timer);
@@ -2289,7 +2464,7 @@ function clearComposer(statusLabel = '已清空', focusInput = true) {
   paintReply();
   syncComposerMeta();
   showFormMsg('');
-  $('draftStatus').textContent = statusLabel;
+  setDraftStatus(statusLabel);
   save(statusLabel);
   if (focusInput) $('prompt').focus();
 }
@@ -2298,7 +2473,7 @@ function clearComposer(statusLabel = '已清空', focusInput = true) {
 function detailDate(ts) {
   const n = Number(ts);
   if (!Number.isFinite(n) || n <= 0) return '';
-  return new Intl.DateTimeFormat('zh-CN', {
+  return new Intl.DateTimeFormat(lang === 'en' ? 'en-US' : 'zh-CN', {
     month: 'numeric',
     day: 'numeric',
     hour: '2-digit',
@@ -2309,55 +2484,65 @@ function detailDate(ts) {
 }
 
 function fmtEta(sec) {
-  if (sec >= 60) return '约 ' + Math.round(sec / 60) + ' 分钟';
-  return '约 ' + Math.max(1, Math.round(sec)) + ' 秒';
+  if (sec >= 60) return L('约 ' + Math.round(sec / 60) + ' 分钟', '~' + Math.round(sec / 60) + 'm');
+  return L('约 ' + Math.max(1, Math.round(sec)) + ' 秒', '~' + Math.max(1, Math.round(sec)) + 's');
 }
 
 function conciseQueueMsg(j) {
   if (j.renderer === 'flow') {
     const label = { api: 'Gemini API', gemini: 'Gemini API', openai: 'OpenAI' }[j.engine] || 'Flow';
-    return `等待 ${label} 生成…`;
+    return L(`等待 ${label} 生成…`, `Queued on ${label}…`);
   }
   const msg = String(j.message || '');
-  const prefix = j.recovering ? 'GPU 断线自动恢复 · ' : '';
-  const pos = j.queue_position ? `第 ${j.queue_position} 位 · ` : '';
-  if (msg.includes('即将接单')) return prefix + pos + 'GPU 就绪，即将开始';
+  const prefix = j.recovering ? L('GPU 断线自动恢复 · ', 'GPU recovering · ') : '';
+  const pos = j.queue_position ? L(`第 ${j.queue_position} 位 · `, `#${j.queue_position} in queue · `) : '';
+  if (msg.includes('即将接单')) return prefix + pos + L('GPU 就绪，即将开始', 'GPU ready, starting soon');
   if (msg.includes('运行时已达上限')) {
-    return prefix + pos + '账号 3 卡名额已满（自动腾退闲置卡中；若浏览器开有手动 Colab 页可关闭释放）';
+    return prefix + pos + L(
+      '账号 3 卡名额已满（自动腾退闲置卡中；若浏览器开有手动 Colab 页可关闭释放）',
+      'GPU runtime quota full (reclaiming idle slots automatically)'
+    );
   }
-  if (msg.includes('准备模型') || msg.includes('加载模型')) return prefix + pos + '正在加载模型，稍后自动开始';
-  if (msg.includes('前序任务') || msg.includes('在线渲染')) return prefix + pos + '前序任务生成中，空闲后自动接单';
-  if (msg.includes('额度受限')) return prefix + pos + '云端算力繁忙，已保存并自动重试';
-  if (msg.includes('申请')) return prefix + pos + '正在唤醒匹配的云端 GPU';
-  if (msg.includes('断线')) return 'GPU 断线，已保留完成片段并自动重排';
-  return prefix + (pos ? `${pos}等待空闲 GPU` : '已就绪，等待空闲 GPU');
+  if (msg.includes('准备模型') || msg.includes('加载模型')) return prefix + pos + L('正在加载模型，稍后自动开始', 'Loading model weights, starting shortly');
+  if (msg.includes('前序任务') || msg.includes('在线渲染')) return prefix + pos + L('前序任务生成中，空闲后自动接单', 'Previous job rendering, will start automatically');
+  if (msg.includes('额度受限')) return prefix + pos + L('云端算力繁忙，已保存并自动重试', 'Cloud capacity busy, queued for auto-retry');
+  if (msg.includes('申请')) return prefix + pos + L('正在唤醒匹配的云端 GPU', 'Waking matching cloud GPU');
+  if (msg.includes('断线')) return L('GPU 断线，已保留完成片段并自动重排', 'GPU disconnected, completed clips kept & rescheduling');
+  return prefix + (pos ? L(`${pos}等待空闲 GPU`, `${pos}waiting for idle GPU`) : L('已就绪，等待空闲 GPU', 'Ready, waiting for idle GPU'));
 }
 
 function conciseRunStage(j) {
   const s = String(j.message || '').trim();
-  if (j.recovering) return '任务回报中断，正在检查并自动恢复…';
+  if (j.recovering) return L('任务回报中断，正在检查并自动恢复…', 'Heartbeat paused, checking and recovering…');
   if (j.kind === 'image') {
-    if (j.progress >= 92) return '正在保存图片…';
-    if (s.includes('领取任务')) return '已接单，即将开始生图…';
-    return '正在生成图片…';
+    if (j.progress >= 92) return L('正在保存图片…', 'Saving image…');
+    if (s.includes('领取任务')) return L('已接单，即将开始生图…', 'Accepted, starting image render…');
+    return L('正在生成图片…', 'Rendering image…');
   }
   const m = /^生成第 (\d+)\/(\d+) 镜$/.exec(s);
-  if (m) return `第 ${m[1]}/${m[2]} 镜渲染中…`;
-  if (s.includes('准备 GPU')) return '正在准备渲染环境…';
-  if (s.includes('领取任务')) return 'GPU 已接单，即将开始…';
-  if (s.includes('拼接视频')) return '正在合成音画与配乐…';
-  if (s.includes('独立分镜')) return '等待并行分镜汇总…';
-  return s || '正在生成…';
+  if (m) return L(`第 ${m[1]}/${m[2]} 镜渲染中…`, `Rendering shot ${m[1]}/${m[2]}…`);
+  if (s.includes('准备 GPU')) return L('正在准备渲染环境…', 'Preparing render environment…');
+  if (s.includes('领取任务')) return L('GPU 已接单，即将开始…', 'GPU accepted, starting…');
+  if (s.includes('拼接视频')) return L('正在合成音画与配乐…', 'Compositing audio and video…');
+  if (s.includes('独立分镜')) return L('等待并行分镜汇总…', 'Collecting parallel shots…');
+  return s || L('正在生成…', 'Rendering…');
 }
 
 function preparationDetail(list, container) {
-  const labels = { environment: '启动环境', download: '下载权重', copying: '传入本机缓存', cache: '复用本机权重', loading: '加载模型', failed: '准备失败，等待自动重试' };
+  const labels = {
+    environment: L('启动环境', 'Starting environment'),
+    download: L('下载权重', 'Downloading weights'),
+    copying: L('传入本机缓存', 'Copying local cache'),
+    cache: L('复用本机权重', 'Reusing cached weights'),
+    loading: L('加载模型', 'Loading model'),
+    failed: L('准备失败，等待自动重试', 'Prep failed, retrying automatically')
+  };
   const gb = n => (n / 1e9).toFixed(1) + ' GB';
   const now = Math.floor(Date.now() / 1000) + serverClockOffset;
   for (const p of list || []) {
-    const kind = p.mode === 'bf16' ? '视频 · 原始 BF16' : '视频 · 量化版';
+    const kind = p.mode === 'bf16' ? L('视频 · 原始 BF16', 'Video · BF16') : L('视频 · 量化版', 'Video · Quantized');
     const box = tx('div', '', 'jobLive preparation');
-    const title = kind + ' GPU · ' + (labels[p.stage] || '等待执行端回报');
+    const title = kind + ' GPU · ' + (labels[p.stage] || L('等待执行端回报', 'Waiting for worker'));
     const top = tx('div', '', 'samplerTop');
     top.append(tx('b', title));
     box.append(top);
@@ -2365,19 +2550,21 @@ function preparationDetail(list, container) {
       const bar = document.createElement('progress');
       bar.max = p.bytes_total;
       bar.value = p.bytes_done;
-      bar.setAttribute('aria-label', title + '，按完整文件统计');
-      box.append(bar, tx('p', `权重已就绪 ${gb(p.bytes_done)} / ${gb(p.bytes_total)} · ${p.files_done} / ${p.files_total} 个文件`, 'statusLine'));
-      if (p.reused_bytes > 0) box.append(tx('p', `其中 ${gb(p.reused_bytes)} 已复用本机缓存`, 'statusLine'));
-      box.append(tx('p', '按完整文件更新，不含尚未完成的文件', 'statusLine'));
+      bar.setAttribute('aria-label', title + L('，按完整文件统计', ', counted by completed files'));
+      box.append(bar, tx('p', L(`权重已就绪 ${gb(p.bytes_done)} / ${gb(p.bytes_total)} · ${p.files_done} / ${p.files_total} 个文件`, `Weights ready ${gb(p.bytes_done)} / ${gb(p.bytes_total)} · ${p.files_done} / ${p.files_total} files`), 'statusLine'));
+      if (p.reused_bytes > 0) box.append(tx('p', L(`其中 ${gb(p.reused_bytes)} 已复用本机缓存`, `${gb(p.reused_bytes)} reused from local cache`), 'statusLine'));
+      box.append(tx('p', L('按完整文件更新，不含尚未完成的文件', 'Updates per completed file'), 'statusLine'));
     } else {
-      const detail = p.stage === 'failed' ? '任务已保留，后台会重新尝试。' : p.stage === 'loading'
-        ? '正在将模型载入内存和显存，完成后自动生成。'
-        : '正在安装依赖或启动执行环境，完成后自动进入下一阶段。';
+      const detail = p.stage === 'failed'
+        ? L('任务已保留，后台会重新尝试。', 'Job preserved, retrying in background.')
+        : p.stage === 'loading'
+          ? L('正在将模型载入内存和显存，完成后自动生成。', 'Loading model into RAM/VRAM, generation starts automatically.')
+          : L('正在安装依赖或启动执行环境，完成后自动进入下一阶段。', 'Setting up worker environment, proceeding automatically.');
       box.append(tx('p', detail, 'statusLine'));
     }
     const age = Math.max(0, Math.floor(now - p.seen));
-    const elapsed = age < 60 ? `${age} 秒` : `${Math.floor(age / 60)} 分 ${age % 60} 秒`;
-    box.append(tx('p', (p.stale ? '准备进度回报已中断，以上为最后一次实测 · ' : '最近回报：') + elapsed + '前', 'statusLine' + (p.stale ? ' statusWarn' : '')));
+    const elapsed = age < 60 ? L(`${age} 秒`, `${age}s`) : L(`${Math.floor(age / 60)} 分 ${age % 60} 秒`, `${Math.floor(age / 60)}m ${age % 60}s`);
+    box.append(tx('p', (p.stale ? L('准备进度回报已中断，以上为最后一次实测 · ', 'Progress heartbeat stalled, last update ') : L('最近回报：', 'Last update: ')) + elapsed + L('前', ' ago'), 'statusLine' + (p.stale ? ' statusWarn' : '')));
     container.append(box);
   }
 }
@@ -2390,8 +2577,8 @@ function buildLiveBox(j) {
     box.append(tx(
       'p',
       isImage
-        ? '正在扩写构图、光线与画面细节…'
-        : (n ? `正在编排分镜（已写出 ${n} 段）…` : '已收到创意，导演正在编排分镜…'),
+        ? L('正在扩写构图、光线与画面细节…', 'Expanding composition, lighting, and details…')
+        : (n ? L(`正在编排分镜（已写出 ${n} 段）…`, `Planning storyboard (${n} shots drafted)…`) : L('已收到创意，导演正在编排分镜…', 'Brief received, directing storyboard…')),
       'statusLine'
     ));
     return box;
@@ -2415,15 +2602,15 @@ function buildLiveBox(j) {
       for (const s of shown) {
         const stale = now - s.seen > 80;
         const leftText = isImage
-          ? `画面采样 · ${s.done}/${s.total} 步`
-          : `第 ${s.shot}/${totalShots} 镜 · ${s.done}/${s.total} 步`;
+          ? L(`画面采样 · ${s.done}/${s.total} 步`, `Sampling · ${s.done}/${s.total} steps`)
+          : L(`第 ${s.shot}/${totalShots} 镜 · ${s.done}/${s.total} 步`, `Shot ${s.shot}/${totalShots} · ${s.done}/${s.total}`);
         const rightText = stale
-          ? '等待同步'
+          ? L('等待同步', 'Syncing')
           : s.done === s.total
-            ? '画面解码中…'
+            ? L('画面解码中…', 'Decoding…')
             : s.sec_per_step
-              ? '剩余' + fmtEta((s.total - s.done) * s.sec_per_step)
-              : '测速中…';
+              ? L('剩余' + fmtEta((s.total - s.done) * s.sec_per_step), fmtEta((s.total - s.done) * s.sec_per_step) + ' left')
+              : L('测速中…', 'Estimating…');
 
         const wrap = tx('div', '', 'sampler');
         const top = tx('div', '', 'samplerTop');
@@ -2436,7 +2623,7 @@ function buildLiveBox(j) {
         box.append(wrap);
       }
       if (samples.length > 2) {
-        box.append(tx('p', `另有 ${samples.length - 2} 个镜头正在并行加速`, 'statusLine'));
+        box.append(tx('p', L(`另有 ${samples.length - 2} 个镜头正在并行加速`, `${samples.length - 2} more shots rendering in parallel`), 'statusLine'));
       }
     } else {
       const pct = Math.max(0, Math.min(99, Number(j.progress) || 0));
@@ -2453,14 +2640,14 @@ function buildLiveBox(j) {
     }
 
     if (j.recovering || age > 100) {
-      box.append(tx('p', '任务回报中断，正在检查 GPU；确认失联后自动重新调度', 'statusLine statusWarn'));
+      box.append(tx('p', L('任务回报中断，正在检查 GPU；确认失联后自动重新调度', 'Worker heartbeat delayed, verifying GPU and rescheduling if lost'), 'statusLine statusWarn'));
     }
     return box;
   }
 
   if (j.state === 'done' && !j.media_ready) {
     const box = tx('div', '', 'jobLive');
-    box.append(tx('p', '作品已生成，正在回传同步…', 'statusLine'));
+    box.append(tx('p', L('作品已生成，正在回传同步…', 'Rendered, uploading media…'), 'statusLine'));
     return box;
   }
 
@@ -2535,9 +2722,9 @@ function updateFilterTabs(kindJobs) {
   for (const btn of $('tabs').children) {
     const f = btn.dataset.filter;
     btn.setAttribute('aria-pressed', String(f === curFilter));
-    if (f === 'active') btn.textContent = activeCount ? `进行中 ${activeCount}` : '进行中';
-    else if (f === 'done') btn.textContent = doneCount ? `已完成 ${doneCount}` : '已完成';
-    else btn.textContent = totalCount ? `全部 ${totalCount}` : '全部';
+    if (f === 'active') btn.textContent = activeCount ? L(`进行中 ${activeCount}`, `Active ${activeCount}`) : L('进行中', 'Active');
+    else if (f === 'done') btn.textContent = doneCount ? L(`已完成 ${doneCount}`, `Done ${doneCount}`) : L('已完成', 'Done');
+    else btn.textContent = totalCount ? L(`全部 ${totalCount}`, `All ${totalCount}`) : L('全部', 'All');
   }
 }
 
@@ -2592,30 +2779,33 @@ function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
     const tPrev = tx('button', '‹', 'topPageBtn');
     tPrev.type = 'button';
     tPrev.disabled = page <= 1;
-    tPrev.setAttribute('aria-label', '上一页');
+    tPrev.setAttribute('aria-label', L('上一页', 'Previous page'));
     tPrev.onclick = () => goToPage(page - 1);
-    const tText = tx('span', `${page} / ${totalPages} 页`);
+    const tText = tx('span', L(`${page} / ${totalPages} 页`, `${page} / ${totalPages}`));
     const tNext = tx('button', '›', 'topPageBtn');
     tNext.type = 'button';
     tNext.disabled = page >= totalPages;
-    tNext.setAttribute('aria-label', '下一页');
+    tNext.setAttribute('aria-label', L('下一页', 'Next page'));
     tNext.onclick = () => goToPage(page + 1);
     topPager.append(tPrev, tText, tNext);
   }
 
   const isImg = workKind === 'image';
-  const unit = isImg ? '张图片' : '个视频';
+  const unit = isImg ? L('张图片', totalItems === 1 ? 'image' : 'images') : L('个视频', totalItems === 1 ? 'video' : 'videos');
   const shortUnit = isImg ? '张' : '个';
   if (isMobileViewport()) {
-    info.textContent = `第 ${page}/${totalPages} 页 · 共 ${totalItems} ${shortUnit}`;
+    info.textContent = L(`第 ${page}/${totalPages} 页 · 共 ${totalItems} ${shortUnit}`, `Page ${page}/${totalPages} · ${totalItems} total`);
   } else if (totalPages > 1) {
-    info.textContent = `第 ${page} / ${totalPages} 页 · 显示 ${startIdx + 1}–${startIdx + shownCount}（共 ${totalItems} ${unit}）`;
+    info.textContent = L(
+      `第 ${page} / ${totalPages} 页 · 显示 ${startIdx + 1}–${startIdx + shownCount}（共 ${totalItems} ${unit}）`,
+      `Page ${page} / ${totalPages} · Showing ${startIdx + 1}–${startIdx + shownCount} of ${totalItems} ${unit}`
+    );
   } else {
-    info.textContent = `共 ${totalItems} ${unit} · 第 1 / 1 页`;
+    info.textContent = L(`共 ${totalItems} ${unit} · 第 1 / 1 页`, `${totalItems} ${unit} · Page 1 / 1`);
   }
 
   controls.replaceChildren();
-  const prev = tx('button', '上一页', 'pageBtn');
+  const prev = tx('button', L('上一页', 'Prev'), 'pageBtn');
   prev.type = 'button';
   prev.disabled = page <= 1;
   prev.onclick = () => goToPage(page - 1);
@@ -2629,14 +2819,14 @@ function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
     } else {
       const b = tx('button', String(item), 'pageBtn pageNum' + (item === page ? ' isCurrent' : ''));
       b.type = 'button';
-      b.setAttribute('aria-label', `第 ${item} 页`);
+      b.setAttribute('aria-label', L(`第 ${item} 页`, `Page ${item}`));
       if (item === page) b.setAttribute('aria-current', 'page');
       else b.onclick = () => goToPage(item);
       controls.append(b);
     }
   }
 
-  const next = tx('button', '下一页', 'pageBtn');
+  const next = tx('button', L('下一页', 'Next'), 'pageBtn');
   next.type = 'button';
   next.disabled = page >= totalPages;
   next.onclick = () => goToPage(page + 1);
@@ -2644,9 +2834,9 @@ function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
 }
 
 function emptyLibraryText(isImage, curFilter) {
-  if (curFilter === 'active') return '暂无进行中任务';
-  if (curFilter === 'done') return isImage ? '暂无已完成图片' : '暂无已完成视频';
-  return isImage ? '暂无图片' : '暂无视频';
+  if (curFilter === 'active') return L('暂无进行中任务', 'No active jobs');
+  if (curFilter === 'done') return isImage ? L('暂无已完成图片', 'No completed images') : L('暂无已完成视频', 'No completed videos');
+  return isImage ? L('暂无图片', 'No images yet') : L('暂无视频', 'No videos yet');
 }
 
 async function rerunJob(j) {
@@ -2674,7 +2864,7 @@ async function rerunJob(j) {
     if (filters[k] === 'done') filters[k] = 'all';
     pages[k] = 1;
     boardManual = null;
-    showJobsMsg('已用相同创意重新发起任务，正在生成全新提示词…', 5000);
+    showJobsMsg(L('已用相同创意重新发起任务，正在生成全新提示词…', 'Rerunning with the same brief and a fresh prompt…'), 5000);
     watchJob(r.job);
     await refresh();
     const newEl = document.querySelector(`[data-job-id="${r.job.id}"]`);
@@ -2691,7 +2881,7 @@ function fillComposerFromJob(j) {
   const isImage = jobKind(j) === 'image';
   const brief = j.brief || j.prompt || '';
   setStudioMode('direct');
-  if ($('prompt').value.trim() && $('prompt').value !== brief && !confirm('要用这条任务的提示词替换当前输入框内容吗？')) return;
+  if ($('prompt').value.trim() && $('prompt').value !== brief && !confirm(L('要用这条任务的提示词替换当前输入框内容吗？', 'Replace current input with this job prompt?'))) return;
   creationKind = isImage ? 'image' : 'video';
   if (isImage) imageAspect = inferAspectFromJob(j);
   else videoQuality = ['hd_fast', 'hd', 'fast'].includes(j.quality) ? j.quality : 'hd_fast';
@@ -2705,7 +2895,7 @@ function fillComposerFromJob(j) {
   }
   $('prompt').value = brief;
   changed();
-  showFormMsg('已填入创意，可修改后直接重新生成。', 4000);
+  showFormMsg(L('已填入创意，可修改后直接重新生成。', 'Brief loaded into composer. Edit and regenerate anytime.'), 4000);
   $('prompt').scrollIntoView({ behavior: 'smooth', block: 'center' });
   $('prompt').focus();
 }
@@ -2718,34 +2908,34 @@ function buildJobCard(j) {
   card.dataset.jobId = j.id;
 
   const head = tx('div', '', 'jobHead');
-  const pill = tx('span', j.recovering ? '自动恢复' : (states[j.state] || j.state), 'pill');
+  const pill = tx('span', j.recovering ? L('自动恢复', 'Recovering') : stateLabel(j.state), 'pill');
   pill.dataset.state = j.recovering ? 'queued' : j.state;
   head.append(pill, tx('span', detailDate(j.created), 'jobTime'));
   card.append(head);
 
   const metaRow = tx('div', '', 'jobMetaRow');
-  if (!isImage && j.parent) metaRow.append(tx('span', '续拍', 'seqBadge'));
+  if (!isImage && j.parent) metaRow.append(tx('span', L('续拍', 'Sequel'), 'seqBadge'));
   const specs = tx('span', '', 'specGroup');
   const specItems = isImage
     ? [
-        aspectLabels[inferAspectFromJob(j)] || '横图',
+        aspectLabel(inferAspectFromJob(j)),
         j.renderer === 'flow' && j.gpu ? j.gpu : ''
       ].filter(Boolean)
     : [
-        (j.total_seconds || j.seconds) + ' 秒',
-        j.shots?.length ? j.shots.length + ' 镜' : '',
+        L((j.total_seconds || j.seconds) + ' 秒', (j.total_seconds || j.seconds) + 's'),
+        j.shots?.length ? L(j.shots.length + ' 镜', j.shots.length + (j.shots.length === 1 ? ' shot' : ' shots')) : '',
         j.precision === 'bf16' ? 'BF16' : '',
         j.renderer === 'flow'
           ? (j.gpu || 'Flow')
-          : (j.quality === 'hd_fast' ? 'H3 · 极速 768p' : j.quality === 'fast' ? 'H3 · 草样 448p' : j.quality === 'hd' ? 'H3 · 精修 768p' : 'H3 GPU')
+          : (j.quality === 'hd_fast' ? L('H3 · 极速 768p', 'H3 · Fast 768p') : j.quality === 'fast' ? L('H3 · 草样 448p', 'H3 · Draft 448p') : j.quality === 'hd' ? L('H3 · 精修 768p', 'H3 · Fine 768p') : 'H3 GPU')
       ].filter(Boolean);
   for (const item of specItems) specs.append(tx('span', item, 'spec'));
   metaRow.append(specs);
   card.append(metaRow);
 
-  const fullTitle = j.brief || j.prompt || '未命名创意';
+  const fullTitle = j.brief || j.prompt || L('未命名创意', 'Untitled Brief');
   const promptEl = tx('p', fullTitle, 'jobPrompt' + (openPromptJobs.has(j.id) ? ' isOpen' : ''));
-  promptEl.title = '点击展开或收起完整提示词';
+  promptEl.title = L('点击展开或收起完整提示词', 'Click to expand or collapse full prompt');
   promptEl.onclick = () => {
     if (openPromptJobs.has(j.id)) openPromptJobs.delete(j.id);
     else openPromptJobs.add(j.id);
@@ -2756,9 +2946,16 @@ function buildJobCard(j) {
   const segs = (j.shots || []).map(x => x.seconds).filter(n => n > 0);
   if (j.renderer === 'flow' && flowInfo?.online && !j.gpu?.startsWith('Gemini API') && !isImage && j.credits > 0 && (j.state === 'queued' || j.state === 'running')) {
     const n10 = segs.filter(n => n <= 10).length;
-    card.append(tx('p', `预计消耗约 ${j.credits} 积分 · ${segs.length} 段（${[n10 ? n10 + '×10 秒' : '', segs.length - n10 ? segs.length - n10 + '×15 秒' : ''].filter(Boolean).join(' + ')}）`, 'statusLine'));
+    card.append(tx('p', L(
+      `预计消耗约 ${j.credits} 积分 · ${segs.length} 段（${[n10 ? n10 + '×10 秒' : '', segs.length - n10 ? segs.length - n10 + '×15 秒' : ''].filter(Boolean).join(' + ')}）`,
+      `Est. ~${j.credits} credits · ${segs.length} ${segs.length === 1 ? 'clip' : 'clips'} (${[n10 ? n10 + '×10s' : '', segs.length - n10 ? segs.length - n10 + '×15s' : ''].filter(Boolean).join(' + ')})`
+    ), 'statusLine'));
   }
-  if (j.frame || j.refs) card.append(tx('p', (isImage ? `图生图 · ${j.refs} 张参考图` : j.frame ? '图生视频 · 首帧图' : `参考图生视频 · ${j.refs} 张参考图`), 'statusLine'));
+  if (j.frame || j.refs) {
+    card.append(tx('p', isImage
+      ? L(`图生图 · ${j.refs} 张参考图`, `Image-to-Image · ${j.refs} refs`)
+      : (j.frame ? L('图生视频 · 首帧图', 'Image-to-Video · First frame') : L(`参考图生视频 · ${j.refs} 张参考图`, `Ref-to-Video · ${j.refs} refs`)), 'statusLine'));
+  }
   for (const line of String(j.note || '').split('\n').filter(Boolean)) {
     card.append(tx('p', line, 'statusLine' + (/回退|改用|跳变|未能/.test(line) ? ' statusWarn' : '')));
   }
@@ -2780,7 +2977,7 @@ function buildJobCard(j) {
 
   if (j.state === 'done') {
     if (j.media_ready) {
-      const pb = tx('button', isImage ? '▶ 查看' : '▶ 播放', 'actBtn actPrimary');
+      const pb = tx('button', isImage ? L('▶ 查看', '▶ View') : L('▶ 播放', '▶ Play'), 'actBtn actPrimary');
       pb.type = 'button';
       pb.onclick = () => openPreview(j);
       if (!isImage) bindHoverWarm(pb, j);
@@ -2788,35 +2985,35 @@ function buildJobCard(j) {
     }
 
     const busy = rerunningJobs.has(j.id);
-    const rb = tx('button', busy ? '提交中…' : '重试', 'actBtn');
+    const rb = tx('button', busy ? L('提交中…', 'Sending…') : L('重试', 'Retry'), 'actBtn');
     rb.type = 'button';
     rb.disabled = busy;
-    rb.title = '使用相同创意，重新生成全新提示词再跑一遍';
+    rb.title = L('使用相同创意，重新生成全新提示词再跑一遍', 'Rerun the same brief with a newly generated prompt');
     rb.onclick = () => rerunJob(j);
     actions.append(rb);
 
     if (isImage && j.media_ready) {
-      const useRef = tx('button', '设为参考', 'actBtn');
+      const useRef = tx('button', L('设为参考', 'Use as Ref'), 'actBtn');
       useRef.type = 'button';
-      useRef.title = '加入当前主题素材图，用于发散创意、图生图或图生视频';
+      useRef.title = L('加入当前主题素材图，用于发散创意、图生图或图生视频', 'Add to current project references');
       useRef.onclick = () => addRefFromJob(j);
       actions.append(useRef);
 
       if ((currentTopic().directions || []).length) {
-        const pinBtn = tx('button', '挂入当前方向', 'actBtn');
+        const pinBtn = tx('button', L('挂入当前方向', 'Attach to Angle'), 'actBtn');
         pinBtn.type = 'button';
-        pinBtn.title = '把这张图挂进当前创意方向卡里';
+        pinBtn.title = L('把这张图挂进当前创意方向卡里', 'Attach this frame to the active creative angle');
         pinBtn.onclick = () => attachImageJobToDirection(j);
         actions.append(pinBtn);
       }
     }
 
     if (!isImage && j.media_ready) {
-      const seq = tx('button', '续拍', 'actBtn');
+      const seq = tx('button', L('续拍', 'Extend'), 'actBtn');
       seq.type = 'button';
       seq.onclick = () => {
         setStudioMode('direct');
-        if ($('prompt').value.trim() && $('prompt').value !== j.brief && !confirm('当前输入框已有内容，要清空并从这条成片结尾续拍吗？')) return;
+        if ($('prompt').value.trim() && $('prompt').value !== j.brief && !confirm(L('当前输入框已有内容，要清空并从这条成片结尾续拍吗？', 'Clear current input and continue from the end of this video?'))) return;
         creationKind = 'video';
         setWorkKind('video', true);
         paintMode();
@@ -2824,7 +3021,7 @@ function buildJobCard(j) {
         $('prompt').value = '';
         paintReply();
         changed();
-        showFormMsg('写下接下来发生什么，所选时长为新增片段长度。');
+        showFormMsg(L('写下接下来发生什么，所选时长为新增片段长度。', 'Describe what happens next. Selected duration sets the new segment length.'));
         $('prompt').scrollIntoView({ behavior: 'smooth', block: 'center' });
         $('prompt').focus();
       };
@@ -2834,20 +3031,22 @@ function buildJobCard(j) {
 
   if (failed) {
     const busy = rerunningJobs.has(j.id);
-    const rb = tx('button', busy ? '提交中…' : '重试', 'actBtn');
+    const rb = tx('button', busy ? L('提交中…', 'Sending…') : L('重试', 'Retry'), 'actBtn');
     rb.type = 'button';
     rb.disabled = busy;
     rb.onclick = () => rerunJob(j);
     actions.append(rb);
 
-    const retry = tx('button', '修改创意', 'actBtn');
+    const retry = tx('button', L('修改创意', 'Edit Brief'), 'actBtn');
     retry.type = 'button';
     retry.onclick = () => fillComposerFromJob(j);
     actions.append(retry);
   }
 
   if (j.shots?.length) {
-    const btnText = isImage ? (expanded ? '收起' : '描述') : (expanded ? '收起' : `分镜(${j.shots.length})`);
+    const btnText = isImage
+      ? (expanded ? L('收起', 'Hide') : L('描述', 'Prompt'))
+      : (expanded ? L('收起', 'Hide') : L(`分镜(${j.shots.length})`, `Shots (${j.shots.length})`));
     const sb = tx('button', btnText, 'actBtn');
     sb.type = 'button';
     sb.onclick = () => {
@@ -2857,14 +3056,14 @@ function buildJobCard(j) {
     };
     actions.append(sb);
 
-    const toTopic = tx('button', '作为新主题发散', 'actBtn');
+    const toTopic = tx('button', L('作为新主题发散', 'Pitch as New'), 'actBtn');
     toTopic.type = 'button';
     toTopic.onclick = () => startTopicFromJob(j);
     actions.append(toTopic);
   }
 
   if (j.state === 'queued') {
-    const cancelBtn = tx('button', '取消排队', 'actBtn');
+    const cancelBtn = tx('button', L('取消排队', 'Cancel'), 'actBtn');
     cancelBtn.type = 'button';
     cancelBtn.onclick = async () => {
       try {
@@ -2880,20 +3079,20 @@ function buildJobCard(j) {
 
   const tok = j.watch_token || jobToken(j.id);
   if (tok) {
-    const lk = tx('button', copiedJobId === j.id ? '已复制 ✓' : '分享', 'actBtn actSubtle');
+    const lk = tx('button', copiedJobId === j.id ? L('已复制 ✓', 'Copied ✓') : L('分享', 'Share'), 'actBtn actSubtle');
     lk.type = 'button';
     lk.onclick = async () => {
       const url = location.origin + location.pathname + '#job=' + j.id + '.' + tok;
       try {
         await navigator.clipboard.writeText(url);
         copiedJobId = j.id;
-        lk.textContent = '已复制 ✓';
+        lk.textContent = L('已复制 ✓', 'Copied ✓');
         setTimeout(() => {
           if (copiedJobId === j.id) copiedJobId = '';
-          lk.textContent = '分享';
+          lk.textContent = L('分享', 'Share');
         }, 1600);
       } catch {
-        showJobsMsg('分享链接：' + url, 8000);
+        showJobsMsg(L('分享链接：', 'Share link: ') + url, 8000);
       }
     };
     actions.append(lk);
@@ -2916,8 +3115,8 @@ function renderFailedDrawer(failedList) {
 
   const summary = document.createElement('summary');
   summary.className = 'failedSummary';
-  const sumLeft = tx('span', `未完成 / 失败记录 (${failedList.length})`);
-  const sumRight = tx('span', details.open ? '收起 ▴' : '展开 ▾', 'foldToggleText');
+  const sumLeft = tx('span', L(`未完成 / 失败记录 (${failedList.length})`, `Incomplete / Failed (${failedList.length})`));
+  const sumRight = tx('span', details.open ? L('收起 ▴', 'Hide ▴') : L('展开 ▾', 'Show ▾'), 'foldToggleText');
   summary.append(sumLeft, sumRight);
   details.append(summary);
 
@@ -2925,7 +3124,7 @@ function renderFailedDrawer(failedList) {
   details.ontoggle = () => {
     if (details.open) openFailedSections.add(kindSnapshot);
     else openFailedSections.delete(kindSnapshot);
-    sumRight.textContent = details.open ? '收起 ▴' : '展开 ▾';
+    sumRight.textContent = details.open ? L('收起 ▴', 'Hide ▴') : L('展开 ▾', 'Show ▾');
   };
 
   const fGrid = tx('div', '', 'jobGrid failedGrid');
@@ -2961,7 +3160,7 @@ function renderJobs() {
     const readyList = seen.filter(j => j.state === 'done' && j.media_ready).slice(0, 30);
     bundleBtn.hidden = readyList.length < 2;
     if (readyList.length >= 2) {
-      bundleBtn.textContent = `打包下载 (${readyList.length})`;
+      bundleBtn.textContent = L(`打包下载 (${readyList.length})`, `Download ZIP (${readyList.length})`);
       bundleBtn.onclick = () => {
         const ids = readyList.map(j => j.id).join(',');
         const toks = readyList.map(j => j.watch_token || jobToken(j.id) || '').join(',');
@@ -3065,7 +3264,7 @@ async function refresh(first = false) {
         loadTopicIntoDom(currentTopic(), first);
       }
       const cur = currentTopic();
-      $('draftStatus').textContent = topicHasContent(cur) ? '已同步' : '';
+      setDraftStatus(topicHasContent(cur) ? 'synced' : '');
       if (Array.isArray(d.topics) && d.topics.length) {
         TopicStore.persist({ activeId: cur.id, topics }).catch(() => {});
       }
@@ -3104,11 +3303,17 @@ async function refresh(first = false) {
       $('submit').disabled = false;
     }
     $('workerSeen').dataset.online = '0';
-    $('workerSeen').textContent = '重连中…';
+    $('workerSeen').textContent = L('重连中…', 'Reconnecting…');
   }
 }
 
 // ---------- Event Listeners ----------
+if ($('themeToggle')) {
+  $('themeToggle').onclick = () => applyTheme(theme === 'light' ? 'dark' : 'light', true);
+}
+if ($('langToggle')) {
+  $('langToggle').onclick = () => applyLang(lang === 'en' ? 'zh' : 'en', true);
+}
 if ($('historyToggle')) {
   $('historyToggle').onclick = () => {
     trayOpen = !trayOpen;
@@ -3130,7 +3335,7 @@ if ($('newTopicBtn')) {
     topics.unshift(fresh);
     trayOpen = false;
     loadTopicIntoDom(fresh, true);
-    save('已新建主题');
+    save('created');
     $('prompt').focus();
   };
 }
@@ -3201,7 +3406,7 @@ if ($('styleAnchorInput')) {
   $('styleAnchorInput').oninput = () => changed();
 }
 
-$('clearPrompt').onclick = () => clearComposer('已清空', true);
+$('clearPrompt').onclick = () => clearComposer('cleared', true);
 
 $('duration').oninput = () => {
   duration = snapDuration($('duration').value);
@@ -3254,7 +3459,10 @@ if ($('batchImagesBtn')) {
   $('batchImagesBtn').onclick = () => batchGenerateImages();
 }
 if ($('exploreMoreBtn')) {
-  $('exploreMoreBtn').onclick = () => exploreDirections(null, '请跳出已有方向，换一批截然不同的创意视角与视觉手法。');
+  $('exploreMoreBtn').onclick = () => exploreDirections(null, L(
+    '请跳出已有方向，换一批截然不同的创意视角与视觉手法。',
+    'Break away from the existing angles and propose a fresh set of contrasting creative perspectives and visual approaches.'
+  ));
 }
 if ($('exportPitchBtn')) $('exportPitchBtn').onclick = () => exportPitchHtml();
 if ($('exportPitchBtn2')) $('exportPitchBtn2').onclick = () => exportPitchHtml();
@@ -3264,7 +3472,7 @@ $('submit').onclick = async () => {
   const topic = currentTopic();
   const rawPrompt = $('prompt').value.trim();
   if (!rawPrompt) {
-    showFormMsg('先写下一段画面创意或需求。');
+    showFormMsg(L('先写下一段画面创意或需求。', 'Enter a visual description or brief first.'));
     $('prompt').focus();
     return;
   }
@@ -3280,7 +3488,7 @@ $('submit').onclick = async () => {
 
   b.disabled = true;
   b.dataset.busy = '1';
-  b.textContent = '正在提交…';
+  b.textContent = L('正在提交…', 'Submitting…');
   requestId = requestId || crypto.randomUUID();
   try {
     const r = await api('create', {
@@ -3299,13 +3507,13 @@ $('submit').onclick = async () => {
     rememberJobs([r.job]);
     parentId = '';
     paintReply();
-    save('本地已保存');
+    save('local');
 
     setWorkKind(jobKind(r.job), true);
     if (filters[workKind] === 'done') filters[workKind] = 'all';
     pages[workKind] = 1;
     boardManual = null;
-    showFormMsg('已提交生成。', 3500);
+    showFormMsg(L('已提交生成。', 'Submitted for generation.'), 3500);
     watchJob(r.job);
     await refresh();
   } catch (e) {
@@ -3313,12 +3521,14 @@ $('submit').onclick = async () => {
   } finally {
     b.disabled = false;
     delete b.dataset.busy;
-    b.textContent = creationKind === 'image' ? '生成图片' : '生成视频';
+    b.textContent = creationKind === 'image' ? L('生成图片', 'Generate Image') : L('生成视频', 'Generate Video');
   }
 };
 
 // ---------- Boot & polling ----------
 async function boot() {
+  applyTheme(theme, false);
+  applyStaticI18n();
   const savedMode = localRead('studio-mode', 'pitch');
   studioMode = savedMode === 'direct' ? 'direct' : 'pitch';
   const savedKind = localRead('work-kind', '');
@@ -3341,9 +3551,10 @@ async function boot() {
   if (token) {
     try {
       await api('activate', { token });
-      $('activationMsg').textContent = '此浏览器已连接到你的工作台。';
+      const msg = L('此浏览器已连接到你的工作台。', 'This browser is now connected to your studio.');
+      $('activationMsg').textContent = msg;
       setTimeout(() => {
-        if ($('activationMsg').textContent.includes('已连接到你的工作台')) $('activationMsg').textContent = '';
+        if ($('activationMsg').textContent === msg) $('activationMsg').textContent = '';
       }, 4500);
     } catch (e) {
       $('activationMsg').textContent = e.message;
@@ -3354,9 +3565,10 @@ async function boot() {
     if (/^[a-f0-9]{32}$/.test(jid || '') && /^[a-f0-9]{32}$/.test(jtok || '')) {
       rememberJobs([{ id: jid, watch_token: jtok }]);
       focusJobId = jid;
-      $('activationMsg').textContent = '已打开分享作品，正在同步进度…';
+      const msg = L('已打开分享作品，正在同步进度…', 'Shared work opened, syncing status…');
+      $('activationMsg').textContent = msg;
       setTimeout(() => {
-        if ($('activationMsg').textContent.includes('正在同步进度')) $('activationMsg').textContent = '';
+        if ($('activationMsg').textContent === msg) $('activationMsg').textContent = '';
       }, 4000);
     }
   }
@@ -3553,8 +3765,8 @@ function playPreview(v, readyMsg = '') {
     if (!$('frame').contains(v)) return;
     v.dataset.playError = e.name;
     $('previewStatus').textContent = e.name === 'NotAllowedError'
-      ? (readyMsg || '点画面即可播放')
-      : '播放失败，请重试';
+      ? (readyMsg || L('点画面即可播放', 'Tap video to play'))
+      : L('播放失败，请重试', 'Playback failed, please retry');
     $('retryPreview').hidden = false;
   });
 }
@@ -3621,9 +3833,9 @@ function checkPlayback(v, j) {
     };
     try {
       const res = await fetch('api/health?playback_check=' + encodeURIComponent(btoa(JSON.stringify(report))), { cache: 'no-store' });
-      if (active && res.ok) $('previewStatus').textContent += ' 检测结果已送达。';
+      if (active && res.ok) $('previewStatus').textContent += L(' 检测结果已送达。', ' Diagnostics delivered.');
     } catch {
-      if (active) $('previewStatus').textContent += ' 检测结果发送失败。';
+      if (active) $('previewStatus').textContent += L(' 检测结果发送失败。', ' Diagnostics failed.');
     }
   }, 10000);
   return () => {
@@ -3632,6 +3844,15 @@ function checkPlayback(v, j) {
     clearTimeout(probeTimer);
     controller.abort();
   };
+}
+
+function syncPreviewChrome(j) {
+  const image = j.kind === 'image';
+  $('previewHeading').textContent = image ? L('图片预览', 'Image Preview') : L('成片预览', 'Video Preview');
+  $('downloadFilm').textContent = image ? L('下载原图', 'Download Image') : L('下载高清原片', 'Download HD Video');
+  const saveBtn = $('saveToPhotos');
+  if (saveBtn && !saveBtn.disabled) saveBtn.textContent = L('存相册', 'Save to Photos');
+  if (!$('retryPreview').hidden) $('retryPreview').textContent = L('播放／重试', 'Play / Retry');
 }
 
 function renderPreview(j, forceReload = false) {
@@ -3645,7 +3866,7 @@ function renderPreview(j, forceReload = false) {
   clearPreview();
   const gen = previewLoadGen;
   $('retryPreview').hidden = true;
-  $('retryPreview').textContent = '播放／重试';
+  $('retryPreview').textContent = L('播放／重试', 'Play / Retry');
 
   const rawUrl = mediaUrl(j);
   const canSave = canShareMediaFile(image);
@@ -3653,19 +3874,19 @@ function renderPreview(j, forceReload = false) {
   if (saveBtn) {
     saveBtn.hidden = !canSave;
     saveBtn.disabled = false;
-    saveBtn.textContent = '存相册';
+    saveBtn.textContent = L('存相册', 'Save to Photos');
     saveBtn.onclick = canSave ? () => saveMediaToPhotos(j, saveBtn, m => { $('previewStatus').textContent = m; }) : null;
   }
   $('downloadFilm').hidden = canSave;
   $('downloadFilm').href = rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'download=1';
-  $('downloadFilm').download = '映室-' + j.id.slice(0, 8) + (image ? '.png' : '.mp4');
-  $('previewHeading').textContent = image ? '图片预览' : '成片预览';
-  $('downloadFilm').textContent = image ? '下载原图' : '下载高清原片';
+  $('downloadFilm').download = L('映室-', 'frame-room-') + j.id.slice(0, 8) + (image ? '.png' : '.mp4');
+  $('previewHeading').textContent = image ? L('图片预览', 'Image Preview') : L('成片预览', 'Video Preview');
+  $('downloadFilm').textContent = image ? L('下载原图', 'Download Image') : L('下载高清原片', 'Download HD Video');
 
   if (image) {
     const img = document.createElement('img');
     const lightUrl = thumbUrl(j, 'lg');
-    $('previewStatus').textContent = '加载中…';
+    $('previewStatus').textContent = L('加载中…', 'Loading…');
     img.onload = () => {
       if (gen !== previewLoadGen) return;
       $('previewStatus').textContent = '';
@@ -3678,22 +3899,22 @@ function renderPreview(j, forceReload = false) {
         img.src = rawUrl;
         return;
       }
-      $('previewStatus').textContent = '加载中断，请重试';
+      $('previewStatus').textContent = L('加载中断，请重试', 'Load interrupted, please retry');
       $('retryPreview').hidden = false;
-      $('retryPreview').textContent = '重试';
+      $('retryPreview').textContent = L('重试', 'Retry');
     };
     img.src = lightUrl + (forceReload ? '&r=' + Date.now() : '');
-    img.alt = j.brief || '生成图片';
+    img.alt = j.brief || L('生成图片', 'Generated image');
     frame.replaceChildren(img);
     return;
   }
 
-  const readyText = canSave ? '点「存相册」→ 选「保存视频」' : '';
+  const readyText = canSave ? L('点「存相册」→ 选「保存视频」', 'Tap "Save to Photos" → "Save Video"') : '';
   $('previewStatus').textContent = state === 'ready'
-    ? '加载中…'
+    ? L('加载中…', 'Loading…')
     : state === 'failed'
-      ? '暂无法播放，可直接保存原片'
-      : '处理中，稍等几秒';
+      ? L('暂无法播放，可直接保存原片', 'Preview unavailable, download HD directly')
+      : L('处理中，稍等几秒', 'Preparing preview, just a few seconds');
 
   if (state !== 'ready') return;
 
@@ -3704,7 +3925,7 @@ function renderPreview(j, forceReload = false) {
   posterImg.alt = '';
   posterImg.onerror = () => posterImg.remove();
   const overlay = tx('div', '', 'previewLoadOverlay');
-  const titleEl = tx('strong', '视频加载中…');
+  const titleEl = tx('strong', L('视频加载中…', 'Loading video…'));
   const track = tx('div', '', 'previewProgTrack');
   const fill = tx('div', '', 'previewProgFill');
   track.append(fill);
@@ -3714,12 +3935,12 @@ function renderPreview(j, forceReload = false) {
   stripWrap.hidden = true;
   const stripImg = document.createElement('img');
   stripImg.className = 'previewStripImg';
-  stripImg.alt = '画面预览';
+  stripImg.alt = L('画面预览', 'Frame preview');
   stripImg.onload = () => {
     if (gen === previewLoadGen) stripWrap.hidden = false;
   };
   stripImg.onerror = () => stripWrap.remove();
-  stripWrap.append(stripImg, tx('span', '缓冲中…', 'previewStripCap'));
+  stripWrap.append(stripImg, tx('span', L('缓冲中…', 'Buffering…'), 'previewStripCap'));
   loadBox.append(posterImg, overlay, stripWrap);
   frame.replaceChildren(loadBox);
 
@@ -3731,10 +3952,10 @@ function renderPreview(j, forceReload = false) {
     v.controls = true;
     v.playsInline = true;
     v.preload = 'auto';
-    v.setAttribute('aria-label', j.brief || '成片预览');
+    v.setAttribute('aria-label', j.brief || L('成片预览', 'Video preview'));
     if (streaming) {
       v.onwaiting = () => {
-        if (gen === previewLoadGen) $('previewStatus').textContent = '缓冲中…';
+        if (gen === previewLoadGen) $('previewStatus').textContent = L('缓冲中…', 'Buffering…');
       };
     }
     v.onplaying = () => {
@@ -3745,14 +3966,14 @@ function renderPreview(j, forceReload = false) {
     };
     v.onerror = () => {
       if (gen !== previewLoadGen) return;
-      $('previewStatus').textContent = '播放中断，请重试';
-      $('retryPreview').textContent = '重试';
+      $('previewStatus').textContent = L('播放中断，请重试', 'Playback interrupted, please retry');
+      $('retryPreview').textContent = L('重试', 'Retry');
       $('retryPreview').hidden = false;
     };
     frame.replaceChildren(v);
     stopPlaybackCheck = checkPlayback(v, j);
     $('previewStatus').textContent = readyText;
-    playPreview(v, '点画面即可播放');
+    playPreview(v, L('点画面即可播放', 'Tap video to play'));
   };
 
   (async () => {
@@ -3813,7 +4034,7 @@ function renderPreview(j, forceReload = false) {
         const pct = total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 50;
         fill.style.width = Math.max(8, pct) + '%';
         subEl.textContent = total > 0 ? `${pct}%` : '';
-        $('previewStatus').textContent = total > 0 ? `加载中 ${pct}%` : '加载中…';
+        $('previewStatus').textContent = total > 0 ? L(`加载中 ${pct}%`, `Loading ${pct}%`) : L('加载中…', 'Loading…');
       }
       clearInterval(stallGuard);
       if (gen !== previewLoadGen) return;
@@ -3826,11 +4047,11 @@ function renderPreview(j, forceReload = false) {
     } catch {
       clearInterval(stallGuard);
       if (gen !== previewLoadGen || previewJob !== j.id) return;
-      titleEl.textContent = '加载中断';
-      subEl.textContent = '请点击下方重试';
+      titleEl.textContent = L('加载中断', 'Load interrupted');
+      subEl.textContent = L('请点击下方重试', 'Tap retry below');
       fill.style.width = '0%';
-      $('previewStatus').textContent = '加载中断，请重试';
-      $('retryPreview').textContent = '重试';
+      $('previewStatus').textContent = L('加载中断，请重试', 'Load interrupted, please retry');
+      $('retryPreview').textContent = L('重试', 'Retry');
       $('retryPreview').hidden = false;
     }
   })();
@@ -3869,9 +4090,9 @@ function paintReply() {
   const showReply = studioMode === 'direct' && Boolean(parentId);
   $('reply').hidden = !showReply;
   $('replyText').textContent = showReply
-    ? '续拍 · ' + ((j?.brief || j?.prompt || '原片').slice(0, 36))
+    ? L('续拍 · ', 'Sequel · ') + ((j?.brief || j?.prompt || L('原片', 'Original')).slice(0, 36))
     : '';
-  if (showReply) $('prompt').placeholder = '写接下来发生什么…';
+  if (showReply) $('prompt').placeholder = L('写接下来发生什么…', 'Describe what happens next…');
   syncComposerMeta();
 }
 
