@@ -267,14 +267,35 @@ def _etag_match(header,etag):
  return False
 
 def _redirect_gcs(h,obj,bucket=None,keys=None,download_name=None,cc='private, max-age=300'):
+ method='HEAD' if h.command=='HEAD' else 'GET'
  disp=f'attachment; filename="{download_name}"' if download_name else None
- url=gcs_store.sign_url(obj,method='GET',expires=3600,disposition=disp,bucket=bucket,keys=keys)
+ url=gcs_store.sign_url(obj,method=method,expires=3600,disposition=disp,bucket=bucket,keys=keys)
  h.send_response(302)
  h.send_header('Location',url)
  h.send_header('Content-Length','0')
  h.send_header('Cache-Control',cc)
  h.send_header('X-Content-Type-Options','nosniff')
  h.end_headers()
+
+def _serve_gcs(h,obj,bucket=None,keys=None,download_name=None,cc='private, max-age=300'):
+ """Serve a GCS-only object without exposing storage.googleapis.com to domestic browsers."""
+ if h.headers.get('X-H3-Accel-GCS')=='1':
+  method='HEAD' if h.command=='HEAD' else 'GET'
+  disp=f'attachment; filename="{download_name}"' if download_name else None
+  url=gcs_store.sign_url(obj,method=method,expires=3600,disposition=disp,bucket=bucket,keys=keys)
+  u=urlsplit(url)
+  h.send_response(200)
+  h.send_header('X-Accel-Redirect',f'/_gcs_internal{u.path}?{u.query}')
+  h.send_header('Content-Length','0')
+  h.send_header('Cache-Control',cc)
+  h.send_header('X-Content-Type-Options','nosniff')
+  h.send_header('Cross-Origin-Resource-Policy','same-origin')
+  h.end_headers()
+  return True
+ if os.environ.get('H3_GCS_REDIRECT')=='1':
+  _redirect_gcs(h,obj,bucket=bucket,keys=keys,download_name=download_name,cc=cc)
+  return True
+ return False
 
 def ensure_local(data,r,keys=None):
  is_img=image_job(r);dst=path(data,r['id'],is_img)
@@ -391,18 +412,6 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False,ver='',
   if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r,keys):fail(404,'此成片尚未同步站内预览')
   etag='"'+(r['media_sha'] or r['id'])+'"'
  is_img=image_job(r)
- if gcs_store.enabled(keys):
-  if preview:
-   if preview_status(data,r,keys)!='ready':fail(409,'预览版准备中，高清原片可下载')
-   pv_obj='previews/'+preview_path(data,r).name
-   if gcs_ready(data,pv_obj,keys):
-    return _redirect_gcs(h,pv_obj,keys=keys)
-  else:
-   uri=gcs_uri(r)
-   b,obj=uri if uri else (None,media_object(jid,is_img))
-   if uri or gcs_ready(data,obj,keys):
-    dl_name=f'yingshi-{jid}.{"png" if is_img else "mp4"}' if download else None
-    return _redirect_gcs(h,obj,bucket=b,keys=keys,download_name=dl_name)
  target=path(data,jid,is_img)
  cc='private, no-store'
  if preview:
@@ -412,6 +421,18 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False,ver='',
   if not h.headers.get('Range') and _etag_match(h.headers.get('If-None-Match'),etag):
    h.send_response(304);h.send_header('ETag',etag);h.send_header('Accept-Ranges','bytes');h.send_header('Cache-Control',cc);h.end_headers()
    return
+  if not target.is_file() and gcs_store.enabled(keys):
+   pv_obj='previews/'+target.name
+   if gcs_ready(data,pv_obj,keys):
+    if _serve_gcs(h,pv_obj,keys=keys,cc=cc):return
+    gcs_store.download_to(pv_obj,target,keys=keys)
+ elif not target.is_file() and gcs_store.enabled(keys):
+  uri=gcs_uri(r)
+  b,obj=uri if uri else (None,media_object(jid,is_img))
+  if uri or gcs_ready(data,obj,keys):
+   dl_name=f'yingshi-{jid}.{"png" if is_img else "mp4"}' if download else None
+   if _serve_gcs(h,obj,bucket=b,keys=keys,download_name=dl_name,cc=cc):return
+   gcs_store.download_to(obj,target,bucket=b,keys=keys)
  with open(target,'rb') as f:
   size=os.fstat(f.fileno()).st_size;first,last=0,size-1;partial=False
   ifr=h.headers.get('If-Range')
@@ -448,14 +469,16 @@ def serve_thumb(h,jid,data,db,fail,watch_ok=False,size='sm',ver='',keys=None):
   if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r,keys) or not r['media_sha']:fail(404,'缩略图尚未就绪')
   etag='"'+r['media_sha']+'-thumb-'+sz+'"'
   cc=_cache_hdr(ver,r['media_sha'],'private, max-age=86400')
- if gcs_store.enabled(keys):
-  tb_obj='previews/'+thumb_path(data,r,sz).name
-  if gcs_ready(data,tb_obj,keys):
-   return _redirect_gcs(h,tb_obj,keys=keys)
  if _etag_match(h.headers.get('If-None-Match'),etag):
   h.send_response(304);h.send_header('ETag',etag);h.send_header('Cache-Control',cc);h.end_headers()
   return
- target=make_thumb(data,r,sz)
+ target=thumb_path(data,r,sz)
+ if not target.is_file() and gcs_store.enabled(keys):
+  tb_obj='previews/'+target.name
+  if gcs_ready(data,tb_obj,keys):
+   if _serve_gcs(h,tb_obj,keys=keys,cc=cc):return
+   gcs_store.download_to(tb_obj,target,keys=keys)
+ if not target.is_file():target=make_thumb(data,r,sz)
  ctype='image/jpeg'
  if target is None:
   if image_job(r):
@@ -479,14 +502,16 @@ def serve_strip(h,jid,data,db,fail,watch_ok=False,ver='',keys=None):
   if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r,keys) or not r['media_sha'] or image_job(r):fail(404,'关键帧速览尚未就绪')
   etag='"'+r['media_sha']+'-strip-v1"'
   cc=_cache_hdr(ver,r['media_sha'],'private, max-age=86400')
- if gcs_store.enabled(keys):
-  st_obj='previews/'+strip_path(data,r).name
-  if gcs_ready(data,st_obj,keys):
-   return _redirect_gcs(h,st_obj,keys=keys)
  if _etag_match(h.headers.get('If-None-Match'),etag):
   h.send_response(304);h.send_header('ETag',etag);h.send_header('Cache-Control',cc);h.end_headers()
   return
- target=make_strip(data,r)
+ target=strip_path(data,r)
+ if not target.is_file() and gcs_store.enabled(keys):
+  st_obj='previews/'+target.name
+  if gcs_ready(data,st_obj,keys):
+   if _serve_gcs(h,st_obj,keys=keys,cc=cc):return
+   gcs_store.download_to(st_obj,target,keys=keys)
+ if not target.is_file():target=make_strip(data,r)
  if target is None:fail(404,'关键帧速览尚未就绪')
  if gcs_store.enabled(keys):GCS_SYNC_WAKE.set()
  blob=target.read_bytes()

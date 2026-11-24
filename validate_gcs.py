@@ -107,8 +107,8 @@ def run():
         base = f'http://127.0.0.1:{http.server_port}'
         opener = urllib.request.build_opener(_NoRedirect())
 
-        def req(path, headers=None):
-            r = urllib.request.Request(base + path, headers=headers or {})
+        def req(path, headers=None, method='GET'):
+            r = urllib.request.Request(base + path, headers=headers or {}, method=method)
             try:
                 resp = opener.open(r, timeout=10)
                 return resp.status, dict(resp.headers), resp.read()
@@ -116,12 +116,28 @@ def run():
                 return e.code, dict(e.headers), e.read()
 
         try:
-            # Media redirects to GCS Signed URL for authorized visitor; blocked for others
-            st, hdrs, _ = req(f'/api/media/{j1}?download=1', {'Cookie': 'h3_vid=' + v1})
-            assert st == 302 and hdrs['Location'].startswith('https://storage.googleapis.com/yingshi-test-bucket/media/')
-            assert 'response-content-disposition=' in hdrs['Location']
-            st_deny, _, _ = req(f'/api/media/{j1}', {'Cookie': 'h3_vid=' + v2})
+            # 3a. Local hot cache serves same-origin directly (never redirects domestic browsers to storage.googleapis.com)
+            st, hdrs, body = req(f'/api/media/{j1}?download=1', {'Cookie': 'h3_vid=' + v1, 'X-H3-Accel-GCS': '1'})
+            assert st == 200 and body == mp4 and 'Location' not in hdrs
+            assert hdrs.get('Content-Disposition') == f'attachment; filename="yingshi-{j1}.mp4"'
+            st_rng, rhdrs, rbody = req(f'/api/media/{j1}', {'Cookie': 'h3_vid=' + v1, 'Range': 'bytes=0-15'})
+            assert st_rng == 206 and rbody == mp4[:16] and rhdrs.get('Accept-Ranges') == 'bytes'
+            st_deny, _, _ = req(f'/api/media/{j1}', {'Cookie': 'h3_vid=' + v2, 'X-H3-Accel-GCS': '1'})
             assert st_deny == 404
+
+            # 3b. Evicted local file behind Nginx uses X-Accel-Redirect internal GCS proxy (same-origin for Shanghai users)
+            media.path(root, j1).unlink()
+            st_acc, ahdrs, _ = req(f'/api/media/{j1}?download=1', {'Cookie': 'h3_vid=' + v1, 'X-H3-Accel-GCS': '1'})
+            assert st_acc == 200 and ahdrs['X-Accel-Redirect'].startswith('/_gcs_internal/yingshi-test-bucket/media/')
+            assert 'X-Goog-Signature=' in ahdrs['X-Accel-Redirect'] and 'response-content-disposition=' in ahdrs['X-Accel-Redirect']
+            st_head, hhdrs, _ = req(f'/api/media/{j1}', {'Cookie': 'h3_vid=' + v1, 'X-H3-Accel-GCS': '1'}, method='HEAD')
+            assert st_head == 200 and hhdrs['X-Accel-Redirect'].startswith('/_gcs_internal/yingshi-test-bucket/media/')
+            assert 'response-content-disposition=' not in hhdrs['X-Accel-Redirect']
+
+            # 3c. Evicted local file without Nginx falls back to server-side GCS fetch (still same-origin)
+            with patch.object(gcs_store, 'download_to', side_effect=lambda obj, dst, **kw: Path(dst).write_bytes(mp4)):
+                st_fb, fhdrs, fbody = req(f'/api/media/{j1}', {'Cookie': 'h3_vid=' + v1})
+                assert st_fb == 200 and fbody == mp4 and 'Location' not in fhdrs
 
             # Bundle ZIP only includes authorized jobs and silently skips another visitor's job
             st_zip, zhdrs, zbytes = req(f'/api/bundle?ids={j1},{j2}', {'Cookie': 'h3_vid=' + v1})
