@@ -657,11 +657,33 @@ function prepareUploadFile(file) {
   });
 }
 
+async function uploadRefBytes(bytes) {
+  const delays = [350, 900];
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try {
+      const res = await fetch('api/upload', { method: 'POST', credentials: 'same-origin', body: bytes });
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < delays.length) {
+        await new Promise(r => setTimeout(r, delays[attempt]));
+        continue;
+      }
+      return await readJson(res, '上传失败');
+    } catch (e) {
+      const isNet = e?.name === 'TypeError' || /load failed|failed to fetch|network/i.test(e?.message || '');
+      if (isNet && attempt < delays.length) {
+        await new Promise(r => setTimeout(r, delays[attempt]));
+        continue;
+      }
+      if (isNet) throw new Error('网络波动，上传未完成，请重试');
+      throw e;
+    }
+  }
+}
+
 async function addRefs(files) {
   const topic = currentTopic();
   const validFiles = [...files].filter(f => f && (/^image\/(png|jpeg)$/.test(f.type || '') || /\.(png|jpe?g)$/i.test(f.name || '')));
   if (!validFiles.length) {
-    showFormMsg('请上传 PNG 或 JPG 格式的图片。', 3500);
+    showFormMsg('请上传 PNG 或 JPG 图片', 3500);
     return;
   }
   try {
@@ -669,15 +691,16 @@ async function addRefs(files) {
     const maxBytes = 32 * 1024 * 1024;
     for (let i = 0; i < validFiles.length; i++) {
       const f = validFiles[i];
-      if (topic.refs.length >= maxN) throw new Error('单个主题最多投喂 7 张素材图');
-      if (f.size > maxBytes) throw new Error('单张参考图需小于 32 MB');
-      showFormMsg(validFiles.length > 1 ? `正在上传参考图（${i + 1}/${validFiles.length}）…` : '正在上传参考图…', 15000);
+      if (topic.refs.length >= maxN) throw new Error('单个主题最多 7 张参考图');
+      if (f.size > maxBytes) throw new Error('单张图片需小于 32 MB');
+      showFormMsg(validFiles.length > 1 ? `上传中（${i + 1}/${validFiles.length}）…` : '上传中…', 15000);
       const [payload, thumb] = await Promise.all([
         prepareUploadFile(f),
         makeThumbDataUrl(f, 240)
       ]);
-      const res = await fetch('api/upload', { method: 'POST', credentials: 'same-origin', body: payload });
-      const data = await readJson(res, '上传失败');
+      // Materialize bytes into memory so iOS Photos Picker temp file handles cannot vanish mid-upload or on retry.
+      const bytes = await payload.arrayBuffer();
+      const data = await uploadRefBytes(bytes);
       topic.refs.push({ id: data.id, thumb });
     }
     showFormMsg('', 0);
@@ -1852,21 +1875,33 @@ async function saveMediaToPhotos(j, btn, notify) {
   const isImage = jobKind(j) === 'image';
   const ext = isImage ? '.png' : '.mp4';
   const mime = isImage ? 'image/png' : 'video/mp4';
-  const actionHint = isImage ? '「存储图像」' : '「存储视频」';
+  const actionHint = isImage ? '「保存图像」' : '「保存视频」';
   const cacheKey = j.id + ':' + (j.media_ver || '');
   const defaultLabel = '存相册';
   const say = msg => {
     if (typeof notify === 'function') notify(msg);
-    else showJobsMsg(msg, 6500);
+    else showJobsMsg(msg, 5000);
   };
   let file = shareFileCache.get(cacheKey);
   try {
     if (!file) {
       btn.disabled = true;
       btn.textContent = '准备中…';
-      const blob = await fetchBlobWithProgress(mediaUrl(j), pct => {
-        btn.textContent = `准备中 ${pct}%`;
-      });
+      let blob;
+      try {
+        blob = await fetchBlobWithProgress(mediaUrl(j), pct => {
+          btn.textContent = `准备中 ${pct}%`;
+        });
+      } catch (firstErr) {
+        if (firstErr?.name === 'TypeError' || /load failed|failed to fetch|network/i.test(firstErr?.message || '')) {
+          await new Promise(r => setTimeout(r, 350));
+          blob = await fetchBlobWithProgress(mediaUrl(j), pct => {
+            btn.textContent = `准备中 ${pct}%`;
+          });
+        } else {
+          throw firstErr;
+        }
+      }
       file = new File([blob], 'yingshi-' + j.id.slice(0, 8) + ext, { type: mime });
       if (shareFileCache.size >= 3) shareFileCache.delete(shareFileCache.keys().next().value);
       shareFileCache.set(cacheKey, file);
@@ -1875,7 +1910,7 @@ async function saveMediaToPhotos(j, btn, notify) {
     btn.textContent = defaultLabel;
     // Pass only { files } so iOS Safari Share Sheet always surfaces "Save Video / Save Image".
     await navigator.share({ files: [file] });
-    say(isImage ? '已弹出菜单：点「存储图像」即进相册。' : '已存进相册的话，去微信点「照片」发送就是视频消息。');
+    say(isImage ? '' : '选「保存视频」存相册，微信点「照片」发即为视频');
   } catch (e) {
     btn.disabled = false;
     if (e?.name === 'AbortError') {
@@ -1884,11 +1919,12 @@ async function saveMediaToPhotos(j, btn, notify) {
     }
     if (e?.name === 'NotAllowedError' && file) {
       btn.textContent = '再点一下存相册';
-      say(`原片已备好，再点一下「再点一下存相册」→ 选${actionHint}。`);
+      say(`已备好，再点一下后选${actionHint}`);
       return;
     }
     btn.textContent = defaultLabel;
-    say((e?.message || '拉取原片失败') + '，请稍后重试。');
+    const isNet = e?.name === 'TypeError' || /load failed|failed to fetch|network/i.test(e?.message || '');
+    say(isNet ? '网络波动，请重试' : (e?.message || '保存失败，请重试'));
   }
 }
 
@@ -3517,8 +3553,8 @@ function playPreview(v, readyMsg = '') {
     if (!$('frame').contains(v)) return;
     v.dataset.playError = e.name;
     $('previewStatus').textContent = e.name === 'NotAllowedError'
-      ? (readyMsg || '极速预览已就绪，点击画面或「播放」即可观看。')
-      : '视频未能自动起播，请点击「播放／重试」或下载原片。';
+      ? (readyMsg || '点画面即可播放')
+      : '播放失败，请重试';
     $('retryPreview').hidden = false;
   });
 }
@@ -3629,10 +3665,10 @@ function renderPreview(j, forceReload = false) {
   if (image) {
     const img = document.createElement('img');
     const lightUrl = thumbUrl(j, 'lg');
-    $('previewStatus').textContent = '正在加载轻量预览…';
+    $('previewStatus').textContent = '加载中…';
     img.onload = () => {
       if (gen !== previewLoadGen) return;
-      $('previewStatus').textContent = canSave ? '点「存相册」→ 选「存储图像」即可保存 2K 原图。' : '轻量预览 · 点右下角可下载 2K 无损原图。';
+      $('previewStatus').textContent = '';
       $('retryPreview').hidden = true;
     };
     img.onerror = () => {
@@ -3642,9 +3678,9 @@ function renderPreview(j, forceReload = false) {
         img.src = rawUrl;
         return;
       }
-      $('previewStatus').textContent = '图片加载较慢或中断，可重试或直接下载原图。';
+      $('previewStatus').textContent = '加载中断，请重试';
       $('retryPreview').hidden = false;
-      $('retryPreview').textContent = '重新加载';
+      $('retryPreview').textContent = '重试';
     };
     img.src = lightUrl + (forceReload ? '&r=' + Date.now() : '');
     img.alt = j.brief || '生成图片';
@@ -3652,18 +3688,15 @@ function renderPreview(j, forceReload = false) {
     return;
   }
 
-  const readyText = canSave
-    ? '点「存相册」→ 选「存储视频」，再到微信「照片」发即为视频。'
-    : '360p 极速预览 · 下载可获取高清原片。';
+  const readyText = canSave ? '点「存相册」→ 选「保存视频」' : '';
   $('previewStatus').textContent = state === 'ready'
-    ? '正在拉取 360p 极速预览…'
+    ? '加载中…'
     : state === 'failed'
-      ? '预览转码暂未成功，后台会自动重试；高清原片可直接下载。'
-      : '360p 极速预览生成中（通常几秒内完成）；高清原片已就绪，可直接下载。';
+      ? '暂无法播放，可直接保存原片'
+      : '处理中，稍等几秒';
 
   if (state !== 'ready') return;
 
-  // Instant local cache hit -> 0ms offline-safe playback; otherwise show poster + 6-frame storyboard strip while buffering 360p MP4.
   const loadBox = tx('div', '', 'previewLoadBox');
   const posterImg = document.createElement('img');
   posterImg.className = 'previewPosterBg';
@@ -3671,26 +3704,26 @@ function renderPreview(j, forceReload = false) {
   posterImg.alt = '';
   posterImg.onerror = () => posterImg.remove();
   const overlay = tx('div', '', 'previewLoadOverlay');
-  const titleEl = tx('strong', '正在缓冲 360p 极速预览…');
+  const titleEl = tx('strong', '视频加载中…');
   const track = tx('div', '', 'previewProgTrack');
   const fill = tx('div', '', 'previewProgFill');
   track.append(fill);
-  const subEl = tx('span', '检查本地缓存…');
+  const subEl = tx('span', '');
   overlay.append(titleEl, track, subEl);
   const stripWrap = tx('div', '', 'previewStripWrap');
   stripWrap.hidden = true;
   const stripImg = document.createElement('img');
   stripImg.className = 'previewStripImg';
-  stripImg.alt = '关键帧速览';
+  stripImg.alt = '画面预览';
   stripImg.onload = () => {
     if (gen === previewLoadGen) stripWrap.hidden = false;
   };
   stripImg.onerror = () => stripWrap.remove();
-  stripWrap.append(stripImg, tx('span', '6 帧速览已就绪 · 完整预览缓冲中', 'previewStripCap'));
+  stripWrap.append(stripImg, tx('span', '缓冲中…', 'previewStripCap'));
   loadBox.append(posterImg, overlay, stripWrap);
   frame.replaceChildren(loadBox);
 
-  const attachVideo = (srcUrl, sizeText = '', fromCache = false, streaming = false) => {
+  const attachVideo = (srcUrl, _sizeText = '', _fromCache = false, streaming = false) => {
     if (gen !== previewLoadGen || previewJob !== j.id) return;
     const v = document.createElement('video');
     v.src = srcUrl;
@@ -3699,32 +3732,27 @@ function renderPreview(j, forceReload = false) {
     v.playsInline = true;
     v.preload = 'auto';
     v.setAttribute('aria-label', j.brief || '成片预览');
-    const doneMsg = fromCache
-      ? `本地缓存秒开（${sizeText}）· 不依赖网络 · 可下载高清原片。`
-      : streaming
-        ? '长片流式极速播放（360p 边下边播）· 下载可获取高清原片。'
-        : (sizeText ? `360p 极速预览已就绪（${sizeText}）· 已存本地缓存，下次秒开。` : readyText);
     if (streaming) {
       v.onwaiting = () => {
-        if (gen === previewLoadGen) $('previewStatus').textContent = '长片缓冲中…';
+        if (gen === previewLoadGen) $('previewStatus').textContent = '缓冲中…';
       };
     }
     v.onplaying = () => {
       if (gen !== previewLoadGen) return;
       delete v.dataset.playError;
-      $('previewStatus').textContent = doneMsg;
+      $('previewStatus').textContent = readyText;
       $('retryPreview').hidden = true;
     };
     v.onerror = () => {
       if (gen !== previewLoadGen) return;
-      $('previewStatus').textContent = '视频播放异常，请点击「重新加载」或下载高清原片。';
-      $('retryPreview').textContent = '重新加载';
+      $('previewStatus').textContent = '播放中断，请重试';
+      $('retryPreview').textContent = '重试';
       $('retryPreview').hidden = false;
     };
     frame.replaceChildren(v);
     stopPlaybackCheck = checkPlayback(v, j);
-    $('previewStatus').textContent = doneMsg;
-    playPreview(v, sizeText ? `${fromCache ? '本地缓存' : '360p 极速预览'}已就绪（${sizeText}），点画面即可播放。` : '');
+    $('previewStatus').textContent = readyText;
+    playPreview(v, '点画面即可播放');
   };
 
   (async () => {
@@ -3733,7 +3761,6 @@ function renderPreview(j, forceReload = false) {
       if (gen !== previewLoadGen || previewJob !== j.id) return;
       if (!cached && warmingPreviews.has(j.id)) {
         stripImg.src = stripUrl(j);
-        subEl.textContent = '正在完成预热缓冲…';
         await warmingPreviews.get(j.id);
         if (gen !== previewLoadGen || previewJob !== j.id) return;
         cached = await PreviewCache.get(j);
@@ -3741,13 +3768,12 @@ function renderPreview(j, forceReload = false) {
       if (cached) {
         const blobUrl = URL.createObjectURL(cached);
         previewBlobUrl = blobUrl;
-        attachVideo(blobUrl, fmtKb(cached.size), true);
+        attachVideo(blobUrl, '', true);
         return;
       }
     }
     if (gen !== previewLoadGen || previewJob !== j.id) return;
     if (!stripImg.src) stripImg.src = stripUrl(j);
-    subEl.textContent = '连接中…';
 
     const ctrl = new AbortController();
     previewAbort = ctrl;
@@ -3777,7 +3803,6 @@ function renderPreview(j, forceReload = false) {
       const reader = res.body.getReader();
       const chunks = [];
       let received = 0;
-      const began = performance.now();
       while (true) {
         const { value, done } = await reader.read();
         if (gen !== previewLoadGen) return;
@@ -3787,14 +3812,8 @@ function renderPreview(j, forceReload = false) {
         lastByteAt = Date.now();
         const pct = total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 50;
         fill.style.width = Math.max(8, pct) + '%';
-        const sec = Math.max(0.2, (performance.now() - began) / 1000);
-        const speed = fmtKb(received / sec) + '/s';
-        subEl.textContent = total > 0
-          ? `${pct}% · ${fmtKb(received)} / ${fmtKb(total)} · ${speed}`
-          : `已下载 ${fmtKb(received)} · ${speed}`;
-        $('previewStatus').textContent = total > 0
-          ? `正在缓冲 360p 极速预览（${pct}%）…`
-          : `正在缓冲 360p 极速预览（${fmtKb(received)}）…`;
+        subEl.textContent = total > 0 ? `${pct}%` : '';
+        $('previewStatus').textContent = total > 0 ? `加载中 ${pct}%` : '加载中…';
       }
       clearInterval(stallGuard);
       if (gen !== previewLoadGen) return;
@@ -3803,15 +3822,15 @@ function renderPreview(j, forceReload = false) {
       PreviewCache.put(j, blob);
       const blobUrl = URL.createObjectURL(blob);
       previewBlobUrl = blobUrl;
-      attachVideo(blobUrl, fmtKb(blob.size), false);
+      attachVideo(blobUrl, '', false);
     } catch {
       clearInterval(stallGuard);
       if (gen !== previewLoadGen || previewJob !== j.id) return;
-      titleEl.textContent = stripWrap.hidden ? '网络较慢或连接中断' : '视频缓冲中断（上方可先看关键帧速览）';
-      subEl.textContent = '可点击下方「重新加载」，或直接「下载高清原片」保存到相册观看';
+      titleEl.textContent = '加载中断';
+      subEl.textContent = '请点击下方重试';
       fill.style.width = '0%';
-      $('previewStatus').textContent = '预览加载超时或中断，可重试或直接下载高清原片。';
-      $('retryPreview').textContent = '重新加载';
+      $('previewStatus').textContent = '加载中断，请重试';
+      $('retryPreview').textContent = '重试';
       $('retryPreview').hidden = false;
     }
   })();
@@ -3821,7 +3840,10 @@ function openPreview(j) {
   if (!j.media_ready || !j.id) return;
   previewJob = j.id;
   delete $('frame').dataset.preview;
-  $('preview').showModal();
+  const dlg = $('preview');
+  dlg.showModal();
+  if (document.activeElement === $('closePreview')) $('closePreview').blur();
+  dlg.focus({ preventScroll: true });
   renderPreview(j);
 }
 

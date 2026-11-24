@@ -74,6 +74,10 @@ summary:focus-visible {
   outline-offset: 2px;
 }
 
+#preview:focus {
+  outline: none;
+}
+
 .top, main {
   max-width: 1240px;
   padding: 0 clamp(16px, 4.5vw, 64px);
