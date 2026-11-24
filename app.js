@@ -1939,7 +1939,7 @@ async function saveMediaToPhotos(j, btn, notify) {
   const mime = isImage ? 'image/png' : 'video/mp4';
   const actionHint = isImage ? '「存储图像」' : '「存储视频」';
   const cacheKey = j.id + ':' + (j.media_ver || '');
-  const defaultLabel = isImage ? '存原图到相册' : '存高清到相册';
+  const defaultLabel = '存相册';
   const say = msg => {
     if (typeof notify === 'function') notify(msg);
     else showJobsMsg(msg, 6500);
@@ -3704,7 +3704,7 @@ function renderPreview(j, forceReload = false) {
   if (saveBtn) {
     saveBtn.hidden = !canSave;
     saveBtn.disabled = false;
-    saveBtn.textContent = image ? '存原图到相册' : '存高清到相册';
+    saveBtn.textContent = '存相册';
     saveBtn.onclick = canSave ? () => saveMediaToPhotos(j, saveBtn, m => { $('previewStatus').textContent = m; }) : null;
   }
   $('downloadFilm').hidden = canSave;
