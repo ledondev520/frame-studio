@@ -53,6 +53,7 @@ _api_cooldown = {'video': 0.0, 'image': 0.0}
 _api_streak = {'video': 0, 'image': 0}
 _video_next_launch = 0.0
 _video_api_inflight = 0
+_api_active = 0
 _rate_retries = {}
 
 def _note_api_backoff(kind, code=429, retry_after=0):
@@ -776,7 +777,7 @@ def main():
             stopping.wait(1.2)
 
     def api_loop(idx):
-        global _video_api_inflight
+        global _video_api_inflight, _api_active
         wid = f'flow:api-{idx}'
         while not stopping.is_set():
             try:
@@ -793,13 +794,15 @@ def main():
                         'Flow 正忙，已并行走图像 API 极速生成' if (force and is_img)
                         else 'Flow 正忙，已并行走 Gemini 视频 API 极速生成' if force else ''
                     )
-                    if not is_img:
-                        with _api_state_lock: _video_api_inflight += 1
+                    with _api_state_lock:
+                        _api_active += 1
+                        if not is_img: _video_api_inflight += 1
                     try:
                         work(job, force_api=force, overflow_reason=reason)
                     finally:
-                        if not is_img:
-                            with _api_state_lock: _video_api_inflight = max(0, _video_api_inflight - 1)
+                        with _api_state_lock:
+                            _api_active = max(0, _api_active - 1)
+                            if not is_img: _video_api_inflight = max(0, _video_api_inflight - 1)
                     continue
             except Exception as exc:
                 print(f'api worker {idx} error:', type(exc).__name__, imgapi.scrub(exc), flush=True)
@@ -832,7 +835,8 @@ def main():
             ensure_slots()
             next_scan = time.monotonic() + 30
         if Path(sys.argv[0]).resolve().parent != RELEASE:
-            if not any(s.busy for s in slots):
+            with _api_state_lock: api_idle = (_api_active == 0)
+            if not any(s.busy for s in slots) and api_idle:
                 stopping.set()
                 break
         stopping.wait(5)
