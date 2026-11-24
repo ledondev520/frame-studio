@@ -136,7 +136,33 @@ function updateLangButton() {
   btn.setAttribute('aria-label', tip);
 }
 
+function updateHeroCopy(animate = false) {
+  const isDay = theme === 'light';
+  const h1 = $('heroTitle');
+  if (h1) {
+    const title = isDay
+      ? L('开镜迎光，即刻成片', 'Open lens, roll in daylight')
+      : L('入夜起念，静候成片', 'Night studio, frame by frame');
+    h1.replaceChildren(title, tx('span', L('。', '.')));
+  }
+  const sub = $('heroSub');
+  if (sub) {
+    sub.textContent = isDay
+      ? L('光圈全开，让灵感落地成片。', 'Wide open. Turn fresh ideas into ready reels.')
+      : L('暗房收光，打磨创意与每一帧。', 'Iris closed. Shape angles and refine every cut.');
+  }
+  if (animate) {
+    const box = document.querySelector('.heroText');
+    if (box) {
+      box.classList.remove('isSwap');
+      void box.offsetWidth;
+      box.classList.add('isSwap');
+    }
+  }
+}
+
 function applyTheme(next, persist = true) {
+  const prev = theme;
   theme = next === 'light' ? 'light' : 'dark';
   if (theme === 'light') document.documentElement.dataset.theme = 'light';
   else delete document.documentElement.dataset.theme;
@@ -144,6 +170,7 @@ function applyTheme(next, persist = true) {
   if (metaTheme) metaTheme.content = theme === 'light' ? '#f4f5ef' : '#101310';
   if (persist) localWrite('theme', theme);
   updateThemeButton();
+  updateHeroCopy(prev !== theme && persist);
 }
 
 function applyStaticI18n() {
@@ -163,9 +190,7 @@ function applyStaticI18n() {
   setIconLabel($('newTopicBtn'), 'plus', L('新建', 'New'), 13);
   setAttr('closeTray', 'aria-label', '关闭', 'Close');
 
-  const h1 = $('heroTitle');
-  if (h1) h1.replaceChildren(L('从想法，到样片', 'From idea, to film'), tx('span', L('。', '.')));
-  setText('heroSub', '发散创意方向，出图成片。', 'Explore creative angles, visualize frames, render films.');
+  updateHeroCopy(false);
 
   setAttr('studioModeSwitch', 'aria-label', '工作模式', 'Workspace mode');
   setIconLabel($('pitchTabTitle'), 'sparkles', L('创意提案', 'Creative Pitch'), 14);
