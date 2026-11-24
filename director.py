@@ -312,7 +312,7 @@ def plan(d, keys, fail, emit=None):
         '\n以上只作写作参考。最终交付仍为扁平 JSON 字符串数组，前两项不变，后续每项格式改为：'
         '秒数|中文分镜|||英文画面时间线|||英文场内声景|||英文画外配乐。每项必须有四个非空内容字段；无配乐填 N/A。'
         '英文画面时间线写完整可见动作和说话人，包含原语言的逐字台词、歌词或可见文字；'
-        '不要把中文台词或招牌翻成英文。不要输出字段标签、引用编号或工具指令，编号由实际运行模式添加。'
+        '不要把中文台词或招牌翻成英文。不要输出字段标签、引用编号、<Picture 1> 等图片占位标签或工具指令，对齐句与编号由实际运行模式自动添加。'
         '每个片段从本地 0 秒开始，后续连续片段从上一段末帧的确切姿势、人物位置和机位继续。'
         '同一首配乐跨段保持速度、乐器与节拍；无音乐/仅环境声要求优先。'
         '中文分镜与英文多模态描述均不限制字数和词数，请按叙事与画面张力充分展开、持续增补丰富细节，保留画幅、声音与人物约束。')
@@ -617,6 +617,41 @@ def make_english_slug(brief, keys=None):
         return ''
 
 
+_INSPIRE_PLAYBOOK_PATH = Path(__file__).resolve().parent / 'inspire_playbook.txt'
+_INSPIRE_PLAYBOOK_CACHE = None
+
+def _inspire_playbook():
+    global _INSPIRE_PLAYBOOK_CACHE
+    if _INSPIRE_PLAYBOOK_CACHE is None:
+        try:
+            _INSPIRE_PLAYBOOK_CACHE = _INSPIRE_PLAYBOOK_PATH.read_text(encoding='utf-8').strip()
+        except OSError:
+            _INSPIRE_PLAYBOOK_CACHE = ''
+    return _INSPIRE_PLAYBOOK_CACHE
+
+_INSPIRE_BASE_INSTRUCTIONS = (
+    '你是顶级商业广告与视觉导演工作室的创意总监。客户会给你一段模糊的商业需求/主题，以及可选的产品图或视觉参考图。'
+    '你的目标不是写平铺直叙的流水账，而是帮工作室在比稿阶段快速找到「意想不到（unexpected）、有反差钩子、甲方一眼想点开看」的破局方向。'
+    '请仔细观察文字需求和附图里的产品形态、色彩、材质、场景线索（如有附图，务必把画面里看得见的视觉特征融入创意和提示词，绝不胡编图中没有的品牌文字或数据）。'
+    '请输出严格 JSON 对象，包含：'
+    'topic_title（16字以内的项目短标题）、'
+    'diagnosis（一句话犀利避坑诊断：常规拍法容易陷入什么俗套，本案真正的破局切口是什么）、'
+    'style_anchor（一句全片统一的视觉质感与声音基调，如画幅、光影、色温、材质、节奏与禁忌项，供后续生图和生片统一画风）、'
+    'directions（数组，按用户输入中的方向数量要求输出 3 到 4 个方向）。'
+    '每个方向包含字段：'
+    'tag（4字以内的切口标签，如「反差切口」「视觉隐喻」「情绪钩子」「微距物证」「跨界叙事」）、'
+    'title（让人停下来看的短片标题/核心钩子，18字以内）、'
+    'slug（2-3个简短小写英文词用连字符拼接的下载文件名提示，24字符内，仅含 a-z 和连字符，如 tea-pour）、'
+    'why_unexpected（1-2句犀利说明：为什么这个角度反常规、能打动甲方和观众）、'
+    'visual_metaphor（最抓人的核心标志性画面设想，具体到主体、材质、光线与构图）、'
+    'hook_line（开场前5秒可直接念给甲方听的抓人旁白或金句）、'
+    'recommended_seconds（推荐样片秒数，整数 10 或 15）、'
+    'image_prompt（用于立刻生成概念关键帧的详细中文画面描述：写清主体、构图留白、景别、光影、材质与色调，无乱码文字和水印）、'
+    'video_prompt（用于把该画面拉动为10-15秒动态概念样片的连续镜头描述：写清起幅动作、运镜轨迹、物理微变化与环境声景，并必须把该方向的 hook_line 原文用引号自然融入开场原声旁白或角色台词中，注明说话人音色与情绪节奏，画面不加文字字幕）。'
+    '严格遵循用户输入中指定的「输出语言」要求；只输出合法 JSON 对象，不要 Markdown 代码块。'
+)
+
+
 def inspire(d, keys, fail, data=None, emit=None):
     """Multimodal creative exploration & infinite branching for commercial video studios.
 
@@ -655,45 +690,34 @@ def inspire(d, keys, fail, data=None, emit=None):
 
     is_branch = bool(parent)
     count_hint = '3 个更深入、风格各异的子方向' if is_branch else '3 到 4 个彼此拉开明显差异的破局创意方向'
-    instructions = (
-        '你是顶级商业广告与视觉导演工作室的创意总监。客户会给你一段模糊的商业需求/主题，以及可选的产品图或视觉参考图。'
-        '你的目标不是写平铺直叙的流水账，而是帮工作室在比稿阶段快速找到「意想不到（unexpected）、有反差钩子、甲方一眼想点开看」的破局方向。'
-        '请仔细观察文字需求和附图里的产品形态、色彩、材质、场景线索（如有附图，务必把画面里看得见的视觉特征融入创意和提示词，绝不胡编图中没有的品牌文字或数据）。'
-        '请输出严格 JSON 对象，包含：'
-        'topic_title（16字以内的项目短标题）、'
-        'diagnosis（一句话犀利避坑诊断：常规拍法容易陷入什么俗套，本案真正的破局切口是什么）、'
-        'style_anchor（一句全片统一的视觉质感与声音基调，如画幅、光影、色温、材质、节奏与禁忌项，供后续生图和生片统一画风）、'
-        'directions（数组，按用户输入中的方向数量要求输出 3 到 4 个方向）。'
-        '每个方向包含字段：'
-        'tag（4字以内的切口标签，如「反差切口」「视觉隐喻」「情绪钩子」「微距物证」「跨界叙事」）、'
-        'title（让人停下来看的短片标题/核心钩子，18字以内）、'
-        'slug（2-3个简短小写英文词用连字符拼接的下载文件名提示，24字符内，仅含 a-z 和连字符，如 tea-pour）、'
-        'why_unexpected（1-2句犀利说明：为什么这个角度反常规、能打动甲方和观众）、'
-        'visual_metaphor（最抓人的核心标志性画面设想，具体到主体、材质、光线与构图）、'
-        'hook_line（开场前5秒可直接念给甲方听的抓人旁白或金句）、'
-        'recommended_seconds（推荐样片秒数，整数 10 或 15）、'
-        'image_prompt（用于立刻生成概念关键帧的详细中文画面描述：写清主体、构图留白、景别、光影、材质与色调，无乱码文字和水印）、'
-        'video_prompt（用于把该画面拉动为10-15秒动态概念样片的连续镜头描述：写清起幅动作、运镜轨迹、物理微变化与环境声景，并必须把该方向的 hook_line 原文用引号自然融入开场原声旁白或角色台词中，注明说话人音色与情绪节奏，画面不加文字字幕）。'
-        + ('请用精炼地道的商业广告英语（English）输出上述全部 JSON 文本字段内容（包括 topic_title、diagnosis、style_anchor、tag、title、why_unexpected、visual_metaphor、hook_line、image_prompt、video_prompt）；其中 tag 限 2-3 个英文词以内，title 限 8 个英文词以内。' if lang == 'en' else '')
-        + '只输出合法 JSON 对象，不要 Markdown 代码块。'
-    )
-    payload = {'项目原始需求': brief or '(基于附图与父方向继续延展)', '方向数量要求': count_hint}
+    playbook = _inspire_playbook()
+    instructions = _INSPIRE_BASE_INSTRUCTIONS + ('\n\n' + playbook if playbook else '')
+    # Keep unchanging topic context (brief, style, refs, parent) first in contents and variable steer/exclusions last to maximize implicit prefix caching across branches.
+    topic_ctx = {'项目原始需求': brief or '(基于附图与父方向继续延展)'}
     if style:
-        payload['已有视觉基调'] = style
+        topic_ctx['已有视觉基调'] = style
     if image_parts:
-        payload['附图说明'] = f'已附带 {len(image_parts)} 张产品图/视觉参考图，请结合画面细节思考破局角度。'
+        topic_ctx['附图说明'] = f'已附带 {len(image_parts)} 张产品图/视觉参考图，请结合画面细节思考破局角度。'
+    req_tail = {
+        '方向数量要求': count_hint,
+        '输出语言': (
+            'English — write all JSON text values (topic_title, diagnosis, style_anchor, tag, title, why_unexpected, visual_metaphor, hook_line, image_prompt, video_prompt) in concise, idiomatic commercial advertising English; keep tag within 2-3 words and title within 8 words.'
+            if lang == 'en' else '简体中文'
+        ),
+    }
     if parent:
-        payload['正在延展的父方向'] = {
+        topic_ctx['正在延展的父方向'] = {
             'title': str(parent.get('title') or '')[:120],
             'why_unexpected': str(parent.get('why_unexpected') or '')[:400],
             'visual_metaphor': str(parent.get('visual_metaphor') or '')[:500],
             'hook_line': str(parent.get('hook_line') or '')[:300],
         }
-        payload['延展要求'] = steer or '顺着这个方向继续往深处挖出 3 个更意想不到、更有视觉张力、彼此差异明显的细分演绎方向。'
+        req_tail['延展要求'] = steer or '顺着这个方向继续往深处挖出 3 个更意想不到、更有视觉张力、彼此差异明显的细分演绎方向。'
     elif steer:
-        payload['额外要求'] = steer
+        req_tail['额外要求'] = steer
     if existing:
-        payload['避免重复的已有方向标题'] = existing
+        req_tail['避免重复的已有方向标题'] = existing
+    user_parts = [*image_parts, {'text': json.dumps(topic_ctx, ensure_ascii=False)}, {'text': json.dumps(req_tail, ensure_ascii=False)}]
 
     schema = {
         'type': 'OBJECT',
@@ -726,7 +750,7 @@ def inspire(d, keys, fail, data=None, emit=None):
     }
     body = {
         'systemInstruction': {'parts': [{'text': instructions}]},
-        'contents': [{'role': 'user', 'parts': [*image_parts, {'text': json.dumps(payload, ensure_ascii=False)}]}],
+        'contents': [{'role': 'user', 'parts': user_parts}],
         'generationConfig': {
             'responseMimeType': 'application/json',
             'responseSchema': schema,

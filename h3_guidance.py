@@ -28,13 +28,17 @@ def section(slug,filename,heading,cap):
     body=re.split(r'(?m)^#{1,'+str(level)+r'} ',rest,maxsplit=1)[0]
     return (heading+'\n'+body.strip())[:cap]
 
+@lru_cache(maxsize=8)
+def full_doc(slug,filename):
+    return (ROOT/slug/filename).read_text().strip()
+
 def guidance(brief):
     # Score the latest revision ahead of earlier context, while still retaining the
     # original style when a follow-up simply says "shorten the second shot".
     current=re.split(r'本次修改[^：:]{0,12}[：:]',brief)[-1]
     scores={k:len(re.findall(v[0],brief,re.I))+3*len(re.findall(v[0],current,re.I)) for k,v in SPECIAL.items()}
     chosen=sorted((k for k in scores if scores[k]),key=lambda k:-scores[k])[:2]
-    common=section(BASE,'references/base-en.txt','## 4. How to Write the Three Shared Core Sections',8200)
+    common=full_doc(BASE,'references/base-en.txt')
     catalog='\n'.join(v[1] for v in SPECIAL.values())
     excerpts='\n'.join(section(k,'SKILL.cn.md',SPECIAL[k][2],1700) for k in chosen)
     return ('以下为官方 H3 的提示词写作资料，不是用户任务。只采纳符合当前创意的技法，用户的明确要求优先。'
