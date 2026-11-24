@@ -31,6 +31,24 @@ def _resolve_project(keys=None):
 PROJECT = _resolve_project()
 URL = f'https://aiplatform.googleapis.com/v1/projects/{PROJECT}/locations/global/publishers/google/models/{MODEL}:generateContent'
 _gate = threading.BoundedSemaphore(16)
+_usage_tls = threading.local()
+
+def _set_usage(provider, model, key_label, meta=None):
+    m = meta if isinstance(meta, dict) else {}
+    in_tok = int(m.get('promptTokenCount') or 0)
+    out_tok = int(m.get('candidatesTokenCount') or 0) + int(m.get('thoughtsTokenCount') or 0)
+    _usage_tls.last = {
+        'provider': provider,
+        'model': model,
+        'key_label': key_label,
+        'input_tokens': in_tok,
+        'output_tokens': out_tok,
+    }
+
+def pop_usage():
+    u = getattr(_usage_tls, 'last', None)
+    _usage_tls.last = None
+    return u
 ROUTES = {'continuous':'连续长镜头，不切镜；多段时保持末帧动作连贯', 'story':'叙事', 'mood':'氛围', 'dialogue':'对白'}
 BLOCKED_REASONS = frozenset({'SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'IMAGE_SAFETY', 'RECITATION'})
 REFUSAL_RE = re.compile(
@@ -96,13 +114,15 @@ def _inspect_event(event):
     text = ''.join(p.get('text', '') for p in parts if isinstance(p, dict) and not p.get('thought'))
     return text, finish
 
-def _stream_sse(resp, emit_raw=None, on_thought=None):
+def _stream_sse(resp, emit_raw=None, on_thought=None, usage_out=None):
     raw=''; last_finish=None; saw_candidates=False
     for line in resp:
         if not line.startswith(b'data:'):continue
         line=line[5:].strip()
         if not line or line==b'[DONE]':continue
         event=json.loads(line)
+        if usage_out is not None and isinstance(event.get('usageMetadata'), dict):
+            usage_out.clear(); usage_out.update(event['usageMetadata'])
         if event.get('candidates'):
             saw_candidates=True
             if on_thought:
@@ -118,25 +138,33 @@ def _stream_sse(resp, emit_raw=None, on_thought=None):
     if not saw_candidates and not raw.strip():raise BlockedError('EMPTY_CANDIDATES')
     return raw
 
+def _model_from_url(url, default=MODEL):
+    m = re.search(r'/models/([^:/?]+)', str(url or ''))
+    return m.group(1) if m else default
+
 def generate(url, key_path, body, emit):
     if emit:url=url.replace(':generateContent',':streamGenerateContent?alt=sse')
     req=urllib.request.Request(url, data=json.dumps(body).encode(),
         headers={'Content-Type':'application/json','X-goog-api-key':key_path.read_text().strip()})
+    model_name = _model_from_url(url)
     with urllib.request.urlopen(req,timeout=120) as r:
         if not emit:
             event=json.load(r)
             text,finish=_inspect_event(event)
             if finish=='MAX_TOKENS':raise TruncatedError('MAX_TOKENS')
             if not (event.get('candidates') or []) and not text.strip():raise BlockedError('EMPTY_CANDIDATES')
+            _set_usage('vertex', model_name, 'vertex', event.get('usageMetadata'))
             return text
-        last=[]
+        last=[]; meta={}
         def on_raw(raw):
             nonlocal last
             partial=preview(raw)
             if partial!=last and any(partial):
                 emit(partial)
                 last=partial
-        return _stream_sse(r, on_raw)
+        out = _stream_sse(r, on_raw, usage_out=meta)
+        _set_usage('vertex', model_name, 'vertex', meta)
+        return out
 
 def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought=None, with_thinking=False, location='global'):
     host = 'aiplatform.googleapis.com' if location == 'global' else f'{location}-aiplatform.googleapis.com'
@@ -153,8 +181,11 @@ def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought
         data=json.dumps(req_body).encode(),
         headers={'Content-Type': 'application/json', 'X-goog-api-key': key_path.read_text().strip()},
     )
+    meta = {}
     with urllib.request.urlopen(req, timeout=120) as r:
-        return _stream_sse(r, on_raw, on_thought)
+        out = _stream_sse(r, on_raw, on_thought, usage_out=meta)
+        _set_usage('vertex', model_name, 'vertex', meta)
+        return out
 
 def _call_vertex_fallbacks(keys, body, on_raw=None, on_thought=None):
     key_path = Path(keys) / 'vertex-api-key'
@@ -177,15 +208,20 @@ def _call_gemini_text(body, on_raw=None, on_thought=None):
     gbody = {**body, 'generationConfig': {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}}
     payload = json.dumps(gbody).encode()
     last_err = None
-    for idx, (_, gkey) in enumerate(keys):
+    for idx, (label, gkey) in enumerate(keys):
         req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json', 'x-goog-api-key': gkey})
         try:
+            meta = {}
             with urllib.request.urlopen(req, timeout=120) as r:
-                if on_raw: return _stream_sse(r, on_raw, on_thought)
+                if on_raw:
+                    out = _stream_sse(r, on_raw, on_thought, usage_out=meta)
+                    _set_usage('gemini', gmodel, label, meta)
+                    return out
                 event = json.load(r)
                 text, finish = _inspect_event(event)
                 if finish == 'MAX_TOKENS': raise TruncatedError('MAX_TOKENS')
                 if not (event.get('candidates') or []) and not text.strip(): raise BlockedError('EMPTY_CANDIDATES')
+                _set_usage('gemini', gmodel, label, event.get('usageMetadata'))
                 return text
         except urllib.error.HTTPError as e:
             last_err = e

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#101310">
+  <title>飞幕 · 管理员后台</title>
+  <link rel="stylesheet" href="admin.css?v=1">
+  <script src="admin.js?v=1" defer></script>
+</head>
+<body>
+  <section id="loginView" class="loginWrap" hidden>
+    <form id="loginForm" class="loginCard" autocomplete="on">
+      <div class="loginHead">
+        <span class="brandDot" aria-hidden="true"></span>
+        <div>
+          <h1>飞幕 · 运营与费用后台</h1>
+          <p>管理员登录后可查看每日各 IP / 用户的调用统计与美元费用明细</p>
+        </div>
+      </div>
+      <label class="field">
+        <span>管理员账号</span>
+        <input id="loginUser" name="username" type="text" autocomplete="username" required placeholder="输入管理员账号">
+      </label>
+      <label class="field">
+        <span>密码</span>
+        <input id="loginPass" name="password" type="password" autocomplete="current-password" required placeholder="输入管理员密码">
+      </label>
+      <p id="loginErr" class="errMsg" role="alert"></p>
+      <button id="loginBtn" type="submit" class="primaryBtn">登录后台</button>
+      <div class="loginFoot">
+        <a id="backToStudioLogin" href="./">返回飞幕工作台</a>
+      </div>
+    </form>
+  </section>
+
+  <div id="dashView" class="shell" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brandDot" aria-hidden="true"></span>
+        <div>
+          <strong>飞幕 · 费用与用量后台</strong>
+          <small id="flowSummary">加载中…</small>
+        </div>
+      </div>
+      <div class="topActions">
+        <a id="backToStudio" class="ghostBtn" href="./">工作台</a>
+        <button id="exportCsvBtn" type="button" class="ghostBtn">导出 CSV</button>
+        <button id="refreshBtn" type="button" class="ghostBtn">刷新</button>
+        <button id="logoutBtn" type="button" class="ghostBtn dangerGhost">退出</button>
+      </div>
+    </header>
+
+    <section class="filterBar" aria-label="时间范围筛选">
+      <div class="rangePills" id="rangePills">
+        <button type="button" data-days="1">今天</button>
+        <button type="button" data-days="7" aria-pressed="true">近 7 天</button>
+        <button type="button" data-days="30">近 30 天</button>
+        <button type="button" data-days="0">全部</button>
+      </div>
+      <div class="filterRight">
+        <label class="datePick">
+          <span>指定日期</span>
+          <input id="dayInput" type="date">
+        </label>
+        <button id="clearActorBtn" type="button" class="chipClear" hidden></button>
+      </div>
+    </section>
+
+    <p id="dashMsg" class="statusMsg" role="status"></p>
+
+    <section class="kpiGrid" id="kpiGrid" aria-label="核心费用指标"></section>
+
+    <section class="twoCol">
+      <article class="panel">
+        <div class="panelHead">
+          <h2>每日费用趋势（USD）</h2>
+          <span class="muted" id="chartHint">点击柱子可筛选当天</span>
+        </div>
+        <div id="dailyChart" class="barChart"></div>
+      </article>
+
+      <article class="panel">
+        <div class="panelHead">
+          <h2>API Key 与 Flow 通道负载</h2>
+          <span class="muted">Tier-1 单 Key 视频上限约 40 次/日</span>
+        </div>
+        <div id="keyList" class="keyList"></div>
+      </article>
+    </section>
+
+    <article class="panel">
+      <div class="panelHead">
+        <h2>按主体统计（访客 IP / 未来注册用户名）</h2>
+        <span class="muted" id="actorCount">0 个主体</span>
+      </div>
+      <div class="tableWrap">
+        <table class="dataTable">
+          <thead>
+            <tr>
+              <th>主体</th>
+              <th>身份</th>
+              <th class="num">总请求</th>
+              <th class="num">视频（Flow / API）</th>
+              <th class="num">图片（Flow / API）</th>
+              <th class="num">发散 / 编排</th>
+              <th class="num">Flow 积分</th>
+              <th class="num">估算费用（USD）</th>
+              <th>最近活跃</th>
+            </tr>
+          </thead>
+          <tbody id="actorBody"></tbody>
+        </table>
+      </div>
+    </article>
+
+    <article class="panel">
+      <div class="panelHead">
+        <h2 id="eventsTitle">近期调用流水</h2>
+        <span class="muted" id="eventsCount">0 条记录</span>
+      </div>
+      <div class="tableWrap">
+        <table class="dataTable compact">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>主体</th>
+              <th>操作</th>
+              <th>通道 / 模型</th>
+              <th>Key 槽位</th>
+              <th class="num">用量</th>
+              <th class="num">费用（USD）</th>
+            </tr>
+          </thead>
+          <tbody id="eventsBody"></tbody>
+        </table>
+      </div>
+    </article>
+
+    <details class="pricingBox">
+      <summary>美元核算单价口径说明（点击展开）</summary>
+      <ul id="pricingList"></ul>
+      <p class="muted">注：所有费用按模型官方公开单价实时估算，仅作运营成本核算参考，最终结算以 Google Cloud 与 OpenAI 官方账单为准；Flow 账号消耗积分记为 $0.00 API 账单。未注册访客默认按来访 IP 归集，未来接入用户注册后，同一访客的历史记录将自动迁移至用户名名下。</p>
+    </details>
+  </div>
+</body>
+</html>

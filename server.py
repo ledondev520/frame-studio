@@ -10,7 +10,7 @@ import director
 import image_director
 import sampling
 import preparation
-import shot_tasks, fleet, shot_relay
+import shot_tasks, fleet, shot_relay, usage_ledger
 import base64, contextlib, hashlib, hmac, json, os, re, secrets, sqlite3, time, uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -83,7 +83,7 @@ def setup():
   c.execute(sampling.TABLE)
   c.execute(preparation.TABLE)
   c.execute(shot_tasks.TABLE)
-  fleet.setup(c);shot_relay.setup(c)
+  fleet.setup(c);shot_relay.setup(c);usage_ledger.setup(c)
   cols={r[1] for r in c.execute('PRAGMA table_info(jobs)')}
   if 'total_seconds' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN total_seconds INTEGER')
   if 'queue_at' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN queue_at INTEGER')
@@ -306,7 +306,7 @@ def run_planner(images=False):
   with db() as c:
    with _plan_lock:busy=tuple(_plan_active)
    r=None
-   for cand in c.execute("SELECT id,visitor,brief,prompt,seconds,precision,quality,audio_mode,aspect,renderer,engine,frame,refs FROM jobs WHERE state='planning' AND (COALESCE(precision,'quantized')='image-bf16')=? ORDER BY created,rowid LIMIT 16",(images,)):
+   for cand in c.execute("SELECT id,visitor,client_ip,user_id,brief,prompt,seconds,precision,quality,audio_mode,aspect,renderer,engine,frame,refs FROM jobs WHERE state='planning' AND (COALESCE(precision,'quantized')='image-bf16')=? ORDER BY created,rowid LIMIT 16",(images,)):
     if cand['id'] not in busy:
      with _plan_lock:
       if cand['id'] not in _plan_active:_plan_active.add(cand['id']);r=cand;break
@@ -332,12 +332,16 @@ def run_planner(images=False):
     with db() as c:c.execute("UPDATE jobs SET shots=?,updated=?,message=? WHERE id=? AND state='planning'",(pack(shots),now(),message,r['id']))
    try:
     plan_in={**dict(r),'avoid':avoid}
+    director.pop_usage()
     result=image_director.plan(plan_in,KEYS,fail,progress) if images else director.plan(plan_in,KEYS,fail,progress)
+    u_meta=director.pop_usage() or {'provider':'vertex','model':result.get('model') or 'vertex','key_label':'vertex'}
     qual='hd' if r['precision']=='bf16' else (r['quality'] or result['quality'])
     eng=(r['engine'] if 'engine' in r.keys() else None) or 'auto'
     wait_target={'api':'Gemini API','gemini':'Gemini API','openai':'OpenAI','h3':'GPU'}.get(eng,'Flow' if r['renderer']=='flow' else 'GPU')
     plan_slug=media.sanitize_slug(str(result.get('slug') or '')) or None
-    with db() as c:c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route=?,director_model=?,slug=COALESCE(NULLIF(slug,''),?),state='queued',updated=?,message=? WHERE id=? AND state='planning'",(pack(result['shots']),qual,result['route'],result['model'],plan_slug,now(),'创作描述已完成，等待 '+wait_target,r['id']))
+    with db() as c:
+     c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route=?,director_model=?,slug=COALESCE(NULLIF(slug,''),?),state='queued',updated=?,message=? WHERE id=? AND state='planning'",(pack(result['shots']),qual,result['route'],result['model'],plan_slug,now(),'创作描述已完成，等待 '+wait_target,r['id']))
+     usage_ledger.record(c,action='plan_image' if images else 'plan_video',job_id=r['id'],visitor=r['visitor'],client_ip=r['client_ip'],user_id=r['user_id'],**u_meta)
     if not plan_slug:slug_wake.set()
     print('director model=%s first_s=%s total_s=%.3f shots=%d'%(result['model'],first,time.monotonic()-start,len(result['shots'])),flush=True)
    except Exception as e:
@@ -444,9 +448,11 @@ class Handler(BaseHTTPRequestHandler):
   if m and self.command=='PUT':return media.put(self,m[1],DATA,db,self.worker_auth,fail)
   if self.command in ('GET','HEAD') and p in ('/colab-worker.py','/colab-worker.ipynb','/colab-worker-bf16.ipynb'):
    return self.send(200,(ROOT/p[1:]).read_bytes(),'application/octet-stream',{'Content-Disposition':'attachment; filename="'+p[1:]+'"'})
-  if self.command in ('GET','HEAD') and p in ('/','/index.html','/theme.js','/app.js','/style.css','/studio-art.svg','/logo.png'):
-   name='index.html' if p in ('/','/index.html') else p[1:]
-   cc='no-cache' if name=='index.html' else ('public, max-age=31536000, immutable' if qver else 'public, max-age=3600')
+  if self.command in ('GET','HEAD') and p=='/admin/':
+   return self.send(302,b'','text/plain; charset=utf-8',{'Location':'../admin'})
+  if self.command in ('GET','HEAD') and p in ('/','/index.html','/theme.js','/app.js','/style.css','/studio-art.svg','/logo.png','/admin','/admin.html','/admin.js','/admin.css'):
+   name='index.html' if p in ('/','/index.html') else ('admin.html' if p in ('/admin','/admin.html') else p[1:])
+   cc='no-cache' if name in ('index.html','admin.html') else ('public, max-age=31536000, immutable' if qver else 'public, max-age=3600')
    return self.send(200,(ROOT/name).read_bytes(),{'html':'text/html; charset=utf-8','js':'application/javascript; charset=utf-8','css':'text/css; charset=utf-8','svg':'image/svg+xml','png':'image/png'}[name.split('.')[-1]],{'Cache-Control':cc})
   if p=='/api/health' and self.command in ('GET','HEAD'):return self.send(200,{'ok':True,'service':'minimax-h3-studio','flow':flow_health(),'gcs':gcs_store.enabled(KEYS)})
   if p=='/api/upload' and self.command=='POST':
@@ -555,10 +561,20 @@ class Handler(BaseHTTPRequestHandler):
    return self.send(200,out)
   if self.command=='POST' and not valid_origin(self.headers.get('Origin')):fail(403,'来源不匹配')
   if p=='/api/director' and self.command=='POST':
+   req_ip=self.headers.get('X-Real-IP') or self.client_address[0]
    with db() as c:
-    try:self.session(c)
-    except Problem:_throttle(c,'director',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_DIRECTOR,'本小时分镜编排次数较多，请稍后再试。')
-   if self.headers.get('Accept')!='application/x-ndjson':return self.send(200,director.plan(d,KEYS,fail))
+    try:self.session(c);dir_vis=None
+    except Problem:
+     try:dir_vis=self.visitor(c)
+     except Problem:dir_vis=None
+     _throttle(c,'director',req_ip,MAX_IP_DIRECTOR,'本小时分镜编排次数较多，请稍后再试。')
+   def _log_dir(res):
+    u=director.pop_usage() or {'provider':'vertex','model':res.get('model') or 'vertex','key_label':'vertex'}
+    try:
+     with db() as c:usage_ledger.record(c,action='plan_video',visitor=dir_vis,client_ip=req_ip,**u)
+    except Exception:pass
+   if self.headers.get('Accept')!='application/x-ndjson':
+    director.pop_usage();res=director.plan(d,KEYS,fail);_log_dir(res);return self.send(200,res)
    start=time.monotonic();first=None;started=False
    def event(obj):
     nonlocal started
@@ -570,7 +586,9 @@ class Handler(BaseHTTPRequestHandler):
     if first is None:first=round(time.monotonic()-start,3)
     event({'type':'preview','parts':parts})
    try:
+    director.pop_usage()
     result=director.plan(d,KEYS,fail,preview)
+    _log_dir(result)
     elapsed=round(time.monotonic()-start,3)
     event({'type':'done',**result})
     print('director model=%s first_s=%s total_s=%s shots=%d'%(result['model'],first,elapsed,len(result['shots'])),flush=True)
@@ -580,16 +598,23 @@ class Handler(BaseHTTPRequestHandler):
     event({'type':'error','error':str(e) if isinstance(e,Problem) else '分镜输出中断，请重试。'})
    return
   if p=='/api/inspire' and self.command=='POST':
+   req_ip=self.headers.get('X-Real-IP') or self.client_address[0]
    with db() as c:
     try:visitor=self.visitor(c)
     except Problem:visitor='__anon__'
     if visitor is not None:
-     _throttle(c,'inspire',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_INSPIRE,'本小时创意发散次数较多，请稍后再试。')
+     _throttle(c,'inspire',req_ip,MAX_IP_INSPIRE,'本小时创意发散次数较多，请稍后再试。')
     raw_refs=d.get('refs') if isinstance(d.get('refs'),list) else []
     if any(not _ref_allowed(c,s(x,32),None if visitor is None else visitor) for x in raw_refs[:4] if s(x,32)):
      fail(400,'参考图无效或已过期，请重新上传')
+   vis_log=None if visitor in (None,'__anon__') else visitor
+   def _log_inspire():
+    u=director.pop_usage() or {'provider':'vertex','model':'gemini-3.8-flash','key_label':'vertex'}
+    try:
+     with db() as c:usage_ledger.record(c,action='inspire',visitor=vis_log,client_ip=req_ip,**u)
+    except Exception:pass
    if self.headers.get('Accept')!='application/x-ndjson':
-    return self.send(200,director.inspire(d,KEYS,fail,data=DATA))
+    director.pop_usage();res=director.inspire(d,KEYS,fail,data=DATA);_log_inspire();return self.send(200,res)
    started=False
    def event(obj):
     nonlocal started
@@ -597,7 +622,9 @@ class Handler(BaseHTTPRequestHandler):
      self.send_response(200);self.send_header('Content-Type','application/x-ndjson; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Accel-Buffering','no');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Connection','close');self.end_headers();started=True;self.close_connection=True
     self.wfile.write((pack(obj)+'\n').encode());self.wfile.flush()
    try:
+    director.pop_usage()
     result=director.inspire(d,KEYS,fail,data=DATA,emit=event)
+    _log_inspire()
     event({'type':'done','data':result})
    except (ConnectionResetError,BrokenPipeError):pass
    except Exception as e:
@@ -622,15 +649,30 @@ class Handler(BaseHTTPRequestHandler):
    return self.send(200,{'ok':True},hdr={'Set-Cookie':f'h3_sid={tok}; Max-Age=15552000'+cookie_attr})
   if p=='/api/login' and self.command=='POST':
    ip=self.headers.get('X-Real-IP','') or self.client_address[0];bucket=now()//600
+   uname=s(d.get('username'),80);pwd=s(d.get('password'),256)
    with db() as c:
     row=c.execute('SELECT * FROM throttles WHERE ip=?',(ip,)).fetchone()
     if row and row['minute']==bucket and row['n']>=10:fail(429,'尝试过多，请稍后再试')
-    ok=hmac.compare_digest(s(d.get('password'),256).encode(),key('admin-key').encode())
+    ok=usage_ledger.verify_admin(KEYS,uname,pwd)
     if not ok:c.execute('INSERT INTO throttles VALUES(?,?,1) ON CONFLICT(ip) DO UPDATE SET minute=excluded.minute,n=CASE WHEN minute=excluded.minute THEN n+1 ELSE 1 END',(ip,bucket))
     else:
      tok=secrets.token_urlsafe(36);c.execute('DELETE FROM sessions WHERE expiry<?',(now(),));c.execute('INSERT INTO sessions VALUES(?,?)',(digest(tok),now()+30*86400))
-   if not ok:fail(401,'口令不正确')
+   if not ok:fail(401,'账号或密码不正确' if uname else '口令不正确')
    return self.send(200,{'ok':True},hdr={'Set-Cookie':f'h3_sid={tok}; Max-Age=2592000'+cookie_attr})
+  if p in ('/api/admin/me','/api/admin/usage','/api/admin/usage.csv') and self.command=='GET':
+   with db() as c:
+    self.session(c)
+    if p=='/api/admin/me':return self.send(200,{'ok':True,'role':'owner'})
+    raw_days=(qs.get('days') or ['7'])[0]
+    days=int(raw_days) if raw_days.isdigit() else 7
+    day_q=s((qs.get('day') or [''])[0],20) or None
+    actor_q=s((qs.get('actor') or [''])[0],120) or None
+    if p=='/api/admin/usage.csv':
+     blob=usage_ledger.export_csv(c,days=days,day=day_q,actor=actor_q)
+     fname=f'yingshi-usage-{day_q or (str(days)+"d" if days else "all")}.csv'
+     return self.send(200,blob,'text/csv; charset=utf-8',{'Content-Disposition':f'attachment; filename="{fname}"'})
+    out={**usage_ledger.summary(c,days=days,day=day_q,actor=actor_q),'flow':flow_state(c,public=False)}
+   return self.send(200,out)
   extra_hdr=None
   with db() as c:
    mc=re.fullmatch(r'/api/creation/([a-f0-9]{32})',p)
@@ -778,8 +820,9 @@ class Handler(BaseHTTPRequestHandler):
       total=(prior['total_seconds'] or prior['seconds'])+sec
       prompt='仅编排原片之后新增的 '+str(sec)+' 秒。第一镜从原片最后一帧继续，保持角色、机位和画幅。原片背景：'+prior['prompt'][-3000:]+'。接下来发生：'+brief
      jid=uuid.uuid4().hex
+     req_ip=self.headers.get('X-Real-IP') or self.client_address[0]
      job_slug=media.sanitize_slug(s(d.get('slug'),80)) or None
-     c.execute("INSERT INTO jobs(precision,visitor,id,request,parent,brief,prompt,seconds,state,progress,shots,message,created,updated) VALUES(?,?,?,?,?,?,?,?,'planning',0,'[]','已收到创意，等待编排',?,?)",(mode,visitor,jid,req,parent,brief,prompt,sec,now(),now()))
+     c.execute("INSERT INTO jobs(precision,visitor,client_ip,id,request,parent,brief,prompt,seconds,state,progress,shots,message,created,updated) VALUES(?,?,?,?,?,?,?,?,?,'planning',0,'[]','已收到创意，等待编排',?,?)",(mode,visitor,req_ip,jid,req,parent,brief,prompt,sec,now(),now()))
      c.execute('UPDATE jobs SET total_seconds=?,audio_mode=?,quality=?,aspect=?,renderer=?,engine=?,note=?,frame=?,refs=?,slug=? WHERE id=?',(total,raw_am,explicit_q,aspect,rd,engine,note,frame,pack(rl) if rl else None,job_slug,jid))
      if kind=='image' and (rl or d.get('direct') is True):
       wmsg='等待 ' + ({'gemini':'Gemini API','openai':'OpenAI','flow':'Flow'}.get(engine,'Flow')) + ' 生成'
@@ -818,8 +861,9 @@ class Handler(BaseHTTPRequestHandler):
       _throttle(c,'public',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_SUBMISSIONS,'本小时提交较多，请稍后再试。')
       if c.execute("SELECT COUNT(*) FROM jobs WHERE visitor=? AND state IN ('planning','queued','running')",(visitor,)).fetchone()[0]>=MAX_VISITOR_PENDING:fail(429,f'已有 {MAX_VISITOR_PENDING} 个任务等待或生成，请等任务完成后再提交。')
      jid=uuid.uuid4().hex;rd=pick_renderer(c,'video',visitor,parent,engine) if mode=='quantized' else 'h3'
+     req_ip=self.headers.get('X-Real-IP') or self.client_address[0]
      job_slug=media.sanitize_slug(s(d.get('slug'),80)) or None
-     c.execute("INSERT INTO jobs(id,visitor,request,prompt,shots,seconds,state,progress,message,created,updated) VALUES(?,?,?,?,?,?,'queued',0,?,?,?)",(jid,visitor,req,prompt,pack(shots),sec,'已保存，等待 '+('Gemini API' if engine=='api' else 'Flow' if rd=='flow' else 'GPU'),now(),now()));c.execute('UPDATE jobs SET parent=?,brief=?,quality=?,audio_mode=?,precision=?,renderer=?,engine=?,slug=? WHERE id=?',(parent,brief,quality,audio_mode,mode,rd,engine,job_slug,jid));r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
+     c.execute("INSERT INTO jobs(id,visitor,client_ip,request,prompt,shots,seconds,state,progress,message,created,updated) VALUES(?,?,?,?,?,?,?,'queued',0,?,?,?)",(jid,visitor,req_ip,req,prompt,pack(shots),sec,'已保存，等待 '+('Gemini API' if engine=='api' else 'Flow' if rd=='flow' else 'GPU'),now(),now()));c.execute('UPDATE jobs SET parent=?,brief=?,quality=?,audio_mode=?,precision=?,renderer=?,engine=?,slug=? WHERE id=?',(parent,brief,quality,audio_mode,mode,rd,engine,job_slug,jid));r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
     out={'job':jobrow(r,c=c)};slug_wake.set()
    elif p=='/api/cancel' and self.command=='POST':
     if not c.execute("UPDATE jobs SET state='cancelled',message='已取消',updated=? WHERE id=? AND state='queued' AND (? IS NULL OR visitor=?)",(now(),s(d.get('id'),100),visitor,visitor)).rowcount:fail(409,'仅可取消仍在队列的任务')

@@ -25,6 +25,15 @@ SECRETS = (*GEMINI_KEY_NAMES, 'H3_OPENAI_API_KEY', 'H3_OPENAI_API_KEY_2')   # pr
 _held = {}
 _rr_lock = threading.Lock()
 _gemini_rr = 0
+_usage_tls = threading.local()
+
+def _set_usage(info):
+    _usage_tls.last = info
+
+def pop_usage():
+    u = getattr(_usage_tls, 'last', None)
+    _usage_tls.last = None
+    return u
 
 def secret(name, path):
     """A key from this process (see hold_keys), the environment, or its env file. Never logged, never in a URL or a command line."""
@@ -101,14 +110,22 @@ def post(url, headers, body, ctype='application/json', *, attempts=2, timeout=TI
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             raise Failed(scrub(type(e).__name__), retryable=True)
 
-def gemini_once(key, prompt, aspect, refs):
+def gemini_once(key, prompt, aspect, refs, key_label='primary'):
     parts = [{'text': prompt}] + [{'inline_data': {'mime_type': mime(p), 'data': base64.b64encode(Path(p).read_bytes()).decode()}} for p in refs]
     body = {'contents': [{'parts': parts}], 'generationConfig': {'responseModalities': ['IMAGE'], 'imageConfig': {'aspectRatio': aspect}}}
     d = post(f'{GEMINI_BASE}/models/{GEMINI_MODEL}:generateContent', {'x-goog-api-key': key}, json.dumps(body).encode())
     for cand in d.get('candidates') or []:
         for part in (cand.get('content') or {}).get('parts') or []:
             inline = part.get('inlineData') or part.get('inline_data') or {}
-            if inline.get('data'): return base64.b64decode(inline['data'])
+            if inline.get('data'):
+                um = d.get('usageMetadata') if isinstance(d.get('usageMetadata'), dict) else {}
+                _set_usage({
+                    'provider': 'gemini', 'model': GEMINI_MODEL, 'key_label': key_label,
+                    'input_tokens': int(um.get('promptTokenCount') or 0),
+                    'output_tokens': int(um.get('candidatesTokenCount') or 0) + int(um.get('thoughtsTokenCount') or 0),
+                    'image_count': 1,
+                })
+                return base64.b64decode(inline['data'])
     raise Failed('没有返回图片（可能被安全策略拦截）')
 
 def gemini(prompt, aspect, refs):
@@ -117,13 +134,13 @@ def gemini(prompt, aspect, refs):
     notes = []
     for n, (label, key) in enumerate(keys):
         try:
-            return gemini_once(key, prompt, aspect, refs), ('' if label == 'primary' else label), notes
+            return gemini_once(key, prompt, aspect, refs, key_label=label), ('' if label == 'primary' else label), notes
         except Failed as e:
             notes.append(f'{label} 失败（{e}）' if len(keys) > 1 else str(e))
             if n + 1 == len(keys) or not (e.code in (401, 403, 429) or re.search(r'quota|billing|insufficient|resource_exhausted', f'{e.reason} {e}', re.I)):
                 raise Failed('；'.join(notes), code=e.code, reason=e.reason, retry_after=e.retry_after, retryable=e.retryable)
 
-def openai_once(key, prompt, aspect, refs):
+def openai_once(key, prompt, aspect, refs, key_label='primary'):
     fields = {'model': OPENAI_MODEL, 'prompt': prompt, 'size': OPENAI_SIZE.get(aspect, '1024x1024'), 'n': 1}   # JSON wants an integer n (OpenAI answers 400 invalid_type for "1")
     auth = {'Authorization': 'Bearer ' + key}
     if refs:   # image-to-image: the edits endpoint takes the reference images as files
@@ -135,6 +152,15 @@ def openai_once(key, prompt, aspect, refs):
         d = post(OPENAI_BASE + '/images/generations', auth, json.dumps(fields).encode())
     item = (d.get('data') or [{}])[0]
     if not item.get('b64_json'): raise Failed('没有返回图片')
+    u = d.get('usage') if isinstance(d.get('usage'), dict) else {}
+    det = u.get('input_tokens_details') if isinstance(u.get('input_tokens_details'), dict) else {}
+    _set_usage({
+        'provider': 'openai', 'model': OPENAI_MODEL, 'key_label': key_label,
+        'input_tokens': int(det.get('text_tokens') or u.get('input_tokens') or 0),
+        'image_input_tokens': int(det.get('image_tokens') or 0),
+        'image_output_tokens': int(u.get('output_tokens') or 0),
+        'image_count': 1,
+    })
     return base64.b64decode(item['b64_json'])
 
 def openai(prompt, aspect, refs):
@@ -144,7 +170,7 @@ def openai(prompt, aspect, refs):
     if not keys: raise Unavailable('未配置 H3_OPENAI_API_KEY')
     notes = []
     for n, (label, key) in enumerate(keys):
-        try: return openai_once(key, prompt, aspect, refs), label, notes
+        try: return openai_once(key, prompt, aspect, refs, key_label=label), label, notes
         except Failed as e:
             notes.append(f'{label} 失败（{e}）')
             if n + 1 == len(keys) or not (e.code in (401, 403, 429) or re.search(r'quota|billing|insufficient', f'{e.reason} {e}', re.I)):

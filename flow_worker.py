@@ -15,7 +15,7 @@ Quote only:   python3 flow_worker.py quote [seconds] [t2v|i2v|r2v]   (free: cap 
 import hashlib, json, os, re, secrets, shutil, signal, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
-import checkpoints, imgapi, media, refs, server, videoapi
+import checkpoints, director, imgapi, media, refs, server, usage_ledger, videoapi
 
 _venv = Path('/opt/h3-studio/flow-venv/bin/gflow')
 BIN = os.environ.get('H3_FLOW_BIN') or (str(_venv) if _venv.is_file() else 'gflow')   # deploy/install-flow.sh puts it in the venv
@@ -282,6 +282,21 @@ def ref_files(ids):
 def api_shots(c, jid, spec):
     return {r[0] for r in c.execute('SELECT shot FROM video_api_attempts WHERE job=? AND spec=?', (jid, spec))}
 
+def _record_usage(job, **kw):
+    try:
+        cols = job.keys() if hasattr(job, 'keys') else ()
+        with server.db() as c:
+            usage_ledger.record(
+                c,
+                job_id=job['id'],
+                visitor=job['visitor'] if 'visitor' in cols else None,
+                client_ip=job['client_ip'] if 'client_ip' in cols else None,
+                user_id=job['user_id'] if 'user_id' in cols else None,
+                **kw,
+            )
+    except Exception:
+        pass
+
 def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home=None, force_api=False, overflow_reason=''):
     eng = job_engine(job)
     if frame is None and shot.get('frame'): frame = ref_files([shot['frame']])[0]
@@ -307,8 +322,10 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
             with ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(videoapi.render, shot['prompt'], clip_len(shot['seconds']), aspect, RESOLUTION, frame, references, out)
                 while not wait([future], timeout=15).done: beat(job)
-                future.result()
+                uinfo = future.result() or {}
             _note_api_ok('video')
+            _record_usage(job, action='render_video', provider='gemini', model=uinfo.get('model') or videoapi.MODEL,
+                          key_label=uinfo.get('key_label') or 'primary', duration_sec=clip_len(shot['seconds']))
         except imgapi.Failed as exc:
             if exc.code in (400, 401, 403, 404, 429, 500, 502, 503):
                 # Confirmed rejected before generation/billing: free the reservation so Flow or a later retry can run this shot.
@@ -340,6 +357,9 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
             if eng == 'auto' and imgapi.gemini_key(): raise FlowUnavailable('Flow 未登录')
             if eng == 'flow': raise FlowUnavailable('Flow 未登录')
         render(job, clip_args(shot['seconds'], aspect, out, CAP, frame, references, profile=profile) + ['--', shot['prompt']], out, '视频生成', profile=profile, home=home)
+        sec_billed = clip_len(shot['seconds'])
+        _record_usage(job, action='render_video', provider='flow', model=MODEL, key_label=profile or PROFILE,
+                      duration_sec=sec_billed, flow_credits=director.flow_credits(sec_billed))
         return
     except ClipError as exc:
         if exc.auth_lost and not profile: set_auth(False, str(exc))
@@ -449,6 +469,8 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
         try:
             name, trail = imgapi.render(prompt, aspect, files, out, providers=providers)
             _note_api_ok('image')
+            u = imgapi.pop_usage() or {'provider': providers[0], 'model': imgapi.GEMINI_MODEL if providers[0] == 'gemini' else imgapi.OPENAI_MODEL, 'image_count': 1}
+            _record_usage(job, action='render_image', **u)
         except imgapi.Failed as f:
             if eng == 'auto' and getattr(f, 'retryable', False):
                 delay = _note_api_backoff('image', f.code, f.retry_after)
@@ -463,6 +485,7 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
             requested = scratch / 'flow.png'
             source = render(job, image_args(aspect, requested, files, profile=profile) + ['--', prompt], requested, '图片生成', profile=profile, home=home)
             imgapi.save_png(source, out)
+            _record_usage(job, action='render_image', provider='flow', model=IMAGE_MODEL, key_label=profile or PROFILE, image_count=1)
         except LeaseLost: raise
         except Exception as e:
             if eng == 'flow': raise
@@ -473,6 +496,8 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
             try:
                 name, trail = imgapi.render(prompt, aspect, files, out)
                 _note_api_ok('image')
+                u = imgapi.pop_usage() or {'provider': 'gemini', 'model': imgapi.GEMINI_MODEL, 'image_count': 1}
+                _record_usage(job, action='render_image', **u)
             except imgapi.Failed as f:
                 if eng == 'auto' and getattr(f, 'retryable', False):
                     delay = _note_api_backoff('image', f.code, f.retry_after)

@@ -30,10 +30,12 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
         body['generation_config'] = {'video_config': {'task': task}}
     payload = json.dumps(body).encode()
     response = None
-    for idx, (_, key) in enumerate(keys):
+    used_label = 'primary'
+    for idx, (label, key) in enumerate(keys):
         try:
             response = imgapi.post(imgapi.GEMINI_BASE + '/interactions', {'x-goog-api-key': key},
                                    payload, attempts=1, timeout=300)
+            used_label = label
             break
         except imgapi.Failed as exc:
             # Rotate to the next project key only on confirmed pre-charge auth/quota rejection.
@@ -53,5 +55,5 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
                     continue
                 if media.video_file(io.BytesIO(data), len(data)):
                     out.write_bytes(data)
-                    return
+                    return {'provider': 'gemini', 'model': MODEL, 'key_label': used_label, 'duration_sec': int(seconds)}
     raise imgapi.Failed('Gemini API 未交付有效 MP4，请核对本次生成记录')

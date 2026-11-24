@@ -1,0 +1,137 @@
+"""Usage ledger, USD pricing, admin username/password login, guest isolation, CSV export, and future user-claim migration."""
+import json
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import director
+import server
+import usage_ledger as ul
+
+
+def run():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        server.DATA = server.KEYS = root
+        server.setup()
+        (root / 'admin-key').write_text('legacy-secret')
+        (root / 'admin-users.json').write_text(json.dumps({
+            'alice': ul.make_password_hash('test-pass-123', iterations=10000),
+        }))
+
+        # 1. Credential verification (hashed username/password + legacy fallback, never accepts wrong password).
+        assert ul.verify_admin(root, 'alice', 'test-pass-123') is True
+        assert ul.verify_admin(root, 'alice', 'wrong-pass') is False
+        assert ul.verify_admin(root, 'bob', 'test-pass-123') is False
+        assert ul.verify_admin(root, '', 'legacy-secret') is True
+        assert ul.verify_admin(root, '', 'wrong') is False
+
+        # 2. Pricing math across all 5 billing channels.
+        assert ul.estimate_cost('gemini', 'gemini-omni-1.2-flash', duration_sec=10) == 0.7
+        assert ul.estimate_cost('gemini', 'gemini-omni-1.2-flash', duration_sec=15) == 1.05
+        assert ul.estimate_cost('gemini', 'gemini-nano-banana-2.1', input_tokens=0, output_tokens=1680, image_count=1) == 0.0504
+        assert ul.estimate_cost('openai', 'gpt-image-2.6-sunburst', input_tokens=1000, image_input_tokens=500, image_output_tokens=1000, image_count=1) == 0.039
+        assert ul.estimate_cost('vertex', 'gemini-3.8-flash', input_tokens=10000, output_tokens=2000) == 0.015
+        assert ul.estimate_cost('flow', 'omni-1.2-flash', duration_sec=15) == 0.0
+
+        # 3. Record usage events across multiple IPs & keys, verify aggregation + future visitor->user claim!
+        vis_a = server.digest('a' * 64)
+        vis_b = server.digest('b' * 64)
+        with server.db() as c:
+            c.execute("INSERT INTO jobs(id,visitor,client_ip,prompt,shots,seconds,state,progress,message,created,updated) VALUES('j1',?,'203.0.113.10','p','[]',15,'done',100,'ok',1,1)", (vis_a,))
+            c.execute("INSERT INTO topics(id,visitor,title,data,updated) VALUES('t1',?,'t','{}',1)", (vis_a,))
+            ul.record(c, action='render_video', provider='gemini', model='gemini-omni-1.2-flash', key_label='primary',
+                      visitor=vis_a, client_ip='203.0.113.10', job_id='j1', duration_sec=15)
+            ul.record(c, action='render_video', provider='flow', model='omni-1.2-flash', key_label='studio-server',
+                      visitor=vis_a, client_ip='203.0.113.10', job_id='j2', duration_sec=10, flow_credits=30)
+            ul.record(c, action='render_image', provider='gemini', model='gemini-nano-banana-2.1', key_label='key2',
+                      visitor=vis_b, client_ip='198.51.100.7', job_id='j3', output_tokens=1120, image_count=1)
+            ul.record(c, action='inspire', provider='vertex', model='gemini-3.8-flash', key_label='vertex',
+                      visitor=vis_b, client_ip='198.51.100.7', input_tokens=2000, output_tokens=1000)
+            s = ul.summary(c, days=7)
+            assert s['totals']['range']['videos'] == 2 and s['totals']['range']['videos_api'] == 1 and s['totals']['range']['videos_flow'] == 1, s['totals']
+            assert s['totals']['range']['images'] == 1 and s['totals']['range']['inspires'] == 1 and s['totals']['range']['flow_credits'] == 30
+            assert abs(s['totals']['range']['cost_usd'] - (1.05 + 0.0336 + 0.00525)) < 0.001, s['totals']
+            actors = {a['actor']: a for a in s['by_actor']}
+            assert '203.0.113.10' in actors and actors['203.0.113.10']['actor_type'] == 'ip'
+            assert '198.51.100.7' in actors and actors['198.51.100.7']['actor_type'] == 'ip'
+
+            # Simulate Phase-2 registration: visitor A registers as username 'helena' and claims all prior history!
+            c.execute("INSERT INTO users(id,username,password_hash,role,created) VALUES('u-1','helena','h','user',1)")
+            migrated = ul.claim_visitor(c, vis_a, 'u-1')
+            assert migrated == 4, migrated   # 1 job + 1 topic + 2 usage_events
+            s2 = ul.summary(c, days=7)
+            actors2 = {a['actor']: a for a in s2['by_actor']}
+            assert 'helena' in actors2 and actors2['helena']['actor_type'] == 'user' and '203.0.113.10' not in actors2, actors2
+            assert c.execute("SELECT user_id FROM jobs WHERE id='j1'").fetchone()[0] == 'u-1'
+            assert c.execute("SELECT user_id FROM topics WHERE id='t1'").fetchone()[0] == 'u-1'
+
+        # 4. HTTP endpoints: guest blocked (401), admin logs in with username+password, reads /api/admin/usage + CSV + /admin HTML.
+        http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        server.ORIGIN = f'http://127.0.0.1:{http.server_port}'
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        try:
+            def call(path, data=None, cookie='', status=200, extra=None):
+                hdr = {'Origin': server.ORIGIN, 'Content-Type': 'application/json', 'X-Real-IP': '192.0.2.55', **(extra or {})}
+                if cookie:
+                    hdr['Cookie'] = cookie
+                req = urllib.request.Request(server.ORIGIN + path, data=None if data is None else json.dumps(data).encode(), headers=hdr)
+                try:
+                    r = urllib.request.urlopen(req, timeout=10)
+                except urllib.error.HTTPError as e:
+                    r = e
+                raw = r.read()
+                assert r.code == status, (path, r.code, status, raw[:200])
+                return raw, r.headers
+
+            # Admin HTML & assets served cleanly without login; admin APIs reject anonymous guests.
+            html_body, _ = call('/admin')
+            assert b'admin.js' in html_body and b'loginForm' in html_body
+            call('/api/admin/me', status=401)
+            call('/api/admin/usage', status=401)
+            call('/api/admin/usage.csv', status=401)
+
+            # Wrong password fails with 401; correct username+password succeeds and sets h3_sid.
+            call('/api/login', {'username': 'alice', 'password': 'bad'}, status=401)
+            _, hdr = call('/api/login', {'username': 'alice', 'password': 'test-pass-123'}, status=200)
+            sid = hdr['Set-Cookie'].split(';')[0]
+            assert sid.startswith('h3_sid=')
+
+            me = json.loads(call('/api/admin/me', cookie=sid)[0])
+            assert me['ok'] is True and me['role'] == 'owner'
+
+            usage_json = json.loads(call('/api/admin/usage?days=7', cookie=sid)[0])
+            assert usage_json['totals']['range']['videos'] == 2 and any(x['actor'] == 'helena' for x in usage_json['by_actor'])
+            csv_raw, csv_hdr = call('/api/admin/usage.csv?days=7', cookie=sid)
+            assert 'text/csv' in csv_hdr['Content-Type'] and 'helena' in csv_raw.decode('utf-8-sig') and '198.51.100.7' in csv_raw.decode('utf-8-sig')
+
+            # /api/inspire automatically records a usage event tied to client_ip!
+            inspire_mock = json.dumps({
+                'topic_title': '测试', 'diagnosis': '诊断', 'style_anchor': '风格',
+                'directions': [
+                    {'tag': '角度', 'title': '方向一', 'why_unexpected': '意外', 'visual_metaphor': '画面',
+                     'hook_line': '金句', 'recommended_seconds': 15, 'image_prompt': '图', 'video_prompt': '片'},
+                    {'tag': '角度', 'title': '方向二', 'why_unexpected': '意外2', 'visual_metaphor': '画面2',
+                     'hook_line': '金句2', 'recommended_seconds': 10, 'image_prompt': '图2', 'video_prompt': '片2'},
+                ]
+            }, ensure_ascii=False)
+            def fake_text(*a, **kw):
+                director._set_usage('vertex', 'gemini-3.8-flash', 'vertex', {'promptTokenCount': 1200, 'candidatesTokenCount': 800})
+                return inspire_mock
+            with patch('director._call_text_model', side_effect=fake_text):
+                call('/api/inspire', {'brief': '测试发散计费'}, cookie='h3_vid=' + 'c' * 64, extra={'X-Real-IP': '198.51.100.99'})
+            usage_after = json.loads(call('/api/admin/usage?days=7', cookie=sid)[0])
+            assert any(x['actor'] == '198.51.100.99' and x['inspires'] == 1 for x in usage_after['by_actor']), usage_after['by_actor']
+        finally:
+            http.shutdown()
+            http.server_close()
+
+    print('PASS usage ledger, USD pricing, PBKDF2 admin auth, guest isolation, CSV export, inspire metering & visitor->user claim')
+
+
+if __name__ == '__main__':
+    run()
