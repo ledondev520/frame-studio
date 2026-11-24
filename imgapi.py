@@ -1,6 +1,6 @@
-"""Image fallbacks behind Flow Nano Banana: Gemini API, then OpenAI (primary key, then secondary key). The same prompt and the same
-reference images go to every step. Keys come from the environment or their env files, travel only as request headers, and are
-scrubbed from every message that leaves here; the job records at most 'primary' or 'secondary'."""
+"""Image fallbacks behind Flow Nano Banana: OpenAI (primary key, then secondary key), then Gemini API (Nano Banana 2.1). The same prompt
+and the same reference images go to every step. Keys come from the environment or their env files, travel only as request headers, and
+are scrubbed from every message that leaves here; the job records at most 'primary' or 'secondary'."""
 import base64, json, os, re, subprocess, threading, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 
@@ -186,8 +186,8 @@ def save_png(source, out):
         subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-i', str(source),
                         '-frames:v', '1', str(out)], check=True, capture_output=True)
 
-def render(prompt, aspect, refs, out, providers=('gemini', 'openai')):
-    """Try providers in order (default Gemini then OpenAI). Writes a PNG to `out`; returns (renderer display name, trail).
+def render(prompt, aspect, refs, out, providers=('openai', 'gemini')):
+    """Try providers in order (default OpenAI then Gemini). Writes a PNG to `out`; returns (renderer display name, trail).
     Raises Failed when none could."""
     steps = {'gemini': gemini, 'openai': openai}
     trail = []

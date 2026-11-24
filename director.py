@@ -166,12 +166,12 @@ def generate(url, key_path, body, emit):
         _set_usage('vertex', model_name, 'vertex', meta)
         return out
 
-def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought=None, with_thinking=False, location='global'):
+def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought=None, with_thinking=False, location='global', thinking_level='LOW'):
     host = 'aiplatform.googleapis.com' if location == 'global' else f'{location}-aiplatform.googleapis.com'
     url = f'https://{host}/v1/projects/{proj}/locations/{location}/publishers/google/models/{model_name}:generateContent'
     gcfg = {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}
     if with_thinking:
-        gcfg['thinkingConfig'] = {'thinkingLevel': 'LOW'}
+        gcfg['thinkingConfig'] = {'thinkingLevel': thinking_level}
     req_body = {**body, 'generationConfig': gcfg}
     if not on_raw:
         return generate(url, key_path, req_body, None)
@@ -523,7 +523,7 @@ def _call_text_model(keys, body, on_raw=None, on_thought=None):
     proj = _resolve_project(keys)
     if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
         try:
-            return _call_vertex_model(proj, key_path, MODEL, body, on_raw, on_thought, with_thinking=True)
+            return _call_vertex_model(proj, key_path, MODEL, body, on_raw, on_thought, with_thinking=True, thinking_level='MEDIUM')
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503, 504):
                 fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought)
