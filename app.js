@@ -20,6 +20,26 @@ const ICON_PATHS = {
   cornerDownRight: '<polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/>'
 };
 
+const MODEL_ICON_SVGS = {
+  banana: '<path d="M5.5 18.5C11.5 19.8 18.2 15.8 19.6 8.8c.2-1-.1-2-.6-2.8l-1.4.4c-.3 4.8-3.8 8.7-8.7 9.6-1.4.3-2.6.2-3.7-.1-.5 1-.3 2.1.3 2.6z" fill="#facc15" stroke="#ca8a04" stroke-width="1.4" stroke-linejoin="round"/><path d="M10.2 15.6c2.8-.8 5.2-2.8 6.4-5.4" stroke="#fef9c3" stroke-width="1.3" stroke-linecap="round"/><path d="M18.6 5.6l1.3-1.4" stroke="#78350f" stroke-width="2" stroke-linecap="round"/><circle cx="5.2" cy="17.2" r="1" fill="#78350f"/>',
+  sunburst: '<circle cx="12" cy="12" r="4.8" fill="#fbbf24" stroke="#ea580c" stroke-width="1.4"/><circle cx="10.7" cy="10.7" r="1.4" fill="#fef3c7"/><path d="M12 2.4v2.6M12 19v2.6M2.4 12H5M19 12h2.6M5.2 5.2l1.8 1.8M17 17l1.8 1.8M18.8 5.2L17 7M7 17l-1.8 1.8" stroke="#f59e0b" stroke-width="2" stroke-linecap="round"/>',
+  flash: '<path d="M13.6 2.5L5.8 13.1h5.4l-1.3 8.4 8.3-10.7h-5.4l.8-8.3z" fill="#facc15" stroke="#d97706" stroke-width="1.3" stroke-linejoin="round"/><path d="M12.2 6.2L8.9 11h2.4" stroke="#fef9c3" stroke-width="1.2" stroke-linecap="round"/>',
+  omni: '<circle cx="12" cy="12" r="7.2" fill="#34d399" fill-opacity=".22" stroke="#10b981" stroke-width="1.6"/><path d="M12 6.8l1.3 3.4 3.4 1.3-3.4 1.3-1.3 3.4-1.3-3.4-3.4-1.3 3.4-1.3z" fill="#10b981"/>',
+  h3: '<rect x="3.5" y="5.5" width="17" height="13" rx="3" fill="#34d399" fill-opacity=".2" stroke="#10b981" stroke-width="1.6"/><polygon points="10.2,9.2 15.6,12 10.2,14.8" fill="#10b981"/>'
+};
+
+function modelSvgIcon(name, size = 14) {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  s.setAttribute('viewBox', '0 0 24 24');
+  s.setAttribute('width', String(size));
+  s.setAttribute('height', String(size));
+  s.setAttribute('fill', 'none');
+  s.setAttribute('aria-hidden', 'true');
+  s.setAttribute('class', 'modelIcon');
+  s.innerHTML = MODEL_ICON_SVGS[name] || '';
+  return s;
+}
+
 function svgIcon(name, size = 14, cls = '') {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   s.setAttribute('viewBox', '0 0 24 24');
@@ -575,6 +595,39 @@ function displayModelName(raw) {
   return /^(?:Flow|Gemini\s+API|OpenAI|API)$/i.test(s) ? '' : s;
 }
 
+function modelBadgeSpec(raw) {
+  const full = displayModelName(raw);
+  if (!full) return null;
+  if (/nano\s*banana/i.test(full)) {
+    const ver = /\bpro\b/i.test(full) ? 'Pro' : (/\b(\d+(?:\.\d+)?)\b/.exec(full)?.[1] || '');
+    return { icon: 'banana', label: ver || 'Banana', full };
+  }
+  if (/gpt\s*image|sunburst/i.test(full)) {
+    const ver = /\b(\d+(?:\.\d+)?)\b/.exec(full)?.[1] || '';
+    return { icon: 'sunburst', label: ver || 'GPT', full };
+  }
+  if (/omni/i.test(full)) {
+    const ver = /\b(\d+(?:\.\d+)?)\b/.exec(full)?.[1] || '';
+    const isFlash = /flash/i.test(full);
+    return { icon: isFlash ? 'flash' : 'omni', label: ver || (isFlash ? 'Flash' : 'Omni'), full };
+  }
+  if (/^h3\b/i.test(full)) {
+    return { icon: 'h3', label: full, full };
+  }
+  return { icon: '', label: full, full };
+}
+
+function modelBadgeEl(raw, cls = 'micro', fallbackText = '') {
+  const spec = modelBadgeSpec(raw);
+  if (!spec) return fallbackText ? tx('span', fallbackText, cls) : null;
+  const el = tx('span', '', cls + (spec.icon ? ' modelBadge' : ''));
+  el.title = spec.full;
+  el.setAttribute('aria-label', spec.full);
+  if (spec.icon) el.append(modelSvgIcon(spec.icon, 14));
+  el.append(document.createTextNode(spec.label));
+  return el;
+}
+
 function cleanUserStatus(raw) {
   let s = String(raw || '').trim();
   if (!s) return '';
@@ -1093,12 +1146,42 @@ function syncComposerMeta() {
   $('clearPrompt').hidden = !len && !parentId;
 }
 
+let floatToastTimer = null;
+
+function showFloatToast(text, ms = 3600) {
+  let el = $('floatToast');
+  if (!text) {
+    if (el) el.hidden = true;
+    return;
+  }
+  if (!el) {
+    el = tx('div', '', 'floatToast');
+    el.id = 'floatToast';
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+    document.body.append(el);
+  }
+  el.textContent = text;
+  el.hidden = false;
+  clearTimeout(floatToastTimer);
+  floatToastTimer = setTimeout(() => { if (el) el.hidden = true; }, ms);
+}
+
 function showFormMsg(text, autoHideMs = 0) {
   clearTimeout(msgTimer);
-  $('workMsg').textContent = text || '';
+  const el = $('workMsg');
+  el.textContent = text || '';
+  if (text) {
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom < 0 || rect.top > window.innerHeight) {
+      showFloatToast(text, autoHideMs > 0 ? autoHideMs : 3800);
+    }
+  } else {
+    showFloatToast('');
+  }
   if (text && autoHideMs > 0) {
     msgTimer = setTimeout(() => {
-      if ($('workMsg').textContent === text) $('workMsg').textContent = '';
+      if (el.textContent === text) el.textContent = '';
     }, autoHideMs);
   }
 }
@@ -1355,12 +1438,25 @@ async function exploreDirections(parentDir = null, steerText = '') {
   renderStreamingPreview();
 
   try {
+    const branchRefs = [...refIds];
+    if (parentDir && branchRefs.length < 4) {
+      const parentImg = [...(parentDir.imageJobs || [])].reverse()
+        .map(x => findJobById(x.id))
+        .find(j => j && j.state === 'done' && j.media_ready);
+      if (parentImg) {
+        const tok = parentImg.watch_token || jobToken(parentImg.id);
+        try {
+          const refRes = await api('refs/from-job', { job_id: parentImg.id, ...(tok ? { watch_token: tok } : {}) });
+          if (refRes?.id && !branchRefs.includes(refRes.id)) branchRefs.push(refRes.id);
+        } catch {}
+      }
+    }
     const existingTitles = (topic.directions || []).map(d => d.title).filter(Boolean).slice(-24);
     const payload = {
       brief,
       lang,
       style: ($('styleAnchorInput')?.value || topic.styleAnchor || '').trim(),
-      refs: refIds,
+      refs: branchRefs.slice(0, 4),
       existing_titles: existingTitles,
       ...(steerText ? { steer: steerText.trim() } : {}),
       ...(parentDir ? {
@@ -1696,7 +1792,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
       btn.onclick = () => openPreview(j);
 
       const foot = tx('div', '', 'mediaTileFoot');
-      foot.append(tx('span', L('概念帧', 'Concept'), 'micro'));
+      foot.append(modelBadgeEl(j.gpu, 'micro', L('概念帧', 'Concept')));
       const acts = tx('span', '');
       acts.style.display = 'inline-flex';
       acts.style.gap = '4px';
@@ -1731,7 +1827,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
           : (cleanUserStatus(j?.message) || L(`概念图 · ${st}`, `Image · ${st}`));
       pend.append(tx('span', detail));
       const foot = tx('div', '', 'mediaTileFoot');
-      foot.append(tx('span', L('概念帧', 'Concept'), 'micro'));
+      foot.append(modelBadgeEl(j?.gpu, 'micro', L('概念帧', 'Concept')));
       const acts = tx('span', '');
       acts.style.display = 'inline-flex';
       acts.style.gap = '4px';
@@ -1782,7 +1878,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
       bindHoverWarm(posterWrap, j);
       posterWrap.append(poster, play);
       const foot = tx('div', '', 'mediaTileFoot');
-      foot.append(tx('span', displayModelName(j.gpu) || L('动态样片', 'Concept Reel'), 'micro'));
+      foot.append(modelBadgeEl(j.gpu, 'micro', L('动态样片', 'Concept Reel')));
       const acts = tx('span', '');
       acts.style.display = 'inline-flex';
       acts.style.gap = '6px';
@@ -1934,8 +2030,10 @@ function buildAngleCard(dir, childCount) {
 
   const vBox = tx('div', '', 'angleVisualBox');
   if (dir.visual_metaphor) vBox.append(tx('p', dir.visual_metaphor, 'angleVisual'));
-  if (dir.hook_line) vBox.append(tx('blockquote', L(`“${dir.hook_line}”`, `"${dir.hook_line}"`), 'angleHook'));
-  if (vBox.childElementCount) card.append(vBox);
+  const hookQuote = tx('blockquote', dir.hook_line ? L(`“${dir.hook_line}”`, `"${dir.hook_line}"`) : '', 'angleHook');
+  hookQuote.hidden = !dir.hook_line;
+  vBox.append(hookQuote);
+  if (dir.visual_metaphor || dir.hook_line) card.append(vBox);
 
   const mediaEl = buildDirectionMedia(dir);
   if (mediaEl) card.append(mediaEl);
@@ -1947,8 +2045,20 @@ function buildAngleCard(dir, childCount) {
     if (fold.open) openPromptDirs.add(dir.id);
     else openPromptDirs.delete(dir.id);
   };
-  fold.append(tx('summary', L('提示词', 'Prompts')));
+  fold.append(tx('summary', L('提示词与台词', 'Prompts & Line')));
   const foldBody = tx('div', '', 'anglePromptBody');
+  const hookLbl = tx('label', L('开场旁白 / 台词', 'Opening Voiceover / Line'));
+  const hookInp = document.createElement('input');
+  hookInp.type = 'text';
+  hookInp.maxLength = 400;
+  hookInp.placeholder = L('将作为开场原声旁白带入样片', 'Spoken naturally in the opening of the reel');
+  hookInp.value = dir.hook_line || '';
+  hookInp.oninput = () => {
+    dir.hook_line = hookInp.value.trim();
+    hookQuote.textContent = dir.hook_line ? L(`“${dir.hook_line}”`, `"${dir.hook_line}"`) : '';
+    hookQuote.hidden = !dir.hook_line;
+    changed();
+  };
   const imgLbl = tx('label', L('生图提示词', 'Image Prompt'));
   const imgTa = document.createElement('textarea');
   imgTa.rows = 2;
@@ -1959,7 +2069,7 @@ function buildAngleCard(dir, childCount) {
   vidTa.rows = 2;
   vidTa.value = dir.video_prompt || '';
   vidTa.oninput = () => { dir.video_prompt = vidTa.value; changed(); };
-  foldBody.append(imgLbl, imgTa, vidLbl, vidTa);
+  foldBody.append(hookLbl, hookInp, imgLbl, imgTa, vidLbl, vidTa);
   fold.append(foldBody);
   card.append(fold);
 
@@ -3091,20 +3201,21 @@ function buildJobCard(j) {
   const metaRow = tx('div', '', 'jobMetaRow');
   if (!isImage && j.parent) metaRow.append(tx('span', L('续拍', 'Sequel'), 'seqBadge'));
   const specs = tx('span', '', 'specGroup');
+  const modelRaw = isImage
+    ? (j.renderer === 'flow' ? j.gpu : '')
+    : (j.renderer === 'flow'
+        ? (j.gpu || flowInfo?.video || '')
+        : (j.quality === 'hd_fast' ? 'H3 · 768p' : j.quality === 'fast' ? 'H3 · 448p' : j.quality === 'hd' ? 'H3 · 768p' : 'H3'));
   const specItems = isImage
-    ? [
-        aspectLabel(inferAspectFromJob(j)),
-        j.renderer === 'flow' ? displayModelName(j.gpu) : ''
-      ].filter(Boolean)
+    ? [aspectLabel(inferAspectFromJob(j))]
     : [
         L((j.total_seconds || j.seconds) + ' 秒', (j.total_seconds || j.seconds) + 's'),
         j.shots?.length ? L(j.shots.length + ' 镜', j.shots.length + (j.shots.length === 1 ? ' shot' : ' shots')) : '',
-        j.precision === 'bf16' ? 'BF16' : '',
-        j.renderer === 'flow'
-          ? displayModelName(j.gpu || flowInfo?.video)
-          : (j.quality === 'hd_fast' ? 'H3 · 768p' : j.quality === 'fast' ? 'H3 · 448p' : j.quality === 'hd' ? 'H3 · 768p' : 'H3')
+        j.precision === 'bf16' ? 'BF16' : ''
       ].filter(Boolean);
   for (const item of specItems) specs.append(tx('span', item, 'spec'));
+  const modelChip = modelBadgeEl(modelRaw, 'spec');
+  if (modelChip) specs.append(modelChip);
   metaRow.append(specs);
   card.append(metaRow);
 
