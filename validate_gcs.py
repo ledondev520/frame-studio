@@ -219,6 +219,31 @@ def run():
                 st_d2, _, _ = post_raw('/api/director', json.dumps({'prompt': 'hi', 'seconds': 10}).encode(),
                                        {'Origin': server.ORIGIN, 'Content-Type': 'application/json', 'X-Real-IP': '10.0.0.9'})
                 assert st_d1 == 200 and st_d2 == 429
+
+            # 3e. 10GB local hot-cache LRU eviction only evicts synced non-active files, and checkpoint purge cleans >3d done jobs
+            media.path(root, j1).write_bytes(mp4)
+            os.utime(media.path(root, j1), (time.time() - 3600, time.time() - 3600))
+            os.utime(media.path(root, j2), (time.time() - 60, time.time() - 60))
+            j3 = 'cccccccccccccccccccccccccccccccc'
+            with server.db() as c:
+                c.execute("INSERT INTO jobs(id,state,shots,seconds,visitor,renderer,media_sha,created) VALUES(?,'done','[]',1,?,'flow',?,3)",
+                          (j3, server.digest(v1), sha))
+            media.path(root, j3).write_bytes(mp4)
+            os.utime(media.path(root, j3), (time.time() - 7200, time.time() - 7200))
+            # j3 is oldest on disk but NOT synced to GCS -> must NOT be evicted; j1 IS synced -> evicted; j2 kept within 90% target
+            ev = media.evict_local_cache(root, server.db, keys=root, max_bytes=int(len(mp4) * 2.5))
+            assert ev == 1 and not media.path(root, j1).exists() and media.path(root, j2).exists() and media.path(root, j3).exists()
+            # Checkpoint purge cleans >3d done job checkpoints while keeping recent ones
+            import checkpoints
+            cp_old = checkpoints.path(root, j1, 0, 'spec1'); cp_old.parent.mkdir(parents=True, exist_ok=True); cp_old.write_bytes(b'x')
+            cp_new = checkpoints.path(root, j2, 0, 'spec2'); cp_new.parent.mkdir(parents=True, exist_ok=True); cp_new.write_bytes(b'x')
+            with server.db() as c:
+                c.execute("UPDATE jobs SET updated=? WHERE id=?", (server.now() - 5 * 86400, j1))
+                c.execute("UPDATE jobs SET updated=? WHERE id=?", (server.now() - 3600, j2))
+                c.execute("INSERT INTO shot_checkpoints VALUES(?,0,'spec1','a',1,?)", (j1, server.now() - 5 * 86400))
+                c.execute("INSERT INTO shot_checkpoints VALUES(?,0,'spec2','b',1,?)", (j2, server.now() - 3600))
+                checkpoints.purge(c, root, days=3)
+            assert not cp_old.exists() and cp_new.exists()
         finally:
             http.shutdown()
             http.server_close()

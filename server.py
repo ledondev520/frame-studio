@@ -93,6 +93,7 @@ def setup():
   c.execute("UPDATE jobs SET renderer='flow' WHERE precision='image-bf16' AND renderer IS NULL AND state IN ('planning','queued','running')")
   c.row_factory=sqlite3.Row
   refs.purge(DATA,days=refs.RETENTION_DAYS,keep=_active_refs(c))
+  checkpoints.purge(c,DATA,days=3)
 VIDEO_ENGINES=('auto','flow','api','h3')
 IMAGE_ENGINES=('auto','flow','gemini','openai')
 class Problem(Exception):
@@ -267,6 +268,7 @@ def cleanup(c):
   removed=refs.purge(DATA,days=refs.RETENTION_DAYS,keep=_active_refs(c))
   if removed:c.executemany('DELETE FROM ref_owners WHERE id=?',[(rid,) for rid in removed])
   c.execute('DELETE FROM ref_owners WHERE created<?',(now()-refs.RETENTION_DAYS*86400,))
+  checkpoints.purge(c,DATA,days=3)
 plan_wake=threading.Event()
 _plan_lock=threading.Lock()
 _plan_active=set()

@@ -9,6 +9,31 @@ def setup(c):
  job TEXT,ix INTEGER,spec TEXT,sha TEXT,size INTEGER,created INTEGER,
  PRIMARY KEY(job,ix,spec))''')
 
+def purge(c,root,days=3):
+ """Remove shot checkpoint files for terminal jobs older than `days`."""
+ cutoff=int(time.time())-days*86400
+ rows=c.execute("""SELECT DISTINCT sc.job FROM shot_checkpoints sc
+  LEFT JOIN jobs j ON j.id=sc.job
+  WHERE (j.id IS NULL OR j.state IN ('done','failed','cancelled'))
+    AND COALESCE(j.updated, sc.created, 0) < ?""",(cutoff,)).fetchall()
+ removed=0
+ for r in rows:
+  jid=r[0]
+  d=root/'shot-checkpoints'/hashlib.sha256(jid.encode()).hexdigest()
+  if d.exists():shutil.rmtree(d,ignore_errors=True)
+  c.execute('DELETE FROM shot_checkpoints WHERE job=?',(jid,))
+  removed+=1
+ folder=root/'shot-checkpoints'
+ if folder.is_dir():
+  keep={hashlib.sha256(r[0].encode()).hexdigest() for r in c.execute("SELECT id FROM jobs WHERE state IN ('planning','queued','running')")}
+  for sub in folder.iterdir():
+   if sub.is_dir() and sub.name not in keep:
+    try:
+     if sub.stat().st_mtime<cutoff:
+      shutil.rmtree(sub,ignore_errors=True);removed+=1
+    except OSError:pass
+ return removed
+
 def spec(job):
  fields=('prompt','shots','seconds','quality','precision','route','parent','total_seconds')
  data={k:job[k] for k in fields}

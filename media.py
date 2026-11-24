@@ -5,6 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 import gcs_store
 
 MAX=512*1024*1024
+HOT_CACHE_MAX=int(os.environ.get('H3_LOCAL_CACHE_MAX_BYTES',str(10*1024**3)))
 SLOTS=threading.BoundedSemaphore(2)
 BUNDLE_SLOTS=threading.BoundedSemaphore(2)
 PREVIEW_WAKE=threading.Event()
@@ -352,10 +353,42 @@ def run_gcs_sync_once(data,db,keys=None):
     return False
  return False
 
+def evict_local_cache(data,db,keys=None,max_bytes=None):
+ """Keep local media+previews hot cache bounded when GCS backup is active; never evict unsynced or active-job files."""
+ if not gcs_store.enabled(keys):return 0
+ cap=HOT_CACHE_MAX if max_bytes is None else int(max_bytes)
+ if cap<=0:return 0
+ files=[];total=0
+ for sub in ('media','previews'):
+  folder=data/sub
+  if not folder.is_dir():continue
+  for fp in folder.iterdir():
+   if not fp.is_file() or fp.name.endswith('.part'):continue
+   try:st=fp.stat()
+   except OSError:continue
+   total+=st.st_size
+   files.append((max(st.st_atime,st.st_mtime),st.st_size,f'{sub}/{fp.name}',fp))
+ if total<=cap:return 0
+ with db() as c:
+  active={hashlib.sha256(r['id'].encode()).hexdigest() for r in c.execute("SELECT id FROM jobs WHERE state IN ('planning','queued','running')")}
+ target=int(cap*0.9);evicted=0
+ for _,sz,obj,fp in sorted(files,key=lambda x:x[0]):
+  if total<=target:break
+  if fp.name[:64] in active or not gcs_ready(data,obj,keys):continue
+  try:
+   fp.unlink(missing_ok=True);total-=sz;evicted+=1
+  except OSError:pass
+ return evicted
+
 def run_gcs_sync(data,db,keys=None):
+ last_evict=0.0
  while True:
   try:
    if gcs_store.enabled(keys) and run_gcs_sync_once(data,db,keys=keys):continue
+   if gcs_store.enabled(keys) and time.monotonic()-last_evict>=60:
+    last_evict=time.monotonic()
+    evicted=evict_local_cache(data,db,keys=keys)
+    if evicted:print('gcs hot-cache evicted=%d'%(evicted,),flush=True)
   except Exception as e:print('gcs sync failed:',type(e).__name__,flush=True)
   GCS_SYNC_WAKE.wait(12);GCS_SYNC_WAKE.clear()
 
