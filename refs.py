@@ -1,9 +1,9 @@
 """Reference images for Flow image-to-video, reference-to-video and image-to-image. Owner-only uploads, private files, no public URLs."""
 import os, re, secrets, time
-MAX=8*1024*1024
+MAX=32*1024*1024
 SIGNATURES={b'\x89PNG\r\n\x1a\n':'png',b'\xff\xd8\xff':'jpg'}
 def save_bytes(body,data,fail):
- if not 0<len(body)<=MAX:fail(413,'参考图需小于 8 MB')
+ if not 0<len(body)<=MAX:fail(413,'参考图需小于 32 MB')
  ext=next((e for sig,e in SIGNATURES.items() if body.startswith(sig)),None)
  if not ext:fail(415,'参考图需要 PNG 或 JPEG')
  folder=data/'refs';folder.mkdir(mode=0o700,exist_ok=True)
@@ -12,7 +12,7 @@ def save_bytes(body,data,fail):
  return {'id':rid,'bytes':len(body)}
 def save(handler,data,fail):
  n=int(handler.headers.get('Content-Length') or '0')
- if not 0<n<=MAX:fail(413,'参考图需小于 8 MB')
+ if not 0<n<=MAX:fail(413,'参考图需小于 32 MB')
  return save_bytes(handler.rfile.read(n),data,fail)
 def copy_file(source,data,fail):
  if not source or not source.is_file():fail(404,'原图文件不存在')
