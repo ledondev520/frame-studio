@@ -65,9 +65,7 @@ function setDraftStatus(key) {
 
 function updateThemeButton() {
   const btn = $('themeToggle');
-  const lbl = $('themeLabel');
   const isLight = theme === 'light';
-  if (lbl) lbl.textContent = isLight ? L('黑夜', 'Night') : L('白天', 'Day');
   if (btn) {
     const tip = isLight
       ? L('切换至黑夜模式', 'Switch to Night mode')

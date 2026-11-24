@@ -2218,12 +2218,25 @@ footer {
   .jobbarRight .quietTag { display: none; }
 }
 
-/* Top-right Theme & Language Toggle Buttons */
+/* Top-right Theme & Language Toggle Buttons + Brand Logo */
+.brandLogo {
+  width: 34px;
+  height: 34px;
+  object-fit: contain;
+  display: block;
+  flex-shrink: 0;
+}
 .topToggleBtn {
   gap: 5px;
   padding: 4px 10px;
   min-height: 28px;
   flex-shrink: 0;
+}
+.themeToggleBtn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  justify-content: center;
 }
 .themeIcon {
   display: block;
@@ -2251,23 +2264,25 @@ html[data-theme="light"] .iconSun { display: none; }
 }
 
 @media (max-width: 760px) {
+  .brandLogo { width: 30px; height: 30px; }
   .topRight { gap: 6px; min-width: 0; flex: 0 1 auto; }
   .topPillBtn, .topend { padding: 4px 8px; font-size: 12px; }
   .topPillBtn { flex-shrink: 0; }
   .topend { flex: 0 1 auto; min-width: 0; overflow: hidden; }
   .topToggleBtn { padding: 4px 8px; min-height: 27px; }
+  .themeToggleBtn { width: 27px; height: 27px; padding: 0; }
 }
 @media (max-width: 540px) {
   .top { gap: 5px; padding: 0 12px; }
   .brand { gap: 6px; }
+  .brandLogo { width: 27px; height: 27px; }
   .brandName { font-size: 15px; letter-spacing: 0; }
   .brandmark { width: 25px; height: 25px; font-size: 16px; line-height: 25px; border-radius: 7px; }
   .topRight { gap: 4px; }
   .topPillBtn, .topend { padding: 3px 6px; font-size: 11px; gap: 4px; }
   .topPillBtn b { padding: 0 4px; font-size: 10px; }
   .topToggleBtn { padding: 3px 6px; min-height: 25px; }
-  .topToggleBtn .toggleLabel { display: none; }
-  .topToggleBtn:not(.langToggleBtn) { width: 26px; padding: 0; justify-content: center; }
+  .themeToggleBtn { width: 26px; height: 26px; padding: 0; }
   .topend { max-width: 34vw; }
 }
 
