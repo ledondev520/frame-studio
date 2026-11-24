@@ -27,7 +27,11 @@ PORT=int(os.environ.get("STUDIO_PORT","18763"))
 def valid_origin(o):return bool(o) and (o==ORIGIN or o in ALLOWED_ORIGINS)
 MAX_PENDING=600
 MAX_VISITOR_PENDING=10
-MAX_IP_SUBMISSIONS=2000
+MAX_IP_SUBMISSIONS=30
+MAX_IP_DIRECTOR=60
+MAX_IP_INSPIRE=60
+MAX_IP_UPLOADS=60
+MAX_IP_TOPICS=120
 def key(n):return (KEYS/n).read_text().strip()
 def now():return int(time.time())
 def pack(x):return json.dumps(x,ensure_ascii=False,separators=(",",":"))
@@ -64,6 +68,7 @@ def setup():
   CREATE TABLE IF NOT EXISTS activations(digest TEXT PRIMARY KEY,expiry INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS sessions(digest TEXT PRIMARY KEY,expiry INTEGER);
   CREATE TABLE IF NOT EXISTS throttles(ip TEXT PRIMARY KEY,minute INTEGER,n INTEGER);
+  CREATE TABLE IF NOT EXISTS ref_owners(id TEXT PRIMARY KEY,visitor TEXT,created INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS topics(id TEXT PRIMARY KEY,visitor TEXT,title TEXT,data TEXT NOT NULL,updated INTEGER NOT NULL);
   CREATE INDEX IF NOT EXISTS job_queue ON jobs(state,created);
   CREATE INDEX IF NOT EXISTS topics_owner ON topics(visitor,updated DESC);
@@ -86,6 +91,8 @@ def setup():
    if k not in cols:c.execute('ALTER TABLE jobs ADD COLUMN '+k+' TEXT')
   # The GPU image path is gone: unfinished image jobs from it are rendered by Flow now.
   c.execute("UPDATE jobs SET renderer='flow' WHERE precision='image-bf16' AND renderer IS NULL AND state IN ('planning','queued','running')")
+  c.row_factory=sqlite3.Row
+  refs.purge(DATA,days=refs.RETENTION_DAYS,keep=_active_refs(c))
 VIDEO_ENGINES=('auto','flow','api','h3')
 IMAGE_ENGINES=('auto','flow','gemini','openai')
 class Problem(Exception):
@@ -103,13 +110,13 @@ def precision(d):
  return v
 def online_modes(c):
  return [r[0] for r in c.execute("SELECT DISTINCT COALESCE(m.precision,'quantized') FROM workers w LEFT JOIN worker_modes m ON m.id=w.id WHERE w.seen>?",(now()-100,))]
-def flow_state(c):
+def flow_state(c,public=False):
  # Written by flow_worker.py. Reports Flow sign-in and configured API engines (never keys).
  r=c.execute('SELECT * FROM flow_status WHERE id=1').fetchone()
  alive=bool(r and now()-r['seen']<120)
  cols=set(r.keys()) if r else set()
  accts=[]
- if r and 'accounts' in cols and r['accounts']:
+ if not public and r and 'accounts' in cols and r['accounts']:
   try:
    parsed=json.loads(r['accounts'])
    if isinstance(parsed,list):accts=parsed
@@ -119,8 +126,8 @@ def flow_state(c):
   'video_api':bool(alive and r['video_api']),
   'image_gemini':bool(alive and ('image_gemini' in cols and r['image_gemini'])),
   'image_openai':bool(alive and ('image_openai' in cols and r['image_openai'])),
-  'credits':r['credits'] if (r and 'credits' in cols and r['credits'] is not None) else None,
-  'credits_seen':r['credits_seen'] if (r and 'credits_seen' in cols and r['credits_seen'] is not None) else None,
+  'credits':None if public else (r['credits'] if (r and 'credits' in cols and r['credits'] is not None) else None),
+  'credits_seen':None if public else (r['credits_seen'] if (r and 'credits_seen' in cols and r['credits_seen'] is not None) else None),
   'accounts':accts if alive else [],
   'video':r['model'] if r else None,
   'image':r['image_model'] if r else None,
@@ -225,9 +232,41 @@ def load_topics(c,visitor):
   except Exception:pass
  return out
 _purged=[0]
+def _throttle(c,scope,ip_raw,limit,msg,window=3600):
+ ip=f'{scope}:{digest(ip_raw)}';bucket=now()//window
+ row=c.execute('SELECT minute,n FROM throttles WHERE ip=?',(ip,)).fetchone()
+ if row and row['minute']==bucket and row['n']>=limit:fail(429,msg)
+ c.execute('INSERT INTO throttles VALUES(?,?,1) ON CONFLICT(ip) DO UPDATE SET minute=excluded.minute,n=CASE WHEN minute=excluded.minute THEN n+1 ELSE 1 END',(ip,bucket))
+def _active_refs(c):
+ keep=set()
+ for r in c.execute("SELECT frame,refs,shots FROM jobs WHERE state IN ('planning','queued','running')"):
+  if r['frame']:keep.add(r['frame'])
+  for raw in (r['refs'],r['shots']):
+   if not raw:continue
+   try:arr=json.loads(raw)
+   except Exception:continue
+   if not isinstance(arr,list):continue
+   for item in arr:
+    if isinstance(item,str):keep.add(item)
+    elif isinstance(item,dict):
+     if item.get('frame'):keep.add(item['frame'])
+     for x in (item.get('refs') or []):
+      if isinstance(x,str):keep.add(x)
+ return keep
+def _bind_ref(c,rid,visitor):
+ if rid:c.execute('INSERT INTO ref_owners(id,visitor,created) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET visitor=excluded.visitor,created=excluded.created',(rid,visitor,now()))
+def _ref_allowed(c,rid,visitor):
+ if not refs.path(DATA,rid):return False
+ if visitor is None:return True
+ row=c.execute('SELECT visitor FROM ref_owners WHERE id=?',(rid,)).fetchone()
+ return row is None or row['visitor'] is None or row['visitor']==visitor
 def cleanup(c):
  fleet.requeue_expired(c,now());flow_fallback(c)
- if now()-_purged[0]>3600:_purged[0]=now();refs.purge(DATA)
+ if now()-_purged[0]>600:
+  _purged[0]=now()
+  removed=refs.purge(DATA,days=refs.RETENTION_DAYS,keep=_active_refs(c))
+  if removed:c.executemany('DELETE FROM ref_owners WHERE id=?',[(rid,) for rid in removed])
+  c.execute('DELETE FROM ref_owners WHERE created<?',(now()-refs.RETENTION_DAYS*86400,))
 plan_wake=threading.Event()
 _plan_lock=threading.Lock()
 _plan_active=set()
@@ -377,7 +416,19 @@ class Handler(BaseHTTPRequestHandler):
   if p=='/api/health' and self.command in ('GET','HEAD'):return self.send(200,{'ok':True,'service':'minimax-h3-studio','flow':flow_health(),'gcs':gcs_store.enabled(KEYS)})
   if p=='/api/upload' and self.command=='POST':
    if not valid_origin(self.headers.get('Origin')):fail(403,'来源不匹配')
-   return self.send(200,refs.save(self,DATA,fail))
+   at_root=self.headers.get('X-Studio-Root')=='1' or self.headers.get('Origin')==PUBLIC_ORIGIN
+   cookie_path='/' if at_root else f'{PREFIX}/'
+   cookie_attr=f'; Path={cookie_path}; HttpOnly; SameSite=Strict'+('; Secure' if ORIGIN.startswith('https:') else '')
+   extra_hdr=None
+   with db() as c:
+    try:visitor=self.visitor(c)
+    except Problem:
+     new_tok=secrets.token_hex(32);visitor=digest(new_tok);extra_hdr={'Set-Cookie':f'h3_vid={new_tok}; Max-Age=15552000'+cookie_attr}
+    if visitor is not None:
+     _throttle(c,'upload',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_UPLOADS,'本小时上传参考图较多，请稍后再试。')
+   out=refs.save(self,DATA,fail)
+   with db() as c:_bind_ref(c,out.get('id'),visitor)
+   return self.send(200,out,hdr=extra_hdr)
   if self.command=='POST':
    length=int(self.headers.get('Content-Length') or '0')
    if not 0<=length<=512000:fail(413,'内容过长')
@@ -468,6 +519,9 @@ class Handler(BaseHTTPRequestHandler):
    return self.send(200,out)
   if self.command=='POST' and not valid_origin(self.headers.get('Origin')):fail(403,'来源不匹配')
   if p=='/api/director' and self.command=='POST':
+   with db() as c:
+    try:self.session(c)
+    except Problem:_throttle(c,'director',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_DIRECTOR,'本小时分镜编排次数较多，请稍后再试。')
    if self.headers.get('Accept')!='application/x-ndjson':return self.send(200,director.plan(d,KEYS,fail))
    start=time.monotonic();first=None;started=False
    def event(obj):
@@ -490,11 +544,14 @@ class Handler(BaseHTTPRequestHandler):
     event({'type':'error','error':str(e) if isinstance(e,Problem) else '分镜输出中断，请重试。'})
    return
   if p=='/api/inspire' and self.command=='POST':
-   ip='inspire:'+digest(self.headers.get('X-Real-IP') or self.client_address[0]);bucket=now()//3600
    with db() as c:
-    lim=c.execute('SELECT minute,n FROM throttles WHERE ip=?',(ip,)).fetchone()
-    if lim and lim['minute']==bucket and lim['n']>=900:fail(429,'本小时创意发散次数较多，请稍后再试。')
-    c.execute('INSERT INTO throttles VALUES(?,?,1) ON CONFLICT(ip) DO UPDATE SET minute=excluded.minute,n=CASE WHEN minute=excluded.minute THEN n+1 ELSE 1 END',(ip,bucket))
+    try:visitor=self.visitor(c)
+    except Problem:visitor='__anon__'
+    if visitor is not None:
+     _throttle(c,'inspire',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_INSPIRE,'本小时创意发散次数较多，请稍后再试。')
+    raw_refs=d.get('refs') if isinstance(d.get('refs'),list) else []
+    if any(not _ref_allowed(c,s(x,32),None if visitor is None else visitor) for x in raw_refs[:4] if s(x,32)):
+     fail(400,'参考图无效或已过期，请重新上传')
    if self.headers.get('Accept')!='application/x-ndjson':
     return self.send(200,director.inspire(d,KEYS,fail,data=DATA))
    started=False
@@ -519,7 +576,7 @@ class Handler(BaseHTTPRequestHandler):
     try: self.visitor(c)
     except Problem:
      tok=secrets.token_hex(32);wr=c.execute('SELECT gpu,seen FROM workers ORDER BY seen DESC LIMIT 1').fetchone()
-     return self.send(200,{'role':'guest','jobs':[],'topics':[],'draft':None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c),'now':now()},hdr={'Set-Cookie':f'h3_vid={tok}; Max-Age=15552000'+cookie_attr})
+     return self.send(200,{'role':'guest','jobs':[],'topics':[],'draft':None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c,public=True),'now':now()},hdr={'Set-Cookie':f'h3_vid={tok}; Max-Age=15552000'+cookie_attr})
   if p=='/api/activate' and self.command=='POST':
    raw=s(d.get('token'),180)
    with db() as c:
@@ -563,8 +620,10 @@ class Handler(BaseHTTPRequestHandler):
     vrows=c.execute("SELECT rowid,* FROM jobs WHERE (? IS NULL OR visitor=?) AND COALESCE(precision,'quantized')!='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,visitor)).fetchall()
     irows=c.execute("SELECT rowid,* FROM jobs WHERE (? IS NULL OR visitor=?) AND precision='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,visitor)).fetchall()
     rows=sorted([*vrows,*irows],key=lambda r:(r['created'] or 0,r['rowid']),reverse=True)
-    out={'role':'guest' if visitor else 'owner','jobs':[jobrow(r,c=c) for r in rows],'job_totals':totals,'topics':load_topics(c,visitor),'draft':json.loads(dr['data']) if dr and not visitor else None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c),'now':now()}
+    out={'role':'guest' if visitor else 'owner','jobs':[jobrow(r,c=c) for r in rows],'job_totals':totals,'topics':load_topics(c,visitor),'draft':json.loads(dr['data']) if dr and not visitor else None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c,public=bool(visitor)),'now':now()}
    elif p=='/api/topics/save' and self.command=='POST':
+    if visitor is not None:
+     _throttle(c,'topics',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_TOPICS,'保存主题过于频繁，请稍后再试。')
     topic=d.get('topic')
     if not isinstance(topic,dict):fail(400,'主题格式有误')
     tid=s(topic.get('id') or d.get('id'),80)
@@ -593,6 +652,7 @@ class Handler(BaseHTTPRequestHandler):
     src=media.ensure_local(DATA,r,KEYS)
     if not src:fail(409,'图片尚未就绪')
     out=refs.copy_file(src,DATA,fail)
+    _bind_ref(c,out.get('id'),visitor)
    elif p=='/api/devices/link' and self.command=='POST':
     token=secrets.token_urlsafe(36);exp=now()+600
     c.execute('DELETE FROM activations WHERE expiry<=?',(now(),));c.execute('INSERT INTO activations VALUES(?,?)',(digest(token),exp))
@@ -638,7 +698,7 @@ class Handler(BaseHTTPRequestHandler):
       sf=s(item.get('frame'),32) or None
       sr=[s(x,32) for x in item['refs'][:9]] if isinstance(item.get('refs'),list) else []
       if sf and sr:fail(400,'单镜首帧图与参考图不能同时使用')
-      if len(sr)>7 or not all(refs.path(DATA,x) for x in [sf,*sr] if x):fail(400,'分镜参考图无效或已过期，请重新上传')
+      if len(sr)>7 or not all(_ref_allowed(c,x,visitor) for x in [sf,*sr] if x):fail(400,'分镜参考图无效或已过期，请重新上传')
       if sf:sh['frame']=sf
       if sr:sh['refs']=sr
       custom_shots.append(sh)
@@ -658,16 +718,13 @@ class Handler(BaseHTTPRequestHandler):
     if not r:
      if c.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('planning','queued','running')").fetchone()[0]>=MAX_PENDING:fail(429,'队列已满，请稍后再试')
      if visitor:
-      ip='public:'+digest(self.headers.get('X-Real-IP') or self.client_address[0]);bucket=now()//3600
-      limit=c.execute('SELECT minute,n FROM throttles WHERE ip=?',(ip,)).fetchone()
-      if limit and limit['minute']==bucket and limit['n']>=MAX_IP_SUBMISSIONS:fail(429,'本小时提交较多，请稍后再试。')
+      _throttle(c,'public',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_SUBMISSIONS,'本小时提交较多，请稍后再试。')
       if c.execute("SELECT COUNT(*) FROM jobs WHERE visitor=? AND state IN ('planning','queued','running')",(visitor,)).fetchone()[0]>=MAX_VISITOR_PENDING:fail(429,f'已有 {MAX_VISITOR_PENDING} 个任务等待或生成，请等任务完成后再提交。')
-      c.execute('INSERT INTO throttles VALUES(?,?,1) ON CONFLICT(ip) DO UPDATE SET minute=excluded.minute,n=CASE WHEN minute=excluded.minute THEN n+1 ELSE 1 END',(ip,bucket))
      frame=s(d.get('frame'),32) or None;rl=[s(x,32) for x in d['refs'][:9]] if isinstance(d.get('refs'),list) else []
      if frame or rl:
       if parent:fail(400,'续拍暂不支持参考图')
       if frame and (kind=='image' or rl):fail(400,'首帧图只用于视频，且不能与参考图同时使用')
-      if len(rl)>(7 if kind=='video' else 4) or not all(refs.path(DATA,x) for x in [frame,*rl] if x):fail(400,'参考图无效或已过期，请重新上传')
+      if len(rl)>(7 if kind=='video' else 4) or not all(_ref_allowed(c,x,visitor) for x in [frame,*rl] if x):fail(400,'参考图无效或已过期，请重新上传')
      has_shot_refs=bool(custom_shots and any(sh.get('frame') or sh.get('refs') for sh in custom_shots))
      if kind=='video' and engine=='h3' and (frame or rl or has_shot_refs):fail(400,'参考图不支持 H3 GPU，请改选「自动」、Flow 或 Gemini API。')
      rd=pick_renderer(c,kind,visitor,parent,engine)
@@ -712,7 +769,7 @@ class Handler(BaseHTTPRequestHandler):
     if not re.fullmatch(r'[a-zA-Z0-9-]{16,100}',req):fail(400,'请求编号无效')
     parent=s(d.get('parent'),100) or None; brief=prompt
     if parent:
-     source=c.execute('SELECT prompt FROM jobs WHERE id=?',(parent,)).fetchone()
+     source=c.execute('SELECT prompt FROM jobs WHERE id=? AND (? IS NULL OR visitor=?)',(parent,visitor,visitor)).fetchone()
      if source is None:fail(404,'上一版记录不存在')
      prompt='上一版创意：'+source['prompt'][-3600:]+'。本次修改，以本轮要求为准：'+brief
     r=c.execute('SELECT * FROM jobs WHERE request=?',(req,)).fetchone()
@@ -720,6 +777,9 @@ class Handler(BaseHTTPRequestHandler):
     if r and ((r['precision'] or 'quantized')!=mode or (r['engine'] or 'auto')!=engine or (r['audio_mode'] or 'original')!=audio_mode or (r['quality'] or 'standard')!=quality or r['parent']!=parent or r['prompt']!=prompt or json.loads(r['shots'])!=shots or r['seconds']!=sec):fail(409,'同一请求编号的内容不同')
     if not r:
      if c.execute("SELECT count(*) FROM jobs WHERE state IN ('planning','queued','running')").fetchone()[0]>=MAX_PENDING:fail(429,'队列已满，请稍后再试')
+     if visitor:
+      _throttle(c,'public',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_SUBMISSIONS,'本小时提交较多，请稍后再试。')
+      if c.execute("SELECT COUNT(*) FROM jobs WHERE visitor=? AND state IN ('planning','queued','running')",(visitor,)).fetchone()[0]>=MAX_VISITOR_PENDING:fail(429,f'已有 {MAX_VISITOR_PENDING} 个任务等待或生成，请等任务完成后再提交。')
      jid=uuid.uuid4().hex;rd=pick_renderer(c,'video',visitor,parent,engine) if mode=='quantized' else 'h3'
      c.execute("INSERT INTO jobs(id,visitor,request,prompt,shots,seconds,state,progress,message,created,updated) VALUES(?,?,?,?,?,?,'queued',0,?,?,?)",(jid,visitor,req,prompt,pack(shots),sec,'已保存，等待 '+('Gemini API' if engine=='api' else 'Flow' if rd=='flow' else 'GPU'),now(),now()));c.execute('UPDATE jobs SET parent=?,brief=?,quality=?,audio_mode=?,precision=?,renderer=?,engine=? WHERE id=?',(parent,brief,quality,audio_mode,mode,rd,engine,jid));r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
     out={'job':jobrow(r,c=c)}

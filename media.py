@@ -6,6 +6,7 @@ import gcs_store
 
 MAX=512*1024*1024
 SLOTS=threading.BoundedSemaphore(2)
+BUNDLE_SLOTS=threading.BoundedSemaphore(2)
 PREVIEW_WAKE=threading.Event()
 GCS_SYNC_WAKE=threading.Event()
 _PREVIEW_LOCK=threading.Lock()
@@ -376,6 +377,7 @@ def serve_bundle(h,jids,tokens,data,db,fail,valid_watch,keys=None):
    if not allowed:continue
    selected.append(dict(r))
  if not selected:fail(404,'没有可打包下载的已完成作品')
+ if not BUNDLE_SLOTS.acquire(blocking=False):fail(429,'正在打包其他作品，请稍后重试')
  tmp=None;total=0
  try:
   with tempfile.NamedTemporaryFile(prefix='bundle-',suffix='.zip',delete=False) as tf:
@@ -404,6 +406,7 @@ def serve_bundle(h,jids,tokens,data,db,fail,valid_watch,keys=None):
     shutil.copyfileobj(f,h.wfile,262144)
  finally:
   if tmp:tmp.unlink(missing_ok=True)
+  BUNDLE_SLOTS.release()
 
 def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False,ver='',keys=None):
  with db() as c:

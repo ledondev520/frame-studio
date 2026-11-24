@@ -163,6 +163,62 @@ def run():
             # CSP allows storage.googleapis.com
             st_i, ihdrs, _ = req('/index.html')
             assert st_i == 200 and 'https://storage.googleapis.com' in ihdrs['Content-Security-Policy']
+
+            # 3d. Anonymous upload binding (ref_owners), 1-day retention with active-job keep, /api/jobs IDOR + throttle, guest flow privacy
+            import os, time, refs
+            png_bytes = b'\x89PNG\r\n\x1a\n' + b'\x00' * 32
+            def post_raw(path, data, headers):
+                r = urllib.request.Request(base + path, data=data, headers=headers, method='POST')
+                try:
+                    resp = opener.open(r, timeout=10)
+                    return resp.status, dict(resp.headers), resp.read()
+                except urllib.error.HTTPError as e:
+                    return e.code, dict(e.headers), e.read()
+
+            st_u, _, ubody = post_raw('/api/upload', png_bytes, {
+                'Origin': server.ORIGIN, 'Cookie': 'h3_vid=' + v1, 'Content-Type': 'image/png', 'X-Real-IP': '10.0.0.1',
+            })
+            assert st_u == 200
+            rid1 = json.loads(ubody)['id']
+            assert refs.path(root, rid1) is not None
+            # Visitor v2 cannot use visitor v1's uploaded ref in /api/create
+            st_steal, _, _ = post_raw('/api/create', json.dumps({
+                'kind': 'video', 'prompt': 'steal ref', 'seconds': 10, 'request_id': 'steal-req-00000001', 'frame': rid1,
+            }).encode(), {'Origin': server.ORIGIN, 'Cookie': 'h3_vid=' + v2, 'Content-Type': 'application/json', 'X-Real-IP': '10.0.0.2'})
+            assert st_steal == 400
+            # Visitor v2 cannot read visitor v1's job prompt via /api/jobs parent IDOR
+            st_idor, _, _ = post_raw('/api/jobs', json.dumps({
+                'prompt': 'steal parent', 'seconds': 10, 'shots': [{'prompt': 'a', 'seconds': 10}],
+                'request_id': 'idor-req-000000001', 'parent': j1,
+            }).encode(), {'Origin': server.ORIGIN, 'Cookie': 'h3_vid=' + v2, 'Content-Type': 'application/json', 'X-Real-IP': '10.0.0.2'})
+            assert st_idor == 404
+            # Guest /api/state hides internal flow accounts and credit balance; owner sees them
+            with server.db() as c:
+                c.execute("INSERT OR REPLACE INTO flow_status(id,seen,auth,model,image_model,cap,message,credits,credits_seen,accounts) VALUES(1,?,1,'m','im',1,'',9999,?,?)",
+                          (server.now(), server.now(), json.dumps([{'name': 'acct1', 'online': True, 'credits': 9999}])))
+                c.execute("INSERT INTO sessions VALUES(?,?)", (server.digest('owner-tok-gcs'), server.now() + 3600))
+            st_gs, _, gs_body = req('/api/state', {'Cookie': 'h3_vid=' + v1})
+            gs = json.loads(gs_body)['flow']
+            assert st_gs == 200 and gs['online'] is True and gs['credits'] is None and gs['accounts'] == []
+            st_os, _, os_body = req('/api/state', {'Cookie': 'h3_sid=owner-tok-gcs'})
+            os_fl = json.loads(os_body)['flow']
+            assert st_os == 200 and os_fl['credits'] == 9999 and len(os_fl['accounts']) == 1
+            # 1-day retention purges old unused ref while preserving protected active-job ref
+            rid2 = json.loads(post_raw('/api/upload', png_bytes, {
+                'Origin': server.ORIGIN, 'Cookie': 'h3_vid=' + v1, 'Content-Type': 'image/png', 'X-Real-IP': '10.0.0.1',
+            })[2])['id']
+            old_ts = time.time() - 2 * 86400
+            for p_ in (refs.path(root, rid1), refs.path(root, rid2)):
+                os.utime(p_, (old_ts, old_ts))
+            removed = refs.purge(root, days=1, keep={rid2})
+            assert rid1 in removed and refs.path(root, rid1) is None and refs.path(root, rid2) is not None
+            # Anonymous /api/director rate limit works
+            with patch.object(server, 'MAX_IP_DIRECTOR', 1), patch.object(server.director, 'plan', return_value={'shots': [{'prompt': 'p', 'seconds': 10}], 'route': 'story', 'model': 'm', 'quality': 'standard'}):
+                st_d1, _, _ = post_raw('/api/director', json.dumps({'prompt': 'hi', 'seconds': 10}).encode(),
+                                       {'Origin': server.ORIGIN, 'Content-Type': 'application/json', 'X-Real-IP': '10.0.0.9'})
+                st_d2, _, _ = post_raw('/api/director', json.dumps({'prompt': 'hi', 'seconds': 10}).encode(),
+                                       {'Origin': server.ORIGIN, 'Content-Type': 'application/json', 'X-Real-IP': '10.0.0.9'})
+                assert st_d1 == 200 and st_d2 == 429
         finally:
             http.shutdown()
             http.server_close()
