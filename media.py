@@ -1,25 +1,39 @@
-"""Private MP4 and PNG copies. No public storage URLs; Drive remains the source of record."""
-import contextlib, hashlib, os, re, shutil, subprocess, tempfile, threading, time, zlib
+"""Private MP4 and PNG copies with optional GCS Signed URL offload and ZIP bundling."""
+import contextlib, hashlib, os, re, shutil, subprocess, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+import gcs_store
 
 MAX=512*1024*1024
 SLOTS=threading.BoundedSemaphore(2)
 PREVIEW_WAKE=threading.Event()
+GCS_SYNC_WAKE=threading.Event()
 _PREVIEW_LOCK=threading.Lock()
 _PREVIEW_ACTIVE=set()
 def initialize(data):
  directory=data/'media';directory.mkdir(mode=0o700,exist_ok=True)
  (data/'previews').mkdir(mode=0o700,exist_ok=True)
+ (data/'gcs-synced').mkdir(mode=0o700,exist_ok=True)
  for tmp in [*directory.glob('put-*.part'),*(data/'previews').glob('*.part')]:
   if tmp.stat().st_mtime<time.time()-3600:tmp.unlink(missing_ok=True)
 def driveid(r):
  m=re.fullmatch(r'https://drive\.google\.com/file/d/([A-Za-z0-9_-]{10,160})/view(?:\?usp=(?:sharing|drive_link))?',r['result'] or '')
  return m.group(1) if m and r['state']=='done' else None
-def local(r):return 'renderer' in r.keys() and r['renderer']=='flow' and r['state']=='done'  # rendered on the VPS itself: no Drive copy to sync
+def gcs_uri(r):
+ return gcs_store.parse_uri(r['result']) if r and r['state']=='done' else None
+def local(r):return ('renderer' in r.keys() and r['renderer']=='flow' and r['state']=='done') or bool(gcs_uri(r))
 def image_job(r):return 'precision' in r.keys() and r['precision']=='image-bf16'
 def path(data,id,image=False):return data/'media'/(hashlib.sha256(id.encode()).hexdigest()+('.png' if image else '.mp4'))
-def ready(data,r):return bool(r['media_sha'] and path(data,r['id'],image_job(r)).is_file())
+def media_object(jid,image=False):return 'media/'+hashlib.sha256(jid.encode()).hexdigest()+('.png' if image else '.mp4')
+def _sync_marker(data,obj):return data/'gcs-synced'/(hashlib.sha256(obj.encode()).hexdigest()+'.ok')
+def gcs_ready(data,obj,keys=None):return gcs_store.enabled(keys) and _sync_marker(data,obj).is_file()
+def _mark_synced(data,obj):
+ d=data/'gcs-synced';d.mkdir(mode=0o700,exist_ok=True)
+ _sync_marker(data,obj).write_text(obj+'\n')
+def ready(data,r,keys=None):
+ if not r['media_sha']:
+  return bool(gcs_uri(r) and gcs_store.enabled(keys))
+ return path(data,r['id'],image_job(r)).is_file() or gcs_ready(data,media_object(r['id'],image_job(r)),keys) or bool(gcs_uri(r) and gcs_store.enabled(keys))
 def preview_path(data,r):
  return data/'previews'/(hashlib.sha256(r['id'].encode()).hexdigest()+'-'+r['media_sha']+'-v2.mp4')
 def thumb_path(data,r,size='sm'):
@@ -29,10 +43,12 @@ def strip_path(data,r):
  return data/'previews'/(hashlib.sha256(r['id'].encode()).hexdigest()+'-'+r['media_sha']+'-strip-v1.jpg')
 def _cache_hdr(ver,sha,fallback):
  return 'private, max-age=31536000, immutable' if (ver and sha and (ver==sha or ver==sha[:12])) else fallback
-def preview_status(data,r):
- if ('precision' in r.keys() and r['precision']=='image-bf16') or not ready(data,r):return None
+def preview_status(data,r,keys=None):
+ if ('precision' in r.keys() and r['precision']=='image-bf16') or not ready(data,r,keys):return None
+ if not r['media_sha']:return 'pending'
  p=preview_path(data,r)
- return 'ready' if p.is_file() else 'failed' if p.with_suffix('.failed').exists() else 'pending'
+ obj='previews/'+p.name
+ return 'ready' if (p.is_file() or gcs_ready(data,obj,keys)) else 'failed' if p.with_suffix('.failed').exists() else 'pending'
 
 def make_strip(data,r):
  if image_job(r):return None
@@ -101,6 +117,7 @@ def make_preview(data,r):
   # Pre-warm poster and 6-frame storyboard strip in background so first visitor hits disk cache.
   make_thumb(data,r,'sm')
   make_strip(data,r)
+  GCS_SYNC_WAKE.set()
  except (OSError,ValueError,subprocess.SubprocessError) as e:
   dest.with_suffix('.failed').touch()
   print('preview failed job=%s type=%s'%(r['id'],type(e).__name__),flush=True)
@@ -233,6 +250,7 @@ def put(h,jid,data,db,worker,fail):
     os.replace(tmp,path(data,jid,is_image))
     c.execute('UPDATE jobs SET media_sha=? WHERE id=?',(got,jid))
     if not is_image:PREVIEW_WAKE.set()
+    GCS_SYNC_WAKE.set()
   return h.send(200,{'ok':True,'bytes':n,'sha256':got})
  finally:
   if tmp:tmp.unlink(missing_ok=True)
@@ -248,16 +266,147 @@ def _etag_match(header,etag):
   if tok==norm:return True
  return False
 
-def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False,ver=''):
+def _redirect_gcs(h,obj,bucket=None,keys=None,download_name=None,cc='private, max-age=300'):
+ disp=f'attachment; filename="{download_name}"' if download_name else None
+ url=gcs_store.sign_url(obj,method='GET',expires=3600,disposition=disp,bucket=bucket,keys=keys)
+ h.send_response(302)
+ h.send_header('Location',url)
+ h.send_header('Content-Length','0')
+ h.send_header('Cache-Control',cc)
+ h.send_header('X-Content-Type-Options','nosniff')
+ h.end_headers()
+
+def ensure_local(data,r,keys=None):
+ is_img=image_job(r);dst=path(data,r['id'],is_img)
+ if dst.is_file():return dst
+ if not gcs_store.enabled(keys):return None
+ uri=gcs_uri(r)
+ b,obj=uri if uri else (None,media_object(r['id'],is_img))
+ if not uri and not gcs_ready(data,obj,keys):return None
+ gcs_store.download_to(obj,dst,bucket=b,keys=keys)
+ return dst if dst.is_file() else None
+
+def run_gcs_sync_once(data,db,keys=None):
+ if not gcs_store.enabled(keys):return False
+ with db() as c:
+  # 1) Pull H3 GPU direct-to-GCS deliveries once so media_sha, preview, thumb, and strip are generated.
+  raw_gcs=c.execute("SELECT id,result,state,precision,seconds,media_sha FROM jobs WHERE state='done' AND media_sha IS NULL AND result LIKE 'gcs://%' ORDER BY created DESC LIMIT 4").fetchall()
+ for r in raw_gcs:
+  uri=gcs_uri(r)
+  if not uri:continue
+  b,obj=uri;is_img=image_job(r);dst=path(data,r['id'],is_img)
+  try:
+   if not dst.is_file():gcs_store.download_to(obj,dst,bucket=b,keys=keys)
+   n=dst.stat().st_size
+   with dst.open('rb') as f:
+    if not (png_file(f,n) if is_img else video_file(f,n)):raise ValueError('Invalid GCS media')
+    f.seek(0);sha=hashlib.file_digest(f,'sha256').hexdigest()
+   with db() as c:
+    c.execute("UPDATE jobs SET media_sha=? WHERE id=? AND media_sha IS NULL",(sha,r['id']))
+   _mark_synced(data,obj)
+   if not is_img:PREVIEW_WAKE.set()
+   return True
+  except Exception as e:
+   dst.unlink(missing_ok=True)
+   print('gcs ingest failed job=%s type=%s'%(r['id'],type(e).__name__),flush=True)
+ with db() as c:
+  rows=c.execute("SELECT id,media_sha,precision,result,state,seconds FROM jobs WHERE state='done' AND media_sha IS NOT NULL ORDER BY created DESC,rowid").fetchall()
+ for r in rows:
+  is_img=image_job(r)
+  items=[(path(data,r['id'],is_img),media_object(r['id'],is_img),'image/png' if is_img else 'video/mp4')]
+  if not is_img:
+   pv=preview_path(data,r);items.append((pv,'previews/'+pv.name,'video/mp4'))
+   st=strip_path(data,r);items.append((st,'previews/'+st.name,'image/jpeg'))
+  for sz in ('sm','lg'):
+   tb=thumb_path(data,r,sz);items.append((tb,'previews/'+tb.name,'image/jpeg'))
+  for fp,obj,ctype in items:
+   if not fp.is_file() or gcs_ready(data,obj,keys):continue
+   try:
+    gcs_store.upload_file(fp,obj,content_type=ctype,keys=keys)
+    _mark_synced(data,obj)
+    return True
+   except Exception as e:
+    print('gcs upload failed obj=%s type=%s'%(obj,type(e).__name__),flush=True)
+    return False
+ return False
+
+def run_gcs_sync(data,db,keys=None):
+ while True:
+  try:
+   if gcs_store.enabled(keys) and run_gcs_sync_once(data,db,keys=keys):continue
+  except Exception as e:print('gcs sync failed:',type(e).__name__,flush=True)
+  GCS_SYNC_WAKE.wait(12);GCS_SYNC_WAKE.clear()
+
+def serve_bundle(h,jids,tokens,data,db,fail,valid_watch,keys=None):
+ clean=[]
+ for jid in jids:
+  jid=(jid or '').strip()
+  if re.fullmatch(r'[A-Za-z0-9_-]{1,120}',jid) and jid not in clean:clean.append(jid)
+ if not clean or len(clean)>30:fail(400,'请选择 1 至 30 个作品打包下载')
+ tok_map=dict(zip(jids,tokens)) if tokens else {}
+ selected=[]
+ with db() as c:
+  try:visitor=h.visitor(c);has_session=True
+  except Exception:visitor='__none__';has_session=False
+  for jid in clean:
+   r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
+   if not r or r['state']!='done' or not (driveid(r) or local(r)) or not ready(data,r,keys):continue
+   allowed=(has_session and (visitor is None or r['visitor']==visitor)) or valid_watch(jid,tok_map.get(jid,''))
+   if not allowed:continue
+   selected.append(dict(r))
+ if not selected:fail(404,'没有可打包下载的已完成作品')
+ tmp=None;total=0
+ try:
+  with tempfile.NamedTemporaryFile(prefix='bundle-',suffix='.zip',delete=False) as tf:
+   tmp=Path(tf.name)
+  with zipfile.ZipFile(tmp,'w',compression=zipfile.ZIP_STORED) as zf:
+   for ix,r in enumerate(selected,1):
+    is_img=image_job(r)
+    fp=ensure_local(data,r,keys)
+    if not fp or not fp.is_file():continue
+    sz=fp.stat().st_size
+    if total+sz>MAX:fail(413,'所选文件总大小超过 512 MiB，请分批打包下载')
+    total+=sz
+    ext='.png' if is_img else '.mp4'
+    zf.write(fp,arcname=f'{ix:02d}-yingshi-{r["id"][:8]}{ext}')
+  if total==0:fail(404,'成片尚未就绪')
+  size=tmp.stat().st_size
+  h.send_response(200)
+  h.send_header('Content-Type','application/zip')
+  h.send_header('Content-Length',str(size))
+  h.send_header('Content-Disposition','attachment; filename="yingshi-bundle.zip"')
+  h.send_header('Cache-Control','private, no-store')
+  h.send_header('X-Content-Type-Options','nosniff')
+  h.end_headers()
+  if h.command!='HEAD':
+   with tmp.open('rb') as f:
+    shutil.copyfileobj(f,h.wfile,262144)
+ finally:
+  if tmp:tmp.unlink(missing_ok=True)
+
+def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False,ver='',keys=None):
  with db() as c:
   visitor=None if watch_ok else h.visitor(c)
   r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
-  if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r):fail(404,'此成片尚未同步站内预览')
-  etag='"'+r['media_sha']+'"'
- target=path(data,jid,image_job(r))
+  if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r,keys):fail(404,'此成片尚未同步站内预览')
+  etag='"'+(r['media_sha'] or r['id'])+'"'
+ is_img=image_job(r)
+ if gcs_store.enabled(keys):
+  if preview:
+   if preview_status(data,r,keys)!='ready':fail(409,'预览版准备中，高清原片可下载')
+   pv_obj='previews/'+preview_path(data,r).name
+   if gcs_ready(data,pv_obj,keys):
+    return _redirect_gcs(h,pv_obj,keys=keys)
+  else:
+   uri=gcs_uri(r)
+   b,obj=uri if uri else (None,media_object(jid,is_img))
+   if uri or gcs_ready(data,obj,keys):
+    dl_name=f'yingshi-{jid}.{"png" if is_img else "mp4"}' if download else None
+    return _redirect_gcs(h,obj,bucket=b,keys=keys,download_name=dl_name)
+ target=path(data,jid,is_img)
  cc='private, no-store'
  if preview:
-  if preview_status(data,r)!='ready':fail(409,'预览版准备中，高清原片可下载')
+  if preview_status(data,r,keys)!='ready':fail(409,'预览版准备中，高清原片可下载')
   target=preview_path(data,r);etag='"'+r['media_sha']+'-preview-v2"'
   cc=_cache_hdr(ver,r['media_sha'],'private, no-cache')
   if not h.headers.get('Range') and _etag_match(h.headers.get('If-None-Match'),etag):
@@ -277,9 +426,9 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False,ver='')
     return h.send(416,{'error':'无效的字节区间'},hdr={'Content-Range':f'bytes */{size}','Accept-Ranges':'bytes'})
    partial=True
   h.send_response(206 if partial else 200)
-  h.send_header('Content-Type','image/png' if image_job(r) else 'video/mp4');h.send_header('Accept-Ranges','bytes');h.send_header('Content-Length',str(last-first+1));h.send_header('ETag',etag)
+  h.send_header('Content-Type','image/png' if is_img else 'video/mp4');h.send_header('Accept-Ranges','bytes');h.send_header('Content-Length',str(last-first+1));h.send_header('ETag',etag)
   h.send_header('Cache-Control',cc);h.send_header('X-Content-Type-Options','nosniff');h.send_header('Cross-Origin-Resource-Policy','same-origin')
-  if download:h.send_header('Content-Disposition','attachment; filename="yingshi-'+jid+('.png' if image_job(r) else '.mp4')+'"')
+  if download:h.send_header('Content-Disposition','attachment; filename="yingshi-'+jid+('.png' if is_img else '.mp4')+'"')
   if partial:h.send_header('Content-Range',f'bytes {first}-{last}/{size}')
   h.end_headers()
   if h.command=='HEAD':return
@@ -291,14 +440,18 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False,ver='')
     h.wfile.write(chunk);left-=len(chunk)
   except (BrokenPipeError,ConnectionResetError):pass
 
-def serve_thumb(h,jid,data,db,fail,watch_ok=False,size='sm',ver=''):
+def serve_thumb(h,jid,data,db,fail,watch_ok=False,size='sm',ver='',keys=None):
  sz='lg' if size=='lg' else 'sm'
  with db() as c:
   visitor=None if watch_ok else h.visitor(c)
   r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
-  if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r):fail(404,'缩略图尚未就绪')
+  if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r,keys) or not r['media_sha']:fail(404,'缩略图尚未就绪')
   etag='"'+r['media_sha']+'-thumb-'+sz+'"'
   cc=_cache_hdr(ver,r['media_sha'],'private, max-age=86400')
+ if gcs_store.enabled(keys):
+  tb_obj='previews/'+thumb_path(data,r,sz).name
+  if gcs_ready(data,tb_obj,keys):
+   return _redirect_gcs(h,tb_obj,keys=keys)
  if _etag_match(h.headers.get('If-None-Match'),etag):
   h.send_response(304);h.send_header('ETag',etag);h.send_header('Cache-Control',cc);h.end_headers()
   return
@@ -309,6 +462,7 @@ def serve_thumb(h,jid,data,db,fail,watch_ok=False,size='sm',ver=''):
    target=path(data,jid,True);ctype='image/png'
   else:
    fail(404,'封面尚未就绪')
+ if gcs_store.enabled(keys):GCS_SYNC_WAKE.set()
  blob=target.read_bytes()
  h.send_response(200)
  h.send_header('Content-Type',ctype);h.send_header('Content-Length',str(len(blob)));h.send_header('ETag',etag)
@@ -318,18 +472,23 @@ def serve_thumb(h,jid,data,db,fail,watch_ok=False,size='sm',ver=''):
   try:h.wfile.write(blob)
   except (BrokenPipeError,ConnectionResetError):pass
 
-def serve_strip(h,jid,data,db,fail,watch_ok=False,ver=''):
+def serve_strip(h,jid,data,db,fail,watch_ok=False,ver='',keys=None):
  with db() as c:
   visitor=None if watch_ok else h.visitor(c)
   r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
-  if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r) or image_job(r):fail(404,'关键帧速览尚未就绪')
+  if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r,keys) or not r['media_sha'] or image_job(r):fail(404,'关键帧速览尚未就绪')
   etag='"'+r['media_sha']+'-strip-v1"'
   cc=_cache_hdr(ver,r['media_sha'],'private, max-age=86400')
+ if gcs_store.enabled(keys):
+  st_obj='previews/'+strip_path(data,r).name
+  if gcs_ready(data,st_obj,keys):
+   return _redirect_gcs(h,st_obj,keys=keys)
  if _etag_match(h.headers.get('If-None-Match'),etag):
   h.send_response(304);h.send_header('ETag',etag);h.send_header('Cache-Control',cc);h.end_headers()
   return
  target=make_strip(data,r)
  if target is None:fail(404,'关键帧速览尚未就绪')
+ if gcs_store.enabled(keys):GCS_SYNC_WAKE.set()
  blob=target.read_bytes()
  h.send_response(200)
  h.send_header('Content-Type','image/jpeg');h.send_header('Content-Length',str(len(blob)));h.send_header('ETag',etag)

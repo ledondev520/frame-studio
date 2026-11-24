@@ -34,6 +34,10 @@ for d in (models,videos):d.mkdir(parents=True,exist_ok=True)
         time.sleep(3)
     else:raise RuntimeError('云盘上传暂不可用')
     info=json.loads(signal.read_text());url=info['url'];size=p.stat().st_size
+    if url.startswith('https://storage.googleapis.com/') and info.get('gcs_uri'):
+        with p.open('rb') as f:
+            r=requests.put(url,data=f,headers={'Content-Length':str(size),'Content-Type':'video/mp4'},timeout=(10,300),allow_redirects=False)
+        r.raise_for_status();return info['gcs_uri']
     if not url.startswith('https://www.googleapis.com/upload/') and not url.startswith('https://content.googleapis.com/upload/'):raise ValueError('invalid upload target')
     with p.open('rb') as f:
         r=requests.put(url,data=f,headers={'Content-Length':str(size),'Content-Type':'video/mp4','Content-Range':f'bytes 0-{size-1}/{size}'},timeout=(10,300),allow_redirects=False)

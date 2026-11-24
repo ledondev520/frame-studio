@@ -10,7 +10,7 @@ from colab_cli.client import Variant,Accelerator
 from colab_cli.state import StateStore,SessionState
 DIR=Path(__file__).resolve().parent
 sys.path.insert(0,str(DIR.parent if (DIR.parent/'fleet.py').exists() else Path('/opt/h3-studio/current')))
-import fleet,shot_relay,preparation
+import fleet,shot_relay,preparation,gcs_store
 DATA=Path(os.environ.get('H3_DATA','/var/lib/h3-studio'));PRIVATE=Path.home()
 DB=DATA/'studio.sqlite';TOKEN=PRIVATE/'.config/colab-cli/token.json'
 CLI='/opt/h3-studio/autowake-venv/bin/colab'
@@ -85,9 +85,13 @@ def ensure_folder(auth,slot):
             fid=cr.json()['id']
         save(shared,{'folder':fid});slot.cache['folder']=fid;slot.persist();return fid
 def ticket(auth,job,slot):
+    if gcs_store.enabled():
+        obj='media/'+hashlib.sha256(job.encode()).hexdigest()+'.mp4'
+        url=gcs_store.sign_url(obj,method='PUT',expires=3600,content_type='video/mp4')
+        return {'url':url,'gcs_uri':f'gcs://{gcs_store.bucket_name()}/{obj}'}
     folder=ensure_folder(auth,slot)
     r=auth.post('https://www.googleapis.com/upload/drive/v3/files',params={'uploadType':'resumable','fields':'id'},json={'name':'H3-'+job+'.mp4','parents':[folder]},headers={'X-Upload-Content-Type':'video/mp4'},timeout=25)
-    r.raise_for_status();return r.headers['Location']
+    r.raise_for_status();return {'url':r.headers['Location']}
 def setup(c):
     c.execute('create table if not exists pool_boots(device text primary key,mode text,until integer)')
     c.execute('create table if not exists pool_retry(mode text primary key,until integer)')
@@ -297,9 +301,9 @@ class Slot:
             s=self.register(machine)
             for job in unsent:
                 if not re.fullmatch('[0-9a-f]{32}',job):continue
-                url=ticket(auth,job,self)
+                payload=ticket(auth,job,self)
                 with tempfile.NamedTemporaryFile('w',dir=PRIVATE) as f:
-                    json.dump({'url':url},f);f.flush();RuntimeFiles(s).upload(f.name,'h3upload-'+job+'.json')
+                    json.dump(payload,f);f.flush();RuntimeFiles(s).upload(f.name,'h3upload-'+job+'.json')
                 a['sent']=(a.get('sent',[])+[job])[-80:];self.persist()
 def loop(i):
     slot=Slot(i)

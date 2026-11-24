@@ -31,19 +31,40 @@ def restore_cached_model(path, name, base, worker_key, worker_id, gpu):
                         return False
                     if response.status_code in (429, 503):
                         time.sleep(2 * (attempt + 1)); continue
-                    response.raise_for_status()
-                    if response.status_code != (206 if start else 200):
-                        raise ValueError('Cache range not honored')
-                    if (response.headers.get('X-Content-SHA256') != meta['sha256']
-                            or int(response.headers.get('Content-Length', -1)) != meta['size'] - start):
-                        raise ValueError('Cache metadata mismatch')
-                    with partial.open('ab' if start else 'wb') as out:
-                        count = start
-                        for chunk in response.iter_content(1024 * 1024):
-                            count += len(chunk)
-                            if count > meta['size']:
-                                raise ValueError('Cache response too long')
-                            out.write(chunk)
+                    if response.status_code in (302, 307):
+                        loc = response.headers.get('Location', '')
+                        if not loc.startswith('https://storage.googleapis.com/'):
+                            raise ValueError('Unexpected cache redirect target')
+                        dl_headers = {'Range': f'bytes={start}-'} if start else {}
+                        with requests.get(loc, headers=dl_headers, stream=True, timeout=(10, 60), allow_redirects=False) as direct:
+                            if direct.status_code in (429, 503):
+                                time.sleep(2 * (attempt + 1)); continue
+                            direct.raise_for_status()
+                            if direct.status_code != (206 if start else 200):
+                                raise ValueError('Cache range not honored')
+                            if int(direct.headers.get('Content-Length', -1)) != meta['size'] - start:
+                                raise ValueError('Cache metadata mismatch')
+                            with partial.open('ab' if start else 'wb') as out:
+                                count = start
+                                for chunk in direct.iter_content(1024 * 1024):
+                                    count += len(chunk)
+                                    if count > meta['size']:
+                                        raise ValueError('Cache response too long')
+                                    out.write(chunk)
+                    else:
+                        response.raise_for_status()
+                        if response.status_code != (206 if start else 200):
+                            raise ValueError('Cache range not honored')
+                        if (response.headers.get('X-Content-SHA256') != meta['sha256']
+                                or int(response.headers.get('Content-Length', -1)) != meta['size'] - start):
+                            raise ValueError('Cache metadata mismatch')
+                        with partial.open('ab' if start else 'wb') as out:
+                            count = start
+                            for chunk in response.iter_content(1024 * 1024):
+                                count += len(chunk)
+                                if count > meta['size']:
+                                    raise ValueError('Cache response too long')
+                                out.write(chunk)
             except requests.RequestException:
                 continue
         if partial.exists() and partial.stat().st_size == meta['size']:
@@ -383,6 +404,10 @@ def drive_result(p,ident):
         time.sleep(3)
     else:raise RuntimeError('云盘上传暂不可用')
     info=json.loads(signal.read_text());url=info['url'];size=p.stat().st_size
+    if url.startswith('https://storage.googleapis.com/') and info.get('gcs_uri'):
+        with p.open('rb') as f:
+            r=requests.put(url,data=f,headers={'Content-Length':str(size),'Content-Type':'video/mp4'},timeout=(10,300),allow_redirects=False)
+        r.raise_for_status();return info['gcs_uri']
     if not url.startswith('https://www.googleapis.com/upload/') and not url.startswith('https://content.googleapis.com/upload/'):raise ValueError('invalid upload target')
     with p.open('rb') as f:
         r=requests.put(url,data=f,headers={'Content-Length':str(size),'Content-Type':'video/mp4','Content-Range':f'bytes 0-{size-1}/{size}'},timeout=(10,300),allow_redirects=False)

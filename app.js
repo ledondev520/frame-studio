@@ -2893,6 +2893,20 @@ function renderJobs() {
 
   renderFailedDrawer(failedList);
 
+  const bundleBtn = $('bundleDownloadBtn');
+  if (bundleBtn) {
+    const readyList = seen.filter(j => j.state === 'done' && j.media_ready).slice(0, 30);
+    bundleBtn.hidden = readyList.length < 2;
+    if (readyList.length >= 2) {
+      bundleBtn.textContent = `打包下载 (${readyList.length})`;
+      bundleBtn.onclick = () => {
+        const ids = readyList.map(j => j.id).join(',');
+        const toks = readyList.map(j => j.watch_token || jobToken(j.id) || '').join(',');
+        location.href = 'api/bundle?ids=' + encodeURIComponent(ids) + '&tokens=' + encodeURIComponent(toks);
+      };
+    }
+  }
+
   if (!seen.length) {
     renderPager(0, 1, 1, 0, 0);
     c.append(tx('div', emptyLibraryText(isImageView, curFilter), 'empty'));

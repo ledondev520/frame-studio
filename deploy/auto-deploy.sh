@@ -103,6 +103,7 @@ echo "[h3-deploy] Running pre-deploy validation checks..."
   python3 validate_flow.py >/dev/null
   python3 validate_planning.py >/dev/null
   python3 validate_model_cache.py >/dev/null
+  python3 validate_gcs.py >/dev/null
   if command -v node >/dev/null 2>&1; then
     node --check app.js >/dev/null
   fi

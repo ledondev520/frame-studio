@@ -1,0 +1,189 @@
+"""Verify GCS V4 Signed URL generation, 302 offload, model cache redirect, ZIP bundling, and isolation."""
+import hashlib
+import io
+import json
+import runpy
+import subprocess
+import tempfile
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+import gcs_store
+import media
+import model_cache
+import server
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _fake_sa(path):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode()
+    path.write_text(json.dumps({
+        'type': 'service_account',
+        'client_email': 'yingshi-storage@test-proj.iam.gserviceaccount.com',
+        'private_key': pem,
+    }))
+
+
+def run():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        server.DATA = server.KEYS = root
+        server.setup()
+        (root / 'worker-key').write_text('gcs-test-key')
+        (root / 'gcs-bucket').write_text('yingshi-test-bucket')
+        _fake_sa(root / 'gcs-sa.json')
+        gcs_store._KEY_CACHE.update(path=None, mtime=None, email=None, key=None)
+
+        # 1. Signed URL structure and validation
+        assert gcs_store.enabled(root)
+        url = gcs_store.sign_url('media/abc.mp4', method='GET', expires=600,
+                                 disposition='attachment; filename="test.mp4"', keys=root)
+        parsed = urllib.parse.urlsplit(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        assert parsed.scheme == 'https' and parsed.netloc == 'storage.googleapis.com'
+        assert parsed.path == '/yingshi-test-bucket/media/abc.mp4'
+        assert qs['X-Goog-Algorithm'] == ['GOOG4-RSA-SHA256']
+        assert qs['X-Goog-Expires'] == ['600']
+        assert qs['response-content-disposition'] == ['attachment; filename="test.mp4"']
+        assert len(qs['X-Goog-Signature'][0]) == 512
+
+        # 2. vidlink accepts gcs:// media URIs and rejects traversal/invalid ones
+        valid_gcs = 'gcs://yingshi-test-bucket/media/' + ('a' * 64) + '.mp4'
+        assert server.vidlink(valid_gcs)
+        assert not server.vidlink('gcs://yingshi-test-bucket/media/../etc/passwd')
+        assert not server.vidlink('gcs://BAD_BUCKET/media/' + ('a' * 64) + '.mp4')
+
+        # 3. Create sample MP4 + PNG and test GCS sync, 302 redirect, auth isolation, and ZIP bundle
+        src = root / 'sample.mp4'
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                        'testsrc2=size=320x180:rate=24:duration=1', '-f', 'lavfi', '-i',
+                        'sine=frequency=440:duration=1', '-c:v', 'libx264', '-crf', '28',
+                        '-c:a', 'aac', '-movflags', '+faststart', str(src)], check=True)
+        mp4 = src.read_bytes()
+        sha = hashlib.sha256(mp4).hexdigest()
+        v1, v2 = '1' * 64, '2' * 64
+        j1, j2 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+        with server.db() as c:
+            c.execute("INSERT INTO jobs(id,state,shots,seconds,visitor,renderer,media_sha,created) VALUES(?,'done','[]',1,?,'flow',?,1)",
+                      (j1, server.digest(v1), sha))
+            c.execute("INSERT INTO jobs(id,state,shots,seconds,visitor,renderer,media_sha,created) VALUES(?,'done','[]',1,?,'flow',?,2)",
+                      (j2, server.digest(v2), sha))
+        media.path(root, j1).write_bytes(mp4)
+        media.path(root, j2).write_bytes(mp4)
+
+        uploaded = []
+        with patch.object(gcs_store, 'upload_file', side_effect=lambda fp, obj, **kw: uploaded.append(obj) or f'gcs://yingshi-test-bucket/{obj}'):
+            assert media.run_gcs_sync_once(root, server.db, keys=root)
+            assert media.run_gcs_sync_once(root, server.db, keys=root)
+        assert media.media_object(j1) in uploaded and media.media_object(j2) in uploaded
+
+        # Prepare GCS model cache entry
+        mblob = b'gcs-model-weights-data' * 40
+        msha = hashlib.sha256(mblob).hexdigest()
+        mmeta = {'test.safetensors': {'size': len(mblob), 'sha256': msha}}
+        gcs_state = root / 'model-cache-gcs.json'
+        gcs_state.write_text(json.dumps({'files': {msha: {'bucket': 'yingshi-test-bucket', 'object': f'models/{msha}', 'size': len(mblob), 'verified': True}}}))
+
+        http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        base = f'http://127.0.0.1:{http.server_port}'
+        opener = urllib.request.build_opener(_NoRedirect())
+
+        def req(path, headers=None):
+            r = urllib.request.Request(base + path, headers=headers or {})
+            try:
+                resp = opener.open(r, timeout=10)
+                return resp.status, dict(resp.headers), resp.read()
+            except urllib.error.HTTPError as e:
+                return e.code, dict(e.headers), e.read()
+
+        try:
+            # Media redirects to GCS Signed URL for authorized visitor; blocked for others
+            st, hdrs, _ = req(f'/api/media/{j1}?download=1', {'Cookie': 'h3_vid=' + v1})
+            assert st == 302 and hdrs['Location'].startswith('https://storage.googleapis.com/yingshi-test-bucket/media/')
+            assert 'response-content-disposition=' in hdrs['Location']
+            st_deny, _, _ = req(f'/api/media/{j1}', {'Cookie': 'h3_vid=' + v2})
+            assert st_deny == 404
+
+            # Bundle ZIP only includes authorized jobs and silently skips another visitor's job
+            st_zip, zhdrs, zbytes = req(f'/api/bundle?ids={j1},{j2}', {'Cookie': 'h3_vid=' + v1})
+            assert st_zip == 200 and zhdrs['Content-Type'] == 'application/zip'
+            with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+                names = zf.namelist()
+                assert len(names) == 1 and j1[:8] in names[0] and zf.read(names[0]) == mp4
+
+            # Model cache redirects directly to GCS Signed URL when worker is authenticated
+            with patch.object(model_cache, 'MANIFEST', mmeta), patch.object(model_cache, 'GCS_STATE', gcs_state):
+                st_m, mhdrs, _ = req(f'/api/worker/model-cache/{msha}', {
+                    'Authorization': 'Bearer gcs-test-key',
+                    'X-H3-Worker-ID': 'w1', 'X-H3-GPU': 'A100',
+                })
+                assert st_m == 302 and mhdrs['Location'].startswith(f'https://storage.googleapis.com/yingshi-test-bucket/models/{msha}')
+                assert mhdrs['X-Content-SHA256'] == msha
+
+            # Health exposes boolean gcs status without leaking bucket name
+            st_h, _, hbody = req('/api/health')
+            hdata = json.loads(hbody)
+            assert st_h == 200 and hdata['gcs'] is True and 'yingshi-test-bucket' not in hbody.decode()
+
+            # CSP allows storage.googleapis.com
+            st_i, ihdrs, _ = req('/index.html')
+            assert st_i == 200 and 'https://storage.googleapis.com' in ihdrs['Content-Security-Policy']
+        finally:
+            http.shutdown()
+            http.server_close()
+
+        # 4. cache_client handles 302 redirect to storage.googleapis.com with Range & SHA verification
+        client_mod = runpy.run_path(str(Path(__file__).parent / 'autowake/cache_client.py'),
+                                    init_globals={'MODEL_CACHE_MANIFEST': mmeta})
+        class FakeResp:
+            def __init__(self, status, headers, body=b''):
+                self.status_code = status; self.headers = headers; self._body = body
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def raise_for_status(self):
+                if self.status_code >= 400: raise RuntimeError(f'HTTP {self.status_code}')
+            def iter_content(self, n):
+                for i in range(0, len(self._body), n): yield self._body[i:i+n]
+
+        seen_direct_headers = []
+        def fake_get(url, headers=None, **kw):
+            if '/api/worker/model-cache/' in url:
+                return FakeResp(302, {'Location': f'https://storage.googleapis.com/yingshi-test-bucket/models/{msha}?sig=ok'})
+            assert url.startswith('https://storage.googleapis.com/')
+            assert 'Authorization' not in (headers or {})
+            seen_direct_headers.append(headers or {})
+            start = int((headers or {}).get('Range', 'bytes=0-').split('=')[1].rstrip('-'))
+            chunk = mblob[start:]
+            return FakeResp(206 if start else 200, {'Content-Length': str(len(chunk))}, chunk)
+
+        dest = root / 'cache-dl/test.safetensors'; dest.parent.mkdir()
+        part = dest.with_name(dest.name + '.cache.part'); part.write_bytes(mblob[:17])
+        with patch('requests.get', side_effect=fake_get):
+            assert client_mod['restore_cached_model'](dest, 'test.safetensors', 'http://local', 'tok', 'w1', 'A100')
+        assert dest.read_bytes() == mblob and not part.exists()
+        assert seen_direct_headers == [{'Range': 'bytes=17-'}]
+
+        print('PASS GCS V4 signing, 302 offload, auth isolation, ZIP bundle, model cache GCS redirect')
+
+
+if __name__ == '__main__':
+    run()

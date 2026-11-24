@@ -1,15 +1,28 @@
-"""Authenticated, streaming access to immutable model files in private Drive storage."""
+"""Authenticated, streaming/redirect access to immutable model files in GCS or private Drive storage."""
 import json
 import re
 import subprocess
 import sys
 import threading
 from pathlib import Path
+import gcs_store
 
 MANIFEST = json.loads(Path(__file__).with_name('model-cache-manifest.json').read_text())
 STATE = Path('/var/lib/h3-autowake/model-cache-drive.json')
+GCS_STATE = Path('/var/lib/h3-autowake/model-cache-gcs.json')
 PYTHON = '/opt/h3-studio/autowake-venv/bin/python'
 slots = threading.BoundedSemaphore(4)
+
+
+def gcs_entry(sha, keys=None):
+    expected = next((v for v in MANIFEST.values() if v['sha256'] == sha), None)
+    if not expected or not gcs_store.enabled(keys) or not GCS_STATE.is_file():
+        return None
+    cached = json.loads(GCS_STATE.read_text()).get('files', {}).get(sha, {})
+    obj = cached.get('object', '')
+    if cached.get('verified') is not True or cached.get('size') != expected['size'] or not obj:
+        return None
+    return {'bucket': cached.get('bucket') or gcs_store.bucket_name(keys), 'object': obj, 'size': expected['size']}
 
 
 def entry(sha):
@@ -23,8 +36,18 @@ def entry(sha):
     return cached
 
 
-def serve(h, sha, fail):
+def serve(h, sha, fail, keys=None):
     h.worker_auth({'worker_id': h.headers.get('X-H3-Worker-ID'), 'gpu': h.headers.get('X-H3-GPU')})
+    gcs_item = gcs_entry(sha, keys=keys)
+    if gcs_item is not None:
+        url = gcs_store.sign_url(gcs_item['object'], method='GET', expires=3600, bucket=gcs_item['bucket'], keys=keys)
+        h.send_response(302)
+        h.send_header('Location', url)
+        h.send_header('Content-Length', '0')
+        h.send_header('Cache-Control', 'private, no-store')
+        h.send_header('X-Content-SHA256', sha)
+        h.end_headers()
+        return
     item = entry(sha)
     if item is None:
         fail(404, '此模型持久缓存尚未就绪')

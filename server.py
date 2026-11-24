@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import shutil
 import threading
+import gcs_store
 import media
 import refs
 import model_cache
@@ -86,7 +87,11 @@ class Problem(Exception):
  def __init__(self,code,msg):super().__init__(msg);self.code=code
 def fail(code,msg):raise Problem(code,msg)
 def s(a,n):return a.strip()[:n] if isinstance(a,str) else ''
-def vidlink(u):return isinstance(u,str) and re.fullmatch(r'https://drive\.google\.com/file/d/[\w-]{10,160}/view(?:\?usp=(?:sharing|drive_link))?',u)
+def vidlink(u):
+ if not isinstance(u,str):return False
+ if re.fullmatch(r'https://drive\.google\.com/file/d/[\w-]{10,160}/view(?:\?usp=(?:sharing|drive_link))?',u):return True
+ parsed=gcs_store.parse_uri(u)
+ return bool(parsed and re.fullmatch(r'media/[a-f0-9]{64}\.mp4',parsed[1]))
 def precision(d):
  v=d.get('precision','quantized')
  if v not in ('quantized','bf16'):fail(400,'无效的生成模型')
@@ -168,9 +173,9 @@ def jobrow(r,internal=False,c=None):
  x['precision']=r['precision'] or 'quantized'
  x['kind']='image' if x['precision']=='image-bf16' else 'video';x['aspect']=r['aspect'] or 'landscape'
  x['audio_mode']=r['audio_mode'] or 'original';x['quality']=r['quality'] or 'standard';x['shots']=json.loads(r['shots']);x['result_url']=r['result'] or '';x['parent']=r['parent'] or '';x['brief']=r['brief'] or r['prompt']
- x['media_ready']=media.ready(DATA,r) if r['state']=='done' else False
+ x['media_ready']=media.ready(DATA,r,KEYS) if r['state']=='done' else False
  x['media_ver']=(r['media_sha'] or '')[:12] if x['media_ready'] else ''
- x['preview_status']=media.preview_status(DATA,r) if x['media_ready'] else None
+ x['preview_status']=media.preview_status(DATA,r,KEYS) if x['media_ready'] else None
  x['total_seconds']=(r['total_seconds'] if 'total_seconds' in r.keys() else None) or r['seconds']
  x['append_source']=bool(x['parent'] and x['total_seconds']>x['seconds'])
  x['route']=r['route'];x['model']=r['director_model'];x['renderer']='flow' if r['renderer']=='flow' or x['kind']=='image' else 'h3'
@@ -312,7 +317,7 @@ class Handler(BaseHTTPRequestHandler):
  def send(self,code,obj,ctype='application/json; charset=utf-8',hdr=None):
   blob=obj if isinstance(obj,bytes) else pack(obj).encode()
   self.send_response(code);self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(blob)))
-  for k,v in {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self' blob:; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",**(hdr or {})}.items():self.send_header(k,v)
+  for k,v in {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://storage.googleapis.com; connect-src 'self' https://storage.googleapis.com; media-src 'self' blob: https://storage.googleapis.com; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",**(hdr or {})}.items():self.send_header(k,v)
   self.end_headers()
   if self.command!='HEAD': self.wfile.write(blob)
  def session(self,c):
@@ -339,15 +344,19 @@ class Handler(BaseHTTPRequestHandler):
   qtoken=(qs.get('token') or [self.headers.get('X-H3-Watch-Token','')])[0]
   qver=(qs.get('v') or [''])[0]
   cache=re.fullmatch(r'/api/worker/model-cache/([0-9a-f]{64})',p)
-  if cache and self.command=='GET':return model_cache.serve(self,cache[1],fail)
+  if cache and self.command=='GET':return model_cache.serve(self,cache[1],fail,keys=KEYS)
+  if p=='/api/bundle' and self.command in ('GET','HEAD'):
+   raw_ids=(qs.get('ids') or [''])[0]
+   raw_toks=(qs.get('tokens') or [''])[0]
+   return media.serve_bundle(self,raw_ids.split(',') if raw_ids else [],raw_toks.split(',') if raw_toks else [],DATA,db,fail,valid_watch,keys=KEYS)
   m=re.fullmatch(r'/api/media/([A-Za-z0-9_-]{1,120})',p)
-  if m and self.command in ('GET','HEAD'):return media.serve(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),download=qs.get('download')==['1'])
+  if m and self.command in ('GET','HEAD'):return media.serve(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),download=qs.get('download')==['1'],keys=KEYS)
   m=re.fullmatch(r'/api/preview/([A-Za-z0-9_-]{1,120})',p)
-  if m and self.command in ('GET','HEAD'):return media.serve(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),preview=True,ver=qver)
+  if m and self.command in ('GET','HEAD'):return media.serve(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),preview=True,ver=qver,keys=KEYS)
   m=re.fullmatch(r'/api/thumb/([A-Za-z0-9_-]{1,120})',p)
-  if m and self.command in ('GET','HEAD'):return media.serve_thumb(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),size=(qs.get('size') or ['sm'])[0],ver=qver)
+  if m and self.command in ('GET','HEAD'):return media.serve_thumb(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),size=(qs.get('size') or ['sm'])[0],ver=qver,keys=KEYS)
   m=re.fullmatch(r'/api/strip/([A-Za-z0-9_-]{1,120})',p)
-  if m and self.command in ('GET','HEAD'):return media.serve_strip(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),ver=qver)
+  if m and self.command in ('GET','HEAD'):return media.serve_strip(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),ver=qver,keys=KEYS)
   checkpoint=re.fullmatch(r'/api/worker/media/checkpoint/([A-Za-z0-9_-]{1,120})/([0-9]{1,2})',p)
   if checkpoint and self.command in ('PUT','GET','HEAD'):return checkpoints.serve(self,checkpoint[1],int(checkpoint[2]),DATA,db,fail)
   relay=re.fullmatch(r'/api/worker/media/shot/([0-9a-f]{32})',p)
@@ -360,7 +369,7 @@ class Handler(BaseHTTPRequestHandler):
    name='index.html' if p in ('/','/index.html') else p[1:]
    cc='no-cache' if name=='index.html' else ('public, max-age=31536000, immutable' if qver else 'public, max-age=3600')
    return self.send(200,(ROOT/name).read_bytes(),{'html':'text/html; charset=utf-8','js':'application/javascript; charset=utf-8','css':'text/css; charset=utf-8','svg':'image/svg+xml'}[name.split('.')[-1]],{'Cache-Control':cc})
-  if p=='/api/health' and self.command in ('GET','HEAD'):return self.send(200,{'ok':True,'service':'minimax-h3-studio','flow':flow_health()})
+  if p=='/api/health' and self.command in ('GET','HEAD'):return self.send(200,{'ok':True,'service':'minimax-h3-studio','flow':flow_health(),'gcs':gcs_store.enabled(KEYS)})
   if p=='/api/upload' and self.command=='POST':
    if self.headers.get('Origin')!=ORIGIN:fail(403,'来源不匹配')
    return self.send(200,refs.save(self,DATA,fail))
@@ -406,8 +415,9 @@ class Handler(BaseHTTPRequestHandler):
     with db() as c:
      child=c.execute("SELECT * FROM jobs WHERE id=? AND state='running' AND wid=?",(s(d.get('id'),100),wid)).fetchone()
      if not child or not hmac.compare_digest(child['lease'] or '!',s(d.get('lease_token'),128)) or not child['parent'] or not (child['total_seconds'] or 0)>child['seconds']:fail(403,'缺少当前续拍任务')
-     source=media.path(DATA,child['parent'])
-     if not source.is_file():fail(404,'原片未同步')
+     prior=c.execute('SELECT * FROM jobs WHERE id=?',(child['parent'],)).fetchone()
+    source=media.ensure_local(DATA,prior,KEYS) if prior else None
+    if not source or not source.is_file():fail(404,'原片未同步')
     with source.open('rb') as f:
      self.send_response(200);self.send_header('Content-Type','video/mp4');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(os.fstat(f.fileno()).st_size));self.end_headers();shutil.copyfileobj(f,self.wfile,262144)
     return
@@ -448,6 +458,7 @@ class Handler(BaseHTTPRequestHandler):
       pct=d.get('progress',0)
       if type(pct) not in (int,float) or not 0<=pct<=100:fail(400,'进度无效')
       c.execute("UPDATE jobs SET state=?,progress=?,message=?,result=?,deadline=?,updated=? WHERE id=?",(st,100 if st=='done' else int(pct),s(d.get('message'),360),link if st=='done' else None,t+600,t,r['id']));out={'ok':True}
+      if st=='done' and link and link.startswith('gcs://'):media.GCS_SYNC_WAKE.set()
     else:fail(404,'无此接口')
    return self.send(200,out)
   if self.command=='POST' and self.headers.get('Origin')!=ORIGIN:fail(403,'来源不匹配')
@@ -571,8 +582,10 @@ class Handler(BaseHTTPRequestHandler):
     jid=s(d.get('job_id'),100)
     r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
     if not r or (not watch_ref and visitor and r['visitor']!=visitor):fail(404,'没有此图片任务')
-    if r['precision']!='image-bf16' or r['state']!='done' or not media.ready(DATA,r):fail(409,'图片尚未就绪')
-    out=refs.copy_file(media.path(DATA,jid,True),DATA,fail)
+    if r['precision']!='image-bf16' or r['state']!='done' or not media.ready(DATA,r,KEYS):fail(409,'图片尚未就绪')
+    src=media.ensure_local(DATA,r,KEYS)
+    if not src:fail(409,'图片尚未就绪')
+    out=refs.copy_file(src,DATA,fail)
    elif p=='/api/devices/link' and self.command=='POST':
     token=secrets.token_urlsafe(36);exp=now()+600
     c.execute('DELETE FROM activations WHERE expiry<=?',(now(),));c.execute('INSERT INTO activations VALUES(?,?)',(digest(token),exp))
@@ -722,6 +735,7 @@ if __name__=='__main__':
  setup()
  for images in (False,False,True,True):threading.Thread(target=run_planner,args=(images,),daemon=True).start()
  for _ in range(2):threading.Thread(target=media.run_previews,args=(DATA,db),daemon=True).start()
+ threading.Thread(target=media.run_gcs_sync,args=(DATA,db,KEYS),daemon=True).start()
  srv=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
  for sig in (signal.SIGTERM,signal.SIGINT):
   signal.signal(sig,lambda *_:threading.Thread(target=srv.shutdown,daemon=True).start())
