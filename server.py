@@ -21,7 +21,10 @@ DATA=Path(os.environ.get("STUDIO_DATA","/var/lib/h3-studio"))
 KEYS=Path(os.environ.get("STUDIO_KEYS","/etc/h3-studio"))
 ORIGIN=os.environ.get("STUDIO_ORIGIN","https://withkeya.com")
 PREFIX=os.environ.get("STUDIO_PREFIX","/h3-studio")
+PUBLIC_ORIGIN=os.environ.get("STUDIO_PUBLIC_ORIGIN","https://studio.withkeya.com")
+ALLOWED_ORIGINS={o.strip() for o in os.environ.get("STUDIO_ALLOWED_ORIGINS",f"{ORIGIN},{PUBLIC_ORIGIN}").split(",") if o.strip()}
 PORT=int(os.environ.get("STUDIO_PORT","18763"))
+def valid_origin(o):return bool(o) and (o==ORIGIN or o in ALLOWED_ORIGINS)
 MAX_PENDING=320
 MAX_VISITOR_PENDING=10
 MAX_IP_SUBMISSIONS=600
@@ -371,7 +374,7 @@ class Handler(BaseHTTPRequestHandler):
    return self.send(200,(ROOT/name).read_bytes(),{'html':'text/html; charset=utf-8','js':'application/javascript; charset=utf-8','css':'text/css; charset=utf-8','svg':'image/svg+xml'}[name.split('.')[-1]],{'Cache-Control':cc})
   if p=='/api/health' and self.command in ('GET','HEAD'):return self.send(200,{'ok':True,'service':'minimax-h3-studio','flow':flow_health(),'gcs':gcs_store.enabled(KEYS)})
   if p=='/api/upload' and self.command=='POST':
-   if self.headers.get('Origin')!=ORIGIN:fail(403,'来源不匹配')
+   if not valid_origin(self.headers.get('Origin')):fail(403,'来源不匹配')
    return self.send(200,refs.save(self,DATA,fail))
   if self.command=='POST':
    length=int(self.headers.get('Content-Length') or '0')
@@ -461,7 +464,7 @@ class Handler(BaseHTTPRequestHandler):
       if st=='done' and link and link.startswith('gcs://'):media.GCS_SYNC_WAKE.set()
     else:fail(404,'无此接口')
    return self.send(200,out)
-  if self.command=='POST' and self.headers.get('Origin')!=ORIGIN:fail(403,'来源不匹配')
+  if self.command=='POST' and not valid_origin(self.headers.get('Origin')):fail(403,'来源不匹配')
   if p=='/api/director' and self.command=='POST':
    if self.headers.get('Accept')!='application/x-ndjson':return self.send(200,director.plan(d,KEYS,fail))
    start=time.monotonic();first=None;started=False
@@ -506,7 +509,9 @@ class Handler(BaseHTTPRequestHandler):
     if not started:raise
     event({'type':'error','error':str(e) if isinstance(e,Problem) else '创意发散中断，请重试。'})
    return
-  cookie_attr=f'; Path={PREFIX}/; HttpOnly; SameSite=Strict'+('; Secure' if ORIGIN.startswith('https:') else '')
+  at_root=self.headers.get('X-Studio-Root')=='1' or self.headers.get('Origin')==PUBLIC_ORIGIN
+  cookie_path='/' if at_root else f'{PREFIX}/'
+  cookie_attr=f'; Path={cookie_path}; HttpOnly; SameSite=Strict'+('; Secure' if ORIGIN.startswith('https:') else '')
   if p=='/api/state' and self.command=='GET':
    with db() as c:
     try: self.visitor(c)
@@ -589,7 +594,8 @@ class Handler(BaseHTTPRequestHandler):
    elif p=='/api/devices/link' and self.command=='POST':
     token=secrets.token_urlsafe(36);exp=now()+600
     c.execute('DELETE FROM activations WHERE expiry<=?',(now(),));c.execute('INSERT INTO activations VALUES(?,?)',(digest(token),exp))
-    out={'url':ORIGIN+PREFIX+'/#activate='+token,'expires_at':exp}
+    base_url=PUBLIC_ORIGIN if at_root else (ORIGIN+PREFIX)
+    out={'url':base_url+'/#activate='+token,'expires_at':exp}
    elif p=='/api/pair/approve' and self.command=='POST':
     code=s(d.get('code'),20).replace('-','').upper()
     r=c.execute('SELECT device,gpu,verifier FROM pairs WHERE code=? AND expiry>? AND approved=0',(code,now())).fetchone()
