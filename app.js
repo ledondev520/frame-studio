@@ -276,6 +276,18 @@ function inferAspectFromStyle(text) {
   return '';
 }
 
+async function readJson(res, fallback) {
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : {}; } catch {}
+  if (!res.ok) {
+    if (res.status === 413) throw new Error(data?.error || '文件或内容体积过大，参考图需小于 8 MB');
+    throw new Error(data?.error || `${fallback}（HTTP ${res.status}）`);
+  }
+  if (data === null) throw new Error(`${fallback}（服务返回异常，请稍后重试）`);
+  return data;
+}
+
 async function api(p, body) {
   const res = await fetch('api/' + p, {
     credentials: 'same-origin',
@@ -284,9 +296,7 @@ async function api(p, body) {
     headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body)
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || '请求失败');
-  return data;
+  return await readJson(res, '请求失败');
 }
 
 function rememberJobs(list) {
@@ -712,12 +722,12 @@ async function addRefs(files) {
     const maxN = 7;
     for (const f of validFiles) {
       if (topic.refs.length >= maxN) throw new Error('单个主题最多投喂 7 张素材图');
+      if (f.size > 8 * 1024 * 1024) throw new Error('单张参考图需小于 8 MB');
       const [res, thumb] = await Promise.all([
         fetch('api/upload', { method: 'POST', credentials: 'same-origin', body: f }),
         makeThumbDataUrl(f, 240)
       ]);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || '上传失败');
+      const data = await readJson(res, '上传失败');
       topic.refs.push({ id: data.id, thumb });
     }
     changed();
@@ -1461,6 +1471,12 @@ function buildDirectionMedia(dir, prevMedia = null) {
       acts.style.gap = '6px';
       acts.style.alignItems = 'center';
       const rawUrl = mediaUrl(j);
+      if (canShareMediaFile(false)) {
+        const sv = tx('button', '存相册', 'mediaTileBtn');
+        sv.type = 'button';
+        sv.onclick = () => saveMediaToPhotos(j, sv, m => showFormMsg(m, 6500));
+        acts.append(sv);
+      }
       const dl = tx('a', '下载', 'mediaTileBtn');
       dl.href = rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'download=1';
       dl.download = `映室-${dir.title.slice(0, 12)}-${j.id.slice(0, 6)}.mp4`;
@@ -1852,6 +1868,63 @@ async function fetchImageAsDataUrl(url, jobId = '') {
     return '';
   } finally {
     clearTimeout(t);
+  }
+}
+
+const shareFileCache = new Map();
+
+function canShareMediaFile(isImage) {
+  if (typeof navigator === 'undefined' || typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function' || typeof File === 'undefined') return false;
+  const isTouchMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || '') || (navigator.maxTouchPoints > 1 && /Macintosh/i.test(navigator.userAgent || ''));
+  if (!isTouchMobile) return false;
+  try {
+    return navigator.canShare({ files: [new File(['x'], isImage ? 'a.png' : 'a.mp4', { type: isImage ? 'image/png' : 'video/mp4' })] });
+  } catch {
+    return false;
+  }
+}
+
+async function saveMediaToPhotos(j, btn, notify) {
+  const isImage = jobKind(j) === 'image';
+  const ext = isImage ? '.png' : '.mp4';
+  const mime = isImage ? 'image/png' : 'video/mp4';
+  const actionHint = isImage ? '「存储图像」' : '「存储视频」';
+  const cacheKey = j.id + ':' + (j.media_ver || '');
+  const defaultLabel = '存相册';
+  const say = msg => {
+    if (typeof notify === 'function') notify(msg);
+    else showJobsMsg(msg, 6500);
+  };
+  let file = shareFileCache.get(cacheKey);
+  try {
+    if (!file) {
+      btn.disabled = true;
+      btn.textContent = '准备中…';
+      const res = await fetch(mediaUrl(j), { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(`原片拉取失败（HTTP ${res.status}）`);
+      const blob = await res.blob();
+      file = new File([blob], 'yingshi-' + j.id.slice(0, 8) + ext, { type: mime });
+      if (shareFileCache.size >= 3) shareFileCache.delete(shareFileCache.keys().next().value);
+      shareFileCache.set(cacheKey, file);
+    }
+    btn.disabled = false;
+    btn.textContent = defaultLabel;
+    // Pass only { files } so iOS Safari Share Sheet always surfaces "Save Video / Save Image".
+    await navigator.share({ files: [file] });
+    say(isImage ? '已呼出系统分享：选「存储图像」即可保存到相册。' : '已呼出系统分享：点「存储视频」存入相册，再从微信「照片」发送即为视频消息。');
+  } catch (e) {
+    btn.disabled = false;
+    if (e?.name === 'AbortError') {
+      btn.textContent = defaultLabel;
+      return;
+    }
+    if (e?.name === 'NotAllowedError' && file) {
+      btn.textContent = '点此存相册';
+      say(`原片已就绪，请再点一下「点此存相册」，在弹窗点${actionHint}即可存进相册。`);
+      return;
+    }
+    btn.textContent = defaultLabel;
+    say((e?.message || '调起系统存相册失败') + '，可点右侧「下载」保存。');
   }
 }
 
@@ -2726,6 +2799,13 @@ function buildJobCard(j) {
 
     if (j.media_ready) {
       const rawUrl = mediaUrl(j);
+      if (canShareMediaFile(isImage)) {
+        const sv = tx('button', '存相册', 'actBtn');
+        sv.type = 'button';
+        sv.title = isImage ? '调用系统分享保存到手机相册' : '存入手机相册后，在微信「照片」发送即为视频消息';
+        sv.onclick = () => saveMediaToPhotos(j, sv);
+        actions.append(sv);
+      }
       const dl = tx('a', '下载', 'actBtn');
       dl.href = rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'download=1';
       dl.download = '映室-' + j.id.slice(0, 8) + (isImage ? '.png' : '.mp4');
@@ -3585,6 +3665,14 @@ function renderPreview(j, forceReload = false) {
   $('retryPreview').textContent = '播放／重试';
 
   const rawUrl = mediaUrl(j);
+  const saveBtn = $('saveToPhotos');
+  if (saveBtn) {
+    const canSave = canShareMediaFile(image);
+    saveBtn.hidden = !canSave;
+    saveBtn.disabled = false;
+    saveBtn.textContent = '存相册';
+    saveBtn.onclick = canSave ? () => saveMediaToPhotos(j, saveBtn, m => { $('previewStatus').textContent = m; }) : null;
+  }
   $('downloadFilm').href = rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'download=1';
   $('downloadFilm').download = '映室-' + j.id.slice(0, 8) + (image ? '.png' : '.mp4');
   $('previewHeading').textContent = image ? '图片预览' : '成片预览';
