@@ -21,19 +21,23 @@ const ICON_PATHS = {
 };
 
 const MODEL_ICON_SVGS = {
-  banana: '<path d="M5.5 18.5C11.5 19.8 18.2 15.8 19.6 8.8c.2-1-.1-2-.6-2.8l-1.4.4c-.3 4.8-3.8 8.7-8.7 9.6-1.4.3-2.6.2-3.7-.1-.5 1-.3 2.1.3 2.6z" fill="#facc15" stroke="#ca8a04" stroke-width="1.4" stroke-linejoin="round"/><path d="M10.2 15.6c2.8-.8 5.2-2.8 6.4-5.4" stroke="#fef9c3" stroke-width="1.3" stroke-linecap="round"/><path d="M18.6 5.6l1.3-1.4" stroke="#78350f" stroke-width="2" stroke-linecap="round"/><circle cx="5.2" cy="17.2" r="1" fill="#78350f"/>',
-  sunburst: '<circle cx="12" cy="12" r="4.8" fill="#fbbf24" stroke="#ea580c" stroke-width="1.4"/><circle cx="10.7" cy="10.7" r="1.4" fill="#fef3c7"/><path d="M12 2.4v2.6M12 19v2.6M2.4 12H5M19 12h2.6M5.2 5.2l1.8 1.8M17 17l1.8 1.8M18.8 5.2L17 7M7 17l-1.8 1.8" stroke="#f59e0b" stroke-width="2" stroke-linecap="round"/>',
-  flash: '<path d="M13.6 2.5L5.8 13.1h5.4l-1.3 8.4 8.3-10.7h-5.4l.8-8.3z" fill="#facc15" stroke="#d97706" stroke-width="1.3" stroke-linejoin="round"/><path d="M12.2 6.2L8.9 11h2.4" stroke="#fef9c3" stroke-width="1.2" stroke-linecap="round"/>',
-  omni: '<circle cx="12" cy="12" r="7.2" fill="#34d399" fill-opacity=".22" stroke="#10b981" stroke-width="1.6"/><path d="M12 6.8l1.3 3.4 3.4 1.3-3.4 1.3-1.3 3.4-1.3-3.4-3.4-1.3 3.4-1.3z" fill="#10b981"/>',
-  h3: '<rect x="3.5" y="5.5" width="17" height="13" rx="3" fill="#34d399" fill-opacity=".2" stroke="#10b981" stroke-width="1.6"/><polygon points="10.2,9.2 15.6,12 10.2,14.8" fill="#10b981"/>'
+  banana: '<path d="M17.5 4.5c.8 1 1.5 2.5 1.5 4.8 0 5.9-4.7 10.7-10.8 10.7-2.2 0-3.7-.6-4.2-1.4-.4-.7.1-1.6 1.2-1.8 4.9-.9 8.7-4.7 9.6-9.6.2-1.1 1-1.9 2.7-2.7Z"/><path d="M17.5 4.5 19 3"/>',
+  sunburst: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M18.7 5.3l-1.8 1.8M7.1 16.9l-1.8 1.8"/>',
+  flash: '<path d="M13 2.5 4.5 13.5H12l-1 8 8.5-11H12l1-8Z"/>',
+  omni: '<path d="M12 3c.8 4.8 4.2 8.2 9 9-4.8.8-8.2 4.2-9 9-.8-4.8-4.2-8.2-9-9 4.8-.8 8.2-4.2 9-9Z"/>',
+  h3: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M7.5 5v14M16.5 5v14M3 9.5h4.5M3 14.5h4.5M16.5 9.5H21M16.5 14.5H21"/>'
 };
 
-function modelSvgIcon(name, size = 14) {
+function modelSvgIcon(name, size = 13) {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   s.setAttribute('viewBox', '0 0 24 24');
   s.setAttribute('width', String(size));
   s.setAttribute('height', String(size));
   s.setAttribute('fill', 'none');
+  s.setAttribute('stroke', 'currentColor');
+  s.setAttribute('stroke-width', '1.75');
+  s.setAttribute('stroke-linecap', 'round');
+  s.setAttribute('stroke-linejoin', 'round');
   s.setAttribute('aria-hidden', 'true');
   s.setAttribute('class', 'modelIcon');
   s.innerHTML = MODEL_ICON_SVGS[name] || '';
@@ -623,7 +627,7 @@ function modelBadgeEl(raw, cls = 'micro', fallbackText = '') {
   const el = tx('span', '', cls + (spec.icon ? ' modelBadge' : ''));
   el.title = spec.full;
   el.setAttribute('aria-label', spec.full);
-  if (spec.icon) el.append(modelSvgIcon(spec.icon, 14));
+  if (spec.icon) el.append(modelSvgIcon(spec.icon, 13));
   el.append(document.createTextNode(spec.label));
   return el;
 }
