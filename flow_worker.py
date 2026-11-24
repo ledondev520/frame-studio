@@ -31,6 +31,7 @@ VIDEO_API_MAX = max(1, int(os.environ.get('H3_FLOW_VIDEO_API_MAX', '8')))
 VIDEO_API_RPM = max(0, int(os.environ.get('H3_VIDEO_API_RPM', '8')))
 OVERFLOW_IMAGE = os.environ.get('H3_FLOW_OVERFLOW_IMAGE', '1') != '0'
 OVERFLOW_VIDEO = os.environ.get('H3_FLOW_OVERFLOW_VIDEO', '1') != '0'
+FLOW_VIDEO_ONLY = os.environ.get('H3_FLOW_VIDEO_ONLY', '1') != '0'
 _cap = os.environ.get('H3_FLOW_MAX_CREDITS_PER_CLIP', '100')
 CAP = int(_cap) if _cap.isdigit() else 0      # per-video-clip ceiling, enforced by gflow against Flow's own quote; 0 = refuse to render video
 CLIP_TIMEOUT = int(os.environ.get('H3_FLOW_CLIP_TIMEOUT', '900'))
@@ -464,7 +465,7 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
     by, name, note = 'Google Flow', None, ''
     if eng in ('gemini', 'openai') or force_api:
         providers = (eng,) if eng in ('gemini', 'openai') else ('openai', 'gemini')
-        msg = overflow_reason or f'正在通过 {imgapi.NAMES[eng]} 生成图片'
+        msg = overflow_reason or f'正在通过 {imgapi.NAMES.get(eng, imgapi.NAMES[providers[0]])} 生成图片'
         beat(job, 25, msg)
         try:
             name, trail = imgapi.render(prompt, aspect, files, out, providers=providers)
@@ -566,7 +567,7 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             parts = []
             if allow_image:
                 img_engs = [e for e, ok in (('gemini', has_gem), ('openai', has_oai)) if ok]
-                if allow_overflow and OVERFLOW_IMAGE and (has_gem or has_oai):
+                if (FLOW_VIDEO_ONLY or (allow_overflow and OVERFLOW_IMAGE)) and (has_gem or has_oai):
                     img_engs.append('auto')
                 if img_engs:
                     parts.append(f"(precision='image-bf16' AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in img_engs)}))")
@@ -588,8 +589,12 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             if not parts: return None
             only = ' AND (' + ' OR '.join(parts) + ')'
         elif flow_only:
-            only = " AND COALESCE(engine,'auto') IN ('auto','flow')"
-        rows = c.execute("SELECT * FROM jobs WHERE state='queued' AND renderer='flow'" + only + " ORDER BY precision='image-bf16' DESC,COALESCE(queue_at,created),id LIMIT 16").fetchall()
+            if FLOW_VIDEO_ONLY and (has_gem or has_oai):
+                only = " AND ((COALESCE(precision,'quantized')!='image-bf16' AND COALESCE(engine,'auto') IN ('auto','flow')) OR (precision='image-bf16' AND engine='flow'))"
+            else:
+                only = " AND COALESCE(engine,'auto') IN ('auto','flow')"
+        order = "COALESCE(precision,'quantized')='image-bf16' ASC,COALESCE(queue_at,created),id" if (flow_only and FLOW_VIDEO_ONLY) else "precision='image-bf16' DESC,COALESCE(queue_at,created),id"
+        rows = c.execute("SELECT * FROM jobs WHERE state='queued' AND renderer='flow'" + only + " ORDER BY " + order + " LIMIT 16").fetchall()
         r = None
         for cand in rows:
             if api_only and cand['precision'] != 'image-bf16' and not _video_refs_ok_for_api(cand):
@@ -816,7 +821,8 @@ def main():
                     is_img = job['precision'] == 'image-bf16'
                     force = (eng == 'auto')
                     reason = (
-                        'Flow 正忙，已并行走图像 API 极速生成' if (force and is_img)
+                        '' if (force and is_img and FLOW_VIDEO_ONLY)
+                        else 'Flow 正忙，已并行走图像 API 极速生成' if (force and is_img)
                         else 'Flow 正忙，已并行走 Gemini 视频 API 极速生成' if force else ''
                     )
                     with _api_state_lock:
@@ -851,7 +857,7 @@ def main():
         t = threading.Thread(target=api_loop, args=(i + 1,), name=f'api-{i + 1}', daemon=True)
         t.start()
         threads.append(t)
-    print(f'flow worker: video={MODEL} cap={CAP}/clip image={IMAGE_MODEL} slots={[s.name for s in slots]} api_workers={API_WORKERS} video_api_max={VIDEO_API_MAX} video_api_rpm={VIDEO_API_RPM} gemini_keys={len(imgapi.gemini_keys())} openai_keys={len(imgapi.openai_keys())} overflow_img={OVERFLOW_IMAGE} overflow_vid={OVERFLOW_VIDEO}', flush=True)
+    print(f'flow worker: video={MODEL} cap={CAP}/clip image={IMAGE_MODEL} slots={[s.name for s in slots]} api_workers={API_WORKERS} video_api_max={VIDEO_API_MAX} video_api_rpm={VIDEO_API_RPM} gemini_keys={len(imgapi.gemini_keys())} openai_keys={len(imgapi.openai_keys())} overflow_img={OVERFLOW_IMAGE} overflow_vid={OVERFLOW_VIDEO} flow_video_only={FLOW_VIDEO_ONLY}', flush=True)
 
     next_scan = time.monotonic() + 30
     while not stopping.is_set():

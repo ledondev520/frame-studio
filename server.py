@@ -888,7 +888,7 @@ class Handler(BaseHTTPRequestHandler):
      c.execute("INSERT INTO jobs(precision,visitor,client_ip,id,request,parent,brief,prompt,seconds,state,progress,shots,message,created,updated) VALUES(?,?,?,?,?,?,?,?,?,'planning',0,'[]','已收到创意，等待编排',?,?)",(mode,visitor,req_ip,jid,req,parent,brief,prompt,sec,now(),now()))
      c.execute('UPDATE jobs SET total_seconds=?,audio_mode=?,quality=?,aspect=?,renderer=?,engine=?,note=?,frame=?,refs=?,slug=? WHERE id=?',(total,raw_am,explicit_q,aspect,rd,engine,note,frame,pack(rl) if rl else None,job_slug,jid))
      if kind=='image' and (rl or d.get('direct') is True):
-      wmsg='等待 ' + ({'gemini':'Gemini API','openai':'OpenAI','flow':'Flow'}.get(engine,'Flow')) + ' 生成'
+      wmsg='等待 ' + ({'gemini':'Gemini API','openai':'OpenAI','flow':'Flow'}.get(engine,'OpenAI' if fs['image_openai'] else 'Gemini API' if fs['image_gemini'] else 'Flow')) + ' 生成'
       c.execute("UPDATE jobs SET state='queued',route='image',shots=?,message=? WHERE id=?",(pack([{'prompt':brief,'h3_prompt':brief,'seconds':0}]),wmsg,jid))
      elif custom_shots:
       if frame and not custom_shots[0].get('frame'):custom_shots[0]['frame']=frame

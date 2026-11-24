@@ -648,19 +648,29 @@ def run():
             fw.sync_slots([s1, s2])
             st_multi = json.loads(api('state'))['flow']
             assert st_multi['credits'] == 36000 and len(st_multi['accounts']) == 2, st_multi
-            # When Flow is idle (allow_overflow=False), API pool skips engine='auto' and only claims explicit API jobs; when Flow is busy (allow_overflow=True), API pool overflows engine='auto' but never engine='flow'.
+            # With FLOW_VIDEO_ONLY=True (default): Flow slots stay dedicated to videos (skipping auto images when API keys exist),
+            # API pool immediately claims auto images even when Flow is idle (allow_overflow=False), while auto videos stay on Flow until busy (allow_overflow=True) and explicit engine='flow' never overflows.
             os.environ['GEMINI_API_KEY'] = GKEY
             img('ov-flow-only', engine='flow')
             img('ov-auto', engine='auto')
-            assert fw.claim(api_only=True, allow_overflow=False) is None
-            ov_job = fw.claim(api_only=True, allow_overflow=True)
+            add('ov-vid-auto', 'flow', shots[:1])
+            # Flow slot prioritizes queued video over any image and ignores auto images.
+            fl_job = fw.claim(wid='flow:studio-server', flow_only=True)
+            assert fl_job and fl_job['id'] == 'ov-vid-auto', dict(fl_job or {})
+            with server.db() as c: c.execute("UPDATE jobs SET state='queued',lease=NULL,wid=NULL,tries=0 WHERE id='ov-vid-auto'")
+            # API pool claims auto image right away even while Flow is idle, without stealing auto video or explicit flow image.
+            ov_job = fw.claim(api_only=True, allow_overflow=False)
             assert ov_job and ov_job['id'] == 'ov-auto' and ov_job['wid'] == 'flow:api', dict(ov_job or {})
+            assert fw.claim(api_only=True, allow_overflow=False) is None, 'idle Flow keeps auto videos and explicit engine=flow off API'
+            # When Flow is busy (allow_overflow=True), API pool overflows the auto video, still never touching explicit engine='flow'.
+            ov_vid = fw.claim(api_only=True, allow_overflow=True)
+            assert ov_vid and ov_vid['id'] == 'ov-vid-auto' and ov_vid['wid'] == 'flow:api', dict(ov_vid or {})
             assert fw.claim(api_only=True, allow_overflow=True) is None, 'explicit engine=flow must never overflow to API'
             prev_gem = am['gemini']
-            am['gemini'] = 'ok'; fw.work(ov_job, force_api=True, overflow_reason='Flow 正忙，已并行走图像 API 极速生成')
+            am['gemini'] = 'ok'; fw.work(ov_job, force_api=True, overflow_reason='')
             am['gemini'] = prev_gem
-            assert row('ov-auto')['state'] == 'done' and '并行走图像 API' in (row('ov-auto')['note'] or ''), dict(row('ov-auto'))
-            with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='ov-flow-only'")
+            assert row('ov-auto')['state'] == 'done', dict(row('ov-auto'))
+            with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id IN ('ov-flow-only','ov-vid-auto')")
             # SQLite topics persistence & visitor isolation (/api/topics/save, /api/state, /api/topics/delete).
             t_guest = {'id': 'topic-guest-1', 'title': '宠物零食', 'brief': '60秒宠物零食主题', 'directions': [{'id': 'd1', 'title': '毛孩子视角'}], 'refs': [{'id': a_id, 'thumb': 'data:image/jpeg;base64,AAA'}], 'updatedAt': 1700000000000}
             assert json.loads(api('topics/save', {'topic': t_guest}, owner=False))['ok'] is True
