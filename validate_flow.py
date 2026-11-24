@@ -72,7 +72,7 @@ def run():
         (root / 'worker-key').write_text('private-test')
         stub = root / 'gflow'; stub.write_text(STUB); stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
         os.environ.update(FAKE_LOG=str(root / 'calls.log'), FAKE_MODE=str(root / 'mode'))
-        fw.BIN = str(stub); fw.CAP = 50; fw.RETRY_DELAY = 0; fw.MODEL = 'omni-1.2-flash'
+        fw.BIN = str(stub); fw.CAP = 50; fw.RETRY_DELAY = 0; fw.VIDEO_API_RPM = 0; fw.MODEL = 'omni-1.2-flash'
         seq = itertools.count(1)   # creation order = FIFO order
         def mode(m): (root / 'mode').write_text(m); (root / 'calls.log').write_text('')
         def calls(): return [json.loads(l) for l in (root / 'calls.log').read_text().splitlines()]
@@ -430,9 +430,11 @@ def run():
                 echo = GKEY if kind_ == 'gemini' else (self.headers.get('Authorization', '').split(' ')[-1] or OKEY)
                 if m_ == 'redirect': self.send_response(302); self.send_header('Location', 'http://127.0.0.1:%d/captured' % fake.server_port); self.send_header('Content-Length', '0'); self.end_headers(); return
                 if self.path.endswith('/interactions'):
-                    if am.get('video') == 'timeout': return send(504, {'error': {'message': 'timeout'}})
-                    if am.get('video') == 'quota': return send(429, {'error': {'message': 'quota'}})
-                    if am.get('video') == 'error': return send(500, {'error': {'message': 'internal'}})
+                    vm = am.get('video')
+                    if isinstance(vm, dict): vm = vm.get(self.headers.get('x-goog-api-key', ''), 'ok')
+                    if vm == 'timeout': return send(504, {'error': {'message': 'timeout'}})
+                    if vm == 'quota': return send(429, {'error': {'message': 'quota'}})
+                    if vm == 'error': return send(500, {'error': {'message': 'internal'}})
                     return send(200, {'status': 'completed', 'steps': [{'type': 'model_output', 'content': [
                         {'type': 'video', 'mime_type': 'video/mp4', 'data': base64.b64encode((root / 'base.mp4').read_bytes()).decode()}]}]})
                 if m_ == 'quota': return send(429, {'error': {'code': 'insufficient_quota', 'message': 'You exceeded your current quota'}})
@@ -480,14 +482,42 @@ def run():
         with server.db() as c: c.execute("UPDATE jobs SET state='queued' WHERE id='api-video-timeout'")
         mode('ok'); seen_req.clear(); fw.work(fw.claim())
         assert not seen_req and not calls() and row('api-video-timeout')['state'] == 'failed'
-        # Full 3-stage auto chain: plain video -> Flow fails (auth) -> Gemini API fails (quota) -> falls back to H3 GPU!
+        # Auto video: Flow fails (auth) -> Gemini API hits 429 (quota) -> unaccepted reservation cleared, requeues to tail of flow queue (NOT dead H3 GPU!) and recovers on retry!
         r = check_video('api-video-quota', 'auth', 'quota', with_frame=False, visitor='a' * 64)
-        assert r['state'] == 'queued' and r['renderer'] == 'h3' and len(seen_req) == 1, dict(r)
-        with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='api-video-quota'")
-        # Auto chain also covers Flow cap exceeded -> Gemini API -> H3 GPU when API returns HTTP 500!
+        assert r['state'] == 'queued' and r['renderer'] == 'flow' and 'HTTP 429' in r['message'] and len(seen_req) == 1, dict(r)
+        with server.db() as c:
+            assert not fw.api_shots(c, 'api-video-quota', checkpoints.spec(r)), 'confirmed pre-charge 429 must release reservation'
+        assert fw._api_cooling('video'), '429 must activate shared video API cooldown'
+        # Flow recovers and immediately picks up the requeued job cleanly.
+        mode('ok'); fw.set_auth(True); fw.work(fw.claim())
+        assert row('api-video-quota')['state'] == 'done' and row('api-video-quota')['gpu'] == fw.VIDEO_NAME, dict(row('api-video-quota'))
+        fw._note_api_ok('video')
+        # Overflow API 429 (while Flow is online & busy): never marks Flow signed-out, never dumps to H3, requeues to tail behind fresher jobs, and Flow finishes it!
+        add('ov-vid-1', 'flow', [{'seconds': 10, 'prompt': 'older'}])
+        add('ov-vid-2', 'flow', [{'seconds': 10, 'prompt': 'newer'}])
+        fw.set_auth(True); seen_req.clear(); am['video'] = 'quota'
+        j_ov1 = fw.claim(api_only=True, allow_overflow=True)
+        assert j_ov1 and j_ov1['id'] == 'ov-vid-1'
+        fw.work(j_ov1, force_api=True, overflow_reason='Flow 正忙，已并行走 Gemini 视频 API 极速生成')
+        r_ov1 = row('ov-vid-1')
+        assert r_ov1['state'] == 'queued' and r_ov1['renderer'] == 'flow' and fw.signed_in(), 'API 429 must not mark Flow signed-out'
+        assert fw.claim(api_only=True, allow_overflow=True, allow_video=False) is None, 'video cooldown skips video claims in API pool'
+        # Multi-key Gemini rotation on 429 for video API (primary 429 -> key2 succeeds without double-billing).
+        GKEY2 = 'gem-secret-key-2-0123456789'
+        os.environ['GEMINI_API_KEY_2'] = GKEY2
+        am['video'] = {GKEY: 'quota', GKEY2: 'ok'}
+        seen_req.clear()
+        j_ov2 = fw.claim(api_only=True, allow_overflow=True)
+        assert j_ov2 and j_ov2['id'] == 'ov-vid-2', 'requeued ov-vid-1 moved to tail behind fresher ov-vid-2'
+        fw.work(j_ov2, force_api=True)
+        assert row('ov-vid-2')['state'] == 'done' and [x[1]['x-goog-api-key'] for x in seen_req] == [GKEY, GKEY2], (dict(row('ov-vid-2')), seen_req)
+        os.environ.pop('GEMINI_API_KEY_2', None)
+        with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='ov-vid-1'")
+        # Auto video: Flow cap exceeded -> Gemini API returns HTTP 500 -> requeues to flow tail (not dead H3 GPU), reservation cleared.
         r = check_video('api-video-cap-500', 'cap', 'error', with_frame=False, visitor='a' * 64)
-        assert r['state'] == 'queued' and r['renderer'] == 'h3' and len(seen_req) == 1, dict(r)
+        assert r['state'] == 'queued' and r['renderer'] == 'flow' and 'HTTP 500' in r['message'] and len(seen_req) == 1, dict(r)
         with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='api-video-cap-500'")
+        fw._note_api_ok('video')
         # Explicit engine='api': skips Flow completely and calls Gemini API directly; on failure does NOT fall back to H3.
         r = check_video('api-only-ok', 'auth', 'ok', engine='api', with_frame=False)
         assert r['state'] == 'done' and r['gpu'] == fw.videoapi.NAME and not calls() and len(seen_req) == 1, dict(r)
@@ -527,9 +557,11 @@ def run():
             # Flow errors mid-job (auto): falls to Gemini and says why (also for visitors).
             fw.set_auth(True); img('f-err', visitor='a' * 64); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-err')
             assert r['state'] == 'done' and r['gpu'] == 'Gemini API · Nano Banana 2.1' and 'Flow 不可用（Flow 图片生成失败' in r['note'] and len(seen_req) == 1 and sum(1 for x in calls() if x[0] == 'image') == 1, dict(r)
-            # Gemini down, OpenAI not configured: the job fails and says exactly that. The key never appears anywhere.
+            # Gemini down (500, transient), OpenAI not configured: auto image requeues to tail instead of dying immediately, preserving diagnostics without leaking keys.
             am['gemini'] = 'error'; img('f-none'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-none')
-            assert r['state'] == 'failed' and 'Gemini API · Nano Banana 2.1 失败' in r['message'] and 'OpenAI GPT Image 2.6 Sunburst 回退未配置' in r['message'], r['message']
+            assert r['state'] == 'queued' and 'Gemini API · Nano Banana 2.1 失败' in r['message'] and 'OpenAI GPT Image 2.6 Sunburst 回退未配置' in r['message'], dict(r)
+            with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='f-none'")
+            fw._note_api_ok('image')
             # Gemini down, OpenAI configured: text-to-image via generations, image-to-image via edits (multipart, the same references)
             os.environ['H3_OPENAI_API_KEY'] = OKEY; img('f-oai'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai')
             assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and 'Gemini API · Nano Banana 2.1 失败' in r['note'] and '已自动改用 OpenAI GPT Image 2.6 Sunburst' in r['note'], dict(r)
@@ -654,7 +686,9 @@ def run():
             for code_ in ('401', '403'):
                 r, rq = oai('k-' + code_, {OKEY: code_, OKEY2: 'ok'}); assert r['gpu'] == SEC and len(rq) == 2 and OKEY not in r['note'] and '***' in r['note'], dict(r)   # the key an error echoes is scrubbed
             r, rq = oai('k-400', {OKEY: '400', OKEY2: 'ok'}); assert r['state'] == 'failed' and len(rq) == 1 and 'primary 失败' in r['message'] and 'secondary' not in r['message'], dict(r)
-            r, rq = oai('k-both', {OKEY: 'quota', OKEY2: '401'}); assert r['state'] == 'failed' and len(rq) == 2 and 'primary 失败' in r['message'] and 'secondary 失败' in r['message'] and OKEY2 not in r['message'], dict(r)
+            r, rq = oai('k-both', {OKEY: 'quota', OKEY2: '401'}); assert r['state'] == 'queued' and len(rq) == 2 and 'primary 失败' in r['message'] and 'secondary 失败' in r['message'] and OKEY2 not in r['message'], dict(r)
+            with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='k-both'")
+            fw._note_api_ok('image')
             os.environ.pop('H3_OPENAI_API_KEY'); r, rq = oai('k-only2', {OKEY2: 'ok'}); assert r['gpu'] == SEC and len(rq) == 1; os.environ['H3_OPENAI_API_KEY'] = OKEY
             assert 'abcd' not in imgapi.scrub('Incorrect API key provided: sk-proj-********************abcd. See docs') and imgapi.scrub('AIzaSyDUMMY0123456789abcdefgh').strip() == '***'
             # a redirect is never followed (urllib would replay the key header on the target); a key cut by the length limit is scrubbed first

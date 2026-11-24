@@ -91,7 +91,7 @@ def run():
             create(cookie, status=429)
             with server.db() as c:
                 active = c.execute("SELECT count(*) FROM jobs WHERE state IN ('planning','queued','running')").fetchone()[0]
-                for i in range(active, 320):
+                for i in range(active, server.MAX_PENDING):
                     c.execute("INSERT INTO jobs(id,state,shots,precision) VALUES(?,'queued','[]','quantized')", (f'fill-{i}',))
             create(cookies[2], status=429)
             print('PASS 10 users on one IP, 32 independent claims, visitor isolation, helper fallback, '

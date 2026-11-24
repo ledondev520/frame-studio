@@ -1881,6 +1881,8 @@ footer {
 .composerTop {
   display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
 }
+.composerTop:not(:has(#kindSeg:not([hidden]))):not(:has(.saveBadge:not(:empty))):not(:has(#clearPrompt:not([hidden]))) { display: none; }
+.composerTop:not(:has(#kindSeg:not([hidden]))):not(:has(.saveBadge:not(:empty))):not(:has(#clearPrompt:not([hidden]))) ~ textarea { margin-top: 0; }
 .composerControls { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .composerTopRight { display: inline-flex; align-items: center; gap: 10px; margin-left: auto; flex-shrink: 0; }
 .saveBadge { font-size: 11.5px; color: var(--muted); white-space: nowrap; }

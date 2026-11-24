@@ -25,9 +25,9 @@ PUBLIC_ORIGIN=os.environ.get("STUDIO_PUBLIC_ORIGIN","https://studio.withkeya.com
 ALLOWED_ORIGINS={o.strip() for o in os.environ.get("STUDIO_ALLOWED_ORIGINS",f"{ORIGIN},{PUBLIC_ORIGIN}").split(",") if o.strip()}
 PORT=int(os.environ.get("STUDIO_PORT","18763"))
 def valid_origin(o):return bool(o) and (o==ORIGIN or o in ALLOWED_ORIGINS)
-MAX_PENDING=320
+MAX_PENDING=600
 MAX_VISITOR_PENDING=10
-MAX_IP_SUBMISSIONS=600
+MAX_IP_SUBMISSIONS=2000
 def key(n):return (KEYS/n).read_text().strip()
 def now():return int(time.time())
 def pack(x):return json.dumps(x,ensure_ascii=False,separators=(",",":"))
@@ -44,7 +44,8 @@ def watch_token(jid):return hmac.new(_watch_secret(),("watch:"+jid).encode(),has
 def valid_watch(jid,tok):return isinstance(jid,str) and isinstance(tok,str) and bool(re.fullmatch(r"[a-f0-9]{32}",tok)) and hmac.compare_digest(watch_token(jid),tok)
 @contextlib.contextmanager
 def db():
- c=sqlite3.connect(DATA/"studio.sqlite",timeout=12,isolation_level=None);c.row_factory=sqlite3.Row
+ c=sqlite3.connect(DATA/"studio.sqlite",timeout=25,isolation_level=None);c.row_factory=sqlite3.Row
+ c.execute("PRAGMA busy_timeout=25000")
  try:
   c.execute("BEGIN IMMEDIATE");yield c;c.commit()
  except: c.rollback();raise
@@ -80,6 +81,7 @@ def setup():
   fleet.setup(c);shot_relay.setup(c)
   cols={r[1] for r in c.execute('PRAGMA table_info(jobs)')}
   if 'total_seconds' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN total_seconds INTEGER')
+  if 'queue_at' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN queue_at INTEGER')
   for k in ('visitor','parent','brief','media_sha','quality','route','director_model','audio_mode','precision','aspect','renderer','engine','note','frame','refs'):
    if k not in cols:c.execute('ALTER TABLE jobs ADD COLUMN '+k+' TEXT')
   # The GPU image path is gone: unfinished image jobs from it are rendered by Flow now.
@@ -491,7 +493,7 @@ class Handler(BaseHTTPRequestHandler):
    ip='inspire:'+digest(self.headers.get('X-Real-IP') or self.client_address[0]);bucket=now()//3600
    with db() as c:
     lim=c.execute('SELECT minute,n FROM throttles WHERE ip=?',(ip,)).fetchone()
-    if lim and lim['minute']==bucket and lim['n']>=120:fail(429,'本小时创意发散次数较多，请稍后再试。')
+    if lim and lim['minute']==bucket and lim['n']>=900:fail(429,'本小时创意发散次数较多，请稍后再试。')
     c.execute('INSERT INTO throttles VALUES(?,?,1) ON CONFLICT(ip) DO UPDATE SET minute=excluded.minute,n=CASE WHEN minute=excluded.minute THEN n+1 ELSE 1 END',(ip,bucket))
    if self.headers.get('Accept')!='application/x-ndjson':
     return self.send(200,director.inspire(d,KEYS,fail,data=DATA))
@@ -736,13 +738,16 @@ class Handler(BaseHTTPRequestHandler):
   except Exception as e:
    print('request failed:',type(e).__name__,flush=True);self.send(500,{'error':'暂时无法处理'})
  do_GET=do_POST=do_HEAD=do_PUT=handle_req
+class StudioHTTPServer(ThreadingHTTPServer):
+ daemon_threads=True
+ request_queue_size=128
 if __name__=='__main__':
  import signal
  setup()
- for images in (False,False,True,True):threading.Thread(target=run_planner,args=(images,),daemon=True).start()
- for _ in range(2):threading.Thread(target=media.run_previews,args=(DATA,db),daemon=True).start()
+ for images in (False,False,False,False,True,True,True,True):threading.Thread(target=run_planner,args=(images,),daemon=True).start()
+ for _ in range(3):threading.Thread(target=media.run_previews,args=(DATA,db),daemon=True).start()
  threading.Thread(target=media.run_gcs_sync,args=(DATA,db,KEYS),daemon=True).start()
- srv=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
+ srv=StudioHTTPServer(('127.0.0.1',PORT),Handler)
  for sig in (signal.SIGTERM,signal.SIGINT):
   signal.signal(sig,lambda *_:threading.Thread(target=srv.shutdown,daemon=True).start())
  srv.serve_forever();srv.server_close()

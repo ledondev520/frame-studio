@@ -30,8 +30,8 @@ let watchToken = 0;
 const modelMode = 'quantized';
 const ALLOWED_SECONDS = Array.from({ length: 23 }, (_, i) => 10 + 5 * i);
 let creationKind = 'video';
-let videoEngine = 'auto';
-let imageEngine = 'auto';
+const videoEngine = 'auto';
+const imageEngine = 'auto';
 let imageAspect = 'landscape';
 let videoQuality = 'hd_fast';
 let onlineModes = null;
@@ -40,26 +40,6 @@ let serverClockOffset = 0;
 let previewJob = '';
 let stopPlaybackCheck = () => {};
 let copiedJobId = '';
-
-const VIDEO_ENGINE_OPTS = [
-  { value: 'auto', label: '自动', sub: 'Flow → Gemini API → H3 GPU' },
-  { value: 'flow', label: 'Flow', sub: 'Google Flow · Omni 1.2 Flash' },
-  { value: 'api', label: 'API', sub: 'Gemini 视频 API · Omni 1.2 Flash' },
-  { value: 'h3', label: 'H3', sub: 'Colab H3 GPU' }
-];
-const IMAGE_ENGINE_OPTS = [
-  { value: 'auto', label: '自动', sub: 'Flow → Gemini API → OpenAI' },
-  { value: 'flow', label: 'Flow', sub: 'Google Flow · Nano Banana 2.1' },
-  { value: 'gemini', label: 'Gemini', sub: 'Gemini 图像 API' },
-  { value: 'openai', label: 'OpenAI', sub: 'OpenAI GPT Image' }
-];
-const ENGINE_BADGES = {
-  flow: '指定 Flow',
-  api: '指定 Gemini API',
-  h3: '指定 H3 GPU',
-  gemini: '指定 Gemini API',
-  openai: '指定 OpenAI'
-};
 
 const states = {
   planning: '创作中',
@@ -219,8 +199,8 @@ function newTopic(d = {}) {
     diagnosis: String(d.diagnosis || '').trim().slice(0, 500),
     styleAnchor: String(d.styleAnchor ?? d.style ?? '').trim().slice(0, 1200),
     kind: d.kind === 'image' ? 'image' : 'video',
-    videoEngine: ['auto', 'flow', 'api', 'h3'].includes(d.videoEngine) ? d.videoEngine : 'auto',
-    imageEngine: ['auto', 'flow', 'gemini', 'openai'].includes(d.imageEngine) ? d.imageEngine : 'auto',
+    videoEngine: 'auto',
+    imageEngine: 'auto',
     aspect: ['square', 'landscape', 'portrait'].includes(d.aspect) ? d.aspect : 'landscape',
     quality: ['hd_fast', 'hd', 'fast'].includes(d.quality) ? d.quality : 'hd_fast',
     seconds: snapDuration(d.seconds),
@@ -243,21 +223,7 @@ function currentTopic() {
 }
 
 function activeEngine() {
-  return creationKind === 'image' ? imageEngine : videoEngine;
-}
-
-function engineAvailable(kind, val) {
-  if (val === 'auto') return true;
-  if (kind === 'video') {
-    if (val === 'h3') return true;
-    if (val === 'flow') return Boolean(flowInfo?.online);
-    if (val === 'api') return Boolean(flowInfo?.video_api);
-    return false;
-  }
-  if (val === 'flow') return Boolean(flowInfo?.online);
-  if (val === 'gemini') return Boolean(flowInfo?.image_gemini);
-  if (val === 'openai') return Boolean(flowInfo?.image_openai);
-  return false;
+  return 'auto';
 }
 
 function combineWithStyle(style, text) {
@@ -554,11 +520,9 @@ function syncActiveTopicFromDom() {
   t.updatedAt = Date.now();
 }
 
-function loadTopicIntoDom(t, resetEngine = false) {
+function loadTopicIntoDom(t) {
   activeTopicId = t.id;
   creationKind = t.kind === 'image' ? 'image' : 'video';
-  videoEngine = resetEngine ? 'auto' : (['auto', 'flow', 'api', 'h3'].includes(t.videoEngine) ? t.videoEngine : 'auto');
-  imageEngine = resetEngine ? 'auto' : (['auto', 'flow', 'gemini', 'openai'].includes(t.imageEngine) ? t.imageEngine : 'auto');
   imageAspect = ['square', 'landscape', 'portrait'].includes(t.aspect) ? t.aspect : 'landscape';
   videoQuality = ['hd_fast', 'hd', 'fast'].includes(t.quality) ? t.quality : 'hd_fast';
   duration = snapDuration(t.seconds);
@@ -599,67 +563,19 @@ function setStudioMode(nextMode, persist = true) {
   renderShots();
 }
 
-// ---------- Engine picker & composer controls ----------
-function paintEnginePicker() {
-  const box = $('engineOptions');
-  if (!box) return;
-  const isImage = studioMode === 'direct' && creationKind === 'image';
-  const opts = isImage ? IMAGE_ENGINE_OPTS : VIDEO_ENGINE_OPTS;
-  const cur = isImage ? imageEngine : videoEngine;
-  box.replaceChildren(...opts.map(opt => {
-    const on = engineAvailable(isImage ? 'image' : 'video', opt.value);
-    const lbl = document.createElement('label');
-    if (!on) lbl.className = 'isOffline';
-    const creditSuffix = (opt.value === 'flow' && Number.isFinite(flowInfo?.credits)) ? ` · 剩余 ${flowInfo.credits.toLocaleString('en-US')} 积分` : '';
-    lbl.title = opt.sub + creditSuffix + (on ? '' : '（当前未就绪）');
-    const inp = document.createElement('input');
-    inp.type = 'radio';
-    inp.name = 'engineChoice';
-    inp.value = opt.value;
-    inp.checked = opt.value === cur;
-    inp.onchange = () => {
-      if (isImage) imageEngine = opt.value;
-      else videoEngine = opt.value;
-      paintMode();
-      renderExploreStage(true);
-      changed();
-    };
-    const wrap = tx('span', '', 'engineOptText');
-    const dot = tx('i', '', 'engDot');
-    dot.dataset.on = on ? '1' : '0';
-    wrap.append(dot, tx('span', opt.label));
-    lbl.append(inp, wrap);
-    return lbl;
-  }));
-
-  const hint = $('engineHint');
-  if (!hint) return;
-  let warn = '';
-  if (studioMode === 'direct' && !isImage && parentId) {
-    warn = '续拍固定使用 H3 GPU。';
-  } else if (cur !== 'auto' && !engineAvailable(isImage ? 'image' : 'video', cur)) {
-    const label = opts.find(o => o.value === cur)?.label || cur;
-    warn = `${label} 当前未就绪，可切换「自动」或其他引擎。`;
-  }
-  hint.textContent = warn;
-  hint.hidden = !warn;
-}
-
+// ---------- Composer controls (engine always auto: Flow + parallel API pool) ----------
 const refUse = () => document.querySelector('[name=refUse]:checked')?.value || 'frame';
 
 function paintMode() {
   const isPitch = studioMode === 'pitch';
   const image = !isPitch && creationKind === 'image';
   const topicRefs = currentTopic().refs || [];
-  paintEnginePicker();
-  const usesH3 = !isPitch && !image && (Boolean(parentId) || videoEngine === 'h3' || (videoEngine === 'auto' && !flowInfo?.online && !flowInfo?.video_api));
 
   if ($('kindSeg')) $('kindSeg').hidden = isPitch;
   $('videoDuration').hidden = isPitch || image;
-  if ($('videoQuality')) $('videoQuality').hidden = isPitch || image || !usesH3;
   $('imageCanvas').hidden = isPitch || !image;
   $('refBox').hidden = !isPitch && Boolean(parentId);
-  $('refUse').hidden = isPitch || image || !topicRefs.length || Boolean(parentId) || videoEngine === 'h3';
+  $('refUse').hidden = isPitch || image || !topicRefs.length || Boolean(parentId);
   if ($('exploreBtn')) $('exploreBtn').hidden = !isPitch;
   if ($('submit')) $('submit').hidden = isPitch;
   if ($('workLibrary')) $('workLibrary').hidden = isPitch;
@@ -673,7 +589,6 @@ function paintMode() {
 
   for (const el of document.querySelectorAll('[name=creationKind]')) el.checked = el.value === creationKind;
   for (const el of document.querySelectorAll('[name=imageAspect]')) el.checked = el.value === imageAspect;
-  for (const el of document.querySelectorAll('[name=videoQuality]')) el.checked = el.value === videoQuality;
 
   const submitBtn = $('submit');
   if (submitBtn && !submitBtn.dataset.busy) {
@@ -2710,7 +2625,7 @@ async function rerunJob(j) {
     const r = await api('create', {
       prompt: brief,
       kind: isImage ? 'image' : 'video',
-      engine: j.engine || 'auto',
+      engine: 'auto',
       aspect: isImage ? inferAspectFromJob(j) : 'landscape',
       precision: modelMode,
       ...(isImage ? {} : { quality: ['hd_fast', 'hd', 'fast'].includes(j.quality) ? j.quality : videoQuality }),
@@ -2778,16 +2693,14 @@ function buildJobCard(j) {
   const specItems = isImage
     ? [
         aspectLabels[inferAspectFromJob(j)] || '横图',
-        j.engine && j.engine !== 'auto' ? ENGINE_BADGES[j.engine] : '',
         j.renderer === 'flow' && j.gpu ? j.gpu : ''
       ].filter(Boolean)
     : [
         (j.total_seconds || j.seconds) + ' 秒',
         j.shots?.length ? j.shots.length + ' 镜' : '',
         j.precision === 'bf16' ? 'BF16' : '',
-        j.engine && j.engine !== 'auto' ? ENGINE_BADGES[j.engine] : '',
         j.renderer === 'flow'
-          ? (j.gpu || (j.engine === 'api' ? 'Gemini API' : 'Flow'))
+          ? (j.gpu || 'Flow')
           : (j.quality === 'hd_fast' ? 'H3 · 极速 768p' : j.quality === 'fast' ? 'H3 · 草样 448p' : j.quality === 'hd' ? 'H3 · 精修 768p' : 'H3 GPU')
       ].filter(Boolean);
   for (const item of specItems) specs.append(tx('span', item, 'spec'));
@@ -3321,8 +3234,8 @@ $('submit').onclick = async () => {
   }
   const prompt = (studioMode === 'direct' ? rawPrompt : combineWithStyle(topic.styleAnchor, rawPrompt)).slice(0, 8000);
   const topicRefs = topic.refs || [];
-  const allowRefs = !parentId && (creationKind === 'image' || videoEngine !== 'h3');
-  const maxRefN = creationKind === 'image' ? 4 : ((videoEngine === 'api' || !flowInfo?.online) ? 6 : 7);
+  const allowRefs = !parentId;
+  const maxRefN = creationKind === 'image' ? 4 : (flowInfo?.online ? 7 : 6);
   const refPayload = (!allowRefs || !topicRefs.length)
     ? {}
     : (creationKind === 'video' && refUse() === 'frame')

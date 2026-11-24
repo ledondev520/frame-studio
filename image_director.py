@@ -61,6 +61,14 @@ def plan(d,keys,fail,emit=None):
             if e.code==400 and director.re.search(r'safety|prohibited|blocked|policy|recitation',detail,director.re.I):
                 print(f'director blocked model={MODEL} reason=HTTP_400_SAFETY',flush=True)
                 fail(422,'创意触发了模型安全策略限制（如露骨或敏感描写），未生成画面描述；请调整措辞后重试。')
+            if e.code==429:
+                try:
+                    fb=director._call_vertex_fallbacks(keys,body,(lambda r_:partial(director.preview(r_))) if emit else None)
+                    if fb:
+                        values=json.loads(fb)
+                        if isinstance(values,list) and len(values)==2:
+                            return validate({'description':values[0],'prompt':values[1]},d['aspect'])
+                except Exception:pass
             if e.code in (429,500,502,503,504) and attempt<2:
                 wait=e.headers.get('Retry-After','') if e.headers else ''
                 delay=min(12,int(wait)) if wait.isdigit() else (3,8)[attempt]

@@ -16,9 +16,12 @@ TIMEOUT = 120
 
 class Unavailable(Exception): pass   # not configured: the step is skipped
 class Failed(Exception):
-    def __init__(self, msg, code=0, reason=''): super().__init__(msg); self.code, self.reason = code, reason
+    def __init__(self, msg, code=0, reason='', retry_after=0, retryable=False):
+        super().__init__(msg)
+        self.code, self.reason, self.retry_after, self.retryable = code, reason, retry_after, retryable
 
-SECRETS = ('GEMINI_API_KEY', 'H3_OPENAI_API_KEY', 'H3_OPENAI_API_KEY_2')   # primary and secondary OpenAI keys
+GEMINI_KEY_NAMES = ('GEMINI_API_KEY', 'GEMINI_API_KEY_2', 'GEMINI_API_KEY_3', 'GEMINI_API_KEY_4')
+SECRETS = (*GEMINI_KEY_NAMES, 'H3_OPENAI_API_KEY', 'H3_OPENAI_API_KEY_2')   # primary and secondary keys
 _held = {}
 
 def secret(name, path):
@@ -38,13 +41,25 @@ def hold_keys():
         v = os.environ.pop(n, '').strip()
         if v: _held[n] = v
 
-def gemini_key(): return secret('GEMINI_API_KEY', GEMINI_ENV)
+def gemini_keys():
+    out = []
+    seen = set()
+    for i, n in enumerate(GEMINI_KEY_NAMES):
+        k = secret(n, GEMINI_ENV)
+        if k and k not in seen:
+            seen.add(k)
+            out.append(('primary' if i == 0 else f'key{i + 1}', k))
+    return out
+
+def gemini_key():
+    keys = gemini_keys()
+    return keys[0][1] if keys else ''
 def openai_keys(): return [(label, k) for label, n in (('primary', 'H3_OPENAI_API_KEY'), ('secondary', 'H3_OPENAI_API_KEY_2')) if (k := secret(n, OPENAI_ENV))]
 
 def scrub(text):
     """Every message that leaves this module (job status, logs) goes through here: known keys, then anything shaped like one."""
     text = str(text)
-    for k in [gemini_key(), *(k for _, k in openai_keys())]:
+    for k in [*(k for _, k in gemini_keys()), *(k for _, k in openai_keys())]:
         if k: text = text.replace(k, '***')
     return re.sub(r'\b(?:sk-[A-Za-z0-9_*-]{4,}|AIza[0-9A-Za-z_*-]{8,})', '***', text)   # OpenAI echoes a masked key (prefix + last 4) on a 401
 
@@ -53,6 +68,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _open = urllib.request.build_opener(_NoRedirect).open
 
 def mime(p): return 'image/png' if str(p).lower().endswith('.png') else 'image/jpeg'
+
+def _parse_retry_after(headers):
+    if not headers: return 0
+    val = str(headers.get('Retry-After', '')).strip()
+    return min(120, int(val)) if val.isdigit() else 0
 
 def post(url, headers, body, ctype='application/json', *, attempts=2, timeout=TIMEOUT):
     for attempt in range(attempts):
@@ -64,21 +84,32 @@ def post(url, headers, body, ctype='application/json', *, attempts=2, timeout=TI
             try: err = json.loads(e.read()).get('error') or {}
             except Exception: err = {}
             reason = str(err.get('code') or err.get('type') or err.get('status') or '')
-            raise Failed(scrub(f'HTTP {e.code} {reason} {err.get("message") or ""}')[:160], e.code, scrub(reason)[:60])   # scrub first, then cut
+            ra = _parse_retry_after(e.headers)
+            raise Failed(scrub(f'HTTP {e.code} {reason} {err.get("message") or ""}')[:160], e.code, scrub(reason)[:60], retry_after=ra, retryable=(e.code in (429, 500, 502, 503, 504)))   # scrub first, then cut
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
-            raise Failed(scrub(type(e).__name__))
+            raise Failed(scrub(type(e).__name__), retryable=True)
 
-def gemini(prompt, aspect, refs):
-    key = gemini_key()
-    if not key: raise Unavailable('未配置 GEMINI_API_KEY')
+def gemini_once(key, prompt, aspect, refs):
     parts = [{'text': prompt}] + [{'inline_data': {'mime_type': mime(p), 'data': base64.b64encode(Path(p).read_bytes()).decode()}} for p in refs]
     body = {'contents': [{'parts': parts}], 'generationConfig': {'responseModalities': ['IMAGE'], 'imageConfig': {'aspectRatio': aspect}}}
     d = post(f'{GEMINI_BASE}/models/{GEMINI_MODEL}:generateContent', {'x-goog-api-key': key}, json.dumps(body).encode())
     for cand in d.get('candidates') or []:
         for part in (cand.get('content') or {}).get('parts') or []:
             inline = part.get('inlineData') or part.get('inline_data') or {}
-            if inline.get('data'): return base64.b64decode(inline['data']), '', []
+            if inline.get('data'): return base64.b64decode(inline['data'])
     raise Failed('没有返回图片（可能被安全策略拦截）')
+
+def gemini(prompt, aspect, refs):
+    keys = gemini_keys()
+    if not keys: raise Unavailable('未配置 GEMINI_API_KEY')
+    notes = []
+    for n, (label, key) in enumerate(keys):
+        try:
+            return gemini_once(key, prompt, aspect, refs), ('' if label == 'primary' else label), notes
+        except Failed as e:
+            notes.append(f'{label} 失败（{e}）' if len(keys) > 1 else str(e))
+            if n + 1 == len(keys) or not (e.code in (401, 403, 429) or re.search(r'quota|billing|insufficient|resource_exhausted', f'{e.reason} {e}', re.I)):
+                raise Failed('；'.join(notes), code=e.code, reason=e.reason, retry_after=e.retry_after, retryable=e.retryable)
 
 def openai_once(key, prompt, aspect, refs):
     fields = {'model': OPENAI_MODEL, 'prompt': prompt, 'size': OPENAI_SIZE.get(aspect, '1024x1024'), 'n': 1}   # JSON wants an integer n (OpenAI answers 400 invalid_type for "1")
@@ -104,7 +135,8 @@ def openai(prompt, aspect, refs):
         try: return openai_once(key, prompt, aspect, refs), label, notes
         except Failed as e:
             notes.append(f'{label} 失败（{e}）')
-            if n + 1 == len(keys) or not (e.code in (401, 403, 429) or re.search(r'quota|billing|insufficient', f'{e.reason} {e}', re.I)): raise Failed('；'.join(notes))
+            if n + 1 == len(keys) or not (e.code in (401, 403, 429) or re.search(r'quota|billing|insufficient', f'{e.reason} {e}', re.I)):
+                raise Failed('；'.join(notes), code=e.code, reason=e.reason, retry_after=e.retry_after, retryable=e.retryable)
 
 def save_png(source, out):
     """Publish the native PNG or decode another image format into a PNG."""
@@ -121,12 +153,24 @@ def render(prompt, aspect, refs, out, providers=('gemini', 'openai')):
     Raises Failed when none could."""
     steps = {'gemini': gemini, 'openai': openai}
     trail = []
+    any_retryable = False
+    any_400 = False
+    max_ra = 0
+    last_code = 0
     for name in providers:
         step = steps[name]
         try:
             data, label, notes = step(prompt, aspect, refs)
         except Unavailable as e: trail.append(f'{NAMES[name]} 回退未配置（{e}）'); continue
-        except Failed as e: trail.append(f'{NAMES[name]} 失败（{e}）'); continue
+        except Failed as e:
+            trail.append(f'{NAMES[name]} 失败（{e}）')
+            if e.code == 400:
+                any_400 = True
+            if e.retryable:
+                any_retryable = True
+                max_ra = max(max_ra, e.retry_after)
+                last_code = e.code or last_code
+            continue
         except Exception as e: trail.append(f'{NAMES[name]} 失败（{scrub(type(e).__name__)}）'); continue   # nothing else leaves this module unscrubbed
         trail += [f'{NAMES[name]} {x}' for x in notes]
         source = Path(str(out) + '.src')
@@ -140,4 +184,4 @@ def render(prompt, aspect, refs, out, providers=('gemini', 'openai')):
         finally:
             source.unlink(missing_ok=True)
         return NAMES[name] + (f' · {label}' if label else ''), trail
-    raise Failed('；'.join(trail))
+    raise Failed('；'.join(trail), code=last_code, retry_after=max_ra, retryable=(any_retryable and not any_400))

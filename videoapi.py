@@ -13,8 +13,8 @@ NAME = 'Gemini API · Omni 1.2 Flash'
 
 
 def render(prompt, seconds, aspect, resolution, frame, references, out):
-    key = imgapi.gemini_key()
-    if not key:
+    keys = imgapi.gemini_keys()
+    if not keys:
         raise imgapi.Unavailable('未配置 Gemini 视频 API')
     if len(references) > 6:
         raise imgapi.Unavailable('Gemini 视频 API 最多支持 6 张参考图')
@@ -28,9 +28,19 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
     if images:
         task = 'image_to_video' if frame else 'reference_to_video'
         body['generation_config'] = {'video_config': {'task': task}}
-    response = imgapi.post(imgapi.GEMINI_BASE + '/interactions', {'x-goog-api-key': key},
-                          json.dumps(body).encode(), attempts=1, timeout=300)
-    if response.get('status') == 'completed':
+    payload = json.dumps(body).encode()
+    response = None
+    for idx, (_, key) in enumerate(keys):
+        try:
+            response = imgapi.post(imgapi.GEMINI_BASE + '/interactions', {'x-goog-api-key': key},
+                                   payload, attempts=1, timeout=300)
+            break
+        except imgapi.Failed as exc:
+            # Rotate to the next project key only on confirmed pre-charge auth/quota rejection.
+            if idx + 1 < len(keys) and exc.code in (401, 403, 429):
+                continue
+            raise
+    if response and response.get('status') == 'completed':
         for step in response.get('steps', []):
             if step.get('type') != 'model_output':
                 continue

@@ -29,7 +29,7 @@ def _resolve_project(keys=None):
     return PROJECT
 PROJECT = _resolve_project()
 URL = f'https://aiplatform.googleapis.com/v1/projects/{PROJECT}/locations/global/publishers/google/models/{MODEL}:generateContent'
-_gate = threading.BoundedSemaphore(4)
+_gate = threading.BoundedSemaphore(16)
 ROUTES = {'continuous':'连续长镜头，不切镜；多段时保持末帧动作连贯', 'story':'叙事', 'mood':'氛围', 'dialogue':'对白'}
 BLOCKED_REASONS = frozenset({'SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'IMAGE_SAFETY', 'RECITATION'})
 REFUSAL_RE = re.compile(
@@ -168,21 +168,31 @@ def _call_vertex_fallbacks(keys, body, on_raw=None, on_thought=None):
 
 def _call_gemini_text(body, on_raw=None, on_thought=None):
     import imgapi
-    gkey=imgapi.gemini_key()
-    if not gkey:return None
-    gmodel=os.environ.get('H3_INSPIRE_MODEL','gemini-3.8-flash')
-    suffix=':streamGenerateContent?alt=sse' if on_raw else ':generateContent'
-    url=f'{imgapi.GEMINI_BASE}/models/{gmodel}{suffix}'
-    gbody={**body,'generationConfig':{k:v for k,v in (body.get('generationConfig') or {}).items() if k!='thinkingConfig'}}
-    req=urllib.request.Request(url, data=json.dumps(gbody).encode(),
-        headers={'Content-Type':'application/json','x-goog-api-key':gkey})
-    with urllib.request.urlopen(req,timeout=120) as r:
-        if on_raw:return _stream_sse(r, on_raw, on_thought)
-        event=json.load(r)
-        text,finish=_inspect_event(event)
-        if finish=='MAX_TOKENS':raise TruncatedError('MAX_TOKENS')
-        if not (event.get('candidates') or []) and not text.strip():raise BlockedError('EMPTY_CANDIDATES')
-        return text
+    keys = imgapi.gemini_keys()
+    if not keys: return None
+    gmodel = os.environ.get('H3_INSPIRE_MODEL', 'gemini-3.8-flash')
+    suffix = ':streamGenerateContent?alt=sse' if on_raw else ':generateContent'
+    url = f'{imgapi.GEMINI_BASE}/models/{gmodel}{suffix}'
+    gbody = {**body, 'generationConfig': {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}}
+    payload = json.dumps(gbody).encode()
+    last_err = None
+    for idx, (_, gkey) in enumerate(keys):
+        req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json', 'x-goog-api-key': gkey})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                if on_raw: return _stream_sse(r, on_raw, on_thought)
+                event = json.load(r)
+                text, finish = _inspect_event(event)
+                if finish == 'MAX_TOKENS': raise TruncatedError('MAX_TOKENS')
+                if not (event.get('candidates') or []) and not text.strip(): raise BlockedError('EMPTY_CANDIDATES')
+                return text
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if idx + 1 < len(keys) and e.code in (401, 403, 429):
+                continue
+            raise
+    if last_err: raise last_err
+    return None
 
 def rjson(response):
     event=json.load(response)
@@ -299,6 +309,11 @@ def plan(d, keys, fail, emit=None):
                         except OSError:pass
                         if e.code==400 and re.search(r'safety|prohibited|blocked|policy|recitation',detail,re.I):
                             raise BlockedError('HTTP_400_SAFETY')
+                        if e.code == 429:
+                            try:
+                                fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None)
+                                if fb is not None:raw=fb;break
+                            except Exception:pass
                         if e.code in (429,500,502,503,504) and retry<2:
                             wait=e.headers.get('Retry-After','') if e.headers else ''
                             delay=min(30,int(wait)) if wait.isdigit() else (4,12)[retry]
@@ -622,7 +637,7 @@ def inspire(d, keys, fail, data=None, emit=None):
                 last_snap = snap
                 last_emit = now_m
                 emit({'type': 'partial', 'data': snap})
-        for retry in range(2):
+        for retry in range(3):
             try:
                 raw = _call_text_model(keys, body, on_raw, on_thought) if emit else _call_text_model(keys, body)
                 break
@@ -632,17 +647,17 @@ def inspire(d, keys, fail, data=None, emit=None):
                 except OSError: pass
                 if e.code == 400 and re.search(r'safety|prohibited|blocked|policy|recitation', detail, re.I):
                     raise BlockedError('HTTP_400_SAFETY')
-                if e.code in (429, 500, 502, 503, 504) and retry == 0:
+                if e.code in (429, 500, 502, 503, 504) and retry < 2:
                     if emit:
-                        emit({'type': 'status', 'stage': 'retry', 'message': '上游限流，正在自动重试…'})
-                    time.sleep(3); continue
+                        emit({'type': 'status', 'stage': 'retry', 'message': '上游并发较高，正在自动重试…'})
+                    time.sleep((1.5, 3.5)[retry]); continue
                 print(f'inspire failed http={e.code}', flush=True)
                 fail(503, f'AI 创意发散请求未成功（{e.code}），请稍后重试。')
             except StreamTransientError as e:
-                if e.code in (429, 500, 502, 503, 504) and retry == 0:
+                if e.code in (429, 500, 502, 503, 504) and retry < 2:
                     if emit:
                         emit({'type': 'status', 'stage': 'retry', 'message': '输出流波动，正在自动重试…'})
-                    time.sleep(2); continue
+                    time.sleep((1.5, 3.0)[retry]); continue
                 fail(503, 'AI 创意发散输出中断，请稍后重试。')
         obj = json.loads(raw)
         if not isinstance(obj, dict) or not isinstance(obj.get('directions'), list) or not obj['directions']:
