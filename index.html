@@ -6,16 +6,15 @@
   <meta name="theme-color" content="#101310">
   <meta name="description" content="映室 · 商业创意发散与影像生成工作台">
   <title>映室</title>
-  <link rel="icon" type="image/png" href="logo.png?v=clean20">
-  <link rel="apple-touch-icon" href="logo.png?v=clean20">
-  <script>(function(){try{var t=JSON.parse(localStorage.getItem('frame-room:theme'));if(t==='light'){document.documentElement.dataset.theme='light';var m=document.querySelector('meta[name="theme-color"]');if(m)m.content='#f4f5ef';}var l=JSON.parse(localStorage.getItem('frame-room:lang'));if(l==='en'){document.documentElement.lang='en';}}catch(e){}})();</script>
-  <link rel="stylesheet" href="style.css?v=clean20">
-  <script src="app.js?v=clean20" defer></script>
+  <link rel="icon" type="image/png" href="logo.png?v=clean21">
+  <link rel="apple-touch-icon" href="logo.png?v=clean21">
+  <link rel="stylesheet" href="style.css?v=clean21">
+  <script src="app.js?v=clean21" defer></script>
 </head>
 <body>
   <header class="top">
     <div class="brand">
-      <img class="brandLogo" src="logo.png?v=clean20" width="34" height="34" alt="" aria-hidden="true">
+      <img class="brandLogo" src="logo.png?v=clean21" width="34" height="34" alt="" aria-hidden="true">
       <span id="brandName" class="brandName">映室</span>
     </div>
     <div class="topRight">
@@ -24,7 +23,7 @@
         <b id="topicCount">1</b>
       </button>
       <div class="topend" role="status" aria-live="polite">
-        <span id="gpuDot" class="pulse" aria-hidden="true">●</span>
+        <span id="gpuDot" class="pulse" aria-hidden="true"></span>
         <span id="gpu">就绪</span>
       </div>
       <button id="themeToggle" type="button" class="topPillBtn topToggleBtn themeToggleBtn" aria-label="切换至白天模式" title="切换至白天模式">
@@ -41,7 +40,10 @@
     <section id="topicTray" class="topicTray" hidden aria-label="项目列表">
       <div class="trayHead">
         <strong id="trayTitle">项目</strong>
-        <button id="newTopicBtn" type="button" class="ghostBtn">＋ 新建</button>
+        <div class="trayHeadActions">
+          <button id="newTopicBtn" type="button" class="ghostBtn">新建</button>
+          <button id="closeTray" type="button" class="iconCloseBtn" aria-label="关闭"><svg class="uiIcon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+        </div>
       </div>
       <div id="topicCards" class="topicCards"></div>
     </section>
@@ -58,11 +60,11 @@
     <div id="desk" data-mode="pitch">
       <nav id="studioModeSwitch" class="modeSwitch" role="tablist" aria-label="工作模式">
         <button id="modePitchTab" type="button" role="tab" data-studio-mode="pitch" aria-selected="true">
-          <span id="pitchTabTitle" class="modeTabTitle">✦ 创意提案</span>
+          <span id="pitchTabTitle" class="modeTabTitle">创意提案</span>
           <small id="pitchTabSub" class="modeTabSub">流式发散 · 概念帧 · 导出提案</small>
         </button>
         <button id="modeDirectTab" type="button" role="tab" data-studio-mode="direct" aria-selected="false">
-          <span class="modeTabTitle"><span id="directTabText">▶ 直接生成</span> <i id="directActiveBadge" class="segActiveDot" hidden></i></span>
+          <span class="modeTabTitle"><span id="directTabText">直接生成</span> <i id="directActiveBadge" class="segActiveDot" hidden></i></span>
           <small id="directTabSub" class="modeTabSub">直出视频 / 图片 · 作品库</small>
         </button>
       </nav>
@@ -83,14 +85,14 @@
 
         <div id="reply" hidden>
           <span id="replyText"></span>
-          <button id="newIdea" type="button" aria-label="取消续拍" title="取消续拍">×</button>
+          <button id="newIdea" type="button" class="iconCloseBtn" aria-label="取消续拍" title="取消续拍"><svg class="uiIcon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
         </div>
 
         <textarea id="prompt" maxlength="8000" aria-label="主题、需求或画面描述" placeholder="输入客户需求、产品卖点或创意想法，流式发散破局方向…"></textarea>
 
         <div class="composerDock">
           <div id="refBox" class="refDock">
-            <label class="chipBtn" for="refInput">＋ 参考图</label>
+            <label class="chipBtn" for="refInput">参考图</label>
             <input id="refInput" type="file" accept="image/png,image/jpeg" multiple hidden>
             <span id="refThumbs" class="refThumbs"></span>
             <div id="refUse" class="segGroup miniSeg" role="radiogroup" aria-label="参考图用途" hidden>
@@ -126,7 +128,7 @@
           </div>
 
           <div class="composerBtns">
-            <button id="exploreBtn" type="button" class="primary">✦ 发散方向</button>
+            <button id="exploreBtn" type="button" class="primary">发散方向</button>
             <button id="submit" disabled class="primary directSubmitBtn" hidden>生成视频</button>
             <button id="exportPitchBtn" type="button" class="ghostBtn" hidden>导出提案</button>
           </div>
@@ -218,7 +220,7 @@
     <dialog id="preview" tabindex="-1">
       <div class="playerHead">
         <strong id="previewHeading">视频</strong>
-        <button id="closePreview" type="button" aria-label="关闭">×</button>
+        <button id="closePreview" type="button" class="iconCloseBtn" aria-label="关闭"><svg class="uiIcon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
       </div>
       <div id="frame"></div>
       <div class="playerFoot">

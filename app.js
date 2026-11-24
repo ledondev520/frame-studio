@@ -8,6 +8,55 @@ const tx = (tag, text, cls) => {
   return n;
 };
 
+const ICON_PATHS = {
+  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
+  play: '<polygon points="6 4 20 12 6 20 6 4"/>',
+  sparkles: '<path d="M9.9 2.6a.6.6 0 0 1 1.1 0l1.4 3.8a3 3 0 0 0 1.8 1.8l3.8 1.4a.6.6 0 0 1 0 1.1l-3.8 1.4a3 3 0 0 0-1.8 1.8l-1.4 3.8a.6.6 0 0 1-1.1 0l-1.4-3.8a3 3 0 0 0-1.8-1.8L3 10.7a.6.6 0 0 1 0-1.1l3.8-1.4a3 3 0 0 0 1.8-1.8z"/>',
+  star: '<polygon points="12 2 15.1 8.3 22 9.3 17 14.1 18.2 21 12 17.7 5.8 21 7 14.1 2 9.3 8.9 8.3 12 2"/>',
+  starFilled: '<polygon fill="currentColor" points="12 2 15.1 8.3 22 9.3 17 14.1 18.2 21 12 17.7 5.8 21 7 14.1 2 9.3 8.9 8.3 12 2"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  chevronDown: '<path d="m6 9 6 6 6-6"/>',
+  cornerDownRight: '<polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/>'
+};
+
+function svgIcon(name, size = 14, cls = '') {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  s.setAttribute('viewBox', '0 0 24 24');
+  s.setAttribute('width', String(size));
+  s.setAttribute('height', String(size));
+  s.setAttribute('fill', 'none');
+  s.setAttribute('stroke', 'currentColor');
+  s.setAttribute('stroke-width', '1.8');
+  s.setAttribute('stroke-linecap', 'round');
+  s.setAttribute('stroke-linejoin', 'round');
+  s.setAttribute('aria-hidden', 'true');
+  s.setAttribute('class', cls ? 'uiIcon ' + cls : 'uiIcon');
+  s.innerHTML = ICON_PATHS[name] || '';
+  return s;
+}
+
+function setIconLabel(el, iconName, text, size = 14) {
+  if (!el) return;
+  el.replaceChildren(svgIcon(iconName, size), document.createTextNode(text));
+}
+
+function iconBtn(iconName, text, cls, size = 13) {
+  const b = tx('button', '', cls);
+  b.type = 'button';
+  b.append(svgIcon(iconName, size), document.createTextNode(text));
+  return b;
+}
+
+function removeBtn(title) {
+  const b = tx('button', '', 'topicDel');
+  b.type = 'button';
+  b.title = title;
+  b.setAttribute('aria-label', title);
+  b.append(svgIcon('x', 13));
+  return b;
+}
+
 let role = 'guest';
 let parentId = '';
 let duration = 15;
@@ -111,28 +160,29 @@ function applyStaticI18n() {
   setText('historyLabel', '项目', 'Projects');
   setAttr('topicTray', 'aria-label', '项目列表', 'Projects');
   setText('trayTitle', '项目', 'Projects');
-  setText('newTopicBtn', '＋ 新建', '+ New');
+  setIconLabel($('newTopicBtn'), 'plus', L('新建', 'New'), 13);
+  setAttr('closeTray', 'aria-label', '关闭', 'Close');
 
   const h1 = $('heroTitle');
   if (h1) h1.replaceChildren(L('从想法，到样片', 'From idea, to film'), tx('span', L('。', '.')));
   setText('heroSub', '发散创意方向，出图成片。', 'Explore creative angles, visualize frames, render films.');
 
   setAttr('studioModeSwitch', 'aria-label', '工作模式', 'Workspace mode');
-  setText('pitchTabTitle', '✦ 创意提案', '✦ Creative Pitch');
+  setIconLabel($('pitchTabTitle'), 'sparkles', L('创意提案', 'Creative Pitch'), 14);
   setText('pitchTabSub', '流式发散 · 概念帧 · 导出提案', 'Live angles · Concept frames · Export deck');
-  setText('directTabText', '▶ 直接生成', '▶ Direct Studio');
+  setIconLabel($('directTabText'), 'play', L('直接生成', 'Direct Studio'), 13);
   setText('directTabSub', '直出视频 / 图片 · 作品库', 'Direct video & image · Library');
 
   setAttr('kindSeg', 'aria-label', '创作类型', 'Creation type');
   setSelText('#kindSeg input[value="video"] + span', '视频', 'Video');
   setSelText('#kindSeg input[value="image"] + span', '图片', 'Image');
   setText('clearPrompt', '清空', 'Clear');
-  setText('newIdea', '×', '×');
+  if ($('newIdea')) $('newIdea').replaceChildren(svgIcon('x', 14));
   setAttr('newIdea', 'aria-label', '取消续拍', 'Cancel sequel');
   setAttr('newIdea', 'title', '取消续拍', 'Cancel sequel');
   setAttr('prompt', 'aria-label', '主题、需求或画面描述', 'Topic, brief, or visual description');
 
-  setSelText('#refBox label.chipBtn', '＋ 参考图', '+ Reference');
+  setIconLabel(document.querySelector('#refBox label.chipBtn'), 'plus', L('参考图', 'Reference'), 13);
   setAttr('refUse', 'aria-label', '参考图用途', 'Reference usage');
   setSelText('#refUse input[value="frame"] + span', '首帧', 'First frame');
   setSelText('#refUse input[value="refs"] + span', '参考', 'Style ref');
@@ -145,7 +195,7 @@ function applyStaticI18n() {
   setAttr('durationStops', 'aria-label', '成片时长', 'Video duration');
   setAttr('duration', 'aria-label', '视频时长', 'Video duration');
 
-  if ($('exploreBtn') && !$('exploreBtn').dataset.busy) setText('exploreBtn', '✦ 发散方向', '✦ Explore');
+  if ($('exploreBtn') && !$('exploreBtn').dataset.busy) setIconLabel($('exploreBtn'), 'sparkles', L('发散方向', 'Explore'), 14);
 
   setAttr('exploreStage', 'aria-label', '创意提案', 'Creative pitch');
   setSelText('.styleAnchorRow label', '基调', 'Tone');
@@ -161,7 +211,7 @@ function applyStaticI18n() {
   setAttr('preparation', 'aria-label', 'GPU 准备进度', 'GPU preparation progress');
   setAttr('jobPager', 'aria-label', '分页', 'Pagination');
 
-  setText('closePreview', '×', '×');
+  if ($('closePreview')) $('closePreview').replaceChildren(svgIcon('x', 16));
   setAttr('closePreview', 'aria-label', '关闭', 'Close');
   setText('footerBrand', '映室', 'Frame Room');
 
@@ -628,15 +678,13 @@ function renderTopicTray() {
       im.alt = '';
       cover.append(im);
     } else {
-      cover.textContent = '✦';
+      cover.append(svgIcon('sparkles', 16));
     }
 
     const meta = tx('div', '', 'topicMeta');
     const top = tx('div', '', 'topicMetaTop');
     top.append(tx('strong', topicDisplayTitle(t)));
-    const del = tx('button', '×', 'topicDel');
-    del.type = 'button';
-    del.title = L('删除此项目记录', 'Delete this project');
+    const del = removeBtn(L('删除此项目记录', 'Delete this project'));
     del.setAttribute('aria-label', L('删除项目 ', 'Delete project ') + topicDisplayTitle(t));
     del.onclick = e => {
       e.stopPropagation();
@@ -1098,10 +1146,9 @@ function renderStreamingPreview() {
         }
       }
       const parentDir = topic.directions.find(d => d.id === task.parentId);
-      container.replaceChildren(
-        tx('div', L(`↳ 正在延展「${parentDir?.title || '该方向'}」…`, `↳ Branching from "${parentDir?.title || 'this angle'}"…`), 'branchCrumb'),
-        streamBox
-      );
+      const crumb = tx('div', '', 'branchCrumb');
+      crumb.append(svgIcon('cornerDownRight', 13), document.createTextNode(L(`正在延展「${parentDir?.title || '该方向'}」…`, `Branching from "${parentDir?.title || 'this angle'}"…`)));
+      container.replaceChildren(crumb, streamBox);
       if (!task.scrolled) {
         task.scrolled = true;
         container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -1305,7 +1352,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
       if (mainBtn) {
         mainBtn.disabled = false;
         delete mainBtn.dataset.busy;
-        mainBtn.textContent = L('✦ 发散方向', '✦ Explore');
+        setIconLabel(mainBtn, 'sparkles', L('发散方向', 'Explore'), 14);
       }
       if (moreBtn) moreBtn.disabled = false;
     }
@@ -1526,16 +1573,16 @@ function buildDirectionMedia(dir, prevMedia = null) {
       acts.style.gap = '4px';
       acts.style.alignItems = 'center';
       if (videoEngine !== 'h3') {
-        const animBtn = tx('button', busyDirActions.has('vid:' + dir.id) ? L('提交中…', 'Sending…') : L('▶ 拉动样片', '▶ Animate'), 'mediaTileBtn');
+        const animBtn = busyDirActions.has('vid:' + dir.id)
+          ? tx('button', L('提交中…', 'Sending…'), 'mediaTileBtn')
+          : iconBtn('play', L('拉动样片', 'Animate'), 'mediaTileBtn', 11);
         animBtn.type = 'button';
         animBtn.disabled = busyDirActions.has('vid:' + dir.id);
         animBtn.title = L('以这张概念帧为首帧生成动态样片', 'Animate this concept frame into a video reel');
         animBtn.onclick = () => generateDirectionVideo(dir, j);
         acts.append(animBtn);
       }
-      const rm = tx('button', '×', 'topicDel');
-      rm.type = 'button';
-      rm.title = L('从卡片移除', 'Remove from card');
+      const rm = removeBtn(L('从卡片移除', 'Remove from card'));
       rm.onclick = () => {
         dir.imageJobs.splice(idx, 1);
         changed();
@@ -1569,9 +1616,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
         };
         acts.append(retryBtn);
       }
-      const rm = tx('button', '×', 'topicDel');
-      rm.type = 'button';
-      rm.title = L('移除记录', 'Remove');
+      const rm = removeBtn(L('移除记录', 'Remove'));
       rm.onclick = () => {
         dir.imageJobs.splice(idx, 1);
         changed();
@@ -1603,8 +1648,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
       poster.decoding = 'async';
       poster.alt = '';
       poster.onerror = () => poster.remove();
-      const play = tx('button', `▶ ${j.seconds || dir.recommended_seconds}s`, 'mediaVideoBadge');
-      play.type = 'button';
+      const play = iconBtn('play', `${j.seconds || dir.recommended_seconds}s`, 'mediaVideoBadge', 12);
       play.onclick = () => openPreview(j);
       bindHoverWarm(posterWrap, j);
       posterWrap.append(poster, play);
@@ -1614,9 +1658,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
       acts.style.display = 'inline-flex';
       acts.style.gap = '6px';
       acts.style.alignItems = 'center';
-      const rm = tx('button', '×', 'topicDel');
-      rm.type = 'button';
-      rm.title = L('从卡片移除', 'Remove from card');
+      const rm = removeBtn(L('从卡片移除', 'Remove from card'));
       rm.onclick = () => {
         dir.videoJobs.splice(idx, 1);
         changed();
@@ -1650,9 +1692,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
         };
         acts.append(retryBtn);
       }
-      const rm = tx('button', '×', 'topicDel');
-      rm.type = 'button';
-      rm.title = L('移除记录', 'Remove');
+      const rm = removeBtn(L('移除记录', 'Remove'));
       rm.onclick = () => {
         dir.videoJobs.splice(idx, 1);
         changed();
@@ -1742,17 +1782,14 @@ function buildAngleCard(dir, childCount) {
   if (childCount > 0) tags.append(tx('span', L(`${childCount} 支`, `${childCount} sub`), 'angleSec'));
 
   const tools = tx('div', '', 'angleHeadTools');
-  const starBtn = tx('button', dir.starred ? L('★ 已选', '★ Picked') : L('☆ 提案', '☆ Pick'), 'starBtn');
-  starBtn.type = 'button';
+  const starBtn = iconBtn(dir.starred ? 'starFilled' : 'star', dir.starred ? L('已选', 'Picked') : L('提案', 'Pick'), 'starBtn', 12);
   starBtn.setAttribute('aria-pressed', String(Boolean(dir.starred)));
   starBtn.onclick = () => {
     dir.starred = !dir.starred;
     changed();
     renderExploreStage();
   };
-  const delBtn = tx('button', '×', 'topicDel');
-  delBtn.type = 'button';
-  delBtn.title = L('移除', 'Remove');
+  const delBtn = removeBtn(L('移除', 'Remove'));
   delBtn.onclick = () => {
     removeDirectionWithDescendants(topic, dir.id);
     changed();
@@ -1869,7 +1906,9 @@ function renderBranchGroup(items, byParent, depth = 0) {
     if (!kids.length) continue;
     const sub = tx('div', '', 'branchChildren');
     sub.dataset.branchOf = d.id;
-    sub.append(tx('div', L(`↳ 延展自「${d.title}」（${kids.length} 个子方向）`, `↳ Branched from "${d.title}" (${kids.length} sub-angles)`), 'branchCrumb'));
+    const crumb = tx('div', '', 'branchCrumb');
+    crumb.append(svgIcon('cornerDownRight', 13), document.createTextNode(L(`延展自「${d.title}」（${kids.length} 个子方向）`, `Branched from "${d.title}" (${kids.length} sub-angles)`)));
+    sub.append(crumb);
     sub.append(renderBranchGroup(kids, byParent, depth + 1));
     group.append(sub);
   }
@@ -1948,7 +1987,7 @@ function renderExploreStage(fromPoll = false) {
       byParent.get(d.parentId).push(d);
     }
   }
-  tree.replaceChildren(roots.length ? renderBranchGroup(roots, byParent, 0) : tx('div', L('点击上方「✦ 发散方向」生成创意卡片', 'Click "✦ Explore" above to generate creative cards.'), 'empty'));
+  tree.replaceChildren(roots.length ? renderBranchGroup(roots, byParent, 0) : tx('div', L('点击上方「发散方向」生成创意卡片', 'Click "Explore" above to generate creative cards.'), 'empty'));
   if (streamTasks.size) renderStreamingPreview();
 }
 
@@ -2143,7 +2182,7 @@ async function exportPitchHtml() {
         const j = findJobById(ref.id);
         if (!j || j.state !== 'done' || !j.media_ready) continue;
         const abs = new URL(mediaUrl(j), location.href).href;
-        vidsHtml.push(`<div class="videoCard"><video controls playsinline preload="metadata" src="${escapeHtml(abs)}"></video><div class="videoFoot"><span>${L(`${j.seconds || d.recommended_seconds} 秒动态概念样片`, `${j.seconds || d.recommended_seconds}s Concept Reel`)}</span><a href="${escapeHtml(abs)}" target="_blank" rel="noopener">${L('打开 / 下载原片 ↗', 'Open / Download HD ↗')}</a></div></div>`);
+        vidsHtml.push(`<div class="videoCard"><video controls playsinline preload="metadata" src="${escapeHtml(abs)}"></video><div class="videoFoot"><span>${L(`${j.seconds || d.recommended_seconds} 秒动态概念样片`, `${j.seconds || d.recommended_seconds}s Concept Reel`)}</span><a href="${escapeHtml(abs)}" target="_blank" rel="noopener">${L('打开 / 下载原片', 'Open / Download HD')}</a></div></div>`);
       }
 
       sectionsHtml.push(`
@@ -2977,7 +3016,9 @@ function buildJobCard(j) {
 
   if (j.state === 'done') {
     if (j.media_ready) {
-      const pb = tx('button', isImage ? L('▶ 查看', '▶ View') : L('▶ 播放', '▶ Play'), 'actBtn actPrimary');
+      const pb = isImage
+        ? tx('button', L('查看', 'View'), 'actBtn actPrimary')
+        : iconBtn('play', L('播放', 'Play'), 'actBtn actPrimary', 12);
       pb.type = 'button';
       pb.onclick = () => openPreview(j);
       if (!isImage) bindHoverWarm(pb, j);
@@ -3079,14 +3120,16 @@ function buildJobCard(j) {
 
   const tok = j.watch_token || jobToken(j.id);
   if (tok) {
-    const lk = tx('button', copiedJobId === j.id ? L('已复制 ✓', 'Copied ✓') : L('分享', 'Share'), 'actBtn actSubtle');
+    const lk = copiedJobId === j.id
+      ? iconBtn('check', L('已复制', 'Copied'), 'actBtn actSubtle', 13)
+      : tx('button', L('分享', 'Share'), 'actBtn actSubtle');
     lk.type = 'button';
     lk.onclick = async () => {
       const url = location.origin + location.pathname + '#job=' + j.id + '.' + tok;
       try {
         await navigator.clipboard.writeText(url);
         copiedJobId = j.id;
-        lk.textContent = L('已复制 ✓', 'Copied ✓');
+        setIconLabel(lk, 'check', L('已复制', 'Copied'), 13);
         setTimeout(() => {
           if (copiedJobId === j.id) copiedJobId = '';
           lk.textContent = L('分享', 'Share');
@@ -3116,7 +3159,14 @@ function renderFailedDrawer(failedList) {
   const summary = document.createElement('summary');
   summary.className = 'failedSummary';
   const sumLeft = tx('span', L(`未完成 / 失败记录 (${failedList.length})`, `Incomplete / Failed (${failedList.length})`));
-  const sumRight = tx('span', details.open ? L('收起 ▴', 'Hide ▴') : L('展开 ▾', 'Show ▾'), 'foldToggleText');
+  const sumRight = tx('span', '', 'foldToggleText');
+  const paintFoldLabel = () => {
+    sumRight.replaceChildren(
+      document.createTextNode(details.open ? L('收起', 'Hide') : L('展开', 'Show')),
+      svgIcon('chevronDown', 13, 'foldChevron')
+    );
+  };
+  paintFoldLabel();
   summary.append(sumLeft, sumRight);
   details.append(summary);
 
@@ -3124,7 +3174,7 @@ function renderFailedDrawer(failedList) {
   details.ontoggle = () => {
     if (details.open) openFailedSections.add(kindSnapshot);
     else openFailedSections.delete(kindSnapshot);
-    sumRight.textContent = details.open ? L('收起 ▴', 'Hide ▴') : L('展开 ▾', 'Show ▾');
+    paintFoldLabel();
   };
 
   const fGrid = tx('div', '', 'jobGrid failedGrid');
@@ -3320,6 +3370,24 @@ if ($('historyToggle')) {
     renderTopicTray();
   };
 }
+if ($('closeTray')) {
+  $('closeTray').onclick = () => {
+    trayOpen = false;
+    renderTopicTray();
+  };
+}
+document.addEventListener('click', e => {
+  if (!trayOpen) return;
+  if (e.target.closest('#topicTray') || e.target.closest('#historyToggle')) return;
+  trayOpen = false;
+  renderTopicTray();
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && trayOpen && !$('preview')?.open) {
+    trayOpen = false;
+    renderTopicTray();
+  }
+});
 
 if ($('studioModeSwitch')) {
   $('studioModeSwitch').onclick = e => {
@@ -3909,7 +3977,7 @@ function renderPreview(j, forceReload = false) {
     return;
   }
 
-  const readyText = canSave ? L('点「存相册」→ 选「保存视频」', 'Tap "Save to Photos" → "Save Video"') : '';
+  const readyText = canSave ? L('点「存相册」后选「保存视频」', 'Tap "Save to Photos", then "Save Video"') : '';
   $('previewStatus').textContent = state === 'ready'
     ? L('加载中…', 'Loading…')
     : state === 'failed'
