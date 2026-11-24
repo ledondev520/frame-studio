@@ -87,7 +87,7 @@ def setup():
   cols={r[1] for r in c.execute('PRAGMA table_info(jobs)')}
   if 'total_seconds' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN total_seconds INTEGER')
   if 'queue_at' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN queue_at INTEGER')
-  for k in ('visitor','parent','brief','media_sha','quality','route','director_model','audio_mode','precision','aspect','renderer','engine','note','frame','refs'):
+  for k in ('visitor','parent','brief','media_sha','quality','route','director_model','audio_mode','precision','aspect','renderer','engine','note','frame','refs','slug'):
    if k not in cols:c.execute('ALTER TABLE jobs ADD COLUMN '+k+' TEXT')
   # The GPU image path is gone: unfinished image jobs from it are rendered by Flow now.
   c.execute("UPDATE jobs SET renderer='flow' WHERE precision='image-bf16' AND renderer IS NULL AND state IN ('planning','queued','running')")
@@ -199,7 +199,9 @@ def jobrow(r,internal=False,c=None):
   x['note']=re.split(r'(?m)^Flow 不可用（',x['note'],maxsplit=1)[0].rstrip()
  # Estimated Flow credits for the whole video, known as soon as the director has split it (before it runs).
  x['credits']=sum(director.flow_credits(sh.get('seconds') or 0) for sh in x['shots'] if isinstance(sh,dict)) if x['renderer']=='flow' and x['kind']=='video' and x['engine']!='api' else 0
- if not internal:x['watch_token']=watch_token(r['id'])
+ if not internal:
+  x['watch_token']=watch_token(r['id'])
+  x['download_name']=media.download_name(r)
  if not internal and c is not None and x['renderer']=='h3':
   if r['state'] in ('planning','queued','running'):
    x['preparation']=preparation.visible(c,now(),x['precision'],r['wid'].partition('/')[0] if r['state']=='running' and r['wid'] else None)
@@ -270,8 +272,35 @@ def cleanup(c):
   c.execute('DELETE FROM ref_owners WHERE created<?',(now()-refs.RETENTION_DAYS*86400,))
   checkpoints.purge(c,DATA,days=3)
 plan_wake=threading.Event()
+slug_wake=threading.Event()
 _plan_lock=threading.Lock()
 _plan_active=set()
+_slug_lock=threading.Lock()
+_slug_tried=set()
+def run_slugger_once():
+ if not director.has_text_key(KEYS):return False
+ with db() as c:
+  rows=c.execute("SELECT id,brief,prompt,shots,precision,slug,state FROM jobs WHERE (slug IS NULL OR slug='') AND state IN ('queued','running','done') ORDER BY CASE WHEN state IN ('queued','running') THEN 0 ELSE 1 END, created DESC, rowid DESC LIMIT 35").fetchall()
+ target=None
+ with _slug_lock:
+  if len(_slug_tried)>2000:_slug_tried.clear()
+  for r in rows:
+   if r['id'] in _slug_tried or not media.needs_llm_slug(r):continue
+   _slug_tried.add(r['id']);target=dict(r);break
+ if not target:return False
+ slug=director.make_english_slug(media._clean_brief(target),KEYS)
+ if slug:
+  with db() as c:
+   c.execute("UPDATE jobs SET slug=? WHERE id=? AND (slug IS NULL OR slug='')",(slug,target['id']))
+ return True
+def run_slugger():
+ while True:
+  try:
+   if run_slugger_once():
+    time.sleep(0.8)
+    continue
+  except Exception as e:print('slugger failed:',type(e).__name__,flush=True)
+  slug_wake.wait(20);slug_wake.clear()
 def run_planner(images=False):
  while True:
   with db() as c:
@@ -307,7 +336,9 @@ def run_planner(images=False):
     qual='hd' if r['precision']=='bf16' else (r['quality'] or result['quality'])
     eng=(r['engine'] if 'engine' in r.keys() else None) or 'auto'
     wait_target={'api':'Gemini API','gemini':'Gemini API','openai':'OpenAI','h3':'GPU'}.get(eng,'Flow' if r['renderer']=='flow' else 'GPU')
-    with db() as c:c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route=?,director_model=?,state='queued',updated=?,message=? WHERE id=? AND state='planning'",(pack(result['shots']),qual,result['route'],result['model'],now(),'创作描述已完成，等待 '+wait_target,r['id']))
+    plan_slug=media.sanitize_slug(str(result.get('slug') or '')) or None
+    with db() as c:c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route=?,director_model=?,slug=COALESCE(NULLIF(slug,''),?),state='queued',updated=?,message=? WHERE id=? AND state='planning'",(pack(result['shots']),qual,result['route'],result['model'],plan_slug,now(),'创作描述已完成，等待 '+wait_target,r['id']))
+    if not plan_slug:slug_wake.set()
     print('director model=%s first_s=%s total_s=%.3f shots=%d'%(result['model'],first,time.monotonic()-start,len(result['shots'])),flush=True)
    except Exception as e:
     code=e.code if isinstance(e,Problem) else 500
@@ -320,6 +351,7 @@ def run_planner(images=False):
       fb_shots=[{'prompt':r['brief'] or r['prompt'],'h3_prompt':r['prompt'],'width':w,'height':h,'seconds':0}]
       fb_note='提示词扩写遇限流，已直接使用原画面描述生成'
       with db() as c:c.execute("UPDATE jobs SET shots=?,quality='standard',audio_mode='original',route='image',director_model='direct-fallback',state='queued',note=CASE WHEN COALESCE(note,'')='' THEN ? ELSE note||char(10)||? END,updated=?,message=? WHERE id=? AND state='planning'",(pack(fb_shots),fb_note,fb_note,now(),'已直连 '+wait_target+' 生成',r['id']))
+      slug_wake.set()
      else:
       segs=director.flow_split(r['seconds']) if r['renderer']=='flow' else ([r['seconds']] if r['seconds']<=15 else director.flow_split(r['seconds']))
       fb_shots=[{'prompt':r['prompt'],'h3_prompt':r['prompt'],'seconds':sec} for sec in segs]
@@ -333,6 +365,7 @@ def run_planner(images=False):
       qual='hd' if r['precision']=='bf16' else (r['quality'] or 'hd_fast')
       fb_note='分镜扩写遇限流，已直接使用原创意分段生成'
       with db() as c:c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route='story',director_model='direct-fallback',state='queued',note=CASE WHEN COALESCE(note,'')='' THEN ? ELSE note||char(10)||? END,updated=?,message=? WHERE id=? AND state='planning'",(pack(fb_shots),qual,fb_note,fb_note,now(),'已直连 '+wait_target+' 生成',r['id']))
+      slug_wake.set()
      print('director fallback-queued job=%s kind=%s code=%d total_s=%.3f msg=%s'%(r['id'],'image' if images else 'video',code,time.monotonic()-start,msg),flush=True)
     else:
      with db() as c:c.execute("UPDATE jobs SET state='failed',shots='[]',message=?,updated=? WHERE id=? AND state='planning'",(msg,now(),r['id']))
@@ -745,8 +778,9 @@ class Handler(BaseHTTPRequestHandler):
       total=(prior['total_seconds'] or prior['seconds'])+sec
       prompt='仅编排原片之后新增的 '+str(sec)+' 秒。第一镜从原片最后一帧继续，保持角色、机位和画幅。原片背景：'+prior['prompt'][-3000:]+'。接下来发生：'+brief
      jid=uuid.uuid4().hex
+     job_slug=media.sanitize_slug(s(d.get('slug'),80)) or None
      c.execute("INSERT INTO jobs(precision,visitor,id,request,parent,brief,prompt,seconds,state,progress,shots,message,created,updated) VALUES(?,?,?,?,?,?,?,?,'planning',0,'[]','已收到创意，等待编排',?,?)",(mode,visitor,jid,req,parent,brief,prompt,sec,now(),now()))
-     c.execute('UPDATE jobs SET total_seconds=?,audio_mode=?,quality=?,aspect=?,renderer=?,engine=?,note=?,frame=?,refs=? WHERE id=?',(total,raw_am,explicit_q,aspect,rd,engine,note,frame,pack(rl) if rl else None,jid))
+     c.execute('UPDATE jobs SET total_seconds=?,audio_mode=?,quality=?,aspect=?,renderer=?,engine=?,note=?,frame=?,refs=?,slug=? WHERE id=?',(total,raw_am,explicit_q,aspect,rd,engine,note,frame,pack(rl) if rl else None,job_slug,jid))
      if kind=='image' and (rl or d.get('direct') is True):
       wmsg='等待 ' + ({'gemini':'Gemini API','openai':'OpenAI','flow':'Flow'}.get(engine,'Flow')) + ' 生成'
       c.execute("UPDATE jobs SET state='queued',route='image',shots=?,message=? WHERE id=?",(pack([{'prompt':brief,'h3_prompt':brief,'seconds':0}]),wmsg,jid))
@@ -758,7 +792,7 @@ class Handler(BaseHTTPRequestHandler):
       wmsg='分镜已就绪，等待 ' + ('Gemini API' if engine=='api' else 'Flow' if rd=='flow' else 'H3 GPU')
       c.execute("UPDATE jobs SET state='queued',route='story',quality=COALESCE(quality,'hd_fast'),audio_mode=COALESCE(audio_mode,'auto'),shots=?,message=? WHERE id=?",(pack(custom_shots),wmsg,jid))
      r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
-    out={'job':jobrow(r,c=c)};plan_wake.set()
+    out={'job':jobrow(r,c=c)};plan_wake.set();slug_wake.set()
    elif p=='/api/jobs' and self.command=='POST':
     mode=precision(d)
     engine=d.get('engine') or 'auto'
@@ -784,8 +818,9 @@ class Handler(BaseHTTPRequestHandler):
       _throttle(c,'public',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_SUBMISSIONS,'本小时提交较多，请稍后再试。')
       if c.execute("SELECT COUNT(*) FROM jobs WHERE visitor=? AND state IN ('planning','queued','running')",(visitor,)).fetchone()[0]>=MAX_VISITOR_PENDING:fail(429,f'已有 {MAX_VISITOR_PENDING} 个任务等待或生成，请等任务完成后再提交。')
      jid=uuid.uuid4().hex;rd=pick_renderer(c,'video',visitor,parent,engine) if mode=='quantized' else 'h3'
-     c.execute("INSERT INTO jobs(id,visitor,request,prompt,shots,seconds,state,progress,message,created,updated) VALUES(?,?,?,?,?,?,'queued',0,?,?,?)",(jid,visitor,req,prompt,pack(shots),sec,'已保存，等待 '+('Gemini API' if engine=='api' else 'Flow' if rd=='flow' else 'GPU'),now(),now()));c.execute('UPDATE jobs SET parent=?,brief=?,quality=?,audio_mode=?,precision=?,renderer=?,engine=? WHERE id=?',(parent,brief,quality,audio_mode,mode,rd,engine,jid));r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
-    out={'job':jobrow(r,c=c)}
+     job_slug=media.sanitize_slug(s(d.get('slug'),80)) or None
+     c.execute("INSERT INTO jobs(id,visitor,request,prompt,shots,seconds,state,progress,message,created,updated) VALUES(?,?,?,?,?,?,'queued',0,?,?,?)",(jid,visitor,req,prompt,pack(shots),sec,'已保存，等待 '+('Gemini API' if engine=='api' else 'Flow' if rd=='flow' else 'GPU'),now(),now()));c.execute('UPDATE jobs SET parent=?,brief=?,quality=?,audio_mode=?,precision=?,renderer=?,engine=?,slug=? WHERE id=?',(parent,brief,quality,audio_mode,mode,rd,engine,job_slug,jid));r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
+    out={'job':jobrow(r,c=c)};slug_wake.set()
    elif p=='/api/cancel' and self.command=='POST':
     if not c.execute("UPDATE jobs SET state='cancelled',message='已取消',updated=? WHERE id=? AND state='queued' AND (? IS NULL OR visitor=?)",(now(),s(d.get('id'),100),visitor,visitor)).rowcount:fail(409,'仅可取消仍在队列的任务')
     out={'ok':True}
@@ -810,6 +845,7 @@ if __name__=='__main__':
  for images in (False,False,False,False,True,True,True,True):threading.Thread(target=run_planner,args=(images,),daemon=True).start()
  for _ in range(3):threading.Thread(target=media.run_previews,args=(DATA,db),daemon=True).start()
  threading.Thread(target=media.run_gcs_sync,args=(DATA,db,KEYS),daemon=True).start()
+ threading.Thread(target=run_slugger,daemon=True).start()
  srv=StudioHTTPServer(('127.0.0.1',PORT),Handler)
  for sig in (signal.SIGTERM,signal.SIGINT):
   signal.signal(sig,lambda *_:threading.Thread(target=srv.shutdown,daemon=True).start())

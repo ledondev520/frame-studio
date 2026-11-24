@@ -119,7 +119,30 @@ def run():
             # 3a. Local hot cache serves same-origin directly (never redirects domestic browsers to storage.googleapis.com)
             st, hdrs, body = req(f'/api/media/{j1}?download=1', {'Cookie': 'h3_vid=' + v1, 'X-H3-Accel-GCS': '1'})
             assert st == 200 and body == mp4 and 'Location' not in hdrs
-            assert hdrs.get('Content-Disposition') == f'attachment; filename="yingshi-{j1}.mp4"'
+            assert hdrs.get('Content-Disposition') == f'attachment; filename="frame-{j1[:8]}.mp4"', hdrs.get('Content-Disposition')
+            # Topic-based English download filenames: explicit slug, English brief, h3_prompt extraction, and header sanitization.
+            assert media.download_name({'id': j1, 'brief': 'Cyberpunk neon rain alley with samurai cat', 'shots': '[]'}) == f'cyberpunk-neon-rain-alley-samurai-{j1[:8]}.mp4'
+            assert media.download_name({'id': j1, 'precision': 'image-bf16', 'brief': '清晨山间茶馆', 'slug': '../Mountain Tea!\r\nEvil'}) == f'mountain-tea-evil-{j1[:8]}.png'
+            h3_shots = json.dumps([{'prompt': '清晨茶馆', 'h3_prompt': 'integrated_multimodal_description: [Shot 1] At 0.00 seconds, a warm golden dawn illuminates a serene wooden mountain teahouse as amber tea pours.\n\noverall_soundscape: Kettle boiling.'}])
+            h3_dl = media.download_name({'id': j1, 'brief': '清晨山间茶馆倒茶', 'shots': h3_shots})
+            assert h3_dl.endswith(f'-{j1[:8]}.mp4') and 'teahouse' in h3_dl and 'integrated' not in h3_dl, h3_dl
+            with server.db() as c:
+                c.execute("UPDATE jobs SET brief='清晨山间茶馆倒茶', slug='mountain-teahouse-pour' WHERE id=?", (j1,))
+            st_sl, shdrs, _ = req(f'/api/media/{j1}?download=1', {'Cookie': 'h3_vid=' + v1, 'X-H3-Accel-GCS': '1'})
+            assert st_sl == 200 and shdrs.get('Content-Disposition') == f'attachment; filename="mountain-teahouse-pour-{j1[:8]}.mp4"', shdrs.get('Content-Disposition')
+            st_c, _, cbody = req(f'/api/creation/{j1}', {'Cookie': 'h3_vid=' + v1})
+            assert st_c == 200 and json.loads(cbody)['job']['download_name'] == f'mountain-teahouse-pour-{j1[:8]}.mp4'
+            # Background slugger fills pure-Chinese job without English brief/slug and skips already-slugged jobs.
+            j_zh = 'dddddddddddddddddddddddddddddddd'
+            with server.db() as c:
+                c.execute("INSERT INTO jobs(id,state,brief,prompt,shots,seconds,visitor,renderer,created) VALUES(?,'done','极简桂花乌龙茶瓶身特写','极简桂花乌龙茶瓶身特写','[]',10,?,'flow',3)", (j_zh, server.digest(v1)))
+            server._slug_tried.clear()
+            with patch('director.has_text_key', return_value=True), patch('director.make_english_slug', return_value='osmanthus-oolong-bottle') as mslug:
+                assert server.run_slugger_once() is True
+                assert server.run_slugger_once() is False
+                assert mslug.call_count == 1
+            with server.db() as c:
+                assert c.execute('SELECT slug FROM jobs WHERE id=?', (j_zh,)).fetchone()['slug'] == 'osmanthus-oolong-bottle'
             st_rng, rhdrs, rbody = req(f'/api/media/{j1}', {'Cookie': 'h3_vid=' + v1, 'Range': 'bytes=0-15'})
             assert st_rng == 206 and rbody == mp4[:16] and rhdrs.get('Accept-Ranges') == 'bytes'
             st_deny, _, _ = req(f'/api/media/{j1}', {'Cookie': 'h3_vid=' + v2, 'X-H3-Accel-GCS': '1'})
@@ -130,6 +153,7 @@ def run():
             st_acc, ahdrs, _ = req(f'/api/media/{j1}?download=1', {'Cookie': 'h3_vid=' + v1, 'X-H3-Accel-GCS': '1'})
             assert st_acc == 200 and ahdrs['X-Accel-Redirect'].startswith('/_gcs_internal/yingshi-test-bucket/media/')
             assert 'X-Goog-Signature=' in ahdrs['X-Accel-Redirect'] and 'response-content-disposition=' in ahdrs['X-Accel-Redirect']
+            assert 'mountain-teahouse-pour' in ahdrs['X-Accel-Redirect'], ahdrs['X-Accel-Redirect']
             st_head, hhdrs, _ = req(f'/api/media/{j1}', {'Cookie': 'h3_vid=' + v1, 'X-H3-Accel-GCS': '1'}, method='HEAD')
             assert st_head == 200 and hhdrs['X-Accel-Redirect'].startswith('/_gcs_internal/yingshi-test-bucket/media/')
             assert 'response-content-disposition=' not in hhdrs['X-Accel-Redirect']
@@ -142,9 +166,10 @@ def run():
             # Bundle ZIP only includes authorized jobs and silently skips another visitor's job
             st_zip, zhdrs, zbytes = req(f'/api/bundle?ids={j1},{j2}', {'Cookie': 'h3_vid=' + v1})
             assert st_zip == 200 and zhdrs['Content-Type'] == 'application/zip'
+            assert zhdrs['Content-Disposition'] == 'attachment; filename="frame-mountain-teahouse-pour-bundle.zip"', zhdrs['Content-Disposition']
             with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
                 names = zf.namelist()
-                assert len(names) == 1 and j1[:8] in names[0] and zf.read(names[0]) == mp4
+                assert names == [f'01-mountain-teahouse-pour-{j1[:8]}.mp4'] and zf.read(names[0]) == mp4, names
 
             # Model cache redirects directly to GCS Signed URL when worker is authenticated
             with patch.object(model_cache, 'MANIFEST', mmeta), patch.object(model_cache, 'GCS_STATE', gcs_state):

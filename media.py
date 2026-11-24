@@ -1,5 +1,5 @@
 """Private MP4 and PNG copies with optional GCS Signed URL offload and ZIP bundling."""
-import contextlib, hashlib, os, re, shutil, subprocess, tempfile, threading, time, zipfile, zlib
+import contextlib, hashlib, json, os, re, shutil, subprocess, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 import gcs_store
@@ -12,6 +12,145 @@ PREVIEW_WAKE=threading.Event()
 GCS_SYNC_WAKE=threading.Event()
 _PREVIEW_LOCK=threading.Lock()
 _PREVIEW_ACTIVE=set()
+
+_BRIEF_STOP=frozenset({
+ 'a','an','the','in','on','at','of','to','for','with','by','from','into','onto','through','across','over','under',
+ 'around','near','inside','outside','this','that','these','those','is','are','was','were','be','being','been',
+ 'has','have','had','it','its','their','his','her','there','here','as','while','when','where','then','and','or',
+ 'but','about','very','just','more','most','some','such','make','create','generate','video','image','picture',
+ 'photo','clip','film',
+})
+_PROMPT_STOP=_BRIEF_STOP|frozenset({
+ 'shot','shots','scene','scenes','frame','frames','camera','photograph','photography','view','angle','lens',
+ 'closeup','close','wide','medium','full','extreme','slow','slowly','motion','cinematic','commercial','detailed',
+ 'realistic','hyperrealistic','photorealistic','high','resolution','quality','style','lighting','light','lit',
+ 'softly','gently','smoothly','subtly','begins','begin','opens','open','opening','starts','start','starting',
+ 'shows','show','showing','featuring','feature','captures','capture','capturing','depicts','depict','depicting',
+ 'presents','present','presenting','reveals','reveal','revealing','visible','appears','appear','appearing',
+ 'moving','move','pans','pan','panning','tilts','tilt','tilting','tracks','track','tracking','zooms','zoom',
+ 'zooming','pushes','push','pushing','pulls','pull','pulling','follows','follow','following','focus','focusing',
+ 'focused','foreground','background','center','centered','left','right','top','bottom','second','seconds','sec',
+ 'secs','target','fully','referenced','portrait','landscape','vertical','horizontal','aspect','ratio','4k','8k',
+ 'uhd','hd','24fps','30fps','warm','soft','diffused','dimly','illuminates','fills','serene','atmospheric',
+ 'dramatic','subtle','vibrant','stunning','beautiful','ultra','rich','crisp','sharp','natural','setting',
+ 'atmosphere','mood','tone','palette','composition','viewpoint','establishing','handheld','steady','tracking',
+})
+
+def _row_val(r,key,default=''):
+ if r is None:return default
+ if isinstance(r,dict):return r.get(key,default)
+ return r[key] if key in r.keys() else default
+
+def sanitize_slug(raw,max_words=5,max_len=44):
+ if not isinstance(raw,str):return ''
+ tokens=re.findall(r'[a-z0-9]+',raw.lower())
+ out=[];seen=set()
+ for tok in tokens:
+  if tok in seen or (len(tok)==1 and not tok.isdigit()):continue
+  if len(tok)>18:tok=tok[:18]
+  cand='-'.join([*out,tok])
+  if len(cand)>max_len:
+   if not out:out.append(tok[:max_len])
+   break
+  out.append(tok);seen.add(tok)
+  if len(out)>=max_words:break
+ slug='-'.join(out).strip('-')
+ return slug if re.search(r'[a-z]',slug) else ''
+
+def _extract_words(text,stop,max_words=5,max_len=44):
+ tokens=re.findall(r'[a-z0-9]+',text.lower())
+ picked=[];seen=set()
+ for tok in tokens:
+  if tok in stop or tok in seen:continue
+  if len(tok)==1:continue
+  if tok.isdigit() and not picked:continue
+  if len(tok)>18:tok=tok[:18]
+  cand='-'.join([*picked,tok])
+  if len(cand)>max_len:
+   if not picked:picked.append(tok[:max_len])
+   break
+  picked.append(tok);seen.add(tok)
+  if len(picked)>=max_words:break
+ slug='-'.join(picked).strip('-')
+ return slug if re.search(r'[a-z]',slug) else ''
+
+def _clean_brief(r):
+ txt=str(_row_val(r,'brief') or _row_val(r,'prompt') or '').strip()
+ if not txt:return ''
+ txt=re.split(r'接下来发生[：:]',txt)[-1]
+ txt=re.split(r'本次修改[^：:]{0,12}[：:]',txt)[-1]
+ return txt.strip()
+
+def _clean_h3_visual(text):
+ s=str(text or '').strip()
+ if not s:return ''
+ s=re.sub(r'^For the target video,\s*at 0\.00 seconds into the target video,\s*<Picture 1>\s*\(from \[Shot 1\]\)\s*is fully referenced\.\s*','',s,flags=re.I)
+ s=re.split(r'(?i)\b(?:overall_soundscape|non_diegetic_music)\s*:',s,maxsplit=1)[0]
+ s=re.sub(r'(?i)integrated_multimodal_description\s*:\s*','',s)
+ s=re.sub(r'\[(?:Shot|Cut)\s*\d*\]','',s,flags=re.I)
+ s=re.sub(r'<(?:Image|Picture|Video|Audio)\s*\d+>','',s,flags=re.I)
+ s=re.sub(r'(?i)\bat\s+\d+(?:\.\d+)?\s*(?:s|sec|seconds?)\b[,:\s]*','',s)
+ s=re.sub(r'(?i)\b\d+(?:\.\d+)?\s*[-–]\s*\d+(?:\.\d+)?\s*(?:s|sec|seconds?)\s*:?','',s)
+ s=re.sub(r'["“][^"”\n]{1,60}["”]',lambda m:m.group(0) if re.search(r'[A-Za-z]{2,}',m.group(0)) else ' ',s)
+ return s.strip()
+
+def english_brief_slug(r):
+ txt=_clean_brief(r)
+ if not txt:return ''
+ latin=len(re.findall(r'[A-Za-z]',txt))
+ cjk=len(re.findall(r'[\u4e00-\u9fff]',txt))
+ if latin<6 or latin<cjk*2:return ''
+ slug=_extract_words(txt,_BRIEF_STOP) or sanitize_slug(txt)
+ if cjk>0 and len(slug.split('-'))<2:return ''
+ return slug
+
+def topic_slug(r):
+ explicit=sanitize_slug(str(_row_val(r,'slug') or ''))
+ if explicit:return explicit
+ brief_slug=english_brief_slug(r)
+ if brief_slug:return brief_slug
+ raw_shots=_row_val(r,'shots')
+ shots=[]
+ if isinstance(raw_shots,list):shots=raw_shots
+ elif isinstance(raw_shots,str) and raw_shots.strip():
+  try:
+   parsed=json.loads(raw_shots)
+   if isinstance(parsed,list):shots=parsed
+  except Exception:pass
+ for sh in shots:
+  if not isinstance(sh,dict):continue
+  vis=_clean_h3_visual(sh.get('h3_prompt') or '')
+  latin=len(re.findall(r'[A-Za-z]',vis))
+  cjk=len(re.findall(r'[\u4e00-\u9fff]',vis))
+  if latin>=12 and latin>cjk*2:
+   slug=_extract_words(vis,_PROMPT_STOP) or _extract_words(vis,_BRIEF_STOP)
+   if slug:return slug
+ # Mixed Chinese + recognizable English product/brand keywords fallback (e.g. "Porsche 911 雨夜广告").
+ txt=_clean_brief(r)
+ kw=_extract_words(txt,_BRIEF_STOP,max_words=4,max_len=36)
+ if kw and any(len(p)>=3 and re.search(r'[a-z]',p) for p in kw.split('-')) and len(kw.split('-'))>=2:
+  return kw
+ return ''
+
+def needs_llm_slug(r):
+ if sanitize_slug(str(_row_val(r,'slug') or '')):return False
+ if english_brief_slug(r):return False
+ txt=_clean_brief(r)
+ return bool(txt and len(re.findall(r'[\u4e00-\u9fff]',txt))>=2)
+
+def download_name(r):
+ jid=str(_row_val(r,'id') or 'media')
+ short_id=re.sub(r'[^A-Za-z0-9_-]','',jid)[:8] or 'media'
+ ext='.png' if image_job(r) else '.mp4'
+ slug=topic_slug(r)
+ return f'{slug}-{short_id}{ext}' if slug else f'frame-{short_id}{ext}'
+
+def bundle_name(rows):
+ slugs={s for r in rows if (s:=topic_slug(r))}
+ if len(slugs)==1:
+  one=next(iter(slugs))[:36].strip('-')
+  if one:return f'frame-{one}-bundle.zip'
+ return 'frame-bundle.zip'
 def initialize(data):
  directory=data/'media';directory.mkdir(mode=0o700,exist_ok=True)
  (data/'previews').mkdir(mode=0o700,exist_ok=True)
@@ -424,13 +563,13 @@ def serve_bundle(h,jids,tokens,data,db,fail,valid_watch,keys=None):
     if total+sz>MAX:fail(413,'所选文件总大小超过 512 MiB，请分批打包下载')
     total+=sz
     ext='.png' if is_img else '.mp4'
-    zf.write(fp,arcname=f'{ix:02d}-yingshi-{r["id"][:8]}{ext}')
+    zf.write(fp,arcname=f'{ix:02d}-{download_name(r)}')
   if total==0:fail(404,'成片尚未就绪')
   size=tmp.stat().st_size
   h.send_response(200)
   h.send_header('Content-Type','application/zip')
   h.send_header('Content-Length',str(size))
-  h.send_header('Content-Disposition','attachment; filename="yingshi-bundle.zip"')
+  h.send_header('Content-Disposition',f'attachment; filename="{bundle_name(selected)}"')
   h.send_header('Cache-Control','private, no-store')
   h.send_header('X-Content-Type-Options','nosniff')
   h.end_headers()
@@ -466,7 +605,7 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False,ver='',
   uri=gcs_uri(r)
   b,obj=uri if uri else (None,media_object(jid,is_img))
   if uri or gcs_ready(data,obj,keys):
-   dl_name=f'yingshi-{jid}.{"png" if is_img else "mp4"}' if download else None
+   dl_name=download_name(r) if download else None
    if _serve_gcs(h,obj,bucket=b,keys=keys,download_name=dl_name,cc=cc):return
    gcs_store.download_to(obj,target,bucket=b,keys=keys)
  with open(target,'rb') as f:
@@ -485,7 +624,7 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False,ver='',
   h.send_response(206 if partial else 200)
   h.send_header('Content-Type','image/png' if is_img else 'video/mp4');h.send_header('Accept-Ranges','bytes');h.send_header('Content-Length',str(last-first+1));h.send_header('ETag',etag)
   h.send_header('Cache-Control',cc);h.send_header('X-Content-Type-Options','nosniff');h.send_header('Cross-Origin-Resource-Policy','same-origin')
-  if download:h.send_header('Content-Disposition','attachment; filename="yingshi-'+jid+('.png' if is_img else '.mp4')+'"')
+  if download:h.send_header('Content-Disposition',f'attachment; filename="{download_name(r)}"')
   if partial:h.send_header('Content-Range',f'bytes {first}-{last}/{size}')
   h.end_headers()
   if h.command=='HEAD':return

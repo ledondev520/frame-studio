@@ -199,11 +199,11 @@ function applyStaticI18n() {
   const setSelText = (sel, zh, en) => { const el = document.querySelector(sel); if (el) el.textContent = L(zh, en); };
 
   document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
-  document.title = L('映室', 'Frame Room');
+  document.title = L('飞幕', 'Frame');
   const desc = document.querySelector('meta[name="description"]');
-  if (desc) desc.content = L('映室 · 商业创意发散与影像生成工作台', 'Frame Room · Commercial Creative Pitch & Visual Generation Studio');
+  if (desc) desc.content = L('飞幕 · 商业创意发散与影像生成工作台', 'Frame · Commercial Creative Pitch & Visual Generation Studio');
 
-  setText('brandName', '映室', 'Frame Room');
+  setText('brandName', '飞幕', 'Frame');
   setText('historyLabel', '项目', 'Projects');
   setAttr('topicTray', 'aria-label', '项目列表', 'Projects');
   setText('trayTitle', '项目', 'Projects');
@@ -256,7 +256,7 @@ function applyStaticI18n() {
 
   if ($('closePreview')) $('closePreview').replaceChildren(svgIcon('x', 16));
   setAttr('closePreview', 'aria-label', '关闭', 'Close');
-  setText('footerBrand', '映室', 'Frame Room');
+  setText('footerBrand', '飞幕', 'Frame');
 
   if (draftStatusKey) setDraftStatus(draftStatusKey);
   updateThemeButton();
@@ -435,6 +435,7 @@ function newDirection(d = {}) {
     parentId: String(d.parentId || ''),
     tag: String(d.tag || L('破局角度', 'Angle')).trim().slice(0, 20),
     title: String(d.title || L('未命名方向', 'Untitled Angle')).trim().slice(0, 80),
+    slug: String(d.slug || '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '').slice(0, 48),
     why_unexpected: String(d.why_unexpected || '').trim().slice(0, 600),
     visual_metaphor: String(d.visual_metaphor || '').trim().slice(0, 1500),
     hook_line: String(d.hook_line || '').trim().slice(0, 400),
@@ -1470,6 +1471,7 @@ async function generateDirectionImage(dir) {
         engine: imageEngine,
         aspect,
         seconds: 0,
+        ...(dir.slug ? { slug: dir.slug } : {}),
         ...(refIds.length ? { refs: refIds } : {}),
         request_id: crypto.randomUUID()
       });
@@ -1483,6 +1485,7 @@ async function generateDirectionImage(dir) {
           engine: imageEngine,
           aspect,
           seconds: 0,
+          ...(dir.slug ? { slug: dir.slug } : {}),
           request_id: crypto.randomUUID()
         });
       } else {
@@ -1550,6 +1553,7 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
       quality: videoQuality,
       precision: modelMode,
       seconds: sec,
+      ...(dir.slug ? { slug: dir.slug } : {}),
       shots: [{ seconds: sec, prompt: fullPrompt, ...(frameId ? { frame: frameId } : {}) }],
       request_id: crypto.randomUUID()
     });
@@ -2137,12 +2141,19 @@ async function fetchBlobWithProgress(url, onPct) {
   return new Blob(chunks, { type: res.headers.get('Content-Type') || 'application/octet-stream' });
 }
 
+function mediaDownloadName(j) {
+  if (j && typeof j.download_name === 'string' && /^[a-z0-9][a-z0-9._-]{1,80}$/i.test(j.download_name)) {
+    return j.download_name;
+  }
+  return 'frame-' + String(j?.id || 'media').slice(0, 8) + (jobKind(j) === 'image' ? '.png' : '.mp4');
+}
+
 async function saveMediaToPhotos(j, btn, notify) {
   const isImage = jobKind(j) === 'image';
-  const ext = isImage ? '.png' : '.mp4';
+  const dlName = mediaDownloadName(j);
   const mime = isImage ? 'image/png' : 'video/mp4';
   const actionHint = isImage ? L('「保存图像」', '"Save Image"') : L('「保存视频」', '"Save Video"');
-  const cacheKey = j.id + ':' + (j.media_ver || '');
+  const cacheKey = j.id + ':' + (j.media_ver || '') + ':' + dlName;
   const defaultLabel = L('存相册', 'Save to Photos');
   const say = msg => {
     if (typeof notify === 'function') notify(msg);
@@ -2168,7 +2179,7 @@ async function saveMediaToPhotos(j, btn, notify) {
           throw firstErr;
         }
       }
-      file = new File([blob], 'yingshi-' + j.id.slice(0, 8) + ext, { type: mime });
+      file = new File([blob], dlName, { type: mime });
       if (shareFileCache.size >= 3) shareFileCache.delete(shareFileCache.keys().next().value);
       shareFileCache.set(cacheKey, file);
     }
@@ -2238,7 +2249,8 @@ async function exportPitchHtml() {
         const j = findJobById(ref.id);
         if (!j || j.state !== 'done' || !j.media_ready) continue;
         const abs = new URL(mediaUrl(j), location.href).href;
-        vidsHtml.push(`<div class="videoCard"><video controls playsinline preload="metadata" src="${escapeHtml(abs)}"></video><div class="videoFoot"><span>${L(`${j.seconds || d.recommended_seconds} 秒动态概念样片`, `${j.seconds || d.recommended_seconds}s Concept Reel`)}</span><a href="${escapeHtml(abs)}" target="_blank" rel="noopener">${L('打开 / 下载原片', 'Open / Download HD')}</a></div></div>`);
+        const dlHref = abs + (abs.includes('?') ? '&' : '?') + 'download=1';
+        vidsHtml.push(`<div class="videoCard"><video controls playsinline preload="metadata" src="${escapeHtml(abs)}"></video><div class="videoFoot"><span>${L(`${j.seconds || d.recommended_seconds} 秒动态概念样片`, `${j.seconds || d.recommended_seconds}s Concept Reel`)}</span><a href="${escapeHtml(dlHref)}" download="${escapeHtml(mediaDownloadName(j))}" target="_blank" rel="noopener">${L('打开 / 下载原片', 'Open / Download HD')}</a></div></div>`);
       }
 
       sectionsHtml.push(`
@@ -2318,18 +2330,18 @@ async function exportPitchHtml() {
 <body>
 <main>
   <header>
-    <div class="kicker">${L('FRAME ROOM · 商业创意与视觉提案', 'FRAME ROOM · CREATIVE & VISUAL PITCH')}</div>
+    <div class="kicker">${L('飞幕 FRAME · 商业创意与视觉提案', 'FRAME · CREATIVE & VISUAL PITCH')}</div>
     <h1>${escapeHtml(title)}</h1>
     <div class="meta">${L(`提案日期：${escapeHtml(today)} · 共 ${chosen.length} 套精选创意方向${topic.styleAnchor ? ' · 视觉基调：' + escapeHtml(topic.styleAnchor) : ''}`, `Date: ${escapeHtml(today)} · ${chosen.length} curated creative angles${topic.styleAnchor ? ' · Tone: ' + escapeHtml(topic.styleAnchor) : ''}`)}</div>
     ${topic.diagnosis ? `<div class="diag"><b>${L('策略破局诊断', 'Strategic Diagnosis')}</b>${escapeHtml(topic.diagnosis)}</div>` : ''}
   </header>
   ${sectionsHtml.join('\n')}
-  <footer>${L('由映室（Frame Room）商业创意工作台生成 · 可直接浏览器打印为 PDF 交付客户', 'Generated by Frame Room Studio · Print directly to PDF from your browser')}</footer>
+  <footer>${L('由飞幕（Frame）商业创意工作台生成 · 可直接浏览器打印为 PDF 交付客户', 'Generated by Frame Studio · Print directly to PDF from your browser')}</footer>
 </main>
 </body>
 </html>`;
 
-    const safeName = (title.replace(/[\\/:*?"<>|]/g, '_') || L('映室创意提案', 'frame-room-pitch')) + L('_商业提案.html', '_pitch.html');
+    const safeName = (title.replace(/[\\/:*?"<>|]/g, '_') || L('飞幕创意提案', 'frame-pitch')) + L('_商业提案.html', '_pitch.html');
     downloadTextFile(safeName, html, 'text/html;charset=utf-8');
     showFormMsg(L(`已导出甲方提案页（含 ${chosen.length} 个创意方向与离线概念图），可直接发给客户或打印为 PDF。`, `Exported pitch deck (${chosen.length} angles with offline concept frames). Ready to share or print to PDF.`), 5500);
   } catch (e) {
@@ -3985,6 +3997,7 @@ function checkPlayback(v, j) {
 function syncPreviewChrome(j) {
   const image = j.kind === 'image';
   $('previewHeading').textContent = image ? L('图片', 'Image') : L('视频', 'Video');
+  $('downloadFilm').download = mediaDownloadName(j);
   $('downloadFilm').textContent = image ? L('下载原图', 'Download') : L('下载高清', 'Download HD');
   const saveBtn = $('saveToPhotos');
   if (saveBtn && !saveBtn.disabled) saveBtn.textContent = L('存相册', 'Save to Photos');
@@ -4015,7 +4028,7 @@ function renderPreview(j, forceReload = false) {
   }
   $('downloadFilm').hidden = canSave;
   $('downloadFilm').href = rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'download=1';
-  $('downloadFilm').download = L('映室-', 'frame-room-') + j.id.slice(0, 8) + (image ? '.png' : '.mp4');
+  $('downloadFilm').download = mediaDownloadName(j);
   $('previewHeading').textContent = image ? L('图片', 'Image') : L('视频', 'Video');
   $('downloadFilm').textContent = image ? L('下载原图', 'Download') : L('下载高清', 'Download HD');
 
