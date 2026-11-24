@@ -1506,18 +1506,6 @@ function buildDirectionMedia(dir, prevMedia = null) {
       acts.style.display = 'inline-flex';
       acts.style.gap = '6px';
       acts.style.alignItems = 'center';
-      const rawUrl = mediaUrl(j);
-      if (canShareMediaFile(false)) {
-        const sv = tx('button', '存相册', 'mediaTileBtn');
-        sv.type = 'button';
-        sv.onclick = () => saveMediaToPhotos(j, sv, m => showFormMsg(m, 6500));
-        acts.append(sv);
-      } else {
-        const dl = tx('a', '下载', 'mediaTileBtn');
-        dl.href = rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'download=1';
-        dl.download = `映室-${dir.title.slice(0, 12)}-${j.id.slice(0, 6)}.mp4`;
-        acts.append(dl);
-      }
       const rm = tx('button', '×', 'topicDel');
       rm.type = 'button';
       rm.title = '从卡片移除';
@@ -1951,7 +1939,7 @@ async function saveMediaToPhotos(j, btn, notify) {
   const mime = isImage ? 'image/png' : 'video/mp4';
   const actionHint = isImage ? '「存储图像」' : '「存储视频」';
   const cacheKey = j.id + ':' + (j.media_ver || '');
-  const defaultLabel = '存相册';
+  const defaultLabel = isImage ? '存原图到相册' : '存高清到相册';
   const say = msg => {
     if (typeof notify === 'function') notify(msg);
     else showJobsMsg(msg, 6500);
@@ -2858,22 +2846,6 @@ function buildJobCard(j) {
     rb.onclick = () => rerunJob(j);
     actions.append(rb);
 
-    if (j.media_ready) {
-      const rawUrl = mediaUrl(j);
-      if (canShareMediaFile(isImage)) {
-        const sv = tx('button', '存相册', 'actBtn');
-        sv.type = 'button';
-        sv.title = isImage ? '存入手机相册' : '存入手机相册，微信点「照片」发即为视频消息';
-        sv.onclick = () => saveMediaToPhotos(j, sv);
-        actions.append(sv);
-      } else {
-        const dl = tx('a', '下载', 'actBtn');
-        dl.href = rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'download=1';
-        dl.download = '映室-' + j.id.slice(0, 8) + (isImage ? '.png' : '.mp4');
-        actions.append(dl);
-      }
-    }
-
     if (isImage && j.media_ready) {
       const useRef = tx('button', '设为参考', 'actBtn');
       useRef.type = 'button';
@@ -3732,7 +3704,7 @@ function renderPreview(j, forceReload = false) {
   if (saveBtn) {
     saveBtn.hidden = !canSave;
     saveBtn.disabled = false;
-    saveBtn.textContent = '存相册';
+    saveBtn.textContent = image ? '存原图到相册' : '存高清到相册';
     saveBtn.onclick = canSave ? () => saveMediaToPhotos(j, saveBtn, m => { $('previewStatus').textContent = m; }) : null;
   }
   $('downloadFilm').hidden = canSave;
