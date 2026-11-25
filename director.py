@@ -129,9 +129,11 @@ def _inspect_event(event):
     text = ''.join(p.get('text', '') for p in parts if isinstance(p, dict) and not p.get('thought'))
     return text, finish
 
-def _stream_sse(resp, emit_raw=None, on_thought=None, usage_out=None):
+def _stream_sse(resp, emit_raw=None, on_thought=None, usage_out=None, cancel_ev=None):
     raw=''; last_finish=None; saw_candidates=False
     for line in resp:
+        if cancel_ev is not None and cancel_ev.is_set():
+            return raw
         if not line.startswith(b'data:'):continue
         line=line[5:].strip()
         if not line or line==b'[DONE]':continue
@@ -150,6 +152,8 @@ def _stream_sse(resp, emit_raw=None, on_thought=None, usage_out=None):
         if chunk:
             raw+=chunk
             if emit_raw:emit_raw(raw)
+    if cancel_ev is not None and cancel_ev.is_set():
+        return raw
     if last_finish=='MAX_TOKENS':raise TruncatedError('MAX_TOKENS')
     if not saw_candidates and not raw.strip():raise BlockedError('EMPTY_CANDIDATES')
     return raw
@@ -387,12 +391,20 @@ def plan(d, keys, fail, emit=None):
         if shots and emit:emit(shots)
     proj=_resolve_project(keys)
     endpoint=f'https://aiplatform.googleapis.com/v1/projects/{proj}/locations/global/publishers/google/models/{MODEL}:generateContent' if proj!=PROJECT else URL
+    import imgapi as _imgapi
+    prefer_gemini = len(_imgapi.sticky_gemini_keys()) >= 2
     if not _gate.acquire(timeout=90 if d.get('id') else 2):fail(429,'正在编写另一份分镜，请稍后重试。')
     try:
         for attempt in range(2):
             raw=''
             try:
+                if prefer_gemini:
+                    try:
+                        raw=_call_gemini_text(body,(lambda r_:partial(preview(r_))) if emit else None,model_name=MODEL,thinking_level='MEDIUM') or ''
+                    except (urllib.error.HTTPError,StreamTransientError,TimeoutError,urllib.error.URLError):
+                        raw=''
                 for retry in range(3):
+                    if raw:break
                     try:
                         raw=generate(endpoint,keys/'vertex-api-key',body,partial if emit else None)
                         break

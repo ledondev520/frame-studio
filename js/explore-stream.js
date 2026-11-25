@@ -81,8 +81,8 @@ function updateStreamBar() {
 }
 
 function buildStreamingCard(item, idx, isLast) {
-  const ready = Boolean(item._ready);
-  const live = !ready && isLast;
+  const ready = ('_ready' in item) ? Boolean(item._ready) : !isLast;
+  const live = !ready;
   const card = tx('article', '', 'angleCard isStreaming');
   const head = tx('div', '', 'angleHead');
   const tags = tx('div', '', 'angleTags');

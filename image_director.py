@@ -52,11 +52,17 @@ def plan(d,keys,fail,emit=None):
         'generationConfig':gen_cfg}
     project=director._resolve_project(keys)
     url=f'https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/publishers/google/models/{MODEL}:generateContent'
+    import imgapi as _imgapi
+    prefer_gemini=len(_imgapi.sticky_gemini_keys())>=2
     def partial(parts):
         if emit and parts and any(parts):emit(parts[:2])
     for attempt in range(3):
         try:
-            raw=director.generate(url,keys/'vertex-api-key',body,partial if emit else None)
+            raw=''
+            if prefer_gemini and attempt==0:
+                try:raw=director._call_gemini_text(body,(lambda r_:partial(director.preview(r_))) if emit else None,model_name=MODEL,thinking_level='MEDIUM') or ''
+                except (urllib.error.HTTPError,director.StreamTransientError,TimeoutError,urllib.error.URLError):raw=''
+            if not raw:raw=director.generate(url,keys/'vertex-api-key',body,partial if emit else None)
             values=json.loads(raw)
             if not isinstance(values,list) or not 2<=len(values)<=max_items:
                 if director.REFUSAL_RE.search(raw):raise director.BlockedError('MODEL_REFUSAL')
