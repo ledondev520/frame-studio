@@ -1,12 +1,25 @@
 'use strict';
 
 // ---------- Creative Exploration & Branching Tree (Parallel Streaming) ----------
+function formatThoughtText(raw) {
+  return String(raw || '').replace(/\*\*(.+?)\*\*/g, '$1').replace(/^\s*\n+/, '');
+}
+
 function updateStreamBar() {
   const bar = $('streamBar');
   if (!bar) return;
   const active = [...streamTasks.values()];
+  const toggleBtn = $('streamThoughtToggle');
+  const thoughtBox = $('streamThoughtBox');
+  const thoughtText = $('streamThoughtText');
   if (!active.length) {
     bar.hidden = true;
+    if (toggleBtn) toggleBtn.hidden = true;
+    if (thoughtBox) thoughtBox.hidden = true;
+    if (thoughtText) {
+      thoughtText.textContent = '';
+      thoughtText.classList.remove('isThinking');
+    }
     return;
   }
   bar.hidden = false;
@@ -17,6 +30,27 @@ function updateStreamBar() {
     : (active[0].status || L('正在流式生成创意方向…', 'Streaming creative angles…'));
   if ($('streamText')) $('streamText').textContent = msg;
   if ($('streamElapsed')) $('streamElapsed').textContent = `${elapsed}s`;
+
+  const focusTask = [...active].reverse().find(s => s.thought) || null;
+  if (!focusTask) {
+    if (toggleBtn) toggleBtn.hidden = true;
+    if (thoughtBox) thoughtBox.hidden = true;
+    return;
+  }
+  const open = Boolean(focusTask.thoughtOpen);
+  if (toggleBtn) {
+    toggleBtn.hidden = false;
+    toggleBtn.setAttribute('aria-expanded', String(open));
+    toggleBtn.textContent = open ? L('收起思考', 'Hide thinking') : L('查看思考', 'View thinking');
+  }
+  if (thoughtBox && thoughtText) {
+    const nearBottom = thoughtBox.hidden || (thoughtBox.scrollHeight - thoughtBox.scrollTop - thoughtBox.clientHeight < 40);
+    thoughtBox.hidden = !open;
+    const cleaned = formatThoughtText(focusTask.thought);
+    if (thoughtText.textContent !== cleaned) thoughtText.textContent = cleaned;
+    thoughtText.classList.toggle('isThinking', !focusTask.partial);
+    if (open && nearBottom) thoughtBox.scrollTop = thoughtBox.scrollHeight;
+  }
 }
 
 function buildStreamingCard(item, idx, isLast) {
@@ -228,6 +262,9 @@ async function exploreDirections(parentDir = null, steerText = '') {
       : L('正在分析需求并构思破局切口…', 'Analyzing brief and crafting fresh angles…'),
     startedAt: Date.now(),
     partial: null,
+    thought: '',
+    thoughtOpen: true,
+    thoughtManual: false,
     scrolled: false
   };
   streamTasks.set(taskKey, task);
@@ -284,7 +321,15 @@ async function exploreDirections(parentDir = null, steerText = '') {
       if (ev.type === 'status' && ev.message) {
         task.status = cleanUserStatus(ev.message) || task.status;
         updateStreamBar();
+      } else if (ev.type === 'thought') {
+        if (ev.reset) task.thought = '';
+        if (ev.delta) {
+          task.thought = (task.thought + String(ev.delta)).slice(-8000);
+          if (!task.partial && !task.thoughtManual) task.thoughtOpen = true;
+        }
+        updateStreamBar();
       } else if (ev.type === 'partial' && ev.data) {
+        if (!task.partial && task.thought && !task.thoughtManual) task.thoughtOpen = false;
         task.partial = ev.data;
         const n = Array.isArray(ev.data.directions) ? ev.data.directions.length : 0;
         if (n > 0) {

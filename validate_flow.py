@@ -599,15 +599,18 @@ def run():
                 insp_v = director.inspire({'brief': '测试正式环境 Vertex 路由'}, root, server.fail, data=root)
             assert insp_v['topic_title'] == '一杯咖啡的房租' and len(seen_vertex) == 1
             assert '/projects/prod-live-proj/' in seen_vertex[0][0] and '/models/gemini-4-neon:' in seen_vertex[0][0] and seen_vertex[0][1] == root / 'vertex-api-key'
-            assert seen_vertex[0][2]['generationConfig'].get('thinkingConfig') == {'thinkingLevel': 'LOW'}
-            # Streaming NDJSON /api/inspire emits status -> partial -> done events cleanly.
+            assert seen_vertex[0][2]['generationConfig'].get('thinkingConfig') == {'thinkingLevel': 'HIGH'}
+            # Streaming NDJSON /api/inspire emits status -> thought -> partial -> done events cleanly.
             sse_chunks = [
                 '{"topic_title":"黑五宠食","diagnosis":"跳出打折叫卖，',
                 '改用谍战偷吃反差","style_anchor":"暗调电影感","directions":[{"tag":"跨界叙事","title":"午夜喵汪大劫案","why_unexpected":"严肃谍战包软萌偷吃","visual_metaphor":"蓝猫戴头套潜入厨房","hook_line":"密谋了364天","recommended_seconds":15,"image_prompt":"暗黑厨房蓝猫","video_prompt":"蓝猫推开冰箱门"}]}',
             ]
             sse_wire = b''.join(
-                b'data: ' + json.dumps({'candidates': [{'content': {'parts': [{'text': c}]}}]}).encode() + b'\n\n'
-                for c in sse_chunks
+                b'data: ' + json.dumps(ev).encode() + b'\n\n'
+                for ev in (
+                    [{'candidates': [{'content': {'parts': [{'text': '先拆解宠物主人在黑五的情绪反差…', 'thought': True}]}}]}]
+                    + [{'candidates': [{'content': {'parts': [{'text': c}]}}]} for c in sse_chunks]
+                )
             )
             real_open = urllib.request.urlopen
             def sse_open(req_, *a, **kw):
@@ -617,7 +620,7 @@ def run():
             with patch.object(director, 'PROJECT', 'prod-live-proj'), patch('urllib.request.urlopen', side_effect=sse_open):
                 raw_ndjson = api('inspire', {'brief': '宠物零食黑五宣传'}, owner=False, extra={'Accept': 'application/x-ndjson'}).decode()
             evs = [json.loads(ln) for ln in raw_ndjson.splitlines() if ln.strip()]
-            assert evs[0]['type'] == 'status' and any(e['type'] == 'partial' for e in evs) and evs[-1]['type'] == 'done', evs
+            assert evs[0]['type'] == 'status' and any(e['type'] == 'thought' and '黑五' in e.get('delta', '') for e in evs) and any(e['type'] == 'partial' for e in evs) and evs[-1]['type'] == 'done', evs
             assert evs[-1]['data']['directions'][0]['title'] == '午夜喵汪大劫案'
             # Direct concept image skips Hydrogen planning; /api/thumb serves lightweight JPEG and caches ETag 304.
             dir_img = json.loads(api('create', req(77, kind='image', seconds=0, direct=True), owner=False))['job']

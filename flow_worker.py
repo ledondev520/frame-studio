@@ -319,8 +319,8 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
                              (job['id'], spec, ix)).rowcount:
                 raise ClipDeliveryError('此镜已有 Gemini API 提交记录，请核对结果后再生成')
         try:
-            t_vid = time.monotonic()
             _pace_video_api(job)
+            t_vid = time.monotonic()
             with ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(videoapi.render, shot['prompt'], clip_len(shot['seconds']), aspect, RESOLUTION, frame, references, out)
                 while not wait([future], timeout=15).done: beat(job)

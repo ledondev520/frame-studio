@@ -282,14 +282,20 @@
 }
 .streamBar {
   display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 10px 14px;
+  flex-direction: column;
+  gap: 0;
   border-radius: 11px;
   border: 1px solid #3c5035;
   background: linear-gradient(90deg, rgba(35, 50, 28, .85), rgba(20, 27, 19, .92));
   font-size: 13px;
   color: #e6f4c7;
+  overflow: hidden;
+}
+.streamBarHead {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 14px;
 }
 .streamDot {
   width: 8px;
@@ -301,11 +307,48 @@
   animation: streamPulse 1.2s ease-in-out infinite;
 }
 .streamText { flex: 1 1 auto; min-width: 0; }
+.streamThoughtToggle {
+  font-size: 11.5px;
+  line-height: 1;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(223, 244, 156, .28);
+  background: rgba(255, 255, 255, .05);
+  color: #cfe4aa;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color .15s ease, border-color .15s ease;
+}
+.streamThoughtToggle:hover {
+  background: rgba(223, 244, 156, .12);
+  border-color: rgba(223, 244, 156, .48);
+}
 .streamElapsed {
   font: 11.5px var(--mono);
   color: #9db28e;
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
+}
+.streamThoughtBox {
+  border-top: 1px solid rgba(223, 244, 156, .14);
+  background: rgba(12, 17, 12, .52);
+  padding: 10px 14px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.streamThoughtText {
+  margin: 0;
+  font: 12px/1.65 var(--sans);
+  color: #b7c8aa;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.streamThoughtText.isThinking::after {
+  content: "▍";
+  display: inline-block;
+  margin-left: 2px;
+  color: var(--accent);
+  animation: caretBlink .9s steps(1) infinite;
 }
 .angleCard.isStreaming {
   border-color: #4c663e;
@@ -400,7 +443,21 @@ html[data-theme="light"] .streamBar {
   color: #203a13;
 }
 html[data-theme="light"] .streamDot { background: #3e781d; box-shadow: 0 0 8px rgba(62, 120, 29, .45); }
+html[data-theme="light"] .streamThoughtToggle {
+  border-color: #a4c385;
+  background: rgba(255, 255, 255, .68);
+  color: #2c4a1d;
+}
+html[data-theme="light"] .streamThoughtToggle:hover {
+  background: #ffffff;
+  border-color: #7ca358;
+}
 html[data-theme="light"] .streamElapsed { color: #4a6440; }
+html[data-theme="light"] .streamThoughtBox {
+  border-top-color: #c5d9ae;
+  background: rgba(252, 253, 249, .78);
+}
+html[data-theme="light"] .streamThoughtText { color: #45593f; }
 html[data-theme="light"] .angleCard.isStreaming {
   border-color: #9bbd7d;
   background: linear-gradient(180deg, #f3f8ea 0%, #fcfcf9 100%);

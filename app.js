@@ -221,6 +221,18 @@ $('tabs').onclick = e => {
 if ($('exploreBtn')) {
   $('exploreBtn').onclick = () => exploreDirections(null, '');
 }
+if ($('streamThoughtToggle')) {
+  $('streamThoughtToggle').onclick = () => {
+    const active = [...streamTasks.values()].filter(s => s.thought);
+    if (!active.length) return;
+    const nextOpen = !active[active.length - 1].thoughtOpen;
+    for (const s of active) {
+      s.thoughtOpen = nextOpen;
+      s.thoughtManual = true;
+    }
+    updateStreamBar();
+  };
+}
 if ($('batchImagesBtn')) {
   $('batchImagesBtn').onclick = () => batchGenerateImages();
 }

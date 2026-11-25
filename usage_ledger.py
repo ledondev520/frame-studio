@@ -540,7 +540,7 @@ def export_csv(c, days=7, day=None, actor=None):
 
 def pricing_guide():
     return [
-        {'label': 'Vertex 创意发散（Gemini 4 Neon · LOW）', 'rate': '$3.00/1M 入（缓存 $0.15）+ $15.00/1M 出（含思考）'},
+        {'label': 'Vertex 创意发散（Gemini 4 Neon · HIGH）', 'rate': '$3.00/1M 入（缓存 $0.15）+ $15.00/1M 出（含思考）'},
         {'label': 'Vertex 分镜与图片提示词（Gemini 4 Hydrogen · MEDIUM）', 'rate': '$1.50/1M 入（缓存 $0.075）+ $7.50/1M 出（含思考）'},
         {'label': 'Vertex 兜底文本（Gemini 3.8 Flash）', 'rate': '$0.75/1M 入（缓存 $0.075）+ $3.75/1M 出'},
         {'label': 'Gemini 视频 API（Omni 1.2 Flash 720p）', 'rate': '$0.07 / 秒（10s≈$0.70，15s≈$1.05）'},

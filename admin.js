@@ -15,7 +15,8 @@ const ACTION_LABELS = {
   render_image: '生成图片',
   inspire: '创意发散',
   plan_video: '视频分镜',
-  plan_image: '生图扩写'
+  plan_image: '生图扩写',
+  slug: '英文命名'
 };
 
 let currentDays = 7;

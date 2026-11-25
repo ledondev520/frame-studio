@@ -13,7 +13,7 @@ from pathlib import Path
 
 MODEL = 'gemini-4-hydrogen'
 INSPIRE_MODEL = 'gemini-4-neon'
-INSPIRE_THINKING = 'LOW'
+INSPIRE_THINKING = 'HIGH'
 VERTEX_FALLBACKS = (
     ('global', 'gemini-3.8-flash', True),
     ('global', 'gemini-3.5-flash', False),
@@ -131,8 +131,9 @@ def _stream_sse(resp, emit_raw=None, on_thought=None, usage_out=None):
             saw_candidates=True
             if on_thought:
                 parts=((event['candidates'][0] or {}).get('content') or {}).get('parts') or []
-                if any(isinstance(p,dict) and p.get('thought') for p in parts):
-                    on_thought()
+                t_chunk=''.join(p.get('text','') for p in parts if isinstance(p,dict) and p.get('thought'))
+                if t_chunk:
+                    on_thought(t_chunk)
         chunk,finish=_inspect_event(event)
         if finish:last_finish=finish
         if chunk:
@@ -189,7 +190,7 @@ def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought
         headers={'Content-Type': 'application/json', 'X-goog-api-key': key_path.read_text().strip()},
     )
     meta = {}
-    with urllib.request.urlopen(req, timeout=45) as r:
+    with urllib.request.urlopen(req, timeout=60) as r:
         out = _stream_sse(r, on_raw, on_thought, usage_out=meta)
         _set_usage('vertex', model_name, 'vertex', meta)
         return out
@@ -234,7 +235,7 @@ def _call_gemini_text(body, on_raw=None, on_thought=None, model_name=None, think
         req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json', 'x-goog-api-key': gkey})
         try:
             meta = {}
-            with urllib.request.urlopen(req, timeout=45 if on_raw else 120) as r:
+            with urllib.request.urlopen(req, timeout=60 if on_raw else 120) as r:
                 if on_raw:
                     out = _stream_sse(r, on_raw, on_thought, usage_out=meta)
                     _set_usage('gemini', gmodel, label, meta)
@@ -638,6 +639,8 @@ def make_english_slug(brief, keys=None):
                         with urllib.request.urlopen(req, timeout=12) as r:
                             ev = json.load(r)
                             raw, _ = _inspect_event(ev)
+                            if raw:
+                                _set_usage('vertex', fb_model, 'vertex', ev.get('usageMetadata'))
                         if raw:
                             break
                     except Exception:
@@ -648,12 +651,14 @@ def make_english_slug(brief, keys=None):
             gmodel = os.environ.get('H3_INSPIRE_MODEL', 'gemini-3.8-flash')
             url = f'{imgapi.GEMINI_BASE}/models/{gmodel}:generateContent'
             payload = json.dumps(body).encode()
-            for _, gkey in gkeys[:3]:
+            for label, gkey in gkeys[:3]:
                 try:
                     req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json', 'x-goog-api-key': gkey})
                     with urllib.request.urlopen(req, timeout=12) as r:
                         ev = json.load(r)
                         raw, _ = _inspect_event(ev)
+                        if raw:
+                            _set_usage('gemini', gmodel, label, ev.get('usageMetadata'))
                     if raw:
                         break
                 except Exception:
@@ -819,15 +824,33 @@ def inspire(d, keys, fail, data=None, emit=None):
         last_snap = None
         last_emit = 0.0
         thought_sent = False
+        thought_pending = []
+        last_thought_emit = -1.0
         if emit:
             emit({'type': 'status', 'stage': 'thinking', 'message': 'Analyzing brief and crafting fresh angles…' if lang == 'en' else '正在分析需求并构思破局切口…'})
-        def on_thought():
+        def flush_thought():
+            nonlocal last_thought_emit
+            if emit and thought_pending:
+                delta = ''.join(thought_pending)
+                thought_pending.clear()
+                last_thought_emit = time.monotonic()
+                emit({'type': 'thought', 'delta': delta})
+        def on_thought(chunk=''):
             nonlocal thought_sent
-            if emit and not thought_sent:
+            if not emit:
+                return
+            if not thought_sent:
                 thought_sent = True
-                emit({'type': 'status', 'stage': 'thinking', 'message': 'Exploring unconventional creative directions…' if lang == 'en' else '正在推演反常规创意方向…'})
+                emit({'type': 'status', 'stage': 'thinking', 'message': 'Director is reasoning through unconventional angles…' if lang == 'en' else '导演正在深度推演破局切口…'})
+            if chunk:
+                thought_pending.append(chunk)
+                now_m = time.monotonic()
+                if last_thought_emit < 0 or now_m - last_thought_emit >= 0.12 or sum(len(x) for x in thought_pending) >= 120:
+                    flush_thought()
         def on_raw(cur_raw):
             nonlocal last_snap, last_emit
+            if thought_pending:
+                flush_thought()
             now_m = time.monotonic()
             if last_snap is not None and now_m - last_emit < 0.12:
                 return
@@ -837,8 +860,12 @@ def inspire(d, keys, fail, data=None, emit=None):
                 last_emit = now_m
                 emit({'type': 'partial', 'data': snap})
         for retry in range(3):
+            if retry > 0 and emit:
+                thought_pending.clear(); thought_sent = False; last_thought_emit = -1.0
+                emit({'type': 'thought', 'reset': True})
             try:
                 raw = _call_text_model(keys, body, on_raw, on_thought) if emit else _call_text_model(keys, body)
+                flush_thought()
                 break
             except urllib.error.HTTPError as e:
                 detail = ''

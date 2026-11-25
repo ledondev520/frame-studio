@@ -7,30 +7,30 @@
   <meta name="theme-color" content="#101310" media="(prefers-color-scheme: dark)">
   <meta name="description" content="飞幕 · 商业创意发散与影像生成工作台">
   <title>飞幕</title>
-  <link rel="icon" type="image/png" href="logo.png?v=clean38">
-  <link rel="apple-touch-icon" href="logo.png?v=clean38">
-  <script src="theme.js?v=clean38"></script>
-  <link rel="stylesheet" href="css/base.css?v=clean38">
-  <link rel="stylesheet" href="css/controls.css?v=clean38">
-  <link rel="stylesheet" href="css/composer.css?v=clean38">
-  <link rel="stylesheet" href="css/explore.css?v=clean38">
-  <link rel="stylesheet" href="css/library.css?v=clean38">
-  <link rel="stylesheet" href="css/overlays.css?v=clean38">
-  <script src="js/core.js?v=clean38" defer></script>
-  <script src="js/status.js?v=clean38" defer></script>
-  <script src="js/composer.js?v=clean38" defer></script>
-  <script src="js/explore-stream.js?v=clean38" defer></script>
-  <script src="js/explore-tree.js?v=clean38" defer></script>
-  <script src="js/export.js?v=clean38" defer></script>
-  <script src="js/library.js?v=clean38" defer></script>
-  <script src="js/preview.js?v=clean38" defer></script>
-  <script src="app.js?v=clean38" defer></script>
+  <link rel="icon" type="image/png" href="logo.png?v=clean39">
+  <link rel="apple-touch-icon" href="logo.png?v=clean39">
+  <script src="theme.js?v=clean39"></script>
+  <link rel="stylesheet" href="css/base.css?v=clean39">
+  <link rel="stylesheet" href="css/controls.css?v=clean39">
+  <link rel="stylesheet" href="css/composer.css?v=clean39">
+  <link rel="stylesheet" href="css/explore.css?v=clean39">
+  <link rel="stylesheet" href="css/library.css?v=clean39">
+  <link rel="stylesheet" href="css/overlays.css?v=clean39">
+  <script src="js/core.js?v=clean39" defer></script>
+  <script src="js/status.js?v=clean39" defer></script>
+  <script src="js/composer.js?v=clean39" defer></script>
+  <script src="js/explore-stream.js?v=clean39" defer></script>
+  <script src="js/explore-tree.js?v=clean39" defer></script>
+  <script src="js/export.js?v=clean39" defer></script>
+  <script src="js/library.js?v=clean39" defer></script>
+  <script src="js/preview.js?v=clean39" defer></script>
+  <script src="app.js?v=clean39" defer></script>
 </head>
 <body>
   <header class="top">
     <div class="brand">
       <span class="brandLogoWrap" aria-hidden="true">
-        <img class="brandLogo brandLogoNight" src="logo.png?v=clean38" width="34" height="34" alt="">
+        <img class="brandLogo brandLogoNight" src="logo.png?v=clean39" width="34" height="34" alt="">
         <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="34" height="34" fill="none">
           <defs>
             <radialGradient id="sproutSunGlow" cx="50%" cy="50%" r="50%">
@@ -278,9 +278,15 @@
 
       <section id="exploreStage" class="exploreStage" hidden aria-label="创意提案">
         <div id="streamBar" class="streamBar" hidden role="status" aria-live="polite">
-          <span class="streamDot" aria-hidden="true"></span>
-          <span id="streamText" class="streamText">正在分析需求并构思破局切口…</span>
-          <span id="streamElapsed" class="streamElapsed">0s</span>
+          <div class="streamBarHead">
+            <span class="streamDot" aria-hidden="true"></span>
+            <span id="streamText" class="streamText">正在分析需求并构思破局切口…</span>
+            <button id="streamThoughtToggle" type="button" class="streamThoughtToggle" hidden aria-expanded="true">收起思考</button>
+            <span id="streamElapsed" class="streamElapsed">0s</span>
+          </div>
+          <div id="streamThoughtBox" class="streamThoughtBox" hidden>
+            <pre id="streamThoughtText" class="streamThoughtText"></pre>
+          </div>
         </div>
 
         <div id="diagnosisBar" class="diagnosisBar">

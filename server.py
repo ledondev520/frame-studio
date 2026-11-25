@@ -288,10 +288,14 @@ def run_slugger_once():
    if r['id'] in _slug_tried or not media.needs_llm_slug(r):continue
    _slug_tried.add(r['id']);target=dict(r);break
  if not target:return False
+ t_slug=time.monotonic()
+ director.pop_usage()
  slug=director.make_english_slug(media._clean_brief(target),KEYS)
- if slug:
-  with db() as c:
-   c.execute("UPDATE jobs SET slug=? WHERE id=? AND (slug IS NULL OR slug='')",(slug,target['id']))
+ u_slug=director.pop_usage()
+ el_slug=int((time.monotonic()-t_slug)*1000)
+ with db() as c:
+  if slug:c.execute("UPDATE jobs SET slug=? WHERE id=? AND (slug IS NULL OR slug='')",(slug,target['id']))
+  if u_slug:usage_ledger.record(c,action='slug',job_id=target['id'],elapsed_ms=el_slug,**u_slug)
  return True
 def run_slugger():
  while True:
@@ -682,20 +686,22 @@ class Handler(BaseHTTPRequestHandler):
     self.send_response(200);self.send_header('Content-Type','application/x-ndjson; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Accel-Buffering','no');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Connection','close');self.end_headers();self.close_connection=True
     self.wfile.write((pack({'type':'done','data':res_cached})+'\n').encode());self.wfile.flush()
     return
-   def _log_inspire(res,el_ms=0,tf_ms=0):
+   def _log_inspire(res,el_ms=0,tf_ms=0,part_ms=0):
     u=director.pop_usage() or {'provider':'vertex','model':'gemini-3.8-flash','key_label':'vertex'}
     try:
      with db() as c:
       cost=usage_ledger.record(c,action='inspire',visitor=vis_log,client_ip=req_ip,elapsed_ms=el_ms,ttft_ms=tf_ms,**u)
       if ck:usage_ledger.cache_put(c,ck,'inspire',res,est_saved_usd=cost,ttl=PROMPT_CACHE_TTL)
     except Exception:pass
-    print('inspire model=%s ttft_ms=%d total_ms=%d'%(u.get('model'),tf_ms,el_ms),flush=True)
+    print('inspire model=%s ttft_ms=%d partial_ms=%d total_ms=%d'%(u.get('model'),tf_ms,part_ms,el_ms),flush=True)
    if self.headers.get('Accept')!='application/x-ndjson':
     director.pop_usage();res=director.inspire(d,KEYS,fail,data=DATA);_log_inspire(res,int((time.monotonic()-t_insp)*1000));return self.send(200,res)
-   started=False;first_partial=None
+   started=False;first_thought=None;first_partial=None
    def event(obj):
-    nonlocal started,first_partial
-    if obj.get('type')=='partial' and first_partial is None:first_partial=int((time.monotonic()-t_insp)*1000)
+    nonlocal started,first_thought,first_partial
+    tp=obj.get('type')
+    if tp=='thought' and obj.get('delta') and first_thought is None:first_thought=int((time.monotonic()-t_insp)*1000)
+    elif tp=='partial' and first_partial is None:first_partial=int((time.monotonic()-t_insp)*1000)
     if not started:
      self.send_response(200);self.send_header('Content-Type','application/x-ndjson; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Accel-Buffering','no');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Connection','close');self.end_headers();started=True;self.close_connection=True
     self.wfile.write((pack(obj)+'\n').encode());self.wfile.flush()
@@ -703,7 +709,8 @@ class Handler(BaseHTTPRequestHandler):
     director.pop_usage()
     result=director.inspire(d,KEYS,fail,data=DATA,emit=event)
     el_ms=int((time.monotonic()-t_insp)*1000)
-    _log_inspire(result,el_ms,first_partial or el_ms)
+    ttft_ms=first_thought if first_thought is not None else (first_partial if first_partial is not None else el_ms)
+    _log_inspire(result,el_ms,ttft_ms,first_partial or el_ms)
     event({'type':'done','data':result})
    except (ConnectionResetError,BrokenPipeError):pass
    except Exception as e:
