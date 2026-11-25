@@ -15,14 +15,13 @@ FAST_MODEL = 'gemini-3.8-flash'
 EXPAND_MODEL = 'gemini-4-hydrogen'
 
 
-def _call_fast_json(keys, body, preferred_model=FAST_MODEL, with_thinking=False):
-    """Run a quick non-streaming JSON call across Gemini API sticky keys / Vertex fallback.
+def _call_fast_json(keys, body, preferred_model=FAST_MODEL, thinking_level='LOW', req_timeout=15):
+    """Run a quick non-streaming JSON call across Vertex / Gemini API sticky keys.
 
     Returns (parsed_dict, usage_meta_dict) or (None, None) on failure.
     """
     t0 = time.monotonic()
     gkeys = imgapi.sticky_gemini_keys()
-    # Prefer healthy Gemini API keys first when Vertex is cooled or for fast flash calls.
     key_path = Path(keys) / 'vertex-api-key' if keys else None
     proj = director._resolve_project(keys)
     has_vertex = bool(key_path and key_path.is_file() and proj and proj != director.DEFAULT_PROJECT)
@@ -32,7 +31,7 @@ def _call_fast_json(keys, body, preferred_model=FAST_MODEL, with_thinking=False)
         attempts.append(('vertex', preferred_model, 'vertex', None))
     for label, gkey in gkeys:
         attempts.append(('gemini', preferred_model, label, gkey))
-    if has_vertex and preferred_model != FAST_MODEL:
+    if has_vertex and preferred_model != FAST_MODEL and not director._vertex_cooled(FAST_MODEL):
         attempts.append(('vertex', FAST_MODEL, 'vertex', None))
     if preferred_model != FAST_MODEL:
         for label, gkey in gkeys[:2]:
@@ -40,8 +39,8 @@ def _call_fast_json(keys, body, preferred_model=FAST_MODEL, with_thinking=False)
 
     for prov, model_name, label, gkey in attempts:
         gcfg = {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}
-        if with_thinking and model_name == EXPAND_MODEL:
-            gcfg['thinkingConfig'] = {'thinkingLevel': 'LOW'}
+        if thinking_level:
+            gcfg['thinkingConfig'] = {'thinkingLevel': thinking_level}
         req_body = {**body, 'generationConfig': gcfg}
         payload = json.dumps(req_body).encode()
         try:
@@ -52,7 +51,7 @@ def _call_fast_json(keys, body, preferred_model=FAST_MODEL, with_thinking=False)
                 url = f'{imgapi.GEMINI_BASE}/models/{model_name}:generateContent'
                 hdr = {'Content-Type': 'application/json', 'x-goog-api-key': gkey}
             req = urllib.request.Request(url, data=payload, headers=hdr)
-            with urllib.request.urlopen(req, timeout=22) as r:
+            with urllib.request.urlopen(req, timeout=req_timeout) as r:
                 ev = json.load(r)
             raw, _ = director._inspect_event(ev)
             obj = json.loads(raw)
@@ -73,10 +72,16 @@ def _call_fast_json(keys, body, preferred_model=FAST_MODEL, with_thinking=False)
             }
             return obj, usage
         except urllib.error.HTTPError as e:
-            if prov == 'vertex' and e.code == 429:
-                director._cool_vertex(model_name, 60)
+            if prov == 'vertex' and e.code in (429, 500, 502, 503, 504):
+                director._cool_vertex(model_name, 120 if e.code == 429 else 30)
             elif prov == 'gemini' and e.code in (401, 403, 429, 500, 502, 503, 504):
                 imgapi.cool_gemini_key(label, 300 if e.code in (401, 403) else (60 if e.code == 429 else 20))
+            continue
+        except (TimeoutError, urllib.error.URLError):
+            if prov == 'vertex':
+                director._cool_vertex(model_name, 120)
+            else:
+                imgapi.cool_gemini_key(label, 20)
             continue
         except Exception:
             continue
@@ -106,7 +111,7 @@ def fast_preview(d, keys):
         'systemInstruction': {'parts': [{'text': sys_prompt}]},
         'contents': [{'role': 'user', 'parts': [{'text': json.dumps({'需求': brief, '画幅': aspect_note}, ensure_ascii=False)}]}],
         'generationConfig': {
-            'maxOutputTokens': 384,
+            'maxOutputTokens': 1024,
             'temperature': 0.5,
             'responseMimeType': 'application/json',
             'responseSchema': {
@@ -120,7 +125,7 @@ def fast_preview(d, keys):
             },
         },
     }
-    obj, usage = _call_fast_json(keys, body, preferred_model=FAST_MODEL, with_thinking=False)
+    obj, usage = _call_fast_json(keys, body, preferred_model=FAST_MODEL, thinking_level='LOW', req_timeout=10)
     if not obj:
         return None, None
     out = {}
@@ -181,7 +186,7 @@ def expand_prompts(d, keys, fail):
             },
         },
     }
-    obj, usage = _call_fast_json(keys, body, preferred_model=EXPAND_MODEL, with_thinking=True)
+    obj, usage = _call_fast_json(keys, body, preferred_model=EXPAND_MODEL, thinking_level='LOW', req_timeout=18)
     if not obj:
         fail(503, '提示词补全服务暂时繁忙，请重试。')
     img_p = str(obj.get('image_prompt') or '').strip()[:3000]

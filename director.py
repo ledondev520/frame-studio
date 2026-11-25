@@ -182,7 +182,7 @@ def generate(url, key_path, body, emit):
         _set_usage('vertex', model_name, 'vertex', meta)
         return out
 
-def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought=None, with_thinking=False, location='global', thinking_level='LOW'):
+def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought=None, with_thinking=False, location='global', thinking_level='LOW', stream_timeout=60):
     host = 'aiplatform.googleapis.com' if location == 'global' else f'{location}-aiplatform.googleapis.com'
     url = f'https://{host}/v1/projects/{proj}/locations/{location}/publishers/google/models/{model_name}:generateContent'
     gcfg = {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}
@@ -201,7 +201,7 @@ def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought
         headers={'Content-Type': 'application/json', 'X-goog-api-key': key_path.read_text().strip()},
     )
     meta = {}
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with urllib.request.urlopen(req, timeout=stream_timeout) as r:
         out = _stream_sse(r, on_raw, on_thought, usage_out=meta)
         _set_usage('vertex', model_name, 'vertex', meta)
         return out
@@ -592,10 +592,10 @@ def _call_text_model(keys, body, on_raw=None, on_thought=None):
             if fb is not None:
                 return fb
         try:
-            return _call_vertex_model(proj, key_path, INSPIRE_MODEL, body, on_raw, on_thought, with_thinking=True, thinking_level=INSPIRE_THINKING)
+            return _call_vertex_model(proj, key_path, INSPIRE_MODEL, body, on_raw, on_thought, with_thinking=True, thinking_level=INSPIRE_THINKING, stream_timeout=18 if has_gkeys else 60)
         except urllib.error.HTTPError as e:
             if e.code == 429:
-                _cool_vertex(INSPIRE_MODEL, 60)
+                _cool_vertex(INSPIRE_MODEL, 180)
             if e.code in (429, 500, 502, 503, 504):
                 fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
                 if fb is not None:
@@ -603,11 +603,13 @@ def _call_text_model(keys, body, on_raw=None, on_thought=None):
             raise
         except StreamTransientError as e:
             if e.code in (429, 500, 502, 503, 504):
+                _cool_vertex(INSPIRE_MODEL, 180 if e.code == 429 else 45)
                 fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
                 if fb is not None:
                     return fb
             raise
         except (TimeoutError, urllib.error.URLError):
+            _cool_vertex(INSPIRE_MODEL, 180)
             fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
             if fb is not None:
                 return fb
