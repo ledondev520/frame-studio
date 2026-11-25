@@ -32,6 +32,10 @@ TEXT_PER_1M_USD = {
     'gemini-3.8-flash': (0.75, 0.075, 3.75),
     'gemini-3-flash-preview': (0.75, 0.075, 3.75),
     'gemini-3.5-flash': (1.50, 0.15, 9.00),
+    'gpt-5.4-nano': (0.10, 0.01, 0.40),
+    'gpt-4o-mini-tts': (0.60, 0.0, 12.00),
+    'gpt-4o-transcribe-diarize': (2.50, 0.0, 10.00),
+    'gpt-4o-mini-transcribe': (1.25, 0.0, 5.00),
 }
 IMAGE_GEMINI_PER_1M_USD = (1.50, 0.15, 30.00)            # input, cached_input, image_out
 IMAGE_GEMINI_FALLBACK_USD = 0.0504

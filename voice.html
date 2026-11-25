@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f4f5ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#101310" media="(prefers-color-scheme: dark)">
+  <title>飞幕 · 实时语音与音频工作室</title>
+  <link rel="icon" type="image/png" href="logo.png?v=clean44">
+  <script src="theme.js?v=clean44"></script>
+  <link rel="stylesheet" href="voice.css?v=clean44">
+  <script src="voice.js?v=clean44" defer></script>
+</head>
+<body>
+  <section id="loginView" class="loginWrap" hidden>
+    <form id="loginForm" class="loginCard" autocomplete="on">
+      <div class="loginHead">
+        <span class="brandDot" aria-hidden="true"></span>
+        <div>
+          <h1>实时语音与音频工作室</h1>
+          <p>管理员登录后即可使用 OpenAI Realtime 实时面试对练、同声传译、旁白配音与分角色转写</p>
+        </div>
+      </div>
+      <label class="field">
+        <span>管理员账号</span>
+        <input id="loginUser" name="username" type="text" autocomplete="username" required placeholder="输入飞幕管理员账号">
+      </label>
+      <label class="field">
+        <span>密码</span>
+        <input id="loginPass" name="password" type="password" autocomplete="current-password" required placeholder="输入密码">
+      </label>
+      <p id="loginErr" class="errMsg" role="alert"></p>
+      <button id="loginBtn" type="submit" class="primaryBtn">登录并进入</button>
+      <div class="loginFoot">
+        <a href="./">返回飞幕工作台</a>
+        <a href="admin">费用后台</a>
+      </div>
+    </form>
+  </section>
+
+  <div id="studioView" class="shell" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brandDot" aria-hidden="true"></span>
+        <div>
+          <strong>飞幕 · 实时语音与音频工作室</strong>
+          <small id="poolBadge">OpenAI 双 Key 按月自动轮换</small>
+        </div>
+      </div>
+      <div class="topActions">
+        <a class="ghostBtn" href="./">工作台</a>
+        <a class="ghostBtn" href="admin">费用后台</a>
+        <button id="logoutBtn" type="button" class="ghostBtn">退出</button>
+      </div>
+    </header>
+
+    <nav class="tabBar" role="tablist" aria-label="功能切换">
+      <button type="button" role="tab" data-tab="realtime" aria-selected="true">实时语音 / 同传</button>
+      <button type="button" role="tab" data-tab="tts" aria-selected="false">旁白配音台</button>
+      <button type="button" role="tab" data-tab="diarize" aria-selected="false">会议分角色转写</button>
+    </nav>
+
+    <section id="pane-realtime" class="panel">
+      <div class="rowBetween">
+        <div>
+          <h2>OpenAI Realtime 低延迟语音直连</h2>
+          <p class="sub">WebRTC 双向音频流，支持随时打断；浏览器仅使用后端签发的临时令牌。</p>
+        </div>
+        <span id="rtStateBadge" class="pill">未连接</span>
+      </div>
+
+      <div class="gridControls">
+        <label class="field">
+          <span>场景模式</span>
+          <select id="rtMode">
+            <option value="interview">中英文面试对练（gpt-realtime-2.1）</option>
+            <option value="assistant">实时语音助手（gpt-realtime-2.1）</option>
+            <option value="translate">实时同声传译（gpt-realtime-translate）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>音色</span>
+          <select id="rtVoice">
+            <option value="marin">marin（自然清晰）</option>
+            <option value="cedar">cedar（沉稳磁性）</option>
+            <option value="coral">coral（温暖柔和）</option>
+            <option value="alloy">alloy（中性干练）</option>
+            <option value="shimmer">shimmer（明亮轻快）</option>
+            <option value="verse">verse（富有表现力）</option>
+          </select>
+        </label>
+        <label id="rtDirWrap" class="field" hidden>
+          <span>同传方向</span>
+          <select id="rtDirection">
+            <option value="en2zh">英译中（实时中文听译）</option>
+            <option value="zh2en">中译英（实时英文口译）</option>
+            <option value="auto">中英双向自动互译</option>
+          </select>
+        </label>
+      </div>
+
+      <label class="field">
+        <span>背景设定 / 岗位 JD / 术语表（可选）</span>
+        <textarea id="rtContext" rows="3" maxlength="2500" placeholder="例如：目标岗位为字节跳动抖音生活服务大模型应用专家（L4），重点追问 Agent 落地、评估闭环与业务 ROI；可随时切英文追问。"></textarea>
+      </label>
+
+      <div class="actionBar">
+        <button id="rtStartBtn" type="button" class="primaryBtn">开始实时通话</button>
+        <button id="rtStopBtn" type="button" class="ghostBtn dangerGhost" hidden>挂断通话</button>
+        <button id="rtMuteBtn" type="button" class="ghostBtn" hidden>静音麦克风</button>
+        <button id="rtCopyBtn" type="button" class="ghostBtn">复制字幕记录</button>
+        <button id="rtClearBtn" type="button" class="ghostBtn">清空字幕</button>
+      </div>
+      <p id="rtMsg" class="statusMsg" role="status"></p>
+      <audio id="rtAudio" autoplay playsinline></audio>
+
+      <div id="rtTranscript" class="transcriptBox" aria-live="polite">
+        <p class="emptyHint">点击「开始实时通话」并允许麦克风权限，实时对话与翻译字幕会显示在这里。</p>
+      </div>
+    </section>
+
+    <section id="pane-tts" class="panel" hidden>
+      <h2>旁白配音台（gpt-4o-mini-tts）</h2>
+      <p class="sub">适合比稿开场 5 秒金句试听、商业广告旁白样带合成，支持直接下载 MP3。</p>
+      <div class="gridControls">
+        <label class="field">
+          <span>旁白风格</span>
+          <select id="ttsStyle">
+            <option value="commercial">商业广告旁白（利落有质感）</option>
+            <option value="cinematic">电影叙事旁白（克制高级）</option>
+            <option value="casual">自然日常口语</option>
+            <option value="english">英文商业旁白（English VO）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>配音音色</span>
+          <select id="ttsVoice">
+            <option value="nova">nova（推荐中文女声）</option>
+            <option value="coral">coral（温润）</option>
+            <option value="marin">marin（现代清晰）</option>
+            <option value="cedar">cedar（沉稳男声）</option>
+            <option value="onyx">onyx（厚重广告男声）</option>
+            <option value="alloy">alloy（中性）</option>
+            <option value="verse">verse（叙事感）</option>
+          </select>
+        </label>
+      </div>
+      <label class="field">
+        <span>旁白文案（最多 1500 字）</span>
+        <textarea id="ttsInput" rows="4" maxlength="1500" placeholder="粘贴飞幕创意卡里的开场旁白，或输入任意口播脚本…"></textarea>
+      </label>
+      <div class="actionBar">
+        <button id="ttsRunBtn" type="button" class="primaryBtn">生成并试听</button>
+        <a id="ttsDownload" class="ghostBtn" href="#" download="feimu-voiceover.mp3" hidden>下载 MP3</a>
+      </div>
+      <p id="ttsMsg" class="statusMsg" role="status"></p>
+      <audio id="ttsPlayer" class="audioPlayer" controls hidden></audio>
+    </section>
+
+    <section id="pane-diarize" class="panel" hidden>
+      <h2>会议 / 拉片分角色转写（gpt-4o-transcribe-diarize）</h2>
+      <p class="sub">上传客户会议录音、访谈或竞品片子音轨（15MB 内），自动区分发言人并生成结构化逐字稿。</p>
+      <div class="uploadRow">
+        <label class="primaryBtn fileLabel">
+          <span>选择音频文件</span>
+          <input id="diarizeFile" type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg,.webm,.mp4" hidden>
+        </label>
+        <label class="checkOpt">
+          <input id="diarizeToggle" type="checkbox" checked>
+          <span>开启说话人分离（Diarization）</span>
+        </label>
+        <button id="diarizeCopyBtn" type="button" class="ghostBtn" hidden>复制逐字稿</button>
+      </div>
+      <p id="diarizeMsg" class="statusMsg" role="status"></p>
+      <textarea id="diarizeOut" class="diarizeOut" rows="12" placeholder="转写结果将显示在这里…" readonly></textarea>
+    </section>
+  </div>
+</body>
+</html>

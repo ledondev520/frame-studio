@@ -18,7 +18,10 @@ const ACTION_LABELS = {
   inspire_prompts: '补全提示词',
   plan_video: '视频分镜',
   plan_image: '生图扩写',
-  slug: '英文命名'
+  slug: '英文命名',
+  tts: '旁白配音',
+  transcribe: '音频转写',
+  realtime: '实时语音'
 };
 
 let currentDays = 7;

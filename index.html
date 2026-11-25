@@ -7,30 +7,30 @@
   <meta name="theme-color" content="#101310" media="(prefers-color-scheme: dark)">
   <meta name="description" content="飞幕 · 商业创意发散与影像生成工作台">
   <title>飞幕</title>
-  <link rel="icon" type="image/png" href="logo.png?v=clean43">
-  <link rel="apple-touch-icon" href="logo.png?v=clean43">
-  <script src="theme.js?v=clean43"></script>
-  <link rel="stylesheet" href="css/base.css?v=clean43">
-  <link rel="stylesheet" href="css/controls.css?v=clean43">
-  <link rel="stylesheet" href="css/composer.css?v=clean43">
-  <link rel="stylesheet" href="css/explore.css?v=clean43">
-  <link rel="stylesheet" href="css/library.css?v=clean43">
-  <link rel="stylesheet" href="css/overlays.css?v=clean43">
-  <script src="js/core.js?v=clean43" defer></script>
-  <script src="js/status.js?v=clean43" defer></script>
-  <script src="js/composer.js?v=clean43" defer></script>
-  <script src="js/explore-stream.js?v=clean43" defer></script>
-  <script src="js/explore-tree.js?v=clean43" defer></script>
-  <script src="js/export.js?v=clean43" defer></script>
-  <script src="js/library.js?v=clean43" defer></script>
-  <script src="js/preview.js?v=clean43" defer></script>
-  <script src="app.js?v=clean43" defer></script>
+  <link rel="icon" type="image/png" href="logo.png?v=clean44">
+  <link rel="apple-touch-icon" href="logo.png?v=clean44">
+  <script src="theme.js?v=clean44"></script>
+  <link rel="stylesheet" href="css/base.css?v=clean44">
+  <link rel="stylesheet" href="css/controls.css?v=clean44">
+  <link rel="stylesheet" href="css/composer.css?v=clean44">
+  <link rel="stylesheet" href="css/explore.css?v=clean44">
+  <link rel="stylesheet" href="css/library.css?v=clean44">
+  <link rel="stylesheet" href="css/overlays.css?v=clean44">
+  <script src="js/core.js?v=clean44" defer></script>
+  <script src="js/status.js?v=clean44" defer></script>
+  <script src="js/composer.js?v=clean44" defer></script>
+  <script src="js/explore-stream.js?v=clean44" defer></script>
+  <script src="js/explore-tree.js?v=clean44" defer></script>
+  <script src="js/export.js?v=clean44" defer></script>
+  <script src="js/library.js?v=clean44" defer></script>
+  <script src="js/preview.js?v=clean44" defer></script>
+  <script src="app.js?v=clean44" defer></script>
 </head>
 <body>
   <header class="top">
     <div class="brand">
       <span class="brandLogoWrap" aria-hidden="true">
-        <img class="brandLogo brandLogoNight" src="logo.png?v=clean43" width="34" height="34" alt="">
+        <img class="brandLogo brandLogoNight" src="logo.png?v=clean44" width="34" height="34" alt="">
         <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="34" height="34" fill="none">
           <defs>
             <radialGradient id="sproutSunGlow" cx="50%" cy="50%" r="50%">
@@ -218,6 +218,8 @@
           <div id="refBox" class="refDock">
             <label class="chipBtn" for="refInput">参考图</label>
             <input id="refInput" type="file" accept="image/png,image/jpeg" multiple hidden>
+            <label class="chipBtn" for="audioBriefInput" id="audioBriefLabel" title="上传会议录音或样片音轨，自动分角色转写填入输入框">录音转写</label>
+            <input id="audioBriefInput" type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg,.webm,.mp4" hidden>
             <span id="refThumbs" class="refThumbs"></span>
             <div id="refUse" class="segGroup miniSeg" role="radiogroup" aria-label="参考图用途" hidden>
               <label><input type="radio" name="refUse" value="frame" checked><span>首帧</span></label>

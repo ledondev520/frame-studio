@@ -254,6 +254,67 @@ function removeDirectionWithDescendants(topic, id) {
   }
 }
 
+const hookTtsCache = new Map();
+let activeHookAudio = null;
+let activeHookBtn = null;
+
+async function toggleHookAudition(text, btn) {
+  const clean = String(text || '').trim();
+  if (!clean) return;
+  if (activeHookBtn === btn && activeHookAudio && !activeHookAudio.paused) {
+    activeHookAudio.pause();
+    btn.textContent = L('试听旁白', 'Play VO');
+    btn.dataset.playing = '0';
+    return;
+  }
+  if (activeHookAudio) {
+    activeHookAudio.pause();
+    if (activeHookBtn) {
+      activeHookBtn.textContent = L('试听旁白', 'Play VO');
+      activeHookBtn.dataset.playing = '0';
+    }
+  }
+  const cacheKey = `${lang}:${clean}`;
+  let url = hookTtsCache.get(cacheKey);
+  if (!url) {
+    btn.disabled = true;
+    btn.textContent = L('合成中…', 'Voicing…');
+    try {
+      const res = await fetch(BASE + 'api/tts', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: clean, style: lang === 'en' ? 'english' : 'commercial', voice: 'nova' })
+      });
+      if (!res.ok) throw new Error('tts');
+      url = URL.createObjectURL(await res.blob());
+      hookTtsCache.set(cacheKey, url);
+    } catch {
+      btn.disabled = false;
+      btn.textContent = L('试听失败', 'VO Failed');
+      setTimeout(() => { btn.textContent = L('试听旁白', 'Play VO'); }, 2200);
+      return;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  const audio = new Audio(url);
+  activeHookAudio = audio;
+  activeHookBtn = btn;
+  btn.textContent = L('暂停旁白', 'Pause VO');
+  btn.dataset.playing = '1';
+  audio.onended = () => {
+    if (activeHookBtn === btn) {
+      btn.textContent = L('试听旁白', 'Play VO');
+      btn.dataset.playing = '0';
+    }
+  };
+  audio.play().catch(() => {
+    btn.textContent = L('试听旁白', 'Play VO');
+    btn.dataset.playing = '0';
+  });
+}
+
 function buildAngleCard(dir, childCount) {
   const topic = currentTopic();
   const card = tx('article', '', 'angleCard' + (dir.starred ? ' isStarred' : ''));
@@ -289,9 +350,15 @@ function buildAngleCard(dir, childCount) {
 
   const vBox = tx('div', '', 'angleVisualBox');
   if (dir.visual_metaphor) vBox.append(tx('p', dir.visual_metaphor, 'angleVisual'));
+  const hookWrap = tx('div', '', 'angleHookWrap');
   const hookQuote = tx('blockquote', dir.hook_line ? L(`“${dir.hook_line}”`, `"${dir.hook_line}"`) : '', 'angleHook');
-  hookQuote.hidden = !dir.hook_line;
-  vBox.append(hookQuote);
+  const hookTtsBtn = tx('button', L('试听旁白', 'Play VO'), 'hookTtsBtn');
+  hookTtsBtn.type = 'button';
+  hookTtsBtn.title = L('用 OpenAI 语音试听开场旁白', 'Audition opening voiceover with OpenAI TTS');
+  hookTtsBtn.onclick = () => toggleHookAudition(dir.hook_line, hookTtsBtn);
+  hookWrap.hidden = !dir.hook_line;
+  hookWrap.append(hookQuote, hookTtsBtn);
+  vBox.append(hookWrap);
   if (dir.visual_metaphor || dir.hook_line) card.append(vBox);
 
   const mediaEl = buildDirectionMedia(dir);
@@ -319,7 +386,7 @@ function buildAngleCard(dir, childCount) {
   hookInp.oninput = () => {
     dir.hook_line = hookInp.value.trim();
     hookQuote.textContent = dir.hook_line ? L(`“${dir.hook_line}”`, `"${dir.hook_line}"`) : '';
-    hookQuote.hidden = !dir.hook_line;
+    hookWrap.hidden = !dir.hook_line;
     changed();
   };
   const imgLbl = tx('label', L('生图提示词', 'Image Prompt'));

@@ -660,9 +660,20 @@ def has_text_key(keys=None):
 
 
 def make_english_slug(brief, keys=None):
-    """Turn a brief into a short 2-3 word lowercase English filename slug; returns '' on failure."""
+    """Turn a brief into a short 2-3 word lowercase English filename slug; prefers OpenAI nano then Vertex/Gemini."""
     text = str(brief or '').strip()[:500]
-    if not text or not has_text_key(keys):
+    if not text:
+        return ''
+    try:
+        import openai_tools
+        oslug, ousage = openai_tools.make_slug(text)
+        if oslug:
+            if ousage:
+                _set_usage(ousage.get('provider', 'openai'), ousage.get('model', openai_tools.SLUG_MODEL), ousage.get('key_label', 'primary'), None)
+            return oslug
+    except Exception:
+        pass
+    if not has_text_key(keys):
         return ''
     body = {
         'systemInstruction': {'parts': [{'text':

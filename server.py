@@ -10,7 +10,7 @@ import director
 import image_director
 import sampling
 import preparation
-import shot_tasks, fleet, shot_relay, usage_ledger
+import shot_tasks, fleet, shot_relay, usage_ledger, openai_tools
 import base64, contextlib, hashlib, hmac, json, os, re, secrets, sqlite3, time, uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -487,8 +487,8 @@ class Handler(BaseHTTPRequestHandler):
   if m and self.command=='PUT':return media.put(self,m[1],DATA,db,self.worker_auth,fail)
   if self.command in ('GET','HEAD') and p in ('/colab-worker.py','/colab-worker.ipynb','/colab-worker-bf16.ipynb'):
    return self.send(200,(ROOT/p[1:]).read_bytes(),'application/octet-stream',{'Content-Disposition':'attachment; filename="'+p[1:]+'"'})
-  if self.command in ('GET','HEAD') and p=='/admin/':
-   return self.send(302,b'','text/plain; charset=utf-8',{'Location':'../admin'})
+  if self.command in ('GET','HEAD') and p in ('/admin/','/voice/'):
+   return self.send(302,b'','text/plain; charset=utf-8',{'Location':'../'+p.strip('/')})
   asset_m=re.fullmatch(r'/(js|css)/([a-z0-9_-]+)\.(js|css)',p)
   if self.command in ('GET','HEAD') and asset_m and asset_m[1]==asset_m[3]:
    asset_path=ROOT/asset_m[1]/f'{asset_m[2]}.{asset_m[3]}'
@@ -496,11 +496,13 @@ class Handler(BaseHTTPRequestHandler):
     cc='public, max-age=31536000, immutable' if qver else 'public, max-age=3600'
     ctype='application/javascript; charset=utf-8' if asset_m[3]=='js' else 'text/css; charset=utf-8'
     return self.send(200,asset_path.read_bytes(),ctype,{'Cache-Control':cc})
-  if self.command in ('GET','HEAD') and p in ('/','/index.html','/theme.js','/app.js','/studio-art.svg','/logo.png','/admin','/admin.html','/admin.js','/admin.css'):
-   name='index.html' if p in ('/','/index.html') else ('admin.html' if p in ('/admin','/admin.html') else p[1:])
-   cc='no-cache' if name in ('index.html','admin.html') else ('public, max-age=31536000, immutable' if qver else 'public, max-age=3600')
+  if self.command in ('GET','HEAD') and p in ('/','/index.html','/theme.js','/app.js','/studio-art.svg','/logo.png','/admin','/admin.html','/admin.js','/admin.css','/voice','/voice.html','/voice.js','/voice.css'):
+   name='index.html' if p in ('/','/index.html') else ('admin.html' if p in ('/admin','/admin.html') else ('voice.html' if p in ('/voice','/voice.html') else p[1:]))
+   cc='no-cache' if name in ('index.html','admin.html','voice.html') else ('public, max-age=31536000, immutable' if qver else 'public, max-age=3600')
    return self.send(200,(ROOT/name).read_bytes(),{'html':'text/html; charset=utf-8','js':'application/javascript; charset=utf-8','css':'text/css; charset=utf-8','svg':'image/svg+xml','png':'image/png'}[name.split('.')[-1]],{'Cache-Control':cc})
   if p=='/api/health' and self.command in ('GET','HEAD'):return self.send(200,{'ok':True,'service':'minimax-h3-studio','flow':flow_health(),'gcs':gcs_store.enabled(KEYS)})
+  if p=='/api/transcribe' and self.command=='POST':
+   return openai_tools.handle_transcribe_http(self,db,fail,_throttle,valid_origin,MAX_IP_UPLOADS,usage_ledger)
   if p=='/api/upload' and self.command=='POST':
    if not valid_origin(self.headers.get('Origin')):fail(403,'来源不匹配')
    at_root=self.headers.get('X-Studio-Root')=='1' or self.headers.get('Origin')==PUBLIC_ORIGIN
@@ -755,6 +757,9 @@ class Handler(BaseHTTPRequestHandler):
      return self.send(200,blob,'text/csv; charset=utf-8',{'Content-Disposition':f'attachment; filename="{fname}"'})
     out={**usage_ledger.summary(c,days=days,day=day_q,actor=actor_q),'flow':flow_state(c,public=False)}
    return self.send(200,out)
+  if p in ('/api/tts','/api/realtime/token','/api/voice/status'):
+   handled=openai_tools.handle_json_http(self,p,d,db,fail,_throttle,valid_origin,MAX_IP_DIRECTOR,usage_ledger)
+   if handled is not None:return handled
   extra_hdr=None
   with db() as c:
    mc=re.fullmatch(r'/api/creation/([a-f0-9]{32})',p)
@@ -902,6 +907,7 @@ class Handler(BaseHTTPRequestHandler):
       total=(prior['total_seconds'] or prior['seconds'])+sec
       prompt='仅编排原片之后新增的 '+str(sec)+' 秒。第一镜从原片最后一帧继续，保持角色、机位和画幅。原片背景：'+prior['prompt'][-3000:]+'。接下来发生：'+brief
      jid=uuid.uuid4().hex
+     if openai_tools.moderate(brief)[0]:fail(422,'内容触发安全预检限制，已拦截以免浪费积分；请调整措辞后重试。')
      req_ip=self.headers.get('X-Real-IP') or self.client_address[0]
      job_slug=media.sanitize_slug(s(d.get('slug'),80)) or None
      c.execute("INSERT INTO jobs(precision,visitor,client_ip,id,request,parent,brief,prompt,seconds,state,progress,shots,message,created,updated) VALUES(?,?,?,?,?,?,?,?,?,'planning',0,'[]','已收到创意，等待编排',?,?)",(mode,visitor,req_ip,jid,req,parent,brief,prompt,sec,now(),now()))
@@ -944,6 +950,7 @@ class Handler(BaseHTTPRequestHandler):
       _throttle(c,'public',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_SUBMISSIONS,'本小时提交较多，请稍后再试。')
       if c.execute("SELECT COUNT(*) FROM jobs WHERE visitor=? AND state IN ('planning','queued','running')",(visitor,)).fetchone()[0]>=MAX_VISITOR_PENDING:fail(429,f'已有 {MAX_VISITOR_PENDING} 个任务等待或生成，请等任务完成后再提交。')
      jid=uuid.uuid4().hex;rd=pick_renderer(c,'video',visitor,parent,engine) if mode=='quantized' else 'h3'
+     if openai_tools.moderate(brief)[0]:fail(422,'内容触发安全预检限制，已拦截以免浪费积分；请调整措辞后重试。')
      req_ip=self.headers.get('X-Real-IP') or self.client_address[0]
      job_slug=media.sanitize_slug(s(d.get('slug'),80)) or None
      c.execute("INSERT INTO jobs(id,visitor,client_ip,request,prompt,shots,seconds,state,progress,message,created,updated) VALUES(?,?,?,?,?,?,?,'queued',0,?,?,?)",(jid,visitor,req_ip,req,prompt,pack(shots),sec,'已保存，等待 '+('Gemini API' if engine=='api' else 'Flow' if rd=='flow' else 'GPU'),now(),now()));c.execute('UPDATE jobs SET parent=?,brief=?,quality=?,audio_mode=?,precision=?,renderer=?,engine=?,slug=? WHERE id=?',(parent,brief,quality,audio_mode,mode,rd,engine,job_slug,jid));r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
