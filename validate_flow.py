@@ -784,6 +784,14 @@ def run():
             os.environ.pop('H3_OPENAI_API_KEY', None); os.environ.pop('H3_OPENAI_API_KEY_2', None)
             (root / 'o.env').write_text('H3_OPENAI_API_KEY="from-file-openai"\nexport H3_OPENAI_API_KEY_2=from-file-2\n'); imgapi.OPENAI_ENV = str(root / 'o.env')
             assert imgapi.openai_keys() == [('primary', 'from-file-openai'), ('secondary', 'from-file-2')], 'both keys come from /root/.openai.env'
+            from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+            (root / 'o-reset.env').write_text('H3_OPENAI_API_KEY=k-27\nH3_OPENAI_API_KEY_2=k-06\nH3_OPENAI_API_KEY_RESET_DAY=27\nH3_OPENAI_API_KEY_2_RESET_DAY=6\n')
+            imgapi.OPENAI_ENV = str(root / 'o-reset.env')
+            _cst = _tz(_td(hours=8))
+            assert [l for l, _ in imgapi.openai_keys(_dt(2026, 11, 25, 22, 0, tzinfo=_cst))] == ['primary', 'secondary']
+            assert [l for l, _ in imgapi.openai_keys(_dt(2026, 11, 28, 1, 0, tzinfo=_cst))] == ['secondary', 'primary']
+            assert [l for l, _ in imgapi.openai_keys(_dt(2026, 12, 7, 1, 0, tzinfo=_cst))] == ['primary', 'secondary']
+            imgapi.OPENAI_ENV = str(root / 'o.env')
             (root / 'g.env').write_text('GEMINI_MODEL=whatever\nexport GEMINI_API_KEY="from-file-key"\n'); imgapi.GEMINI_ENV = str(root / 'g.env'); assert imgapi.gemini_key() == 'from-file-key'
         dump = json.dumps([list(map(str, x)) for x in sqlite3.connect(root / 'studio.sqlite').execute('SELECT * FROM jobs')], ensure_ascii=False)
         assert not any(k in dump for k in (GKEY, OKEY, OKEY2, VKEY, VTOK)), 'API keys never reach job rows'

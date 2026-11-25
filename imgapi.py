@@ -1,7 +1,8 @@
 """Image APIs (OpenAI GPT Image 2.6 -> Vertex AI Nano Banana 2.1 -> Gemini API Nano Banana 2.1) plus shared Vertex OAuth2 helper.
 The same prompt and reference images go to every step. Keys come from the environment or key files, travel only as request headers,
 and are scrubbed from every message that leaves here."""
-import base64, json, os, re, subprocess, threading, time, urllib.error, urllib.request, uuid
+import base64, calendar, json, os, re, subprocess, threading, time, urllib.error, urllib.request, uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 GEMINI_MODEL = 'gemini-nano-banana-2.1'
@@ -102,7 +103,35 @@ def sticky_gemini_keys():
 def gemini_key():
     keys = gemini_keys()
     return keys[0][1] if keys else ''
-def openai_keys(): return [(label, k) for label, n in (('primary', 'H3_OPENAI_API_KEY'), ('secondary', 'H3_OPENAI_API_KEY_2')) if (k := secret(n, OPENAI_ENV))]
+def _days_until_reset(reset_day, now_dt=None):
+    """Days from today (UTC+8) until the next monthly billing/credit reset day (0 = today)."""
+    if not reset_day or reset_day < 1:
+        return 999
+    dt = now_dt or datetime.now(timezone(timedelta(hours=8)))
+    y, m, d = dt.year, dt.month, dt.day
+    rd = min(31, int(reset_day))
+    cur_last = calendar.monthrange(y, m)[1]
+    this_reset = min(rd, cur_last)
+    if d <= this_reset:
+        return this_reset - d
+    ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+    return (cur_last - d) + min(rd, calendar.monthrange(ny, nm)[1])
+
+def openai_keys(now_dt=None):
+    items = []
+    for idx, (label, n, rn) in enumerate((
+        ('primary', 'H3_OPENAI_API_KEY', 'H3_OPENAI_API_KEY_RESET_DAY'),
+        ('secondary', 'H3_OPENAI_API_KEY_2', 'H3_OPENAI_API_KEY_2_RESET_DAY'),
+    )):
+        k = secret(n, OPENAI_ENV)
+        if not k:
+            continue
+        raw_rd = secret(rn, OPENAI_ENV)
+        rd = int(raw_rd) if raw_rd.isdigit() else 0
+        items.append((idx, label, k, rd))
+    if any(rd > 0 for _, _, _, rd in items):
+        items.sort(key=lambda x: (_days_until_reset(x[3], now_dt), x[0]))
+    return [(label, k) for _, label, k, _ in items]
 
 def _vertex_sa_path():
     if VERTEX_SA_FILE:
