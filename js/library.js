@@ -478,7 +478,7 @@ function buildJobCard(j) {
   card.append(promptEl);
 
   const segs = (j.shots || []).map(x => x.seconds).filter(n => n > 0);
-  if (j.renderer === 'flow' && flowInfo?.online && !j.gpu?.startsWith('Gemini API') && !isImage && j.credits > 0 && (j.state === 'queued' || j.state === 'running')) {
+  if (j.renderer === 'flow' && flowInfo?.online && !/^(?:Gemini|Vertex)\s*AI?/.test(j.gpu || '') && !isImage && j.credits > 0 && (j.state === 'queued' || j.state === 'running')) {
     const n10 = segs.filter(n => n <= 10).length;
     card.append(tx('p', L(
       `预计消耗约 ${j.credits} 积分 · ${segs.length} 段（${[n10 ? n10 + '×10 秒' : '', segs.length - n10 ? segs.length - n10 + '×15 秒' : ''].filter(Boolean).join(' + ')}）`,

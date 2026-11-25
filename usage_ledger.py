@@ -543,8 +543,8 @@ def pricing_guide():
         {'label': 'Vertex 创意发散（Gemini 4 Neon · HIGH）', 'rate': '$3.00/1M 入（缓存 $0.15）+ $15.00/1M 出（含思考）'},
         {'label': 'Vertex 分镜与图片提示词（Gemini 4 Hydrogen · MEDIUM）', 'rate': '$1.50/1M 入（缓存 $0.075）+ $7.50/1M 出（含思考）'},
         {'label': 'Vertex 兜底文本（Gemini 3.8 Flash）', 'rate': '$0.75/1M 入（缓存 $0.075）+ $3.75/1M 出'},
-        {'label': 'Gemini 视频 API（Omni 1.2 Flash 720p）', 'rate': '$0.07 / 秒（10s≈$0.70，15s≈$1.05）'},
-        {'label': 'OpenAI 生图 API（GPT Image 2.6 Sunburst）', 'rate': '$5/1M 文入（缓存 $1.25）+ $8/1M 图入（缓存 $2.00）+ $30/1M 图出'},
-        {'label': 'Gemini 生图 API（Nano Banana 2.1）', 'rate': '$1.50/1M 入（缓存 $0.15）+ $30/1M 图出（约 $0.0336～$0.0504 / 张）'},
+        {'label': 'Vertex / Gemini 视频 API（Omni 1.2 Flash 720p）', 'rate': '$0.07 / 秒（10s≈$0.70，15s≈$1.05；优先 Vertex）'},
+        {'label': 'Vertex / Gemini 生图 API（Nano Banana 2.1）', 'rate': '$1.50/1M 入（缓存 $0.15）+ $30/1M 图出（约 $0.0336～$0.0504 / 张；优先 Vertex）'},
+        {'label': 'OpenAI 生图兜底（GPT Image 2.6 Sunburst）', 'rate': '$5/1M 文入（缓存 $1.25）+ $8/1M 图入（缓存 $2.00）+ $30/1M 图出'},
         {'label': 'Google Flow 账号池', 'rate': '$0.00 API 账单（消耗账号积分：10s 30 分 / 15s 60 分）'},
     ]

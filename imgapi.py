@@ -1,17 +1,25 @@
-"""Image fallbacks behind Flow Nano Banana: OpenAI (primary key, then secondary key), then Gemini API (Nano Banana 2.1). The same prompt
-and the same reference images go to every step. Keys come from the environment or their env files, travel only as request headers, and
-are scrubbed from every message that leaves here; the job records at most 'primary' or 'secondary'."""
+"""Image APIs (Vertex AI Nano Banana 2.1 -> Gemini API Nano Banana 2.1 -> OpenAI GPT Image 2.6) plus shared Vertex OAuth2 helper.
+The same prompt and reference images go to every step. Keys come from the environment or key files, travel only as request headers,
+and are scrubbed from every message that leaves here."""
 import base64, json, os, re, subprocess, threading, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 
 GEMINI_MODEL = 'gemini-nano-banana-2.1'
 GEMINI_BASE = os.environ.get('H3_GEMINI_BASE', 'https://generativelanguage.googleapis.com/v1beta')
+VERTEX_BASE = os.environ.get('H3_VERTEX_BASE', 'https://aiplatform.googleapis.com')
+VERTEX_TOKEN_URL = os.environ.get('H3_VERTEX_TOKEN_URL', 'https://oauth2.googleapis.com/token')
+VERTEX_KEYS_DIR = os.environ.get('STUDIO_KEYS', '/etc/h3-studio')
+VERTEX_SA_FILE = os.environ.get('H3_VERTEX_SA_FILE', '')
 GEMINI_ENV = os.environ.get('H3_GEMINI_ENV', '/root/.gemini.env')   # systemd also loads it into the unit (EnvironmentFile), the service user cannot open /root
 OPENAI_ENV = os.environ.get('H3_OPENAI_ENV', '/root/.openai.env')   # same for H3_OPENAI_API_KEY and H3_OPENAI_API_KEY_2 (root 600)
 OPENAI_MODEL = os.environ.get('H3_OPENAI_IMAGE_MODEL', 'gpt-image-2.6-sunburst')   # id from OpenAI's model page; images.generations and images.edits
 OPENAI_BASE = os.environ.get('H3_OPENAI_BASE', 'https://api.openai.com/v1')
 OPENAI_SIZE = {'1:1': '1024x1024', '4:3': '1536x1024', '3:4': '1024x1536'}
-NAMES = {'gemini': 'Gemini API · Nano Banana 2.1', 'openai': 'OpenAI GPT Image 2.6 Sunburst' if OPENAI_MODEL == 'gpt-image-2.6-sunburst' else 'OpenAI ' + OPENAI_MODEL}   # what the job status shows
+NAMES = {
+    'vertex': 'Vertex AI · Nano Banana 2.1',
+    'gemini': 'Gemini API · Nano Banana 2.1',
+    'openai': 'OpenAI GPT Image 2.6 Sunburst' if OPENAI_MODEL == 'gpt-image-2.6-sunburst' else 'OpenAI ' + OPENAI_MODEL,
+}   # what the job status shows
 TIMEOUT = 120
 
 class Unavailable(Exception): pass   # not configured: the step is skipped
@@ -21,11 +29,13 @@ class Failed(Exception):
         self.code, self.reason, self.retry_after, self.retryable = code, reason, retry_after, retryable
 
 GEMINI_KEY_NAMES = ('GEMINI_API_KEY', 'GEMINI_API_KEY_2', 'GEMINI_API_KEY_3', 'GEMINI_API_KEY_4')
-SECRETS = (*GEMINI_KEY_NAMES, 'H3_OPENAI_API_KEY', 'H3_OPENAI_API_KEY_2')   # primary and secondary keys
+SECRETS = (*GEMINI_KEY_NAMES, 'H3_VERTEX_API_KEY', 'H3_OPENAI_API_KEY', 'H3_OPENAI_API_KEY_2')   # primary and secondary keys
 _held = {}
 _rr_lock = threading.Lock()
 _gemini_rr = 0
 _gemini_cool = {}
+_vertex_tok_lock = threading.Lock()
+_vertex_tok = {'token': '', 'exp': 0.0, 'src': ''}
 _usage_tls = threading.local()
 
 def _set_usage(info):
@@ -94,12 +104,108 @@ def gemini_key():
     return keys[0][1] if keys else ''
 def openai_keys(): return [(label, k) for label, n in (('primary', 'H3_OPENAI_API_KEY'), ('secondary', 'H3_OPENAI_API_KEY_2')) if (k := secret(n, OPENAI_ENV))]
 
+def _vertex_sa_path():
+    if VERTEX_SA_FILE:
+        p = Path(VERTEX_SA_FILE)
+        return p if p.is_file() else None
+    for name in ('vertex-sa.json', 'gcs-sa.json'):
+        p = Path(VERTEX_KEYS_DIR) / name
+        if p.is_file():
+            return p
+    return None
+
+def vertex_sa_data():
+    p = _vertex_sa_path()
+    if not p:
+        return None
+    try:
+        d = json.loads(p.read_text())
+        if d.get('client_email') and d.get('private_key'):
+            return d
+    except (OSError, ValueError):
+        pass
+    return None
+
+def vertex_project():
+    for v in (os.environ.get('H3_GCP_PROJECT'), os.environ.get('GOOGLE_CLOUD_PROJECT')):
+        if v and v.strip() and v.strip() != 'YOUR_GOOGLE_CLOUD_PROJECT':
+            return v.strip()
+    try:
+        p = Path(VERTEX_KEYS_DIR) / 'gcp-project'
+        if p.is_file():
+            t = p.read_text().strip()
+            if t and t != 'YOUR_GOOGLE_CLOUD_PROJECT':
+                return t
+    except OSError:
+        pass
+    sa = vertex_sa_data()
+    return str((sa or {}).get('project_id') or '').strip()
+
+def vertex_api_key():
+    if _held.get('H3_VERTEX_API_KEY'):
+        return _held['H3_VERTEX_API_KEY']
+    if os.environ.get('H3_VERTEX_API_KEY', '').strip():
+        return os.environ['H3_VERTEX_API_KEY'].strip()
+    try:
+        p = Path(VERTEX_KEYS_DIR) / 'vertex-api-key'
+        if p.is_file():
+            return p.read_text().strip()
+    except OSError:
+        pass
+    return ''
+
+def has_vertex_image():
+    return bool(vertex_project() and (vertex_api_key() or vertex_sa_data()))
+
+def has_vertex_video():
+    return bool(vertex_project() and vertex_sa_data())
+
+def _b64u(b):
+    return base64.urlsafe_b64encode(b).rstrip(b'=').decode('ascii')
+
+def vertex_access_token():
+    """Mint and cache a GCP OAuth2 Bearer token from the configured service account JSON (stdlib + cryptography)."""
+    sa = vertex_sa_data()
+    if not sa:
+        raise Unavailable('未配置 Vertex Service Account')
+    src = f"{sa['client_email']}|{VERTEX_TOKEN_URL}"
+    now_t = time.time()
+    with _vertex_tok_lock:
+        if _vertex_tok['token'] and _vertex_tok['src'] == src and _vertex_tok['exp'] > now_t + 120:
+            return _vertex_tok['token']
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+    iat = int(now_t)
+    hdr = _b64u(json.dumps({'alg': 'RS256', 'typ': 'JWT'}, separators=(',', ':')).encode())
+    claim = _b64u(json.dumps({
+        'iss': sa['client_email'],
+        'scope': 'https://www.googleapis.com/auth/cloud-platform',
+        'aud': 'https://oauth2.googleapis.com/token',
+        'iat': iat,
+        'exp': iat + 3600,
+    }, separators=(',', ':')).encode())
+    key = serialization.load_pem_private_key(sa['private_key'].encode(), password=None)
+    sig = _b64u(key.sign(f'{hdr}.{claim}'.encode('ascii'), padding.PKCS1v15(), hashes.SHA256()))
+    body = f'grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={hdr}.{claim}.{sig}'.encode('ascii')
+    d = post(VERTEX_TOKEN_URL, {}, body, ctype='application/x-www-form-urlencoded', attempts=2, timeout=20)
+    tok = str(d.get('access_token') or '').strip()
+    if not tok:
+        raise Failed('Vertex OAuth2 未返回 access_token', code=401, retryable=True)
+    exp = now_t + max(300, int(d.get('expires_in') or 3600))
+    with _vertex_tok_lock:
+        _vertex_tok.update(token=tok, exp=exp, src=src)
+    return tok
+
 def scrub(text):
     """Every message that leaves this module (job status, logs) goes through here: known keys, then anything shaped like one."""
     text = str(text)
-    for k in [*(k for _, k in gemini_keys()), *(k for _, k in openai_keys())]:
+    known = [*(k for _, k in gemini_keys()), *(k for _, k in openai_keys())]
+    vk = vertex_api_key()
+    if vk: known.append(vk)
+    if _vertex_tok.get('token'): known.append(_vertex_tok['token'])
+    for k in known:
         if k: text = text.replace(k, '***')
-    return re.sub(r'\b(?:sk-[A-Za-z0-9_*-]{4,}|AIza[0-9A-Za-z_*-]{8,}|AQ\.[A-Za-z0-9_*-]{8,})', '***', text)   # OpenAI/Google key prefixes
+    return re.sub(r'\b(?:sk-[A-Za-z0-9_*-]{4,}|AIza[0-9A-Za-z_*-]{8,}|AQ\.[A-Za-z0-9_*-]{8,}|ya29\.[A-Za-z0-9._-]{8,})', '***', text)   # OpenAI/Google key/token prefixes
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k): return None   # urllib would replay the key header on the redirect target
@@ -126,6 +232,45 @@ def post(url, headers, body, ctype='application/json', *, attempts=2, timeout=TI
             raise Failed(scrub(f'HTTP {e.code} {reason} {err.get("message") or ""}')[:160], e.code, scrub(reason)[:60], retry_after=ra, retryable=(e.code in (429, 500, 502, 503, 504)))   # scrub first, then cut
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             raise Failed(scrub(type(e).__name__), retryable=True)
+
+def vertex_image(prompt, aspect, refs):
+    """Vertex AI Nano Banana 2.1 via project global endpoint (vertex-api-key header first, SA OAuth2 fallback)."""
+    proj = vertex_project()
+    vkey = vertex_api_key()
+    has_sa = bool(vertex_sa_data())
+    if not proj or not (vkey or has_sa):
+        raise Unavailable('未配置 Vertex 图像 API')
+    parts = [{'text': prompt}] + [{'inlineData': {'mimeType': mime(p), 'data': base64.b64encode(Path(p).read_bytes()).decode()}} for p in refs]
+    body = {'contents': [{'role': 'user', 'parts': parts}], 'generationConfig': {'responseModalities': ['IMAGE'], 'imageConfig': {'aspectRatio': aspect}}}
+    url = f'{VERTEX_BASE}/v1/projects/{proj}/locations/global/publishers/google/models/{GEMINI_MODEL}:generateContent'
+    auth_modes = []
+    if vkey: auth_modes.append(('api-key', {'X-goog-api-key': vkey}))
+    if has_sa: auth_modes.append(('sa', None))
+    notes = []
+    payload = json.dumps(body).encode()
+    for n, (label, hdrs) in enumerate(auth_modes):
+        try:
+            h = hdrs if hdrs is not None else {'Authorization': 'Bearer ' + vertex_access_token(), 'x-goog-user-project': proj}
+            d = post(url, h, payload)
+            for cand in d.get('candidates') or []:
+                for part in (cand.get('content') or {}).get('parts') or []:
+                    inline = part.get('inlineData') or part.get('inline_data') or {}
+                    if inline.get('data'):
+                        um = d.get('usageMetadata') if isinstance(d.get('usageMetadata'), dict) else {}
+                        in_tok = int(um.get('promptTokenCount') or 0)
+                        _set_usage({
+                            'provider': 'vertex', 'model': GEMINI_MODEL, 'key_label': 'vertex',
+                            'input_tokens': in_tok,
+                            'cached_input_tokens': min(in_tok, max(0, int(um.get('cachedContentTokenCount') or 0))),
+                            'output_tokens': int(um.get('candidatesTokenCount') or 0) + int(um.get('thoughtsTokenCount') or 0),
+                            'image_count': 1,
+                        })
+                        return base64.b64decode(inline['data']), '', notes
+            raise Failed('没有返回图片（可能被安全策略拦截）')
+        except Failed as e:
+            notes.append(f'{label} 失败（{e}）' if len(auth_modes) > 1 else str(e))
+            if n + 1 == len(auth_modes) or not (e.code in (401, 403, 429) or re.search(r'quota|billing|insufficient|resource_exhausted', f'{e.reason} {e}', re.I)):
+                raise Failed('；'.join(notes), code=e.code, reason=e.reason, retry_after=e.retry_after, retryable=e.retryable)
 
 def gemini_once(key, prompt, aspect, refs, key_label='primary'):
     parts = [{'text': prompt}] + [{'inline_data': {'mime_type': mime(p), 'data': base64.b64encode(Path(p).read_bytes()).decode()}} for p in refs]
@@ -211,10 +356,10 @@ def save_png(source, out):
         subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-i', str(source),
                         '-frames:v', '1', str(out)], check=True, capture_output=True)
 
-def render(prompt, aspect, refs, out, providers=('openai', 'gemini')):
-    """Try providers in order (default OpenAI then Gemini). Writes a PNG to `out`; returns (renderer display name, trail).
+def render(prompt, aspect, refs, out, providers=('vertex', 'gemini', 'openai')):
+    """Try providers in order (default Vertex AI -> Gemini API -> OpenAI). Writes a PNG to `out`; returns (renderer display name, trail).
     Raises Failed when none could."""
-    steps = {'gemini': gemini, 'openai': openai}
+    steps = {'vertex': vertex_image, 'gemini': gemini, 'openai': openai}
     trail = []
     any_retryable = False
     any_400 = False

@@ -32,8 +32,10 @@ def run():
 
         # 2. Pricing math across all 5 billing channels.
         assert ul.estimate_cost('gemini', 'gemini-omni-1.2-flash', duration_sec=10) == 0.7
+        assert ul.estimate_cost('vertex', 'gemini-omni-1.2-flash', duration_sec=10) == 0.7
         assert ul.estimate_cost('gemini', 'gemini-omni-1.2-flash', duration_sec=15) == 1.05
         assert ul.estimate_cost('gemini', 'gemini-nano-banana-2.1', input_tokens=0, output_tokens=1680, image_count=1) == 0.0504
+        assert ul.estimate_cost('vertex', 'gemini-nano-banana-2.1', input_tokens=0, output_tokens=1120, image_count=1) == 0.0336
         assert ul.estimate_cost('openai', 'gpt-image-2.6-sunburst', input_tokens=1000, image_input_tokens=500, image_output_tokens=1000, image_count=1) == 0.039
         assert ul.estimate_cost('openai', 'gpt-image-2.6-sunburst', input_tokens=1000, cached_input_tokens=800, image_input_tokens=500, cached_image_input_tokens=400, image_output_tokens=1000, image_count=1) == 0.0336
         assert ul.estimate_cost('vertex', 'gemini-4-neon', input_tokens=10000, output_tokens=2000) == 0.06

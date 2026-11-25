@@ -171,7 +171,7 @@ function cleanUserStatus(raw, opts = {}) {
   s = s
     .replace(/\[([^\]]+)\]\(https?:\/\/[^)\s]*\)?/gi, '$1')
     .replace(/https?:\/\/\S+/gi, '')
-    .replace(/(?:Google\s+)?(?:Gemini\s*(?:视频\s*)?API|OpenAI(?:\s+API)?|Hydrogen|gflow(?:-cli)?)\s*[·•:：]?\s*/gi, '')
+    .replace(/(?:Google\s+)?(?:Vertex\s*AI|Gemini\s*(?:视频\s*)?API|OpenAI(?:\s+API)?|Hydrogen|gflow(?:-cli)?)\s*[·•:：]?\s*/gi, '')
     .replace(/\bGPT Image 2\.6 Sunburst\b/gi, 'GPT Image 2.6')
     .replace(/\b(?:Google\s+)?Flow\s*/gi, '')
     .replace(/\b图像\s*API\s*/gi, '')

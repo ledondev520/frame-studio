@@ -59,7 +59,9 @@ print(json.dumps({'status': 'ok'}))
 
 # This test runs as root on the production host: it must never read, use or spend the real API keys, nor reach the real endpoints.
 for _n in imgapi.SECRETS: os.environ.pop(_n, None)
-imgapi.GEMINI_ENV = imgapi.OPENAI_ENV = '/nonexistent'; imgapi.GEMINI_BASE = imgapi.OPENAI_BASE = 'http://127.0.0.1:9'   # a closed port; section 10 points them at a local fake
+imgapi.GEMINI_ENV = imgapi.OPENAI_ENV = imgapi.VERTEX_KEYS_DIR = imgapi.VERTEX_SA_FILE = '/nonexistent'
+imgapi.GEMINI_BASE = imgapi.OPENAI_BASE = imgapi.VERTEX_BASE = imgapi.VERTEX_TOKEN_URL = 'http://127.0.0.1:9'   # a closed port; section 10 points them at a local fake
+imgapi._vertex_tok.update(token='', exp=0.0, src='')
 
 def probe(path):
     out = subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type:format=duration', '-of', 'json', str(path)])
@@ -418,38 +420,46 @@ def run():
         #     user, and the job records which renderer actually made the image. A local fake API stands in for both services.
         ff('-f', 'lavfi', '-i', 'testsrc=size=96x128', '-frames:v', '1', str(root / 'out.png')); ff('-f', 'lavfi', '-i', 'testsrc=size=96x128', '-frames:v', '1', str(root / 'out.jpg'))
         outpng, outjpg = (root / 'out.png').read_bytes(), (root / 'out.jpg').read_bytes()
-        GKEY, OKEY = 'gem-secret-key-0123456789', 'oai-secret-key-0123456789'; seen_req = []; am = {'gemini': 'ok', 'openai': 'ok'}
+        GKEY, OKEY, VKEY = 'gem-secret-key-0123456789', 'oai-secret-key-0123456789', 'AQ.Ab8R-vtx-secret-key-0123456789'
+        VTOK = 'ya29.fake-vertex-oauth-token-0123456789'
+        seen_req = []; am = {'vertex': 'ok', 'gemini': 'ok', 'openai': 'ok', 'vvideo': 'ok', 'vtok': 'ok'}
         class Fake(BaseHTTPRequestHandler):
             def log_message(self, *a): pass
             def do_POST(self):
                 body = self.rfile.read(int(self.headers['Content-Length'])); seen_req.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
-                kind_ = 'gemini' if 'generateContent' in self.path else 'openai'
                 def send(code, obj): b = json.dumps(obj).encode(); self.send_response(code); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
-                m_ = am[kind_]
-                if isinstance(m_, dict): m_ = m_.get(self.headers.get('Authorization', '').split(' ')[-1], 'ok')   # per-key behaviour for the two OpenAI keys
-                echo = GKEY if kind_ == 'gemini' else (self.headers.get('Authorization', '').split(' ')[-1] or OKEY)
-                if m_ == 'redirect': self.send_response(302); self.send_header('Location', 'http://127.0.0.1:%d/captured' % fake.server_port); self.send_header('Content-Length', '0'); self.end_headers(); return
+                if self.path == '/oauth/token':
+                    if am.get('vtok') != 'ok': return send(401, {'error': {'message': 'bad jwt'}})
+                    return send(200, {'access_token': VTOK, 'expires_in': 3600})
                 if self.path.endswith('/interactions'):
-                    vm = am.get('video')
+                    is_v = '/projects/' in self.path
+                    vm = am.get('vvideo') if is_v else am.get('video')
                     if isinstance(vm, dict): vm = vm.get(self.headers.get('x-goog-api-key', ''), 'ok')
                     if vm == 'timeout': return send(504, {'error': {'message': 'timeout'}})
                     if vm == 'quota': return send(429, {'error': {'message': 'quota'}})
                     if vm == 'error': return send(500, {'error': {'message': 'internal'}})
                     return send(200, {'status': 'completed', 'steps': [{'type': 'model_output', 'content': [
                         {'type': 'video', 'mime_type': 'video/mp4', 'data': base64.b64encode((root / 'base.mp4').read_bytes()).decode()}]}]})
+                kind_ = 'vertex' if ('/projects/' in self.path and 'generateContent' in self.path) else ('gemini' if 'generateContent' in self.path else 'openai')
+                m_ = am[kind_]
+                if isinstance(m_, dict): m_ = m_.get(self.headers.get('Authorization', '').split(' ')[-1], 'ok')   # per-key behaviour for the two OpenAI keys
+                echo = VKEY if kind_ == 'vertex' else (GKEY if kind_ == 'gemini' else (self.headers.get('Authorization', '').split(' ')[-1] or OKEY))
+                if m_ == 'redirect': self.send_response(302); self.send_header('Location', 'http://127.0.0.1:%d/captured' % fake.server_port); self.send_header('Content-Length', '0'); self.end_headers(); return
                 if m_ == 'quota': return send(429, {'error': {'code': 'insufficient_quota', 'message': 'You exceeded your current quota'}})
                 if m_ in ('401', '403'): return send(int(m_), {'error': {'code': 'invalid_api_key', 'message': 'Incorrect API key provided: ' + echo}})
                 if self.path.endswith('/images/generations') and not isinstance(json.loads(body).get('n'), int): return send(400, {'error': {'code': 'invalid_type', 'message': 'Invalid type for n: expected an integer, but got a string instead.'}})   # what the real API does
                 if m_ == '400': return send(400, {'error': {'code': 'content_policy_violation', 'message': 'refused'}})
                 if m_ == 'straddle': return send(400, {'error': {'message': 'x' * 140 + echo}})
-                if m_ == 'error': return send(500, {'error': {'message': 'boom, key=' + (GKEY if kind_ == 'gemini' else OKEY)}})
+                if m_ == 'error': return send(500, {'error': {'message': 'boom, key=' + echo}})
                 if m_ == 'empty': return send(200, {'candidates': [{'content': {'parts': [{'text': 'blocked'}]}}]})
                 img = outjpg if m_ == 'jpeg' else outpng
-                if kind_ == 'gemini': return send(200, {'candidates': [{'content': {'parts': [{'text': 'ok'}, {'inlineData': {'mimeType': 'image/png', 'data': base64.b64encode(img).decode()}}]}}]})
+                if kind_ in ('vertex', 'gemini'): return send(200, {'candidates': [{'content': {'parts': [{'text': 'ok'}, {'inlineData': {'mimeType': 'image/png', 'data': base64.b64encode(img).decode()}}]}}]})
                 send(200, {'data': [{'b64_json': base64.b64encode(img).decode()}]})
         fake = ThreadingHTTPServer(('127.0.0.1', 0), Fake); threading.Thread(target=fake.serve_forever, daemon=True).start()
         imgapi.GEMINI_BASE = 'http://127.0.0.1:%d/v1beta' % fake.server_port; imgapi.OPENAI_BASE = 'http://127.0.0.1:%d/v1' % fake.server_port
-        os.environ.pop('GEMINI_API_KEY', None); os.environ.pop('H3_OPENAI_API_KEY', None); imgapi.GEMINI_ENV = str(root / 'no-gemini.env'); imgapi.OPENAI_ENV = str(root / 'no-openai.env')   # never the host's real key files
+        imgapi.VERTEX_BASE = 'http://127.0.0.1:%d' % fake.server_port; imgapi.VERTEX_TOKEN_URL = 'http://127.0.0.1:%d/oauth/token' % fake.server_port
+        os.environ.pop('GEMINI_API_KEY', None); os.environ.pop('H3_OPENAI_API_KEY', None); os.environ.pop('H3_VERTEX_API_KEY', None)
+        imgapi.GEMINI_ENV = str(root / 'no-gemini.env'); imgapi.OPENAI_ENV = str(root / 'no-openai.env'); imgapi.VERTEX_KEYS_DIR = str(root / 'no-vertex'); imgapi.VERTEX_SA_FILE = str(root / 'no-sa.json')   # never the host's real key files
         os.environ['GEMINI_API_KEY'] = GKEY
         fw.beat(); fw.set_auth(False)
         with server.db() as c:
@@ -566,9 +576,9 @@ def run():
             assert r['state'] == 'queued' and 'Gemini API · Nano Banana 2.1 失败' in r['message'] and 'OpenAI GPT Image 2.6 Sunburst 回退未配置' in r['message'], dict(r)
             with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='f-none'")
             fw._note_api_ok('image')
-            # OpenAI configured, Gemini down: auto image tries OpenAI first (generations for t2i, edits for i2i) and succeeds without calling Gemini.
+            # OpenAI configured, Gemini down: auto image falls back from Gemini to OpenAI cleanly.
             os.environ['H3_OPENAI_API_KEY'] = OKEY; img('f-oai'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai')
-            assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and '已自动改用 OpenAI GPT Image 2.6 Sunburst' in r['note'] and not any('generateContent' in x[0] for x in seen_req), dict(r)
+            assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and '已自动改用 OpenAI GPT Image 2.6 Sunburst' in r['note'] and any('/images/generations' in x[0] for x in seen_req), dict(r)
             # Explicit engine='openai' skips Flow and Gemini completely.
             r = go('f-oai-only', signed=True, engine='openai'); assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and not calls() and len(seen_req) == 1 and seen_req[0][0].endswith('/images/generations')
             # /api/inspire multimodal exploration (text + uploaded reference image) and child branching.
@@ -688,10 +698,10 @@ def run():
             assert json.loads(gen[2]) == {'model': 'gpt-image-2.6-sunburst', 'prompt': 'a cat, studio light', 'size': '1024x1024', 'n': 1}
             img('f-oai2', refs_=[a_id, b_id], aspect='portrait'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-oai2'); assert r['state'] == 'done' and r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary', dict(r)
             ed = [x for x in seen_req if x[0].endswith('/images/edits')][0]; assert ed[2].count(b'name="image[]"') == 2 and b'a cat, studio light' in ed[2] and b'1024x1536' in ed[2] and ed[1]['content-type'].startswith('multipart/form-data')
-            # an API that answers with JPEG still ends as a PNG; a refusal (no image) on OpenAI moves on to Gemini
+            # an API that answers with JPEG still ends as a PNG; a refusal (no image) on Gemini moves on to OpenAI
             am.update(gemini='jpeg', openai='error'); img('f-jpg'); mode('maybe'); fw.work(fw.claim()); r = row('f-jpg'); assert r['state'] == 'done' and r['gpu'] == 'Gemini API · Nano Banana 2.1'
             with media.path(root, 'f-jpg', True).open('rb') as f: assert f.read(8) == b'\x89PNG\r\n\x1a\n'
-            am.update(openai='empty', gemini='ok'); img('f-empty'); mode('maybe'); fw.work(fw.claim()); r = row('f-empty'); assert r['gpu'] == 'Gemini API · Nano Banana 2.1' and '没有返回图片' in r['note'], dict(r)
+            am.update(gemini='empty', openai='ok'); img('f-empty'); mode('maybe'); fw.work(fw.claim()); r = row('f-empty'); assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and '没有返回图片' in r['note'], dict(r)
             # two OpenAI keys: primary first; 401/403/429/quota move the same request to the secondary; a refused prompt does not; only the label is recorded
             OKEY2 = 'oai-secret-key-2-0123456789'; os.environ['H3_OPENAI_API_KEY_2'] = OKEY2; am['gemini'] = 'error'; SEC = 'OpenAI GPT Image 2.6 Sunburst · secondary'
             def oai(jid, modes, **k):
@@ -708,11 +718,54 @@ def run():
             fw._note_api_ok('image')
             os.environ.pop('H3_OPENAI_API_KEY'); r, rq = oai('k-only2', {OKEY2: 'ok'}); assert r['gpu'] == SEC and len(rq) == 1; os.environ['H3_OPENAI_API_KEY'] = OKEY
             assert 'abcd' not in imgapi.scrub('Incorrect API key provided: sk-proj-********************abcd. See docs') and imgapi.scrub('AIzaSyDUMMY0123456789abcdefgh').strip() == '***'
+            assert imgapi.scrub(VTOK).strip() == '***' and imgapi.scrub(VKEY).strip() == '***'
             # a redirect is never followed (urllib would replay the key header on the target); a key cut by the length limit is scrubbed first
-            am['openai'] = 'redirect'; am['gemini'] = 'ok'; img('k-redir'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('k-redir')
-            assert r['gpu'] == 'Gemini API · Nano Banana 2.1' and 'HTTP 302' in r['note'] and not any(x[0] == '/captured' for x in seen_req), (dict(r), [x[0] for x in seen_req])
-            os.environ['GEMINI_API_KEY'] = GKEY; am['openai'] = 'straddle'; am['gemini'] = 'ok'; img('k-cut'); mode('maybe'); fw.work(fw.claim()); r = row('k-cut')
-            assert r['state'] == 'done' and OKEY[:10] not in r['note'] and '***' in r['note'], r['note']; os.environ.pop('GEMINI_API_KEY', None)
+            am['gemini'] = 'redirect'; am['openai'] = 'ok'; img('k-redir'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('k-redir')
+            assert r['gpu'] == 'OpenAI GPT Image 2.6 Sunburst · primary' and 'HTTP 302' in r['note'] and not any(x[0] == '/captured' for x in seen_req), (dict(r), [x[0] for x in seen_req])
+            os.environ['GEMINI_API_KEY'] = GKEY; am['gemini'] = 'error'; am['openai'] = 'straddle'; img('k-cut'); mode('maybe'); fw.work(fw.claim()); r = row('k-cut')
+            assert r['state'] == 'failed' and OKEY[:10] not in r['message'] and '***' in r['message'], r['message']; os.environ.pop('GEMINI_API_KEY', None)
+            # Vertex AI priority chain: image (Vertex API key -> Gemini API -> OpenAI) and overflow video (Flow -> Vertex Interactions OAuth2 -> Gemini API).
+            from cryptography.hazmat.primitives.asymmetric import rsa as _rsa
+            from cryptography.hazmat.primitives import serialization as _ser
+            _priv = _rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            _pem = _priv.private_bytes(_ser.Encoding.PEM, _ser.PrivateFormat.PKCS8, _ser.NoEncryption()).decode()
+            vdir = root / 'vkeys'; vdir.mkdir(exist_ok=True)
+            (vdir / 'gcp-project').write_text('demo-vertex-proj\n')
+            (vdir / 'vertex-api-key').write_text(VKEY + '\n')
+            (vdir / 'gcs-sa.json').write_text(json.dumps({'type': 'service_account', 'project_id': 'demo-vertex-proj', 'client_email': 'sa@demo.iam.gserviceaccount.com', 'private_key': _pem}))
+            imgapi.VERTEX_KEYS_DIR = str(vdir); imgapi.VERTEX_SA_FILE = ''; imgapi._vertex_tok.update(token='', exp=0.0, src='')
+            os.environ['GEMINI_API_KEY'] = GKEY; am.update(vertex='ok', gemini='ok', openai='ok', vvideo='ok', video='ok', vtok='ok')
+            # Auto image: Vertex runs first (via X-goog-api-key header), skipping Gemini & OpenAI.
+            img('v-img-ok', refs_=[a_id]); mode('maybe'); seen_req.clear(); fw.work(fw.claim(api_only=True, allow_overflow=False), force_api=True); r = row('v-img-ok')
+            assert r['state'] == 'done' and r['gpu'] == 'Vertex AI · Nano Banana 2.1' and len(seen_req) == 1, (dict(r), seen_req)
+            assert '/v1/projects/demo-vertex-proj/locations/global/publishers/google/models/gemini-nano-banana-2.1:generateContent' in seen_req[0][0] and seen_req[0][1].get('x-goog-api-key') == VKEY
+            with server.db() as c:
+                assert c.execute("SELECT provider FROM usage_events WHERE job_id='v-img-ok'").fetchone()[0] == 'vertex'
+            # Vertex image fails (429) -> falls back to Gemini API before OpenAI.
+            am['vertex'] = 'quota'; img('v-img-fb'); mode('maybe'); seen_req.clear(); fw.work(fw.claim(api_only=True, allow_overflow=False), force_api=True); r = row('v-img-fb')
+            assert r['state'] == 'done' and r['gpu'] == 'Gemini API · Nano Banana 2.1' and any('/v1beta/models/' in x[0] for x in seen_req) and not any('/images/' in x[0] for x in seen_req), (dict(r), [x[0] for x in seen_req])
+            # Overflow video: Vertex Interactions OAuth2 runs first, skips Gemini API, and records provider='vertex'.
+            add('v-vid-ok', 'flow', [{'seconds': 10, 'prompt': 'tea steam'}]); fw.set_auth(True); seen_req.clear(); am.update(vvideo='ok', video='ok')
+            j_vv = fw.claim(api_only=True, allow_overflow=True); assert j_vv and j_vv['id'] == 'v-vid-ok'
+            fw.work(j_vv, force_api=True, overflow_reason='Flow 正忙，已并行走 Vertex AI 视频极速生成'); r = row('v-vid-ok')
+            assert r['state'] == 'done' and r['gpu'] == fw.videoapi.VERTEX_NAME, dict(r)
+            assert any(x[0] == '/v1beta1/projects/demo-vertex-proj/locations/global/interactions' and x[1].get('authorization') == 'Bearer ' + VTOK and x[1].get('x-goog-user-project') == 'demo-vertex-proj' for x in seen_req), seen_req
+            assert not any(x[0] == '/v1beta/interactions' for x in seen_req), 'Vertex success must not touch Gemini Developer API'
+            with server.db() as c:
+                assert c.execute("SELECT provider FROM usage_events WHERE job_id='v-vid-ok'").fetchone()[0] == 'vertex'
+            # Overflow video: Vertex Interactions returns 429 -> seamlessly falls back to Gemini Developer API without double-billing.
+            add('v-vid-fb', 'flow', [{'seconds': 10, 'prompt': 'rain window'}]); seen_req.clear(); am.update(vvideo='quota', video='ok')
+            j_vf = fw.claim(api_only=True, allow_overflow=True); fw.work(j_vf, force_api=True); r = row('v-vid-fb')
+            assert r['state'] == 'done' and r['gpu'] == fw.videoapi.NAME, dict(r)
+            assert any(x[0].endswith('/global/interactions') for x in seen_req) and any(x[0] == '/v1beta/interactions' for x in seen_req), [x[0] for x in seen_req]
+            with server.db() as c:
+                assert c.execute("SELECT provider FROM usage_events WHERE job_id='v-vid-fb'").fetchone()[0] == 'gemini'
+            # Overflow video: Vertex 504 timeout must NOT fall through to Gemini API (ambiguous charge state).
+            add('v-vid-504', 'flow', [{'seconds': 10, 'prompt': 'mist'}]); seen_req.clear(); am.update(vvideo='timeout', video='ok')
+            j_v5 = fw.claim(api_only=True, allow_overflow=True); fw.work(j_v5, force_api=True); r = row('v-vid-504')
+            assert r['state'] == 'failed' and not any(x[0] == '/v1beta/interactions' for x in seen_req), (dict(r), [x[0] for x in seen_req])
+            imgapi.VERTEX_KEYS_DIR = str(root / 'no-vertex'); imgapi.VERTEX_SA_FILE = str(root / 'no-sa.json'); imgapi._vertex_tok.update(token='', exp=0.0, src='')
+            os.environ.pop('GEMINI_API_KEY', None)
             # children never inherit the keys; the saved Google session is owner-only
             os.environ.update(GEMINI_API_KEY=GKEY, H3_OPENAI_API_KEY=OKEY, H3_OPENAI_API_KEY_2=OKEY2); assert not set(imgapi.SECRETS) & set(fw.env())
             imgapi.hold_keys(); assert not set(imgapi.SECRETS) & set(os.environ) and imgapi.gemini_key() == GKEY and [l for l, _ in imgapi.openai_keys()] == ['primary', 'secondary']; imgapi._held.clear()
@@ -720,17 +773,17 @@ def run():
             with patch.object(fw, 'HOME', str(root / 'h3flow')): fw.lock_home()
             assert all(not (f.stat().st_mode & 0o077) for f in [prof, prof / 'Default', prof / 'Default' / 'Cookies']), 'no group/other access to the Google profile'
             for n_ in ('GEMINI_API_KEY', 'H3_OPENAI_API_KEY', 'H3_OPENAI_API_KEY_2'): os.environ.pop(n_, None)
-            # no OpenAI key anywhere: skipped and recorded as unconfigured, falling through to Gemini
+            # no OpenAI key anywhere: Gemini runs cleanly even without Vertex or OpenAI configured
             os.environ['GEMINI_API_KEY'] = GKEY; imgapi.OPENAI_ENV = str(root / 'nope-oai.env'); am['gemini'] = 'ok'; img('f-nokey'); mode('maybe'); fw.work(fw.claim()); r = row('f-nokey')
-            assert r['gpu'] == 'Gemini API · Nano Banana 2.1' and 'OpenAI GPT Image 2.6 Sunburst 回退未配置' in r['note'], dict(r)
+            assert r['gpu'] == 'Gemini API · Nano Banana 2.1' and 'Vertex AI · Nano Banana 2.1 回退未配置' in r['note'], dict(r)
             os.environ.pop('GEMINI_API_KEY', None)
             os.environ.pop('H3_OPENAI_API_KEY', None); os.environ.pop('H3_OPENAI_API_KEY_2', None)
             (root / 'o.env').write_text('H3_OPENAI_API_KEY="from-file-openai"\nexport H3_OPENAI_API_KEY_2=from-file-2\n'); imgapi.OPENAI_ENV = str(root / 'o.env')
             assert imgapi.openai_keys() == [('primary', 'from-file-openai'), ('secondary', 'from-file-2')], 'both keys come from /root/.openai.env'
             (root / 'g.env').write_text('GEMINI_MODEL=whatever\nexport GEMINI_API_KEY="from-file-key"\n'); imgapi.GEMINI_ENV = str(root / 'g.env'); assert imgapi.gemini_key() == 'from-file-key'
         dump = json.dumps([list(map(str, x)) for x in sqlite3.connect(root / 'studio.sqlite').execute('SELECT * FROM jobs')], ensure_ascii=False)
-        assert not any(k in dump for k in (GKEY, OKEY, OKEY2)), 'API keys never reach job rows'
-        assert not any(k.encode() in p_.encode() for k in (GKEY, OKEY, OKEY2) for p_ in [x[0] for x in seen_req]), 'keys are never in a URL'
+        assert not any(k in dump for k in (GKEY, OKEY, OKEY2, VKEY, VTOK)), 'API keys never reach job rows'
+        assert not any(k.encode() in p_.encode() for k in (GKEY, OKEY, OKEY2, VKEY, VTOK) for p_ in [x[0] for x in seen_req]), 'keys are never in a URL'
         http.shutdown()
     print('PASS engine picker + Flow->API->H3 auto chain, no-login uploads/refs/inspire/custom shots, capped clips, continuity, resume without re-billing, session renew/health, media served by media.py')
 
