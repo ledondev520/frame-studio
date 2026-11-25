@@ -336,6 +336,13 @@ def plan(d, keys, fail, emit=None):
     if sep and dyn_ctx.strip():
         instructions+=sep+dyn_ctx
     payload={'创意':brief,'总秒数':total,'参考时长':suggested}
+    req_aspect=str(d.get('aspect') or 'landscape').strip().lower()
+    if req_aspect=='portrait':
+        payload['画幅要求']='用户指定 9:16 竖屏，请按手机竖屏构图、主体居中与纵向空间层次设计分镜。'
+    elif req_aspect=='auto':
+        payload['画幅要求']='用户未强制指定画幅，请由导演根据题材与观看场景判定横屏（landscape，16:9）或竖屏（portrait，9:16），并在第二项末尾附加 |landscape 或 |portrait（如 hd|tea-pour|portrait）：适合手机竖屏刷看/单人特写/小红书抖音短片选 portrait，适合横向宽银幕叙事/空间纵深/多主体调度选 landscape。'
+    else:
+        payload['画幅要求']='用户指定 16:9 横屏，请按宽画幅横向构图与运镜调度设计分镜。'
     if d.get('avoid'):
         payload['同创意焕新要求']='用户点击重试希望用同一核心创意生成全新一版。请在忠实保留用户主体与核心设定前提下，更换全新的构图视角、运镜切入点、场景调度与提示词细节，避免复刻此前版本。'
         payload['此前已生成版本摘要']=d['avoid']
@@ -407,7 +414,10 @@ def plan(d, keys, fail, emit=None):
                         raise BlockedError('MODEL_REFUSAL')
                     raise ValueError(f'数组长度异常（需 3–14 项，实际 {len(arr)} 项）')
                 route=str(arr[0]).strip().lower()
-                raw_qual, _, raw_slug = str(arr[1]).partition('|')
+                meta_parts=str(arr[1]).split('|')
+                raw_qual=meta_parts[0]
+                raw_slug=meta_parts[1] if len(meta_parts)>1 else ''
+                raw_aspect=meta_parts[2].strip().lower() if len(meta_parts)>2 else ''
                 qual=raw_qual.strip().lower()
                 if qual=='standard':qual='hd'
                 if route not in ROUTES or qual not in ('hd','fast'):
@@ -432,7 +442,11 @@ def plan(d, keys, fail, emit=None):
                     for x in shots:
                         if d.get('refs'):x['refs']=json.loads(d['refs']) if isinstance(d['refs'],str) else list(d['refs'])
                 slug=media.sanitize_slug(raw_slug)
-                return {'model':MODEL,'route':route,'quality':qual,'shots':shots,**({'slug':slug} if slug else {})}
+                chosen_aspect=raw_aspect if raw_aspect in ('landscape','portrait') else ''
+                if not chosen_aspect and req_aspect=='auto':
+                    hint_txt=f"{brief} {shots[0].get('prompt','') if shots else ''}"
+                    chosen_aspect='portrait' if re.search(r'9:16|竖屏|竖版|抖音|小红书|手机竖屏|portrait',hint_txt,re.I) else 'landscape'
+                return {'model':MODEL,'route':route,'quality':qual,'shots':shots,**({'slug':slug} if slug else {}),**({'aspect':chosen_aspect} if chosen_aspect else {})}
             except BlockedError as e:
                 print(f'director blocked model={MODEL} reason={e.reason}',flush=True)
                 fail(422,SAFETY_MSG)
@@ -715,6 +729,15 @@ def inspire(d, keys, fail, data=None, emit=None):
     instructions = _INSPIRE_BASE_INSTRUCTIONS + ('\n\n' + playbook if playbook else '')
     # Keep unchanging topic context (brief, style, refs, parent) first in contents and variable steer/exclusions last to maximize implicit prefix caching across branches.
     topic_ctx = {'项目原始需求': brief or '(基于附图与父方向继续延展)'}
+    req_aspect = str(d.get('aspect') or 'auto').strip().lower()
+    if req_aspect == 'portrait':
+        topic_ctx['画幅策略'] = '用户锁定竖屏（9:16 视频 / 3:4 概念图）：所有方向按手机大长屏竖构图设计，style_anchor 开头明确写明 9:16 竖屏。'
+    elif req_aspect == 'landscape':
+        topic_ctx['画幅策略'] = '用户锁定横屏（16:9 视频 / 4:3 概念图）：所有方向按宽画幅横向叙事构图设计，style_anchor 开头明确写明 16:9 横屏。'
+    elif req_aspect == 'square':
+        topic_ctx['画幅策略'] = '用户锁定 1:1 方幅构图（概念图）：style_anchor 开头明确写明 1:1 方幅。'
+    else:
+        topic_ctx['画幅策略'] = '未强制指定画幅，由导演按产品形态与投放场景自主判定：若偏手机竖屏刷看（小红书/抖音/美妆饮品单品特写/竖版短剧/单人出镜）请主动选 9:16 竖屏；若偏横向宽银幕叙事/空间纵深/风景建筑/多主体调度请选 16:9 横屏。不要无脑默认 16:9，务必在 style_anchor 开头明确写清 9:16 或 16:9。'
     if style:
         topic_ctx['已有视觉基调'] = style
     if image_parts:

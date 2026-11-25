@@ -7,30 +7,30 @@
   <meta name="theme-color" content="#101310" media="(prefers-color-scheme: dark)">
   <meta name="description" content="飞幕 · 商业创意发散与影像生成工作台">
   <title>飞幕</title>
-  <link rel="icon" type="image/png" href="logo.png?v=clean36">
-  <link rel="apple-touch-icon" href="logo.png?v=clean36">
-  <script src="theme.js?v=clean36"></script>
-  <link rel="stylesheet" href="css/base.css?v=clean36">
-  <link rel="stylesheet" href="css/controls.css?v=clean36">
-  <link rel="stylesheet" href="css/composer.css?v=clean36">
-  <link rel="stylesheet" href="css/explore.css?v=clean36">
-  <link rel="stylesheet" href="css/library.css?v=clean36">
-  <link rel="stylesheet" href="css/overlays.css?v=clean36">
-  <script src="js/core.js?v=clean36" defer></script>
-  <script src="js/status.js?v=clean36" defer></script>
-  <script src="js/composer.js?v=clean36" defer></script>
-  <script src="js/explore-stream.js?v=clean36" defer></script>
-  <script src="js/explore-tree.js?v=clean36" defer></script>
-  <script src="js/export.js?v=clean36" defer></script>
-  <script src="js/library.js?v=clean36" defer></script>
-  <script src="js/preview.js?v=clean36" defer></script>
-  <script src="app.js?v=clean36" defer></script>
+  <link rel="icon" type="image/png" href="logo.png?v=clean37">
+  <link rel="apple-touch-icon" href="logo.png?v=clean37">
+  <script src="theme.js?v=clean37"></script>
+  <link rel="stylesheet" href="css/base.css?v=clean37">
+  <link rel="stylesheet" href="css/controls.css?v=clean37">
+  <link rel="stylesheet" href="css/composer.css?v=clean37">
+  <link rel="stylesheet" href="css/explore.css?v=clean37">
+  <link rel="stylesheet" href="css/library.css?v=clean37">
+  <link rel="stylesheet" href="css/overlays.css?v=clean37">
+  <script src="js/core.js?v=clean37" defer></script>
+  <script src="js/status.js?v=clean37" defer></script>
+  <script src="js/composer.js?v=clean37" defer></script>
+  <script src="js/explore-stream.js?v=clean37" defer></script>
+  <script src="js/explore-tree.js?v=clean37" defer></script>
+  <script src="js/export.js?v=clean37" defer></script>
+  <script src="js/library.js?v=clean37" defer></script>
+  <script src="js/preview.js?v=clean37" defer></script>
+  <script src="app.js?v=clean37" defer></script>
 </head>
 <body>
   <header class="top">
     <div class="brand">
       <span class="brandLogoWrap" aria-hidden="true">
-        <img class="brandLogo brandLogoNight" src="logo.png?v=clean36" width="34" height="34" alt="">
+        <img class="brandLogo brandLogoNight" src="logo.png?v=clean37" width="34" height="34" alt="">
         <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="34" height="34" fill="none">
           <defs>
             <radialGradient id="sproutSunGlow" cx="50%" cy="50%" r="50%">
@@ -229,13 +229,14 @@
 
         <div class="composerFoot">
           <div class="composerParams" id="composerParams">
-            <div id="imageCanvasWrap" class="aspectDock" hidden>
-              <div id="imageCanvas" class="segGroup miniSeg" role="radiogroup" aria-label="图片比例">
-                <label><input type="radio" name="imageAspect" value="landscape" checked><span class="aspectOpt"><i class="aspectGlyph aspectGlyph43" aria-hidden="true"></i>4:3</span></label>
-                <label><input type="radio" name="imageAspect" value="portrait"><span class="aspectOpt"><i class="aspectGlyph aspectGlyph34" aria-hidden="true"></i>3:4</span></label>
-                <label><input type="radio" name="imageAspect" value="square"><span class="aspectOpt"><i class="aspectGlyph aspectGlyph11" aria-hidden="true"></i>1:1</span></label>
+            <div id="imageCanvasWrap" class="aspectDock">
+              <div id="imageCanvas" class="segGroup miniSeg" role="radiogroup" aria-label="画幅比例">
+                <label><input type="radio" name="imageAspect" value="auto" checked><span class="aspectOpt" id="aspectAutoLabel">自动</span></label>
+                <label><input type="radio" name="imageAspect" value="landscape"><span class="aspectOpt"><i class="aspectGlyph aspectGlyph43" aria-hidden="true"></i><span id="aspectLandLabel">横屏</span></span></label>
+                <label><input type="radio" name="imageAspect" value="portrait"><span class="aspectOpt"><i class="aspectGlyph aspectGlyph34" aria-hidden="true"></i><span id="aspectPortLabel">竖屏</span></span></label>
+                <label id="aspectSquareOpt"><input type="radio" name="imageAspect" value="square"><span class="aspectOpt"><i class="aspectGlyph aspectGlyph11" aria-hidden="true"></i>1:1</span></label>
               </div>
-              <span id="aspectHint" class="aspectHint">横版 · 封面 / 提案</span>
+              <span id="aspectHint" class="aspectHint">导演判定横/竖屏</span>
             </div>
 
             <div id="videoDuration" class="durDock">

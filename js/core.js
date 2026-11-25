@@ -101,7 +101,8 @@ const ALLOWED_SECONDS = Array.from({ length: 23 }, (_, i) => 10 + 5 * i);
 let creationKind = 'video';
 const videoEngine = 'auto';
 const imageEngine = 'auto';
-let imageAspect = 'landscape';
+const VALID_ASPECTS = ['auto', 'landscape', 'portrait', 'square'];
+let imageAspect = 'auto';
 let videoQuality = 'hd_fast';
 let onlineModes = null;
 let flowInfo = null;
@@ -160,7 +161,7 @@ function readPrefs() {
   const p = localRead('prefs', {}) || {};
   return {
     kind: p.kind === 'image' ? 'image' : 'video',
-    aspect: ['square', 'landscape', 'portrait'].includes(p.aspect) ? p.aspect : 'landscape',
+    aspect: VALID_ASPECTS.includes(p.aspect) ? p.aspect : 'auto',
     seconds: ALLOWED_SECONDS.includes(Number(p.seconds)) ? Number(p.seconds) : 15,
     refUse: p.refUse === 'refs' ? 'refs' : 'frame'
   };
@@ -294,7 +295,10 @@ function applyStaticI18n() {
   setSelText('#refUse input[value="frame"] + span', '首帧', 'First frame');
   setSelText('#refUse input[value="refs"] + span', '参考', 'Style ref');
 
-  setAttr('imageCanvas', 'aria-label', '图片比例', 'Image aspect ratio');
+  setAttr('imageCanvas', 'aria-label', '画幅比例', 'Aspect ratio');
+  setText('aspectAutoLabel', '自动', 'Auto');
+  setText('aspectLandLabel', '横屏', 'Wide');
+  setText('aspectPortLabel', '竖屏', 'Tall');
   updateAspectHint();
 
   setAttr('durationStops', 'aria-label', '成片时长', 'Video duration');
@@ -363,21 +367,30 @@ const stateLabel = st => ({
   cancelled: L('已取消', 'Cancelled')
 }[st] || st);
 
-const aspectLabel = a => ({
-  landscape: '4:3',
-  portrait: '3:4',
+const aspectLabel = (a, kind = 'image') => ({
+  auto: L('自动', 'Auto'),
+  landscape: kind === 'video' ? '16:9' : '4:3',
+  portrait: kind === 'video' ? '9:16' : '3:4',
   square: '1:1'
-}[a] || '4:3');
+}[a] || (kind === 'video' ? '16:9' : '4:3'));
 
 function updateAspectHint() {
   const el = $('aspectHint');
   if (!el) return;
+  const isPitch = studioMode === 'pitch';
+  const isImage = !isPitch && creationKind === 'image';
+  const active = (!isPitch && !isImage && imageAspect === 'square') ? 'auto' : imageAspect;
   const hints = {
-    landscape: L('横版 · 封面 / 提案', 'Landscape · Cover / Slides'),
-    portrait: L('竖版 · 小红书 / 海报', 'Portrait · Xiaohongshu / Poster'),
-    square: L('方形 · 头像 / 社媒', 'Square · Avatar / Feed')
+    auto: L('导演判定横/竖屏', 'Director picks framing'),
+    landscape: isPitch
+      ? L('横屏 · 16:9 / 4:3', 'Wide · 16:9 / 4:3')
+      : (isImage ? L('横版 · 4:3', 'Landscape · 4:3') : L('横屏 · 16:9', 'Wide · 16:9')),
+    portrait: isPitch
+      ? L('竖屏 · 9:16 / 3:4', 'Tall · 9:16 / 3:4')
+      : (isImage ? L('竖版 · 3:4', 'Portrait · 3:4') : L('竖屏 · 9:16', 'Tall · 9:16')),
+    square: L('方形 · 1:1（图片）', 'Square · 1:1 (Image)')
   };
-  el.textContent = hints[imageAspect] || hints.landscape;
+  el.textContent = hints[active] || hints.auto;
 }
 
 const TopicStore = (() => {
@@ -492,7 +505,7 @@ function newTopic(d = {}) {
     kind: d.kind === 'image' || d.kind === 'video' ? d.kind : prefs.kind,
     videoEngine: 'auto',
     imageEngine: 'auto',
-    aspect: ['square', 'landscape', 'portrait'].includes(d.aspect) ? d.aspect : prefs.aspect,
+    aspect: VALID_ASPECTS.includes(d.aspect) ? d.aspect : prefs.aspect,
     quality: ['hd_fast', 'hd', 'fast'].includes(d.quality) ? d.quality : 'hd_fast',
     seconds: snapDuration(d.seconds ?? prefs.seconds),
     refs: Array.isArray(d.refs)
@@ -527,9 +540,9 @@ function combineWithStyle(style, text) {
 
 function inferAspectFromStyle(text) {
   const s = String(text || '');
-  if (/9:16|竖屏|竖图|portrait/i.test(s)) return 'portrait';
-  if (/1:1|方幅|方形|square/i.test(s)) return 'square';
-  if (/16:9|4:3|横屏|横图|landscape/i.test(s)) return 'landscape';
+  if (/9:16|3:4|竖屏|竖图|竖版|抖音|小红书|portrait/i.test(s)) return 'portrait';
+  if (/1:1|方幅|方形|方图|square/i.test(s)) return 'square';
+  if (/16:9|4:3|横屏|横图|横版|landscape/i.test(s)) return 'landscape';
   return '';
 }
 

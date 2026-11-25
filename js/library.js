@@ -259,7 +259,7 @@ function updateFilterTabs(kindJobs) {
 }
 
 function inferAspectFromJob(j) {
-  if (['square', 'landscape', 'portrait'].includes(j?.aspect)) return j.aspect;
+  if (VALID_ASPECTS.includes(j?.aspect)) return j.aspect;
   const sh = j?.shots?.[0];
   if (sh?.width && sh?.height) {
     if (sh.width > sh.height) return 'landscape';
@@ -378,11 +378,12 @@ async function rerunJob(j) {
   rerunningJobs.add(j.id);
   renderJobs();
   try {
+    const jobAsp = inferAspectFromJob(j);
     const r = await api('create', {
       prompt: brief,
       kind: isImage ? 'image' : 'video',
       engine: 'auto',
-      aspect: isImage ? inferAspectFromJob(j) : 'landscape',
+      aspect: isImage ? jobAsp : (jobAsp === 'square' ? 'auto' : jobAsp),
       precision: modelMode,
       ...(isImage ? {} : { quality: ['hd_fast', 'hd', 'fast'].includes(j.quality) ? j.quality : videoQuality }),
       seconds: isImage ? 0 : snapDuration(j.seconds),
@@ -413,8 +414,9 @@ function fillComposerFromJob(j) {
   setStudioMode('direct');
   if ($('prompt').value.trim() && $('prompt').value !== brief && !confirm(L('要用这条任务的提示词替换当前输入框内容吗？', 'Replace current input with this job prompt?'))) return;
   creationKind = isImage ? 'image' : 'video';
-  if (isImage) imageAspect = inferAspectFromJob(j);
-  else videoQuality = ['hd_fast', 'hd', 'fast'].includes(j.quality) ? j.quality : 'hd_fast';
+  const jobAsp = inferAspectFromJob(j);
+  imageAspect = isImage ? jobAsp : (jobAsp === 'square' ? 'auto' : jobAsp);
+  if (!isImage) videoQuality = ['hd_fast', 'hd', 'fast'].includes(j.quality) ? j.quality : 'hd_fast';
   setWorkKind(creationKind, true);
   paintMode();
   parentId = isImage ? '' : (j.parent || '');
@@ -452,10 +454,11 @@ function buildJobCard(j) {
         ? (j.gpu || flowInfo?.video || '')
         : (j.quality === 'hd_fast' ? 'H3 · 768p' : j.quality === 'fast' ? 'H3 · 448p' : j.quality === 'hd' ? 'H3 · 768p' : 'H3'));
   const specItems = isImage
-    ? [aspectLabel(inferAspectFromJob(j))]
+    ? [aspectLabel(inferAspectFromJob(j), 'image')]
     : [
         L((j.total_seconds || j.seconds) + ' 秒', (j.total_seconds || j.seconds) + 's'),
         j.shots?.length ? L(j.shots.length + ' 镜', j.shots.length + (j.shots.length === 1 ? ' shot' : ' shots')) : '',
+        aspectLabel(inferAspectFromJob(j), 'video'),
         j.precision === 'bf16' ? 'BF16' : ''
       ].filter(Boolean);
   for (const item of specItems) specs.append(tx('span', item, 'spec'));

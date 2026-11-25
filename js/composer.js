@@ -151,7 +151,7 @@ function syncActiveTopicFromDom() {
 function loadTopicIntoDom(t) {
   activeTopicId = t.id;
   creationKind = t.kind === 'image' ? 'image' : 'video';
-  imageAspect = ['square', 'landscape', 'portrait'].includes(t.aspect) ? t.aspect : 'landscape';
+  imageAspect = VALID_ASPECTS.includes(t.aspect) ? t.aspect : 'auto';
   videoQuality = ['hd_fast', 'hd', 'fast'].includes(t.quality) ? t.quality : 'hd_fast';
   duration = snapDuration(t.seconds);
   parentId = '';
@@ -206,9 +206,11 @@ function paintMode() {
   const image = !isPitch && creationKind === 'image';
   const topicRefs = currentTopic().refs || [];
 
+  const isDirectVideo = !isPitch && !image;
   if ($('kindSeg')) $('kindSeg').hidden = isPitch;
   $('videoDuration').hidden = isPitch || image;
-  if ($('imageCanvasWrap')) $('imageCanvasWrap').hidden = isPitch || !image;
+  if ($('imageCanvasWrap')) $('imageCanvasWrap').hidden = isDirectVideo && Boolean(parentId);
+  if ($('aspectSquareOpt')) $('aspectSquareOpt').hidden = isDirectVideo;
   updateAspectHint();
   $('refBox').hidden = !isPitch && Boolean(parentId);
   $('refUse').hidden = isPitch || image || !topicRefs.length || Boolean(parentId);
@@ -225,8 +227,9 @@ function paintMode() {
           : L('直接描述画面内容、运镜轨迹与环境声…', 'Describe the scene, camera movement, and soundscape…'));
   }
 
+  const shownAspect = isDirectVideo && imageAspect === 'square' ? 'auto' : imageAspect;
   for (const el of document.querySelectorAll('[name=creationKind]')) el.checked = el.value === creationKind;
-  for (const el of document.querySelectorAll('[name=imageAspect]')) el.checked = el.value === imageAspect;
+  for (const el of document.querySelectorAll('[name=imageAspect]')) el.checked = el.value === shownAspect;
 
   const submitBtn = $('submit');
   if (submitBtn && !submitBtn.dataset.busy) {

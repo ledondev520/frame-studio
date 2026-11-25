@@ -10,21 +10,37 @@ def validate(value,aspect):
     description,prompt=value.get('description'),value.get('prompt')
     if not isinstance(description,str) or not 1<=len(description.strip())<=20000:raise ValueError('invalid description')
     if not isinstance(prompt,str) or not 200<=len(prompt.strip())<=30000:raise ValueError('invalid prompt')
-    width,height=SIZES[aspect]
+    chosen=aspect if aspect in SIZES else 'landscape'
+    width,height=SIZES[chosen]
     slug=media.sanitize_slug(str(value.get('slug') or ''))
-    return {'model':MODEL,'route':'image','quality':'standard','shots':[{'prompt':description.strip(),'h3_prompt':prompt.strip(),'width':width,'height':height,'seconds':0}],**({'slug':slug} if slug else {})}
+    return {'model':MODEL,'route':'image','quality':'standard','aspect':chosen,'shots':[{'prompt':description.strip(),'h3_prompt':prompt.strip(),'width':width,'height':height,'seconds':0}],**({'slug':slug} if slug else {})}
+
+def _extract_result(values,req_aspect,prompt_text=''):
+    slug=values[2] if len(values)>=3 and isinstance(values[2],str) else ''
+    chosen=req_aspect
+    if req_aspect=='auto':
+        cand=str(values[3]).strip().lower() if len(values)>=4 and isinstance(values[3],str) else ''
+        if cand in SIZES:chosen=cand
+        elif director.re.search(r'9:16|3:4|竖屏|竖图|竖版|抖音|小红书|portrait|vertical',f'{prompt_text} {values[0]}',director.re.I):chosen='portrait'
+        elif director.re.search(r'1:1|方图|方形|square',f'{prompt_text} {values[0]}',director.re.I):chosen='square'
+        else:chosen='landscape'
+    return validate({'description':values[0],'prompt':values[1],'slug':slug},chosen)
 
 def plan(d,keys,fail,emit=None):
-    payload={'brief':d['prompt'],'canvas':d['aspect']}
+    req_aspect=d.get('aspect') or 'landscape'
+    is_auto=req_aspect=='auto'
+    payload={'brief':d['prompt'],'canvas':'auto (choose landscape, portrait, or square best fitting the subject and viewing context; return your choice as the 4th string in the JSON array)' if is_auto else req_aspect}
     if d.get('avoid'):
         payload['variation_instruction']='The user clicked retry on the same creative brief and wants a distinctly different visual prompt, composition angle, lighting mood, and detail phrasing while staying faithful to the brief. Do not repeat these prior versions:'
         payload['previous_versions']=d['avoid']
     base_parts=[{'text':json.dumps(payload,ensure_ascii=False)}]
-    gen_cfg={'responseMimeType':'application/json','responseSchema':{'type':'ARRAY','items':{'type':'STRING'},'minItems':2,'maxItems':3},'thinkingConfig':{'thinkingLevel':'MEDIUM'},'maxOutputTokens':16384}
+    max_items=4 if is_auto else 3
+    gen_cfg={'responseMimeType':'application/json','responseSchema':{'type':'ARRAY','items':{'type':'STRING'},'minItems':2,'maxItems':max_items},'thinkingConfig':{'thinkingLevel':'MEDIUM'},'maxOutputTokens':16384}
     if d.get('avoid'):gen_cfg['temperature']=0.95
+    auto_hint=' When canvas is auto, add a fourth string choosing exactly one of "landscape", "portrait", or "square" (use portrait for vertical/mobile/poster/tall subjects, landscape for cinematic/wide scenes, square for centered emblem/avatar compositions).' if is_auto else ''
     body={'systemInstruction':{'parts':[{'text':
         'You are an art director writing one precise prompt for a text-to-image model (Nano Banana). '
-        'Return one JSON array with three strings: first a rich, detailed readable Chinese description without character count limits, second a thorough, richly elaborated coherent English visual prompt without word count limits, and third a short 2-3 word lowercase English hyphenated filename slug (max 24 chars, a-z and hyphens only, e.g. tea-house). '
+        'Return one JSON array with three strings: first a rich, detailed readable Chinese description without character count limits, second a thorough, richly elaborated coherent English visual prompt without word count limits, and third a short 2-3 word lowercase English hyphenated filename slug (max 24 chars, a-z and hyphens only, e.g. tea-house). ' + auto_hint +
         'Preserve the user’s subject, count, relationships, style, setting and constraints. Elaborate subject appearance and action, '
         'spatial arrangement, foreground/background, composition, viewpoint, lighting, color palette, material texture and atmosphere. '
         'Describe one still image, not a video or shot sequence. Use concrete visible details rather than quality-tag lists. '
@@ -42,13 +58,12 @@ def plan(d,keys,fail,emit=None):
         try:
             raw=director.generate(url,keys/'vertex-api-key',body,partial if emit else None)
             values=json.loads(raw)
-            if not isinstance(values,list) or not 2<=len(values)<=3:
+            if not isinstance(values,list) or not 2<=len(values)<=max_items:
                 if director.REFUSAL_RE.search(raw):raise director.BlockedError('MODEL_REFUSAL')
                 raise ValueError('invalid image plan')
             if director.REFUSAL_RE.search(str(values[0])) or (len(str(values[1]).strip())<200 and director.REFUSAL_RE.search(str(values[1]))):
                 raise director.BlockedError('MODEL_REFUSAL')
-            slug=values[2] if len(values)==3 and isinstance(values[2],str) else ''
-            return validate({'description':values[0],'prompt':values[1],'slug':slug},d['aspect'])
+            return _extract_result(values,req_aspect,d.get('prompt',''))
         except director.BlockedError as e:
             print(f'director blocked model={MODEL} reason={e.reason}',flush=True)
             fail(422,'创意触发了模型安全策略限制（如露骨或敏感描写），未生成画面描述；请调整措辞后重试。')
@@ -68,9 +83,8 @@ def plan(d,keys,fail,emit=None):
                     fb=director._call_vertex_fallbacks(keys,body,(lambda r_:partial(director.preview(r_))) if emit else None,preferred_model=MODEL,thinking_level='MEDIUM')
                     if fb:
                         values=json.loads(fb)
-                        if isinstance(values,list) and 2<=len(values)<=3:
-                            slug=values[2] if len(values)==3 and isinstance(values[2],str) else ''
-                            return validate({'description':values[0],'prompt':values[1],'slug':slug},d['aspect'])
+                        if isinstance(values,list) and 2<=len(values)<=max_items:
+                            return _extract_result(values,req_aspect,d.get('prompt',''))
                 except Exception:pass
             if e.code in (429,500,502,503,504) and attempt<2:
                 wait=e.headers.get('Retry-After','') if e.headers else ''
@@ -81,9 +95,8 @@ def plan(d,keys,fail,emit=None):
                     fb=director._call_vertex_fallbacks(keys,body,(lambda r_:partial(director.preview(r_))) if emit else None,preferred_model=MODEL,thinking_level='MEDIUM')
                     if fb:
                         values=json.loads(fb)
-                        if isinstance(values,list) and 2<=len(values)<=3:
-                            slug=values[2] if len(values)==3 and isinstance(values[2],str) else ''
-                            return validate({'description':values[0],'prompt':values[1],'slug':slug},d['aspect'])
+                        if isinstance(values,list) and 2<=len(values)<=max_items:
+                            return _extract_result(values,req_aspect,d.get('prompt',''))
                 except Exception:pass
             fail(503,f'Hydrogen 请求未成功（{e.code}），请稍后重试。')
         except director.StreamTransientError as e:
@@ -93,9 +106,8 @@ def plan(d,keys,fail,emit=None):
                     fb=director._call_vertex_fallbacks(keys,body,(lambda r_:partial(director.preview(r_))) if emit else None,preferred_model=MODEL,thinking_level='MEDIUM')
                     if fb:
                         values=json.loads(fb)
-                        if isinstance(values,list) and 2<=len(values)<=3:
-                            slug=values[2] if len(values)==3 and isinstance(values[2],str) else ''
-                            return validate({'description':values[0],'prompt':values[1],'slug':slug},d['aspect'])
+                        if isinstance(values,list) and 2<=len(values)<=max_items:
+                            return _extract_result(values,req_aspect,d.get('prompt',''))
                 except Exception:pass
             fail(503,'Hydrogen 输出流中断，请稍后重试。')
         except (TimeoutError,urllib.error.URLError):

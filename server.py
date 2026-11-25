@@ -339,8 +339,9 @@ def run_planner(images=False):
     eng=(r['engine'] if 'engine' in r.keys() else None) or 'auto'
     wait_target={'api':'Gemini API','gemini':'Gemini API','openai':'OpenAI','h3':'GPU'}.get(eng,'Flow' if r['renderer']=='flow' else 'GPU')
     plan_slug=media.sanitize_slug(str(result.get('slug') or '')) or None
+    plan_aspect=result.get('aspect') if result.get('aspect') in image_director.SIZES else None
     with db() as c:
-     c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route=?,director_model=?,slug=COALESCE(NULLIF(slug,''),?),state='queued',updated=?,message=? WHERE id=? AND state='planning'",(pack(result['shots']),qual,result['route'],result['model'],plan_slug,now(),'创作描述已完成，等待 '+wait_target,r['id']))
+     c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route=?,director_model=?,slug=COALESCE(NULLIF(slug,''),?),aspect=CASE WHEN aspect='auto' AND ? IS NOT NULL THEN ? ELSE aspect END,state='queued',updated=?,message=? WHERE id=? AND state='planning'",(pack(result['shots']),qual,result['route'],result['model'],plan_slug,plan_aspect,plan_aspect,now(),'创作描述已完成，等待 '+wait_target,r['id']))
      usage_ledger.record(c,action='plan_image' if images else 'plan_video',job_id=r['id'],visitor=r['visitor'],client_ip=r['client_ip'],user_id=r['user_id'],**u_meta)
     if not plan_slug:slug_wake.set()
     print('director model=%s first_s=%s total_s=%.3f shots=%d'%(result['model'],first,time.monotonic()-start,len(result['shots'])),flush=True)
@@ -407,8 +408,9 @@ def _prompt_cache_key(action,d,data=None):
    else:ref_digests.append(rid)
   parent=d.get('parent_angle') if isinstance(d.get('parent_angle'),dict) else None
   key_obj={
-   'v':2,'action':'inspire','model':director.INSPIRE_MODEL,
+   'v':3,'action':'inspire','model':director.INSPIRE_MODEL,
    'brief':str(d.get('brief') or d.get('idea') or '').strip(),
+   'aspect':str(d.get('aspect') or 'auto').strip().lower(),
    'style':str(d.get('style') or '').strip(),
    'steer':str(d.get('steer') or '').strip(),
    'lang':'en' if str(d.get('lang') or '').strip().lower().startswith('en') else 'zh',
@@ -815,7 +817,7 @@ class Handler(BaseHTTPRequestHandler):
    elif p=='/api/draft' and self.command=='POST':
     if not isinstance(d.get('shots',[]),list):fail(400,'分镜有误')
     eng_v=d.get('engine') if d.get('engine') in (*VIDEO_ENGINES,*IMAGE_ENGINES) else 'auto'
-    draft={'kind':'image' if d.get('kind')=='image' else 'video','engine':eng_v,'aspect':d.get('aspect') if d.get('aspect') in image_director.SIZES else 'landscape','precision':'quantized','audio_mode':d.get('audio_mode') if d.get('audio_mode') in ('auto','original','continuous') else 'auto','quality':d.get('quality') if d.get('quality') in ('fast','hd','hd_fast','standard') else 'hd_fast','parent':s(d.get('parent'),100),'route':d.get('route') if d.get('route') in ('continuous','story','dialogue','mood') else 'story','prompt':s(d.get('prompt'),8000),'seconds':d.get('seconds') if type(d.get('seconds')) is int and d['seconds'] in director.ALLOWED_SECONDS else 15,'shots':[{'prompt':s(i.get('prompt'),40000),'seconds':i.get('seconds') if i.get('seconds') in (5,10,15) else 15} for i in d.get('shots',[])[:12] if isinstance(i,dict)]}
+    draft={'kind':'image' if d.get('kind')=='image' else 'video','engine':eng_v,'aspect':d.get('aspect') if d.get('aspect') in ('auto',*image_director.SIZES) else 'auto','precision':'quantized','audio_mode':d.get('audio_mode') if d.get('audio_mode') in ('auto','original','continuous') else 'auto','quality':d.get('quality') if d.get('quality') in ('fast','hd','hd_fast','standard') else 'hd_fast','parent':s(d.get('parent'),100),'route':d.get('route') if d.get('route') in ('continuous','story','dialogue','mood') else 'story','prompt':s(d.get('prompt'),8000),'seconds':d.get('seconds') if type(d.get('seconds')) is int and d['seconds'] in director.ALLOWED_SECONDS else 15,'shots':[{'prompt':s(i.get('prompt'),40000),'seconds':i.get('seconds') if i.get('seconds') in (5,10,15) else 15} for i in d.get('shots',[])[:12] if isinstance(i,dict)]}
     c.execute('INSERT INTO drafts VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated=excluded.updated',(pack(draft),now()));out={'ok':True}
    elif mc and self.command=='GET':
     r=c.execute('SELECT * FROM jobs WHERE id=?',(mc[1],)).fetchone()
@@ -823,7 +825,7 @@ class Handler(BaseHTTPRequestHandler):
     out={'job':jobrow(r,c=c)}
    elif p=='/api/create' and self.command=='POST':
     kind=d.get('kind','video');aspect=d.get('aspect','landscape')
-    if kind not in ('video','image') or aspect not in image_director.SIZES:fail(400,'无效的创作类型或画幅')
+    if kind not in ('video','image') or aspect not in ('auto',*image_director.SIZES):fail(400,'无效的创作类型或画幅')
     if kind=='video' and d.get('precision') not in (None,'quantized'):fail(400,'视频生成仅使用量化版模型')
     engine=d.get('engine') or 'auto'
     if engine not in (IMAGE_ENGINES if kind=='image' else VIDEO_ENGINES):fail(400,'无效的生成引擎')
@@ -862,7 +864,7 @@ class Handler(BaseHTTPRequestHandler):
     if not brief or type(sec) is not int or not (sec==0 if kind=='image' else (3<=sec<=120 if custom_shots else sec in director.ALLOWED_SECONDS)) or not re.fullmatch(r'[a-zA-Z0-9-]{16,100}',req):fail(400,'请输入创意，并选择 10 至 120 秒（5 秒一档）。')
     r=c.execute('SELECT * FROM jobs WHERE request=?',(req,)).fetchone()
     if r and visitor and r['visitor']!=visitor:fail(409,'请求编号不可用。')
-    if r and ((r['precision'] or 'quantized')!=mode or (r['engine'] or 'auto')!=engine or r['brief']!=brief or r['seconds']!=sec or r['parent']!=parent or (kind=='image' and r['aspect']!=aspect) or (raw_am is not None and (r['audio_mode'] or 'auto')!=raw_am) or (explicit_q is not None and r['state']=='planning' and r['quality']!=explicit_q)):fail(409,'同一请求编号的内容不同')
+    if r and ((r['precision'] or 'quantized')!=mode or (r['engine'] or 'auto')!=engine or r['brief']!=brief or r['seconds']!=sec or r['parent']!=parent or (aspect!='auto' and r['aspect']!=aspect) or (raw_am is not None and (r['audio_mode'] or 'auto')!=raw_am) or (explicit_q is not None and r['state']=='planning' and r['quality']!=explicit_q)):fail(409,'同一请求编号的内容不同')
     if not r:
      if c.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('planning','queued','running')").fetchone()[0]>=MAX_PENDING:fail(429,'队列已满，请稍后再试')
      if visitor:
@@ -895,8 +897,9 @@ class Handler(BaseHTTPRequestHandler):
      c.execute("INSERT INTO jobs(precision,visitor,client_ip,id,request,parent,brief,prompt,seconds,state,progress,shots,message,created,updated) VALUES(?,?,?,?,?,?,?,?,?,'planning',0,'[]','已收到创意，等待编排',?,?)",(mode,visitor,req_ip,jid,req,parent,brief,prompt,sec,now(),now()))
      c.execute('UPDATE jobs SET total_seconds=?,audio_mode=?,quality=?,aspect=?,renderer=?,engine=?,note=?,frame=?,refs=?,slug=? WHERE id=?',(total,raw_am,explicit_q,aspect,rd,engine,note,frame,pack(rl) if rl else None,job_slug,jid))
      if kind=='image' and (rl or d.get('direct') is True):
+      eff_asp=aspect if aspect in image_director.SIZES else ('portrait' if re.search(r'9:16|3:4|竖屏|竖图|竖版|抖音|小红书|portrait',brief,re.I) else ('square' if re.search(r'1:1|方图|方形|square',brief,re.I) else 'landscape'))
       wmsg='等待 ' + ({'gemini':'Gemini API','openai':'OpenAI','flow':'Flow'}.get(engine,'OpenAI' if fs['image_openai'] else 'Gemini API' if fs['image_gemini'] else 'Flow')) + ' 生成'
-      c.execute("UPDATE jobs SET state='queued',route='image',shots=?,message=? WHERE id=?",(pack([{'prompt':brief,'h3_prompt':brief,'seconds':0}]),wmsg,jid))
+      c.execute("UPDATE jobs SET state='queued',route='image',aspect=?,shots=?,message=? WHERE id=?",(eff_asp,pack([{'prompt':brief,'h3_prompt':brief,'seconds':0}]),wmsg,jid))
      elif custom_shots:
       if frame and not custom_shots[0].get('frame'):custom_shots[0]['frame']=frame
       if rl:

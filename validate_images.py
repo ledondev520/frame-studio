@@ -27,6 +27,13 @@ def run():
    assert req('create',data,cookie)[0]['job']['id']==j['id']
    req('create',{**data,'aspect':'portrait'},cookie,status=409)
    req('create',{**data,'aspect':'bad'},cookie,status=400)
+   j_auto=req('create',{'kind':'image','prompt':'手机竖屏绿茶海报','aspect':'auto','direct':True,'request_id':uuid.uuid4().hex},cookie)[0]['job']
+   assert j_auto['aspect']=='portrait',j_auto
+   j_vauto=req('create',{'kind':'video','prompt':'晨雾茶园','seconds':10,'aspect':'auto','request_id':uuid.uuid4().hex},cookie)[0]['job']
+   assert j_vauto['aspect']=='auto',j_vauto
+   j_vport=req('create',{'kind':'video','prompt':'晨雾茶园','seconds':10,'aspect':'portrait','request_id':uuid.uuid4().hex},cookie)[0]['job']
+   assert j_vport['aspect']=='portrait',j_vport
+   with server.db() as c:c.execute('DELETE FROM jobs WHERE id IN (?,?,?)',(j_auto['id'],j_vauto['id'],j_vport['id']))
    req('creation/'+j['id'],cookie=other,status=404)
    with server.db() as c:
     c.execute("UPDATE jobs SET state='queued',shots=?,quality='standard',audio_mode='original' WHERE id=?",(json.dumps([{'prompt':'茶馆','h3_prompt':'A quiet teahouse','width':2048,'height':1536,'seconds':0}]),j['id']))
@@ -51,10 +58,12 @@ def run():
    st=req('state',cookie=cookie)[0]
    assert st['job_totals']=={'video':95,'image':1},st['job_totals']
    assert any(x['id']==j['id'] and x['kind']=='image' for x in st['jobs']),'Video jobs must never crowd out image jobs'
-   from image_director import validate
+   from image_director import validate, _extract_result
    for aspect,size in {'landscape':(2048,1536),'portrait':(1536,2048),'square':(2048,2048)}.items():
     shot=validate({'description':'茶馆','prompt':'A detailed visual scene. '*15},aspect)['shots'][0]
     assert (shot['width'],shot['height'])==size
+   auto_res=_extract_result(['竖屏茶饮','A detailed vertical scene. '*15,'tea-bottle','portrait'],'auto','茶饮')
+   assert auto_res['aspect']=='portrait' and (auto_res['shots'][0]['width'],auto_res['shots'][0]['height'])==(1536,2048)
    for bad in ({},{'description':'茶馆','prompt':'short'},{'description':'茶馆','prompt':42}):
     try:validate(bad,'square')
     except ValueError:pass

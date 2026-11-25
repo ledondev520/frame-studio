@@ -260,7 +260,7 @@ $('submit').onclick = async () => {
       prompt,
       kind: creationKind,
       engine: activeEngine(),
-      aspect: imageAspect,
+      aspect: creationKind === 'image' ? imageAspect : (imageAspect === 'square' ? 'auto' : imageAspect),
       precision: modelMode,
       ...(creationKind === 'image' ? {} : { quality: videoQuality }),
       ...refPayload,

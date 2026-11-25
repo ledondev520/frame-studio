@@ -439,7 +439,13 @@ def continues(job, shots, ix):
 def process_video(job, scratch, profile=None, home=None, force_api=False, overflow_reason=''):
     jid, shots, fp = job['id'], json.loads(job['shots']), checkpoints.spec(job)
     eng = job_engine(job)
-    aspect = '9:16' if re.search(r'竖屏|9:16|portrait', job['brief'] or job['prompt'], re.I) else '16:9'
+    raw_aspect = ((job['aspect'] if 'aspect' in job.keys() else None) or '').strip().lower()
+    if raw_aspect == 'portrait':
+        aspect = '9:16'
+    elif raw_aspect == 'landscape':
+        aspect = '16:9'
+    else:
+        aspect = '9:16' if re.search(r'竖屏|竖版|9:16|抖音|小红书|portrait', job['brief'] or job['prompt'], re.I) else '16:9'
     for ix, shot in enumerate(shots):
         clip = checkpoints.path(server.DATA, jid, ix, fp)
         if have(job, ix, clip):
@@ -468,7 +474,10 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
     out = scratch / 'image.png'
     prompt = shot.get('h3_prompt') or shot['prompt']   # the director's English visual prompt, or the edit instruction; every renderer gets this same text
     files = ref_files(json.loads(job['refs'] or '[]'))
-    aspect = RATIOS.get(job['aspect'] or 'landscape', '4:3')
+    raw_aspect = ((job['aspect'] if 'aspect' in job.keys() else None) or '').strip().lower()
+    if raw_aspect not in RATIOS:
+        raw_aspect = 'portrait' if re.search(r'竖屏|竖图|竖版|9:16|3:4|抖音|小红书|portrait', prompt, re.I) else ('square' if re.search(r'1:1|方图|方形|square', prompt, re.I) else 'landscape')
+    aspect = RATIOS.get(raw_aspect, '4:3')
     eng = job_engine(job)
     by, name, note = 'Google Flow', None, ''
     if eng in ('gemini', 'openai') or force_api:

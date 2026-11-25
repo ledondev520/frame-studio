@@ -265,6 +265,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
     const payload = {
       brief,
       lang,
+      aspect: imageAspect,
       style: ($('styleAnchorInput')?.value || topic.styleAnchor || '').trim(),
       refs: branchRefs.slice(0, 4),
       existing_titles: existingTitles,
@@ -396,7 +397,9 @@ async function generateDirectionImage(dir) {
     return;
   }
   const fullPrompt = combineWithStyle(topic.styleAnchor, basePrompt).slice(0, 8000);
-  const aspect = inferAspectFromStyle(topic.styleAnchor + ' ' + basePrompt) || imageAspect;
+  const aspect = imageAspect !== 'auto'
+    ? imageAspect
+    : (inferAspectFromStyle(topic.styleAnchor + ' ' + basePrompt) || 'auto');
   const refIds = (topic.refs || []).map(r => r.id).slice(0, 4);
 
   busyDirActions.add(key);
@@ -505,10 +508,17 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
     }
 
     const useTopicRefs = !frameId && videoEngine !== 'h3' && topicRefIds.length > 0;
+    const vidAspect = (imageAspect === 'landscape' || imageAspect === 'portrait')
+      ? imageAspect
+      : (() => {
+          const inf = inferAspectFromStyle(topic.styleAnchor + ' ' + basePrompt);
+          return (inf === 'portrait' || inf === 'landscape') ? inf : 'auto';
+        })();
     const makePayload = includeRefs => ({
       prompt: fullPrompt,
       kind: 'video',
       engine: videoEngine,
+      aspect: vidAspect,
       quality: videoQuality,
       precision: modelMode,
       seconds: sec,
