@@ -210,7 +210,7 @@ def _call_vertex_fallbacks(keys, body, on_raw=None, on_thought=None, preferred_m
     if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
         for loc, fb_model, use_thinking in VERTEX_FALLBACKS:
             try:
-                return _call_vertex_model(proj, key_path, fb_model, body, on_raw, on_thought, with_thinking=use_thinking, location=loc)
+                return _call_vertex_model(proj, key_path, fb_model, body, on_raw, on_thought, with_thinking=use_thinking, location=loc, thinking_level=thinking_level or 'LOW')
             except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
                 continue
     return _call_gemini_text(body, on_raw, on_thought)
