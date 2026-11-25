@@ -1,4 +1,4 @@
-"""Image APIs (Vertex AI Nano Banana 2.1 -> Gemini API Nano Banana 2.1 -> OpenAI GPT Image 2.6) plus shared Vertex OAuth2 helper.
+"""Image APIs (OpenAI GPT Image 2.6 -> Vertex AI Nano Banana 2.1 -> Gemini API Nano Banana 2.1) plus shared Vertex OAuth2 helper.
 The same prompt and reference images go to every step. Keys come from the environment or key files, travel only as request headers,
 and are scrubbed from every message that leaves here."""
 import base64, json, os, re, subprocess, threading, time, urllib.error, urllib.request, uuid
@@ -356,8 +356,8 @@ def save_png(source, out):
         subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-i', str(source),
                         '-frames:v', '1', str(out)], check=True, capture_output=True)
 
-def render(prompt, aspect, refs, out, providers=('vertex', 'gemini', 'openai')):
-    """Try providers in order (default Vertex AI -> Gemini API -> OpenAI). Writes a PNG to `out`; returns (renderer display name, trail).
+def render(prompt, aspect, refs, out, providers=('openai', 'vertex', 'gemini')):
+    """Try providers in order (default OpenAI -> Vertex AI -> Gemini API). Writes a PNG to `out`; returns (renderer display name, trail).
     Raises Failed when none could."""
     steps = {'vertex': vertex_image, 'gemini': gemini, 'openai': openai}
     trail = []

@@ -494,7 +494,7 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
     eng = job_engine(job)
     by, name, note = 'Google Flow', None, ''
     if eng in ('gemini', 'openai') or force_api:
-        providers = (eng,) if eng in ('gemini', 'openai') else ('vertex', 'gemini', 'openai')
+        providers = (eng,) if eng in ('gemini', 'openai') else ('openai', 'vertex', 'gemini')
         msg = overflow_reason or f'正在通过 {imgapi.NAMES.get(eng, imgapi.NAMES[providers[0]])} 生成图片'
         beat(job, 25, msg)
         try:
@@ -646,7 +646,7 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             return None
         vid_api_name = videoapi.VERTEX_NAME if has_v_vid else videoapi.NAME
         if api_only and eng == 'auto':
-            gpu_label = (imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini'] if has_gem else imgapi.NAMES['openai']) if r['precision'] == 'image-bf16' else vid_api_name
+            gpu_label = (imgapi.NAMES['openai'] if has_oai else imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini']) if r['precision'] == 'image-bf16' else vid_api_name
         else:
             gpu_label = (imgapi.NAMES[eng] if eng in ('gemini', 'openai') else IMAGE_NAME) if r['precision'] == 'image-bf16' else (vid_api_name if eng == 'api' else VIDEO_NAME)
         c.execute("UPDATE jobs SET state='running',message=?,progress=0,wid=?,gpu=?,lease=?,deadline=?,updated=?,tries=tries+1 WHERE id=? AND state='queued' AND renderer='flow'",
