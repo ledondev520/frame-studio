@@ -581,11 +581,21 @@ def _partial_inspire_snapshot(raw):
 
 
 def _call_text_model(keys, body, on_raw=None, on_thought=None):
-    """Use Vertex API key (same key as director.plan) when present, falling back to high-quota Vertex GA models & GEMINI_API_KEY on 429/5xx."""
+    """Prefer multi-key Gemini Developer API pool (>=2 keys) for Gemini 4 Neon, falling back to Vertex and single-key order."""
     import imgapi
     key_path = Path(keys) / 'vertex-api-key'
     proj = _resolve_project(keys)
-    has_gkeys = bool(imgapi.sticky_gemini_keys())
+    gkeys = imgapi.sticky_gemini_keys()
+    has_gkeys = bool(gkeys)
+    # When a multi-key Gemini API pool is configured, hit Gemini 4 Neon directly on the pool first
+    # to avoid Vertex 429/timeout cold stalls, keeping Vertex as automatic fallback.
+    if len(gkeys) >= 2:
+        try:
+            direct = _call_gemini_text(body, on_raw, on_thought, model_name=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
+            if direct is not None:
+                return direct
+        except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
+            pass
     if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
         if _vertex_cooled(INSPIRE_MODEL) and has_gkeys:
             fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)

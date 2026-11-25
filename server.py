@@ -697,7 +697,7 @@ class Handler(BaseHTTPRequestHandler):
    if self.headers.get('Accept')!='application/x-ndjson':
     director.pop_usage();res=director.inspire(d,KEYS,fail,data=DATA);_log_inspire(res,int((time.monotonic()-t_insp)*1000));return self.send(200,res)
    import inspire_fast
-   inspire_fast.stream_inspire(self,d,KEYS,DATA,db,fail,pack,Problem,_log_inspire,vis_log,req_ip,t_insp)
+   inspire_fast.stream_inspire(self,d,KEYS,DATA,db,fail,pack,Problem,_log_inspire,vis_log,req_ip,t_insp,cache_key=ck,cache_ttl=PROMPT_CACHE_TTL)
    return
   if p=='/api/inspire/prompts' and self.command=='POST':
    req_ip=self.headers.get('X-Real-IP') or self.client_address[0]

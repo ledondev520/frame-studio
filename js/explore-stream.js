@@ -81,16 +81,18 @@ function updateStreamBar() {
 }
 
 function buildStreamingCard(item, idx, isLast) {
+  const ready = Boolean(item._ready);
+  const live = !ready && isLast;
   const card = tx('article', '', 'angleCard isStreaming');
   const head = tx('div', '', 'angleHead');
   const tags = tx('div', '', 'angleTags');
   tags.append(tx('span', item.tag || L(`方向 ${idx + 1}`, `Angle ${idx + 1}`), 'angleTag'));
   if (item.recommended_seconds) tags.append(tx('span', `${item.recommended_seconds}s`, 'angleSec'));
-  head.append(tags, tx('span', isLast ? L('生成中…', 'Streaming…') : L('已成型', 'Ready'), 'streamBadge'));
+  head.append(tags, tx('span', live ? L('生成中…', 'Streaming…') : L('已成型', 'Ready'), 'streamBadge'));
   card.append(head);
 
   if (item.title) {
-    const h = tx('h4', item.title, 'angleTitle' + (isLast && !item.why_unexpected ? ' streamCaret' : ''));
+    const h = tx('h4', item.title, 'angleTitle' + (live && !item.why_unexpected ? ' streamCaret' : ''));
     card.append(h);
   } else {
     const sk = tx('div', '', 'streamSkelLine');
@@ -100,7 +102,7 @@ function buildStreamingCard(item, idx, isLast) {
   }
 
   if (item.why_unexpected) {
-    card.append(tx('p', item.why_unexpected, 'angleWhy' + (isLast && !item.visual_metaphor ? ' streamCaret' : '')));
+    card.append(tx('p', item.why_unexpected, 'angleWhy' + (live && !item.visual_metaphor ? ' streamCaret' : '')));
   } else if (item.title) {
     const sk = tx('div', '', 'streamSkelLine');
     sk.style.width = '92%';
@@ -110,10 +112,10 @@ function buildStreamingCard(item, idx, isLast) {
   if (item.visual_metaphor || item.hook_line) {
     const vBox = tx('div', '', 'angleVisualBox');
     if (item.visual_metaphor) {
-      vBox.append(tx('p', item.visual_metaphor, 'angleVisual' + (isLast && !item.hook_line ? ' streamCaret' : '')));
+      vBox.append(tx('p', item.visual_metaphor, 'angleVisual' + (live && !item.hook_line ? ' streamCaret' : '')));
     }
     if (item.hook_line) {
-      vBox.append(tx('blockquote', L(`“${item.hook_line}”`, `"${item.hook_line}"`), 'angleHook' + (isLast ? ' streamCaret' : '')));
+      vBox.append(tx('blockquote', L(`“${item.hook_line}”`, `"${item.hook_line}"`), 'angleHook' + (live ? ' streamCaret' : '')));
     }
     card.append(vBox);
   } else if (item.why_unexpected) {
