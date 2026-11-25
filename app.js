@@ -361,6 +361,7 @@ let jobsMsgTimer = null;
 let boardJob = null;
 let boardJobId = '';
 let boardManual = null;
+let sessionBoardJobId = '';
 
 function localRead(k, fallback) {
   try {
@@ -632,26 +633,307 @@ function modelBadgeEl(raw, cls = 'micro', fallbackText = '') {
   return el;
 }
 
-function cleanUserStatus(raw) {
+function cleanUserStatus(raw, opts = {}) {
   let s = String(raw || '').trim();
   if (!s) return '';
-  if (/^(?:已直连|等待)\s*(?:Flow|Gemini\s*API|OpenAI|图像\s*API)\s*生成/i.test(s)) {
+
+  // Strip internal unconfigured-provider noise when combined with real notes
+  const parts = s.split(/[；;]+/).map(p => p.trim()).filter(Boolean);
+  if (parts.length > 1) {
+    const filtered = parts.filter(p => !/回退未配置/.test(p));
+    if (filtered.length) s = filtered.join('；');
+  }
+  if (opts.forNote && /^[^；;]*回退未配置（[^）]*）$/.test(s)) return '';
+
+  // Detect compound fallback suffixes (e.g. "...，已自动回退 H3 GPU")
+  let suffixZh = '';
+  let suffixEn = '';
+  const gpuFb = /[，,]\s*已自动回退\s*H3\s*GPU\s*$/i;
+  const apiFb = /[，,]\s*已自动切换\s*Gemini\s*视频\s*API\s*$/i;
+  const modelFb = /[，,]\s*已自动改用\s*([^（(]+)(?:（[^）]*）)?\s*$/i;
+  const resubmitSuffix = /[；;，,]\s*请重新提交[。.]?\s*$/;
+
+  if (gpuFb.test(s)) {
+    suffixZh = '，已自动切换至 H3 GPU 生成';
+    suffixEn = ', automatically switched to H3 GPU';
+    s = s.replace(gpuFb, '').trim();
+  } else if (apiFb.test(s)) {
+    suffixZh = '，已自动切换至备用视频通道';
+    suffixEn = ', automatically switched to backup video engine';
+    s = s.replace(apiFb, '').trim();
+  } else if (modelFb.test(s)) {
+    const mName = displayModelName(modelFb.exec(s)?.[1] || '');
+    suffixZh = mName ? `，已自动切换至 ${mName} 生成` : '，已自动切换至备用引擎生成';
+    suffixEn = mName ? `, automatically switched to ${mName}` : ', automatically switched to backup engine';
+    s = s.replace(modelFb, '').trim();
+  }
+  const hadResubmit = resubmitSuffix.test(s);
+  if (hadResubmit) s = s.replace(resubmitSuffix, '').trim();
+
+  const withSuffix = (zh, en, zhFallback, enFallback) => {
+    if (suffixZh || suffixEn) {
+      return L((zhFallback || zh).replace(/[。！？.!?]+$/, '') + suffixZh, (enFallback || en).replace(/[.!?]+$/, '') + suffixEn);
+    }
+    if (hadResubmit) {
+      return L(zh.replace(/[。！？]+$/, '') + '，请重新提交。', en.replace(/[.!?]+$/, '') + '. Please submit again.');
+    }
+    return L(zh, en);
+  };
+
+  // Running / queued status phrases
+  if (/^(?:已直连|等待)\s*(?:Flow|Gemini\s*API|OpenAI|图像\s*API)\s*生成/i.test(s) || /^已保存[，,]\s*等待/.test(s)) {
     return L('排队生成中…', 'Queued…');
   }
-  if (/^(?:创作描述已完成|分镜已就绪)[，,]\s*等待\s*(?:Flow|Gemini\s*API|OpenAI)/i.test(s)) {
+  if (/^(?:创作描述已完成|分镜已就绪)[，,]\s*等待/i.test(s)) {
     return L('分镜已就绪，排队生成中…', 'Storyboard ready, queued…');
   }
-  if (/^Flow\s*正在生成图片/i.test(s)) return L('正在生成图片…', 'Rendering image…');
-  if (/^Flow\s*不可用[，,]?\s*改用图像\s*API\s*生成/i.test(s)) return L('正在生成图片…', 'Rendering image…');
+  if (/^(?:Flow\s*)?正在(?:通过\s*[^生]+)?生成图片/i.test(s) || /^Flow\s*不可用[，,]?\s*改用图像\s*API\s*生成/i.test(s)) {
+    return L('正在生成图片…', 'Rendering image…');
+  }
+  if (/正在(?:通过\s*[^生]+)?生成\s*$/i.test(s) || /^Flow\s*不可用[，,]?\s*正在通过/i.test(s)) {
+    return L('正在生成中…', 'Rendering…');
+  }
+  if (/已领取任务/.test(s)) return L('已接单，即将开始…', 'Accepted, starting…');
+  const shotGenM = /正在生成第\s*(\d+)\s*\/\s*(\d+)\s*镜/.exec(s);
+  if (shotGenM) return L(`正在生成第 ${shotGenM[1]}/${shotGenM[2]} 镜…`, `Rendering shot ${shotGenM[1]}/${shotGenM[2]}…`);
+  const shotHaveM = /已有第\s*(\d+)\s*\/\s*(\d+)\s*镜/.exec(s);
+  if (shotHaveM) return L(`已复用第 ${shotHaveM[1]}/${shotHaveM[2]} 镜`, `Reused shot ${shotHaveM[1]}/${shotHaveM[2]}`);
+  if (/正在拼接成片/.test(s)) return L('正在拼接成片…', 'Stitching final video…');
+  if (/图片已生成[，,]?\s*正在保存/.test(s)) return L('图片已生成，正在保存…', 'Image rendered, saving…');
+  if (/^已完成/.test(s)) return L('已完成', 'Completed');
+  if (/^已取消$/.test(s)) return L('已取消', 'Cancelled');
+
+  // Seam & audio continuity notes
+  const seamOkM = /衔接检查[：:]\s*(\d+)\s*处接缝平滑/.exec(s);
+  if (seamOkM) return L(`衔接检查：${seamOkM[1]} 处镜头接缝平滑`, `Seam check: ${seamOkM[1]} smooth transition(s)`);
+  const seamJumpM = /衔接检查[：:]\s*第\s*([^处]+)处接缝检测到明显跳变/.exec(s);
+  if (seamJumpM) return L(`衔接检查：第 ${seamJumpM[1].trim()} 处镜头衔接有轻微跳变`, `Seam check: noticeable jump at cut ${seamJumpM[1].trim()}`);
+  if (/衔接检查未能完成/.test(s)) return L('画面衔接检查未完成（不影响成片播放）', 'Seam check skipped (video playback unaffected)');
+  if (/没有可靠节拍/.test(s)) return L('配乐未检测到固定节拍，已按音色自动平滑衔接', 'No fixed beat detected; music looped smoothly by timbre');
+
+  // High-priority semantic error categories (catches English upstream dumps & Chinese backend messages alike)
+  if (/safety|prohibited|content[_ -]?policy|moderation|policy\s*violation|violated.*policy|filtered\s+out|blocked\s+by|unsafe|harmful|nsfw|recitation|拒绝了这段内容|安全策略|安全审核/i.test(s)) {
+    return withSuffix(
+      '内容未通过安全审核，请调整画面或台词描述后重试。',
+      'Blocked by content safety policy. Please adjust the prompt and retry.',
+      '内容未通过安全审核',
+      'Blocked by content safety policy'
+    );
+  }
+  if (/排回队尾/.test(s)) {
+    return withSuffix(
+      '当前生成通道繁忙，已自动排回队尾等待重试。',
+      'Generation engine is busy; automatically requeued for retry.',
+      '当前通道繁忙',
+      'Generation engine busy'
+    );
+  }
+  const pendCapM = /已有\s*(\d+)\s*个任务等待或生成/.exec(s);
+  if (pendCapM) {
+    return L(`已有 ${pendCapM[1]} 个任务正在排队或生成，请等完成后再提交。`, `You already have ${pendCapM[1]} active or queued tasks. Please wait for one to finish.`);
+  }
+  if (/本小时提交较多/.test(s)) return L('当前提交较频繁，请稍后再试。', 'Too many submissions this hour. Please try again later.');
+  if (/队列已满/.test(s)) return L('当前队列已满，请稍后再试。', 'Queue is currently full. Please try again shortly.');
+  if (/保存主题过于频繁/.test(s)) return L('保存过于频繁，请稍后再试。', 'Saving too frequently. Please wait a moment.');
+  if (/尝试过多|申请过于频繁/.test(s)) return L('操作过于频繁，请稍后再试。', 'Too many attempts. Please try again later.');
+  if (/HTTP\s*429|\b429\b|rate[_ -]?limit|too many requests|resource[_ -]?exhausted|insufficient[_ -]?quota|quota|billing|limit reached|繁忙/i.test(s)) {
+    return withSuffix(
+      '当前生成服务繁忙或额度受限，请稍后重试。',
+      'Generation service is busy or rate-limited. Please try again shortly.',
+      '当前通道繁忙或额度受限',
+      'Generation engine busy or rate-limited'
+    );
+  }
+
+  // Validation & user-action errors from server.py / director.py / refs.py / flow_worker.py
+  if (/参考图无效或已过期|参考图文件已过期|分镜参考图无效或已过期/.test(s)) {
+    return L('参考图无效或已过期，请重新上传。', 'Reference image is invalid or expired. Please upload it again.');
+  }
+  if (/参考图需要\s*PNG|HTTP\s*415/i.test(s)) {
+    return L('仅支持 PNG 或 JPG 格式的图片。', 'Only PNG or JPEG images are supported.');
+  }
+  if (/参考图需小于|体积过大|内容过长|主题内容过大|MP4\s*大小须在|HTTP\s*413/i.test(s)) {
+    return L('文件或内容体积过大，请压缩后重试。', 'File or payload is too large. Please reduce its size and retry.');
+  }
+  const maxRefM = /最多支持\s*(\d+)\s*张参考图/.exec(s);
+  if (maxRefM) return L(`最多支持 ${maxRefM[1]} 张参考图。`, `Up to ${maxRefM[1]} reference images are supported.`);
+  if (/续拍暂不支持参考图/.test(s)) return L('续拍暂不支持参考图。', 'Reference images are not supported for video sequels yet.');
+  if (/首帧图只用于视频/.test(s)) return L('首帧图仅用于视频，且不能与参考图同时使用。', 'First-frame image is for videos only and cannot be combined with reference images.');
+  if (/单镜首帧图与参考图不能同时使用/.test(s)) return L('单个镜头不能同时使用首帧图和参考图。', 'A shot cannot use both a first-frame image and reference images.');
+  if (/参考图不支持\s*H3\s*GPU/i.test(s)) return L('参考图暂不支持 H3 GPU，请改选自动模式。', 'Reference images require cloud generation; please switch to Auto mode.');
+  if (/图片不能作为续拍原片|图片不支持视频续拍/.test(s)) return L('图片不支持作为视频续拍原片。', 'Images cannot be used as the source for a video sequel.');
+  if (/视频续拍仅支持\s*H3\s*GPU/i.test(s)) return L('视频续拍当前仅支持 H3 GPU。', 'Video sequels currently require H3 GPU.');
+  if (/续拍暂不支持自定义分镜/.test(s)) return L('续拍暂不支持自定义分镜表。', 'Custom shot lists are not supported for sequels yet.');
+  if (/原片尚未就绪/.test(s)) return L('原片尚未同步完成，请稍后再续拍。', 'Source video is still syncing. Please wait a moment before extending.');
+  if (/图片尚未就绪/.test(s)) return L('图片尚未同步完成，请稍后重试。', 'Image is still syncing. Please try again shortly.');
+  if (/上一版记录不存在|没有此任务|没有此图片任务|原图文件不存在|原片未同步/.test(s)) {
+    return L('对应的作品记录不存在或已清理。', 'The requested item could not be found.');
+  }
+  if (/仅可取消仍在队列的任务/.test(s)) return L('仅可取消仍在排队中的任务。', 'Only queued tasks can be cancelled.');
+  if (/激活链接已用过或已过期/.test(s)) return L('激活链接已使用或已过期，请在已连接设备上重新创建链接。', 'Activation link has expired or was already used. Please create a new link.');
+  if (/配对码无效或已过期/.test(s)) return L('配对码无效或已过期。', 'Pairing code is invalid or expired.');
+  if (/请先解锁工作台/.test(s)) return L('请先解锁工作台。', 'Please unlock the studio first.');
+  if (/请刷新页面重新连接/.test(s)) return L('连接状态已过期，请刷新页面后重试。', 'Session expired. Please refresh the page.');
+  if (/账号或密码不正确/.test(s)) return L('账号或密码不正确。', 'Incorrect username or password.');
+  if (/口令不正确/.test(s)) return L('口令不正确。', 'Incorrect passphrase.');
+  if (/无权执行此操作|无权修改此主题/.test(s)) return L('无权执行此操作。', 'You do not have permission for this action.');
+  if (/来源不匹配/.test(s)) return L('请求来源校验未通过，请刷新页面后重试。', 'Request origin mismatch. Please refresh and try again.');
+  if (/请输入创意|请填写创意|先输入客户需求/.test(s)) return L('请先输入创意描述或上传参考图。', 'Please enter a creative brief or upload a reference image first.');
+  if (/正在编写另一份分镜/.test(s)) return L('正在编写另一份分镜，请稍后重试。', 'Another storyboard is being drafted. Please try again shortly.');
+  if (/同一请求编号的内容不同|请求编号不可用|请求编号无效/.test(s)) return L('提交状态冲突，请重新提交。', 'Submission conflict detected. Please try again.');
+  if (/自定义分镜支持|每镜需填写提示词|各镜时长之和|分镜总时长|片长支持/.test(s)) {
+    return L('分镜时长或内容配置无效，请检查后重试。', 'Invalid shot duration or configuration. Please check and retry.');
+  }
+
+  const capM = /单镜报价\s*(\d+)\s*积分[，,]\s*超过上限\s*(\d+)/.exec(s);
+  if (capM) {
+    return withSuffix(
+      `单镜预计消耗 ${capM[1]} 积分，超过单次上限（${capM[2]} 积分），未扣费。`,
+      `Estimated cost (${capM[1]} credits) exceeds clip limit (${capM[2]} credits); not charged.`,
+      `单镜预计消耗 ${capM[1]} 积分超限`,
+      `Clip cost (${capM[1]} credits) over limit`
+    );
+  }
+  if (/多次中断[，,]?\s*已停止/.test(s)) {
+    return withSuffix(
+      '任务多次中断，已自动停止以避免重复扣费。',
+      'Task interrupted repeatedly and stopped to avoid duplicate charges.',
+      '任务多次中断已停止',
+      'Task interrupted repeatedly'
+    );
+  }
+  if (/登录已失效|未登录|HTTP\s*(?:401|403)|\b(?:401|403)\b|unauthoriz|forbidden|permission[_ -]?denied|invalid[_ -]?api[_ -]?key|authentication/i.test(s)) {
+    return withSuffix(
+      '云端生成通道鉴权异常，服务端正在恢复，请稍后重试。',
+      'Cloud engine authorization is refreshing. Please try again shortly.',
+      '原通道鉴权暂不可用',
+      'Primary engine authorization unavailable'
+    );
+  }
+  if (/未配置/.test(s)) {
+    return withSuffix(
+      '该生成通道暂未启用，请稍后重试。',
+      'This generation channel is currently unavailable. Please try again later.',
+      '原通道暂未启用',
+      'Primary engine unavailable'
+    );
+  }
+  if (/HTTP\s*504|\b504\b|timeout|timed?\s*out|deadline[_ -]?exceeded|暂时未响应|检查超时|超时/i.test(s)) {
+    return withSuffix(
+      '服务响应超时，请稍后重试。',
+      'Request timed out. Please try again.',
+      '原通道响应超时',
+      'Primary engine timed out'
+    );
+  }
+  if (/输出流中断|输出中断/.test(s)) {
+    return withSuffix('生成过程中断，请重试。', 'Generation stream interrupted. Please retry.', '生成过程中断', 'Generation interrupted');
+  }
+  if (/内容过长被截断/.test(s)) {
+    return withSuffix('生成内容过长被截断，请重试。', 'Generated output was truncated. Please retry.', '生成内容过长被截断', 'Output truncated');
+  }
+  if (/未通过校验|返回格式异常/.test(s)) {
+    return withSuffix('生成结果格式异常，请重试或微调描述。', 'Unexpected output format. Please retry or adjust your brief.', '生成结果格式异常', 'Output format error');
+  }
+  if (/原片取回失败|未交付|没有交付|没有找到输出文件|不是有效\s*MP4|不是有效\s*PNG|没有返回图片|无法转换的图片/.test(s)) {
+    return withSuffix(
+      '生成结果回传异常，请核对作品或重试。',
+      'Generated media could not be delivered cleanly. Please check or retry.',
+      '生成结果回传异常',
+      'Media delivery issue'
+    );
+  }
+  if (/已有.*提交记录|结果待核对|提交后中断/.test(s)) {
+    return withSuffix(
+      '该镜头已有提交记录，请核对生成结果后再试。',
+      'This shot was already submitted. Please check your output before retrying.',
+      '提交状态待核对',
+      'Submission status pending verification'
+    );
+  }
+  if (/failed to fetch|load failed|network\s*error|networkerror|err_network|err_connection|econnreset|connection\s*(?:reset|refused|closed|aborted)|socket|ssl|urlerror|oserror|abort(?:ed)?|the operation was aborted/i.test(s)) {
+    return withSuffix(
+      '网络连接波动，请求未完成，请重试。',
+      'Network connection interrupted. Please try again.',
+      '网络连接波动',
+      'Network interrupted'
+    );
+  }
+  if (/quotaexceeded|storage\s*quota/i.test(s)) {
+    return L('浏览器本地存储空间不足，请清理部分旧项目后重试。', 'Browser local storage is full. Please remove older projects and retry.');
+  }
+  if (/notsupportederror|securityerror/i.test(s)) {
+    return L('当前浏览器暂不支持此操作。', 'This action is not supported in your current browser.');
+  }
+  if (/HTTP\s*(?:500|502|503)|\b(?:500|502|503)\b|service[_ -]?unavailable|internal(?:_error)?|backend[_ -]?error|overloaded|bad gateway|不可用|未在线|暂时不可用|Hydrogen\s*请求未成功|AI\s*创意发散请求未成功/i.test(s)) {
+    return withSuffix(
+      '云端生成服务暂时异常，请稍后重试。',
+      'Generation service is temporarily unavailable. Please try again shortly.',
+      '原通道暂不可用',
+      'Primary engine temporarily unavailable'
+    );
+  }
+  if (/未受理请求|HTTP\s*400|\b400\b|invalid[_ -]?argument|invalid[_ -]?request|bad request/i.test(s)) {
+    return withSuffix(
+      '请求未被受理，请调整画面描述后重试。',
+      'Request was not accepted. Please adjust your prompt and retry.',
+      '原通道未受理该请求',
+      'Request not accepted by primary engine'
+    );
+  }
+  if (/^(?:Flow\s*)?(?:视频|图片)?(?:渲染|生成)?失败|未能生成这个镜头|未能生成视频|渲染出错/i.test(s)) {
+    return withSuffix(
+      '本次生成未完成，请重试。',
+      'Generation could not be completed. Please retry.',
+      '原通道生成未完成',
+      'Primary engine could not finish'
+    );
+  }
+
+  // Strip vendor names, URLs, markdown links, HTTP codes & raw exception labels
+  const httpCode = /\bHTTP\s*(\d{3})\b/i.exec(s)?.[1] || '';
   s = s
-    .replace(/(?:Google\s+)?(?:Gemini\s*(?:视频\s*)?API|OpenAI(?:\s+API)?)\s*[·•]\s*/gi, '')
+    .replace(/\[([^\]]+)\]\(https?:\/\/[^)\s]*\)?/gi, '$1')
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/(?:Google\s+)?(?:Gemini\s*(?:视频\s*)?API|OpenAI(?:\s+API)?|Hydrogen|gflow(?:-cli)?)\s*[·•:：]?\s*/gi, '')
     .replace(/\bGPT Image 2\.6 Sunburst\b/gi, 'GPT Image 2.6')
-    .replace(/^Flow\s*拒绝了这段内容[：:]/i, L('内容未通过安全审核：', 'Blocked by safety filter: '))
-    .replace(/^Flow\s*(?:渲染|生成)失败/i, L('生成失败', 'Generation failed'))
     .replace(/\b(?:Google\s+)?Flow\s*/gi, '')
-    .replace(/\b(?:Gemini\s*(?:视频\s*)?API|OpenAI\s*API|图像\s*API)\s*/gi, '')
+    .replace(/\b图像\s*API\s*/gi, '')
+    .replace(/\bHTTP\s*\d{3}\b/gi, '')
+    .replace(/\b(?:TypeError|ReferenceError|SyntaxError|RangeError|RuntimeError|ValueError|KeyError|OSError|URLError|HTTPError|TimeoutError)\b:?\s*/gi, '')
+    .replace(/[（(]\s*[）)]/g, '')
+    .replace(/^[：:，,；;\s]+|[：:，,；;\s]+$/g, '')
     .trim();
-  return s;
+
+  // Final strict language guard: never leak raw English prose in ZH mode or raw Chinese in EN mode
+  const cjkCount = (s.match(/[\u4e00-\u9fff]/g) || []).length;
+  const engWords = (s.match(/\b[A-Za-z]{3,}\b/g) || []).length;
+  if (lang !== 'en') {
+    if (!s || (engWords >= 3 && cjkCount < 4) || (engWords >= 2 && cjkCount === 0)) {
+      return withSuffix(
+        httpCode ? `服务返回异常（状态码 ${httpCode}），请稍后重试。` : '请求暂时失败，请稍后重试。',
+        httpCode ? `Service error (status ${httpCode}). Please retry.` : 'Request failed. Please retry.',
+        httpCode ? `原通道返回异常（状态码 ${httpCode}）` : '原通道暂未受理',
+        httpCode ? `Primary engine error (${httpCode})` : 'Primary engine unavailable'
+      );
+    }
+    return suffixZh ? s.replace(/[。！？]+$/, '') + suffixZh : s;
+  } else {
+    if (!s || cjkCount > 0) {
+      return withSuffix(
+        httpCode ? `服务返回异常（状态码 ${httpCode}），请稍后重试。` : '请求暂时失败，请稍后重试。',
+        httpCode ? `Service returned an error (status ${httpCode}). Please try again.` : 'Request could not be completed. Please try again.',
+        '原通道暂未受理',
+        httpCode ? `Primary engine error (${httpCode})` : 'Primary engine unavailable'
+      );
+    }
+    return suffixEn ? s.replace(/[.!?]+$/, '') + suffixEn : s;
+  }
+}
+
+function formatUserError(err, fbZh = '操作未完成，请重试。', fbEn = 'Action failed. Please try again.') {
+  const raw = typeof err === 'string' ? err : (err?.message || err?.name || '');
+  return cleanUserStatus(raw) || L(fbZh, fbEn);
 }
 
 let lastWorkerState = null;
@@ -1066,7 +1348,7 @@ async function addRefs(files) {
     showFormMsg('', 0);
     changed();
   } catch (e) {
-    showFormMsg(e.message, 5000);
+    showFormMsg(formatUserError(e, '上传失败，请重试。', 'Upload failed. Please retry.'), 5000);
   }
   paintRefs();
   paintMode();
@@ -1091,7 +1373,7 @@ async function addRefFromJob(j) {
     showFormMsg(L('已将该图片加入当前主题参考图，可用于发散创意、图生图或图生视频。', 'Added to project references for ideation, image-to-image, or image-to-video.'), 4500);
     $('refBox').scrollIntoView({ behavior: 'smooth', block: 'center' });
   } catch (e) {
-    showJobsMsg(e.message);
+    showJobsMsg(formatUserError(e, '添加参考图失败，请重试。', 'Could not add reference image. Please retry.'));
   }
 }
 
@@ -1475,7 +1757,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
     const res = await consumeInspireStream(payload, ev => {
       if (!streamTasks.has(taskKey)) return;
       if (ev.type === 'status' && ev.message) {
-        task.status = ev.message;
+        task.status = cleanUserStatus(ev.message) || task.status;
         updateStreamBar();
       } else if (ev.type === 'partial' && ev.data) {
         task.partial = ev.data;
@@ -1527,7 +1809,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
     }
   } catch (e) {
     streamTasks.delete(taskKey);
-    showFormMsg(e.message || L('创意发散失败，请重试。', 'Exploration failed. Please retry.'), 6000);
+    showFormMsg(formatUserError(e, '创意发散失败，请重试。', 'Exploration failed. Please retry.'), 6000);
   } finally {
     streamTasks.delete(taskKey);
     busyDirActions.delete(busyKey);
@@ -1636,7 +1918,7 @@ async function generateDirectionImage(dir) {
     watchJob(r.job);
     await refresh();
   } catch (e) {
-    showFormMsg(e.message, 5500);
+    showFormMsg(formatUserError(e, '概念图提交失败，请重试。', 'Could not start image generation. Please retry.'), 5500);
   } finally {
     busyDirActions.delete(key);
     renderExploreStage(true);
@@ -1739,7 +2021,7 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
     watchJob(r.job);
     await refresh();
   } catch (e) {
-    showFormMsg(e.message, 5500);
+    showFormMsg(formatUserError(e, '动态样片提交失败，请重试。', 'Could not start video generation. Please retry.'), 5500);
   } finally {
     busyDirActions.delete(key);
     renderExploreStage(true);
@@ -2384,7 +2666,7 @@ async function saveMediaToPhotos(j, btn, notify) {
     }
     btn.textContent = defaultLabel;
     const isNet = e?.name === 'TypeError' || /load failed|failed to fetch|network/i.test(e?.message || '');
-    say(isNet ? L('网络波动，请重试', 'Network hiccup, please retry') : (e?.message || L('保存失败，请重试', 'Save failed, please retry')));
+    say(isNet ? L('网络波动，请重试', 'Network hiccup, please retry') : formatUserError(e, '保存失败，请重试', 'Save failed, please retry'));
   }
 }
 
@@ -2528,7 +2810,7 @@ async function exportPitchHtml() {
     downloadTextFile(safeName, html, 'text/html;charset=utf-8');
     showFormMsg(L(`已导出甲方提案页（含 ${chosen.length} 个创意方向与离线概念图），可直接发给客户或打印为 PDF。`, `Exported pitch deck (${chosen.length} angles with offline concept frames). Ready to share or print to PDF.`), 5500);
   } catch (e) {
-    showFormMsg(L('导出提案页失败：', 'Export failed: ') + (e?.message || L('请重试', 'please retry')), 5000);
+    showFormMsg(L('导出提案页失败：', 'Export failed: ') + formatUserError(e, '请重试', 'please retry'), 5000);
   } finally {
     const starredN = topic.directions.filter(d => d.starred).length;
     const pitchLabel = starredN ? L(`导出提案 (${starredN})`, `Export Deck (${starredN})`) : L('导出提案', 'Export Deck');
@@ -2578,7 +2860,9 @@ function renderShots(j = boardJob) {
   const writing = cur?.state === 'planning';
   const failed = cur?.state === 'failed';
   const isImage = cur ? cur.kind === 'image' : creationKind === 'image';
-  const shouldShow = studioMode === 'direct' && Boolean(cur && (writing || failed || view.length));
+  const matchesKind = Boolean(cur && jobKind(cur) === creationKind);
+  const isSessionJob = Boolean(cur && sessionBoardJobId && cur.id === sessionBoardJobId);
+  const shouldShow = studioMode === 'direct' && matchesKind && (writing || isSessionJob) && Boolean(writing || failed || view.length);
 
   card.hidden = !shouldShow;
   card.dataset.empty = shouldShow ? '0' : '1';
@@ -2599,7 +2883,7 @@ function renderShots(j = boardJob) {
   const hint = $('shotHint');
   if (failed) {
     hint.hidden = false;
-    hint.textContent = cur.message || L('编排失败，请重试。', 'Planning failed. Please retry.');
+    hint.textContent = cleanUserStatus(cur.message) || L('编排失败，请重试。', 'Planning failed. Please retry.');
   } else if (writing) {
     hint.hidden = false;
     hint.textContent = isImage
@@ -2632,9 +2916,10 @@ $('toggleShots').onclick = () => {
   renderShots();
 };
 
-async function watchJob(j) {
+async function watchJob(j, fromDirectSubmit = false) {
   const ticket = ++watchToken;
   activeJob = j.id;
+  if (fromDirectSubmit) sessionBoardJobId = j.id;
   rememberJobs([j]);
   renderShots(j);
   while (['planning', 'queued', 'running'].includes(j.state) && ticket === watchToken) {
@@ -2814,7 +3099,7 @@ function conciseRunStage(j) {
   if (s.includes('领取任务')) return L('GPU 已接单，即将开始…', 'GPU accepted, starting…');
   if (s.includes('拼接视频')) return L('正在合成音画与配乐…', 'Compositing audio and video…');
   if (s.includes('独立分镜')) return L('等待并行分镜汇总…', 'Collecting parallel shots…');
-  return s || L('正在生成…', 'Rendering…');
+  return cleanUserStatus(s) || L('正在生成…', 'Rendering…');
 }
 
 function preparationDetail(list, container) {
@@ -3154,12 +3439,12 @@ async function rerunJob(j) {
     pages[k] = 1;
     boardManual = null;
     showJobsMsg(L('已用相同创意重新发起任务，正在生成全新提示词…', 'Rerunning with the same brief and a fresh prompt…'), 5000);
-    watchJob(r.job);
+    watchJob(r.job, true);
     await refresh();
     const newEl = document.querySelector(`[data-job-id="${r.job.id}"]`);
     if (newEl) newEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   } catch (e) {
-    showJobsMsg(e.message, 5500);
+    showJobsMsg(formatUserError(e, '重新生成失败，请重试。', 'Retry failed. Please try again.'), 5500);
   } finally {
     rerunningJobs.delete(j.id);
     renderJobs();
@@ -3248,9 +3533,9 @@ function buildJobCard(j) {
   }
   for (const rawLine of String(j.note || '').split('\n').filter(Boolean)) {
     if (j.state !== 'failed' && (/^Flow\s*(?:正忙|不可用|未登录|未启用|未响应)/i.test(rawLine) || /并行走.*API/i.test(rawLine))) continue;
-    const line = cleanUserStatus(rawLine);
+    const line = cleanUserStatus(rawLine, { forNote: true });
     if (!line) continue;
-    card.append(tx('p', line, 'statusLine' + (/回退|改用|跳变|未能/.test(line) ? ' statusWarn' : '')));
+    card.append(tx('p', line, 'statusLine' + (/回退|切换|改用|跳变|未能|审核|繁忙|失败|switch|fallback|jump|blocked|busy|failed|policy/i.test(line) ? ' statusWarn' : '')));
   }
 
   if (j.preparation?.length && !j.sampling?.length && j.state !== 'planning') {
@@ -3366,7 +3651,7 @@ function buildJobCard(j) {
         await api('cancel', { id: j.id, ...(tok ? { watch_token: tok } : {}) });
         await refresh();
       } catch (e) {
-        showJobsMsg(e.message);
+        showJobsMsg(formatUserError(e, '取消任务失败，请重试。', 'Could not cancel task. Please retry.'));
       }
     };
     actions.append(cancelBtn);
@@ -3586,7 +3871,7 @@ async function refresh(first = false) {
         setWorkKind(initialKind, false);
       }
       if (current) watchJob(current);
-      else renderShots(jobs.find(j => jobKind(j) === creationKind) || jobs[0] || null);
+      else renderShots(null);
     } else if (activeJob) {
       const live = jobs.find(j => j.id === activeJob);
       if (live) renderShots(live);
@@ -3698,8 +3983,10 @@ document.querySelectorAll('[name=creationKind]').forEach(el => {
     setWorkKind(creationKind, true);
     paintMode();
     paintReply();
-    if (!boardJob || !isActiveState(boardJob.state)) {
-      renderShots(jobs.find(j => jobKind(j) === creationKind) || null);
+    const planningOfKind = jobs.find(j => jobKind(j) === creationKind && j.state === 'planning') || null;
+    if (!boardJob || jobKind(boardJob) !== creationKind || !isActiveState(boardJob.state)) {
+      sessionBoardJobId = '';
+      renderShots(planningOfKind);
     }
     renderJobs();
     changed();
@@ -3725,6 +4012,10 @@ document.querySelectorAll('[name=videoQuality]').forEach(el => {
 
 $('prompt').oninput = () => {
   showFormMsg('');
+  if (boardJob && !isActiveState(boardJob.state)) {
+    sessionBoardJobId = '';
+    renderShots(null);
+  }
   changed();
 };
 
@@ -3732,7 +4023,13 @@ if ($('styleAnchorInput')) {
   $('styleAnchorInput').oninput = () => changed();
 }
 
-$('clearPrompt').onclick = () => clearComposer('cleared', true);
+$('clearPrompt').onclick = () => {
+  if (boardJob && !isActiveState(boardJob.state)) {
+    sessionBoardJobId = '';
+    renderShots(null);
+  }
+  clearComposer('cleared', true);
+};
 
 $('duration').oninput = () => {
   duration = snapDuration($('duration').value);
@@ -3842,10 +4139,10 @@ $('submit').onclick = async () => {
     pages[workKind] = 1;
     boardManual = null;
     showFormMsg(L('已提交生成。', 'Submitted for generation.'), 3500);
-    watchJob(r.job);
+    watchJob(r.job, true);
     await refresh();
   } catch (e) {
-    showFormMsg(e.message, 5500);
+    showFormMsg(formatUserError(e, '提交失败，请重试。', 'Submission failed. Please retry.'), 5500);
   } finally {
     b.disabled = false;
     delete b.dataset.busy;
@@ -3891,7 +4188,7 @@ async function boot() {
         if ($('activationMsg').textContent === msg) $('activationMsg').textContent = '';
       }, 4500);
     } catch (e) {
-      $('activationMsg').textContent = e.message;
+      $('activationMsg').textContent = formatUserError(e, '连接失败，请重试。', 'Connection failed. Please retry.');
     }
   }
   if (shared) {
@@ -4497,39 +4794,59 @@ $('newIdea').onclick = () => {
 /* Tactile spring sliding pill thumbs for segmented controls (CSS-var driven, zero DOM mutation) */
 (() => {
   const TRACKS = ['#studioModeSwitch', '#kindSeg', '#refUse', '#imageCanvas', '#durationStops', '#workSwitch', '#tabs'];
+  const WRAPPERS = ['#desk', '#imageCanvasWrap', '#videoDuration', '#workLibrary'];
   const getActive = el =>
     el.querySelector('[aria-selected="true"], [aria-pressed="true"]') ||
     el.querySelector('label:has(:checked)');
 
   function syncTrack(el, instant) {
-    if (!el || el.hidden || !el.offsetWidth) return;
+    if (!el || el.hidden || !el.offsetWidth) {
+      if (el) el._thumbVisible = false;
+      return;
+    }
     const active = getActive(el);
     if (!active || !active.offsetWidth) {
       el.style.setProperty('--thumb-o', '0');
+      el._thumbVisible = false;
       return;
     }
-    const firstInit = !el.classList.contains('hasSlideThumb');
-    if (instant || firstInit) el.classList.add('isThumbInstant');
+    const justRevealed = !el._thumbVisible || !el.classList.contains('hasSlideThumb');
+    const shouldSnap = Boolean(instant || justRevealed);
+    el._thumbVisible = true;
+    el._thumbW = el.clientWidth;
+    if (shouldSnap) el.classList.add('isThumbInstant');
     el.style.setProperty('--thumb-x', `${active.offsetLeft}px`);
     el.style.setProperty('--thumb-w', `${active.offsetWidth}px`);
     el.style.setProperty('--thumb-o', '1');
     el.classList.add('hasSlideThumb');
-    if (instant || firstInit) {
+    if (shouldSnap) {
       el.getBoundingClientRect();
       el.classList.remove('isThumbInstant');
     }
   }
 
   let rafId = 0;
+  let pendingInstant = false;
   function syncAll(instant = false) {
-    if (rafId) cancelAnimationFrame(rafId);
+    if (instant) pendingInstant = true;
+    if (rafId) return;
     rafId = requestAnimationFrame(() => {
+      const snap = pendingInstant;
       rafId = 0;
-      for (const sel of TRACKS) syncTrack(document.querySelector(sel), instant);
+      pendingInstant = false;
+      for (const sel of TRACKS) syncTrack(document.querySelector(sel), snap);
     });
   }
 
-  const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => syncAll(true)) : null;
+  const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(entries => {
+    for (const entry of entries) {
+      const el = entry.target;
+      const w = el.clientWidth;
+      if (!w) { el._thumbVisible = false; continue; }
+      if (!el._thumbVisible || el._thumbW !== w) syncTrack(el, true);
+    }
+  }) : null;
+
   const mo = new MutationObserver(() => syncAll(false));
   for (const sel of TRACKS) {
     const el = document.querySelector(sel);
@@ -4539,8 +4856,10 @@ $('newIdea').onclick = () => {
     el.addEventListener('change', () => syncTrack(el, false));
     el.addEventListener('click', () => requestAnimationFrame(() => syncTrack(el, false)));
   }
-  const desk = document.getElementById('desk');
-  if (desk) mo.observe(desk, { attributes: true, attributeFilter: ['data-mode'] });
+  for (const sel of WRAPPERS) {
+    const wrap = document.querySelector(sel);
+    if (wrap) mo.observe(wrap, { attributes: true, attributeFilter: ['hidden', 'data-mode', 'data-kind'] });
+  }
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => syncAll(true));
   window.addEventListener('resize', () => syncAll(true), { passive: true });
   syncAll(true);
