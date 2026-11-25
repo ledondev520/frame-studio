@@ -107,6 +107,16 @@ def run():
             request('strip/11111111111111111111111111111111', status=404, headers={'Cookie': 'h3_vid=' + 'b' * 64})
             with urllib.request.urlopen(f'http://127.0.0.1:{http.server_port}/app.js?v=clean8', timeout=10) as r:
                 assert 'immutable' in r.headers['Cache-Control']
+            with urllib.request.urlopen(f'http://127.0.0.1:{http.server_port}/js/core.js?v=clean36', timeout=10) as r:
+                assert 'immutable' in r.headers['Cache-Control'] and 'javascript' in r.headers['Content-Type']
+            with urllib.request.urlopen(f'http://127.0.0.1:{http.server_port}/css/base.css?v=clean36', timeout=10) as r:
+                assert 'immutable' in r.headers['Cache-Control'] and 'text/css' in r.headers['Content-Type']
+            for bad_asset in ('js/core.css', 'css/base.js', 'js/../server.py', 'js/missing.js'):
+                try:
+                    urllib.request.urlopen(f'http://127.0.0.1:{http.server_port}/{bad_asset}', timeout=10)
+                    raise AssertionError(f'Expected 404 for {bad_asset}')
+                except urllib.error.HTTPError as exc:
+                    assert exc.code in (401, 404), (bad_asset, exc.code)
             with urllib.request.urlopen(f'http://127.0.0.1:{http.server_port}/index.html', timeout=10) as r:
                 assert r.headers['Cache-Control'] == 'no-cache'
             # studio.withkeya.com subdomain origin & root cookie path are accepted cleanly.

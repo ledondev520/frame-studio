@@ -1,0 +1,661 @@
+'use strict';
+
+// ---------- Image compression helper (shared by thumbnails & pitch export) ----------
+function drawImageToJpeg(img, maxEdge, quality = 0.78) {
+  try {
+    const w = img.naturalWidth || 1;
+    const h = img.naturalHeight || 1;
+    const scale = Math.min(1, maxEdge / Math.max(w, h));
+    const cv = document.createElement('canvas');
+    cv.width = Math.max(1, Math.round(w * scale));
+    cv.height = Math.max(1, Math.round(h * scale));
+    cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+    return cv.toDataURL('image/jpeg', quality);
+  } catch {
+    return '';
+  }
+}
+
+function imgToJpegDataUrl(img, maxEdge = 1280) {
+  return drawImageToJpeg(img, maxEdge, 0.86);
+}
+
+function makeThumbDataUrl(blobOrUrl, maxEdge = 240) {
+  return new Promise(resolve => {
+    const img = new Image();
+    let objectUrl = '';
+    const done = dataUrl => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      resolve(dataUrl);
+    };
+    img.onload = () => done(drawImageToJpeg(img, maxEdge, 0.78));
+    img.onerror = () => done('');
+    if (typeof blobOrUrl === 'string') {
+      img.src = blobOrUrl;
+    } else {
+      objectUrl = URL.createObjectURL(blobOrUrl);
+      img.src = objectUrl;
+    }
+  });
+}
+
+// ---------- Topic tray & persistence ----------
+function topicDisplayTitle(t) {
+  return (t.title || '').trim() || (t.brief || '').trim().split('\n')[0].slice(0, 20) || L('未命名主题', 'Untitled Project');
+}
+
+function topicCoverSrc(t) {
+  for (const d of t.directions || []) {
+    for (const ref of d.imageJobs || []) {
+      const j = findJobById(ref.id);
+      if (j && j.state === 'done' && j.media_ready) return thumbUrl(j, 'sm');
+    }
+  }
+  const firstRef = (t.refs || []).find(r => r.thumb);
+  return firstRef ? firstRef.thumb : '';
+}
+
+function renderTopicTray() {
+  const countEl = $('topicCount');
+  if (countEl) countEl.textContent = String(topics.length);
+  const toggleBtn = $('historyToggle');
+  if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(trayOpen));
+  const tray = $('topicTray');
+  if (!tray) return;
+  tray.hidden = !trayOpen;
+  if (!trayOpen) return;
+
+  const box = $('topicCards');
+  const cur = currentTopic();
+  box.replaceChildren(...topics.map(t => {
+    const card = tx('div', '', 'topicCard' + (t.id === cur.id ? ' isCurrent' : ''));
+    card.tabIndex = 0;
+    card.setAttribute('role', 'button');
+    card.onclick = e => {
+      if (e.target.closest('.topicDel')) return;
+      loadTopicIntoDom(t);
+      trayOpen = false;
+      renderTopicTray();
+      save('local');
+    };
+    card.onkeydown = e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        card.click();
+      }
+    };
+
+    const cover = tx('div', '', 'topicCover');
+    const src = topicCoverSrc(t);
+    if (src) {
+      const im = document.createElement('img');
+      im.src = src;
+      im.alt = '';
+      cover.append(im);
+    } else {
+      cover.append(svgIcon('sparkles', 16));
+    }
+
+    const meta = tx('div', '', 'topicMeta');
+    const top = tx('div', '', 'topicMetaTop');
+    top.append(tx('strong', topicDisplayTitle(t)));
+    const del = removeBtn(L('删除此项目记录', 'Delete this project'));
+    del.setAttribute('aria-label', L('删除项目 ', 'Delete project ') + topicDisplayTitle(t));
+    del.onclick = e => {
+      e.stopPropagation();
+      if (topics.length === 1 && !t.brief && !t.directions.length && !t.refs.length) return;
+      if (!confirm(L(`确定删除项目「${topicDisplayTitle(t)}」吗？`, `Delete project "${topicDisplayTitle(t)}"?`))) return;
+      api('topics/delete', { id: t.id }).catch(() => {});
+      topics = topics.filter(x => x.id !== t.id);
+      if (!topics.length) topics.push(newTopic());
+      if (activeTopicId === t.id) loadTopicIntoDom(topics[0]);
+      renderTopicTray();
+      save('');
+    };
+    top.append(del);
+
+    const dirN = t.directions?.length || 0;
+    const mediaN = (t.directions || []).reduce((acc, d) => acc + (d.imageJobs?.length || 0) + (d.videoJobs?.length || 0), 0);
+    const refN = t.refs?.length || 0;
+    const subParts = [];
+    if (dirN) subParts.push(L(`${dirN} 个方向`, `${dirN} ${dirN === 1 ? 'angle' : 'angles'}`));
+    if (mediaN) subParts.push(L(`${mediaN} 个视觉`, `${mediaN} media`));
+    if (refN) subParts.push(L(`${refN} 参考图`, `${refN} ${refN === 1 ? 'ref' : 'refs'}`));
+    if (!subParts.length) subParts.push(L('空白草稿', 'Empty draft'));
+    meta.append(top, tx('span', subParts.join(' · ')));
+
+    card.append(cover, meta);
+    return card;
+  }));
+}
+
+function syncActiveTopicFromDom() {
+  const t = currentTopic();
+  const val = $('prompt').value;
+  if (studioMode === 'direct') {
+    t.directPrompt = val;
+  } else {
+    t.pitchDraft = val;
+    if (val.trim()) t.brief = val;
+  }
+  if ($('styleAnchorInput')) t.styleAnchor = $('styleAnchorInput').value;
+  t.kind = creationKind;
+  t.videoEngine = videoEngine;
+  t.imageEngine = imageEngine;
+  t.aspect = imageAspect;
+  t.quality = videoQuality;
+  t.seconds = snapDuration(duration);
+  t.updatedAt = Date.now();
+}
+
+function loadTopicIntoDom(t) {
+  activeTopicId = t.id;
+  creationKind = t.kind === 'image' ? 'image' : 'video';
+  imageAspect = ['square', 'landscape', 'portrait'].includes(t.aspect) ? t.aspect : 'landscape';
+  videoQuality = ['hd_fast', 'hd', 'fast'].includes(t.quality) ? t.quality : 'hd_fast';
+  duration = snapDuration(t.seconds);
+  parentId = '';
+  const pitchBoxText = t.pitchDraft !== undefined ? t.pitchDraft : (t.brief || '');
+  $('prompt').value = studioMode === 'direct' ? (t.directPrompt || '') : pitchBoxText;
+  if ($('styleAnchorInput')) $('styleAnchorInput').value = t.styleAnchor || '';
+  openSteerDirs.clear();
+  steerDrafts.clear();
+  paintRefs();
+  paintMode();
+  paintReply();
+  durations();
+  syncComposerMeta();
+  renderExploreStage();
+  renderTopicTray();
+}
+
+function setStudioMode(nextMode, persist = true) {
+  const normalized = nextMode === 'direct' ? 'direct' : 'pitch';
+  const prev = studioMode;
+  if (prev !== normalized) {
+    const t = currentTopic();
+    const curVal = $('prompt').value;
+    if (prev === 'direct') {
+      t.directPrompt = curVal;
+    } else {
+      t.pitchDraft = curVal;
+      if (curVal.trim()) t.brief = curVal;
+    }
+    studioMode = normalized;
+    const pitchBoxText = t.pitchDraft !== undefined ? t.pitchDraft : (t.brief || '');
+    $('prompt').value = studioMode === 'direct' ? (t.directPrompt || '') : pitchBoxText;
+  } else {
+    studioMode = normalized;
+  }
+  if (persist) localWrite('studio-mode', studioMode);
+  if ($('desk')) $('desk').dataset.mode = studioMode;
+  if ($('modePitchTab')) $('modePitchTab').setAttribute('aria-selected', String(studioMode === 'pitch'));
+  if ($('modeDirectTab')) $('modeDirectTab').setAttribute('aria-selected', String(studioMode === 'direct'));
+  paintMode();
+  paintReply();
+  syncComposerMeta();
+  renderExploreStage();
+  renderShots();
+}
+
+// ---------- Composer controls (engine always auto: Flow + parallel API pool) ----------
+const refUse = () => document.querySelector('[name=refUse]:checked')?.value || 'frame';
+
+function paintMode() {
+  const isPitch = studioMode === 'pitch';
+  const image = !isPitch && creationKind === 'image';
+  const topicRefs = currentTopic().refs || [];
+
+  if ($('kindSeg')) $('kindSeg').hidden = isPitch;
+  $('videoDuration').hidden = isPitch || image;
+  if ($('imageCanvasWrap')) $('imageCanvasWrap').hidden = isPitch || !image;
+  updateAspectHint();
+  $('refBox').hidden = !isPitch && Boolean(parentId);
+  $('refUse').hidden = isPitch || image || !topicRefs.length || Boolean(parentId);
+  if ($('exploreBtn')) $('exploreBtn').hidden = !isPitch;
+  if ($('submit')) $('submit').hidden = isPitch;
+  if ($('workLibrary')) $('workLibrary').hidden = isPitch;
+
+  const promptEl = $('prompt');
+  if (promptEl) {
+    promptEl.placeholder = isPitch
+      ? L('输入客户需求、产品卖点或创意想法，流式发散破局方向…', 'Enter a client brief, product hook, or creative idea to stream fresh angles…')
+      : (image
+          ? L('直接描述静态画面主体、构图、光影与材质…', 'Describe the subject, framing, lighting, and textures…')
+          : L('直接描述画面内容、运镜轨迹与环境声…', 'Describe the scene, camera movement, and soundscape…'));
+  }
+
+  for (const el of document.querySelectorAll('[name=creationKind]')) el.checked = el.value === creationKind;
+  for (const el of document.querySelectorAll('[name=imageAspect]')) el.checked = el.value === imageAspect;
+
+  const submitBtn = $('submit');
+  if (submitBtn && !submitBtn.dataset.busy) {
+    submitBtn.textContent = image ? L('生成图片', 'Generate Image') : L('生成视频', 'Generate Video');
+  }
+}
+
+function paintRefs() {
+  const box = $('refThumbs');
+  const list = currentTopic().refs || [];
+  box.replaceChildren(...list.map((r, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'refThumb';
+    b.title = L('点击移除这张素材图', 'Click to remove this reference image');
+    if (r.thumb) {
+      const im = document.createElement('img');
+      im.src = r.thumb;
+      im.alt = L('素材图 ', 'Reference ') + (i + 1);
+      b.append(im);
+    } else {
+      const span = tx('span', L(`图${i + 1}`, `#${i + 1}`), 'micro');
+      span.style.padding = '12px 10px';
+      span.style.display = 'inline-block';
+      b.append(span);
+    }
+    b.onclick = () => {
+      currentTopic().refs.splice(i, 1);
+      paintRefs();
+      paintMode();
+      renderTopicTray();
+      changed();
+    };
+    return b;
+  }));
+}
+
+function prepareUploadFile(file) {
+  // Keep <=4MB originals untouched; shrink larger phone photos to 2560px JPEG for fast mobile upload, falling back to raw file up to 32MB.
+  if (!file || file.size <= 4 * 1024 * 1024) return Promise.resolve(file);
+  return new Promise(resolve => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    const done = out => {
+      URL.revokeObjectURL(url);
+      resolve(out && out.size > 0 && out.size < file.size ? out : file);
+    };
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || 1;
+        const h = img.naturalHeight || 1;
+        const scale = Math.min(1, 2560 / Math.max(w, h));
+        const cv = document.createElement('canvas');
+        cv.width = Math.max(1, Math.round(w * scale));
+        cv.height = Math.max(1, Math.round(h * scale));
+        const ctx = cv.getContext('2d');
+        if (!ctx) return done(file);
+        ctx.drawImage(img, 0, 0, cv.width, cv.height);
+        cv.toBlob(blob => done(blob || file), 'image/jpeg', 0.9);
+      } catch {
+        done(file);
+      }
+    };
+    img.onerror = () => done(file);
+    img.src = url;
+  });
+}
+
+async function uploadRefBytes(bytes) {
+  const delays = [350, 900];
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try {
+      const res = await fetch('api/upload', { method: 'POST', credentials: 'same-origin', body: bytes });
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < delays.length) {
+        await new Promise(r => setTimeout(r, delays[attempt]));
+        continue;
+      }
+      return await readJson(res, L('上传失败', 'Upload failed'));
+    } catch (e) {
+      const isNet = e?.name === 'TypeError' || /load failed|failed to fetch|network/i.test(e?.message || '');
+      if (isNet && attempt < delays.length) {
+        await new Promise(r => setTimeout(r, delays[attempt]));
+        continue;
+      }
+      if (isNet) throw new Error(L('网络波动，上传未完成，请重试', 'Network hiccup, upload interrupted. Please retry.'));
+      throw e;
+    }
+  }
+}
+
+async function addRefs(files) {
+  const topic = currentTopic();
+  const validFiles = [...files].filter(f => f && (/^image\/(png|jpeg)$/.test(f.type || '') || /\.(png|jpe?g)$/i.test(f.name || '')));
+  if (!validFiles.length) {
+    showFormMsg(L('请上传 PNG 或 JPG 图片', 'Please upload PNG or JPG images'), 3500);
+    return;
+  }
+  try {
+    const maxN = 7;
+    const maxBytes = 32 * 1024 * 1024;
+    for (let i = 0; i < validFiles.length; i++) {
+      const f = validFiles[i];
+      if (topic.refs.length >= maxN) throw new Error(L('单个主题最多 7 张参考图', 'Up to 7 reference images per project'));
+      if (f.size > maxBytes) throw new Error(L('单张图片需小于 32 MB', 'Each image must be under 32 MB'));
+      showFormMsg(
+        validFiles.length > 1
+          ? L(`上传中（${i + 1}/${validFiles.length}）…`, `Uploading (${i + 1}/${validFiles.length})…`)
+          : L('上传中…', 'Uploading…'),
+        15000
+      );
+      const [payload, thumb] = await Promise.all([
+        prepareUploadFile(f),
+        makeThumbDataUrl(f, 240)
+      ]);
+      // Materialize bytes into memory so iOS Photos Picker temp file handles cannot vanish mid-upload or on retry.
+      const bytes = await payload.arrayBuffer();
+      const data = await uploadRefBytes(bytes);
+      topic.refs.push({ id: data.id, thumb });
+    }
+    showFormMsg('', 0);
+    changed();
+  } catch (e) {
+    showFormMsg(formatUserError(e, '上传失败，请重试。', 'Upload failed. Please retry.'), 5000);
+  }
+  paintRefs();
+  paintMode();
+  renderTopicTray();
+}
+
+async function addRefFromJob(j) {
+  if (!j || jobKind(j) !== 'image' || !j.media_ready) return;
+  const topic = currentTopic();
+  try {
+    if (topic.refs.length >= 7) throw new Error(L('当前主题参考图已达 7 张上限，请先点击上方缩略图移除不需要的图', 'This project already has 7 reference images. Remove one above first.'));
+    const tok = j.watch_token || jobToken(j.id);
+    const [data, thumb] = await Promise.all([
+      api('refs/from-job', { job_id: j.id, ...(tok ? { watch_token: tok } : {}) }),
+      makeThumbDataUrl(mediaUrl(j), 240)
+    ]);
+    topic.refs.push({ id: data.id, thumb: thumb || mediaUrl(j) });
+    paintRefs();
+    paintMode();
+    renderTopicTray();
+    changed();
+    showFormMsg(L('已将该图片加入当前主题参考图，可用于发散创意、图生图或图生视频。', 'Added to project references for ideation, image-to-image, or image-to-video.'), 4500);
+    $('refBox').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  } catch (e) {
+    showJobsMsg(formatUserError(e, '添加参考图失败，请重试。', 'Could not add reference image. Please retry.'));
+  }
+}
+
+function attachImageJobToDirection(j) {
+  const topic = currentTopic();
+  if (!topic.directions.length) {
+    showJobsMsg(L('当前主题还没有发散方向，请先切换到「创意提案」发散方向。', 'No creative angles yet. Switch to Creative Pitch to explore angles first.'), 4000);
+    return;
+  }
+  const target = topic.directions.find(d => d.starred) || topic.directions[0];
+  const tok = j.watch_token || jobToken(j.id) || '';
+  if (!target.imageJobs.some(x => x.id === j.id)) {
+    target.imageJobs.push({ id: j.id, token: tok });
+  }
+  setStudioMode('pitch');
+  changed();
+  renderExploreStage();
+  renderTopicTray();
+  showFormMsg(L(`已将该概念图挂入方向「${target.title}」。`, `Attached concept frame to "${target.title}".`), 4000);
+  $('exploreStage').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function startTopicFromJob(j) {
+  const brief = (j.brief || j.prompt || '').trim();
+  const fresh = newTopic({
+    title: brief.slice(0, 18),
+    brief,
+    kind: jobKind(j),
+    videoEngine: 'auto',
+    imageEngine: 'auto',
+    aspect: inferAspectFromJob(j),
+    quality: videoQuality,
+    seconds: jobKind(j) === 'image' ? 15 : snapDuration(j.seconds)
+  });
+  topics.unshift(fresh);
+  setStudioMode('pitch');
+  loadTopicIntoDom(fresh, true);
+  save('created');
+  showFormMsg(L('已新建主题，点「发散方向」即可延伸更多方案', 'Created a new project. Click "Explore" to branch further.'), 4000);
+  $('desk').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function durations() {
+  duration = snapDuration(duration);
+  $('duration').value = duration;
+  $('durationText').textContent = duration + 's';
+  $('duration').setAttribute('aria-valuetext', L(duration + ' 秒', duration + ' seconds'));
+  for (const btn of $('durationStops').children) {
+    btn.setAttribute('aria-pressed', String(Number(btn.dataset.sec) === duration));
+  }
+}
+
+function syncComposerMeta() {
+  const len = $('prompt').value.length;
+  $('count').textContent = len + ' / 8000';
+  $('clearPrompt').hidden = !len && !parentId;
+}
+
+function paintReply() {
+  const j = jobs.find(x => x.id === parentId);
+  const showReply = studioMode === 'direct' && Boolean(parentId);
+  $('reply').hidden = !showReply;
+  $('replyText').textContent = showReply
+    ? L('续拍 · ', 'Sequel · ') + ((j?.brief || j?.prompt || L('原片', 'Original')).slice(0, 36))
+    : '';
+  if (showReply) $('prompt').placeholder = L('写接下来发生什么…', 'Describe what happens next…');
+  syncComposerMeta();
+}
+
+// ---------- Live direct-job storyboard (#boardCard) ----------
+function renderShotRows(container, list, isImage = false, writing = false) {
+  container.replaceChildren();
+  for (const [i, shot] of list.entries()) {
+    const n = tx('div', '', 'shot');
+    const box = tx('div', '');
+    if (!isImage) {
+      box.append(tx('label', L('分镜 ' + (i + 1) + (shot.seconds ? ' · ' + shot.seconds + ' 秒' : ''), 'Shot ' + (i + 1) + (shot.seconds ? ' · ' + shot.seconds + 's' : ''))));
+    }
+    box.append(tx('p', shot.prompt));
+    if (isImage && shot.h3_prompt) {
+      const details = document.createElement('details');
+      details.open = writing;
+      details.append(tx('summary', writing ? L('正在完善', 'Refining') : L('完整描述', 'Full Prompt')), tx('p', shot.h3_prompt));
+      box.append(details);
+    }
+    n.append(tx('span', String(i + 1).padStart(2, '0')), box);
+    container.append(n);
+  }
+}
+
+function renderShots(j = boardJob) {
+  if (j !== undefined) {
+    if ((j?.id || '') !== boardJobId) {
+      boardJobId = j?.id || '';
+      boardManual = null;
+    }
+    boardJob = j;
+  }
+  const cur = boardJob;
+  const card = $('boardCard');
+  const c = $('shots');
+  const toggle = $('toggleShots');
+
+  const view = cur?.shots || [];
+  const writing = cur?.state === 'planning';
+  const failed = cur?.state === 'failed';
+  const isImage = cur ? cur.kind === 'image' : creationKind === 'image';
+  const matchesKind = Boolean(cur && jobKind(cur) === creationKind);
+  const isSessionJob = Boolean(cur && sessionBoardJobId && cur.id === sessionBoardJobId);
+  const shouldShow = studioMode === 'direct' && matchesKind && (writing || isSessionJob) && Boolean(writing || failed || view.length);
+
+  card.hidden = !shouldShow;
+  card.dataset.empty = shouldShow ? '0' : '1';
+  if (!shouldShow) {
+    c.replaceChildren();
+    return;
+  }
+
+  $('boardHeading').textContent = isImage ? L('实时画面设计', 'Live Visual Plan') : L('实时分镜', 'Live Storyboard');
+  $('shotLabel').textContent = writing
+    ? L('创作中', 'Planning')
+    : view.length
+      ? (isImage ? L('描述已就绪', 'Prompt Ready') : L(`${view.length} 镜 · ${cur.seconds} 秒`, `${view.length} ${view.length === 1 ? 'shot' : 'shots'} · ${cur.seconds}s`))
+      : failed
+        ? L('创作中断', 'Interrupted')
+        : L('等待创意', 'Waiting');
+
+  const hint = $('shotHint');
+  if (failed) {
+    hint.hidden = false;
+    hint.textContent = cleanUserStatus(cur.message) || L('编排失败，请重试。', 'Planning failed. Please retry.');
+  } else if (writing) {
+    hint.hidden = false;
+    hint.textContent = isImage
+      ? L('正在扩写构图、光线、材质与细节…', 'Expanding composition, lighting, and textures…')
+      : (view.length ? L(`已写出 ${view.length} 段分镜，正在继续丰富细节…`, `Drafted ${view.length} shots, refining details…`) : L('导演正在拆解并丰富分镜…', 'Directing and breaking down shots…'));
+  } else {
+    hint.hidden = true;
+    hint.textContent = '';
+  }
+
+  const mobile = isMobileViewport();
+  const canCollapse = !writing && (mobile ? view.length > 0 : view.length > 3);
+  const defaultCollapsed = canCollapse && mobile;
+  const collapsed = canCollapse
+    ? (boardManual ? boardManual === 'closed' : defaultCollapsed)
+    : false;
+
+  card.dataset.collapsed = collapsed ? '1' : '0';
+  toggle.hidden = !canCollapse;
+  if (canCollapse) {
+    toggle.textContent = collapsed ? (isImage ? L('展开描述', 'Expand') : L(`展开 ${view.length} 镜`, `Show ${view.length} ${view.length === 1 ? 'shot' : 'shots'}`)) : L('收起', 'Collapse');
+  }
+
+  renderShotRows(c, view, isImage, writing);
+}
+
+async function watchJob(j, fromDirectSubmit = false) {
+  const ticket = ++watchToken;
+  activeJob = j.id;
+  if (fromDirectSubmit) sessionBoardJobId = j.id;
+  rememberJobs([j]);
+  renderShots(j);
+  while (['planning', 'queued', 'running'].includes(j.state) && ticket === watchToken) {
+    await new Promise(r => setTimeout(r, j.state === 'planning' ? 650 : 4000));
+    if (ticket !== watchToken) return;
+    const tok = j.watch_token || jobToken(j.id);
+    try {
+      j = (await api('creation/' + encodeURIComponent(j.id) + (tok ? '?token=' + encodeURIComponent(tok) : ''))).job;
+      rememberJobs([j]);
+    } catch {
+      continue;
+    }
+    if (ticket !== watchToken) return;
+    const idx = jobs.findIndex(x => x.id === j.id);
+    if (idx >= 0) jobs[idx] = j;
+    else jobs.unshift(j);
+    renderJobs();
+    renderShots(j);
+    renderExploreStage(true);
+  }
+  if (ticket === watchToken) await refresh();
+}
+
+function topicHasContent(t) {
+  return Boolean(t && ((t.brief || '').trim() || (t.title || '').trim() || (t.diagnosis || '').trim() || (t.directions || []).length || (t.refs || []).length));
+}
+
+function mergeServerTopics(serverList) {
+  if (!Array.isArray(serverList) || !serverList.length) return false;
+  const localById = new Map(topics.map(t => [t.id, t]));
+  const merged = new Map();
+  let changedList = false;
+
+  for (const raw of serverList) {
+    const st = newTopic(raw);
+    const lt = localById.get(st.id);
+    if (!lt) {
+      merged.set(st.id, st);
+      changedList = true;
+    } else if ((st.updatedAt || 0) > (lt.updatedAt || 0)) {
+      const thumbById = new Map((lt.refs || []).map(r => [r.id, r.thumb]));
+      st.refs = (st.refs || []).map(r => ({ id: r.id, thumb: r.thumb || thumbById.get(r.id) || '' }));
+      merged.set(st.id, st);
+      changedList = true;
+    } else {
+      merged.set(lt.id, lt);
+    }
+  }
+  for (const lt of topics) {
+    if (!merged.has(lt.id) && topicHasContent(lt)) merged.set(lt.id, lt);
+  }
+  const next = [...merged.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 60);
+  if (!next.length) return false;
+  const curWasBlank = topics.length === 1 && !topicHasContent(topics[0]);
+  topics = next;
+  if (curWasBlank || !topics.some(t => t.id === activeTopicId)) {
+    activeTopicId = topics[0].id;
+    changedList = true;
+  }
+  return changedList;
+}
+
+function save(doneLabel = 'saved') {
+  const v = version;
+  syncActiveTopicFromDom();
+  const cur = currentTopic();
+  const draftData = {
+    kind: creationKind,
+    engine: activeEngine(),
+    aspect: imageAspect,
+    precision: modelMode,
+    quality: videoQuality,
+    parent: parentId,
+    prompt: $('prompt').value,
+    seconds: snapDuration(duration),
+    shots: []
+  };
+  saveChain = saveChain.catch(() => {}).then(async () => {
+    if (v < version) return;
+    try {
+      await TopicStore.persist({ activeId: cur.id, topics });
+      localWrite('draft', draftData);
+      let synced = false;
+      if (topicHasContent(cur)) {
+        try {
+          await api('topics/save', { id: cur.id, topic: { ...cur, refs: (cur.refs || []).map(r => ({ id: r.id, thumb: '' })) } });
+          synced = true;
+        } catch {}
+      }
+      if (logged && role === 'owner') {
+        api('draft', draftData).catch(() => {});
+      }
+      if (v === version) setDraftStatus(doneLabel ? (synced && doneLabel === 'saved' ? 'synced' : doneLabel) : '');
+    } catch {
+      if (v === version) setDraftStatus('limited');
+    }
+  });
+  return saveChain;
+}
+
+function changed() {
+  requestId = null;
+  version++;
+  syncComposerMeta();
+  syncActiveTopicFromDom();
+  setDraftStatus('saving');
+  clearTimeout(timer);
+  timer = setTimeout(() => save('saved'), 400);
+}
+
+function clearComposer(statusLabel = 'cleared', focusInput = true) {
+  requestId = null;
+  version++;
+  clearTimeout(timer);
+  $('prompt').value = '';
+  parentId = '';
+  paintReply();
+  syncComposerMeta();
+  showFormMsg('');
+  setDraftStatus(statusLabel);
+  save(statusLabel);
+  if (focusInput) $('prompt').focus();
+}

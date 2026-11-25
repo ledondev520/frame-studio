@@ -1,0 +1,839 @@
+'use strict';
+
+// ---------- Bottom Works Library ----------
+function detailDate(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  return new Intl.DateTimeFormat(lang === 'en' ? 'en-US' : 'zh-CN', {
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'Asia/Shanghai'
+  }).format(new Date(n * 1000));
+}
+
+function fmtEta(sec) {
+  if (sec >= 60) return L('约 ' + Math.round(sec / 60) + ' 分钟', '~' + Math.round(sec / 60) + 'm');
+  return L('约 ' + Math.max(1, Math.round(sec)) + ' 秒', '~' + Math.max(1, Math.round(sec)) + 's');
+}
+
+function conciseQueueMsg(j) {
+  if (j.renderer === 'flow') {
+    return L('排队生成中…', 'Queued…');
+  }
+  const msg = String(j.message || '');
+  const prefix = j.recovering ? L('GPU 断线自动恢复 · ', 'GPU recovering · ') : '';
+  const pos = j.queue_position ? L(`第 ${j.queue_position} 位 · `, `#${j.queue_position} in queue · `) : '';
+  if (msg.includes('即将接单')) return prefix + pos + L('GPU 就绪，即将开始', 'GPU ready, starting soon');
+  if (msg.includes('运行时已达上限')) {
+    return prefix + pos + L(
+      '账号 3 卡名额已满（自动腾退闲置卡中；若浏览器开有手动 Colab 页可关闭释放）',
+      'GPU runtime quota full (reclaiming idle slots automatically)'
+    );
+  }
+  if (msg.includes('准备模型') || msg.includes('加载模型')) return prefix + pos + L('正在加载模型，稍后自动开始', 'Loading model weights, starting shortly');
+  if (msg.includes('前序任务') || msg.includes('在线渲染')) return prefix + pos + L('前序任务生成中，空闲后自动接单', 'Previous job rendering, will start automatically');
+  if (msg.includes('额度受限')) return prefix + pos + L('云端算力繁忙，已保存并自动重试', 'Cloud capacity busy, queued for auto-retry');
+  if (msg.includes('申请')) return prefix + pos + L('正在唤醒匹配的云端 GPU', 'Waking matching cloud GPU');
+  if (msg.includes('断线')) return L('GPU 断线，已保留完成片段并自动重排', 'GPU disconnected, completed clips kept & rescheduling');
+  return prefix + (pos ? L(`${pos}等待空闲 GPU`, `${pos}waiting for idle GPU`) : L('已就绪，等待空闲 GPU', 'Ready, waiting for idle GPU'));
+}
+
+function conciseRunStage(j) {
+  const s = String(j.message || '').trim();
+  if (j.recovering) return L('任务回报中断，正在检查并自动恢复…', 'Heartbeat paused, checking and recovering…');
+  if (j.kind === 'image') {
+    if (j.progress >= 92) return L('正在保存图片…', 'Saving image…');
+    if (s.includes('领取任务')) return L('已接单，即将开始生图…', 'Accepted, starting image render…');
+    return L('正在生成图片…', 'Rendering image…');
+  }
+  const m = /^生成第 (\d+)\/(\d+) 镜$/.exec(s);
+  if (m) return L(`第 ${m[1]}/${m[2]} 镜渲染中…`, `Rendering shot ${m[1]}/${m[2]}…`);
+  if (s.includes('准备 GPU')) return L('正在准备渲染环境…', 'Preparing render environment…');
+  if (s.includes('领取任务')) return L('GPU 已接单，即将开始…', 'GPU accepted, starting…');
+  if (s.includes('拼接视频')) return L('正在合成音画与配乐…', 'Compositing audio and video…');
+  if (s.includes('独立分镜')) return L('等待并行分镜汇总…', 'Collecting parallel shots…');
+  return cleanUserStatus(s) || L('正在生成…', 'Rendering…');
+}
+
+function preparationDetail(list, container) {
+  const labels = {
+    environment: L('启动环境', 'Starting environment'),
+    download: L('下载权重', 'Downloading weights'),
+    copying: L('传入本机缓存', 'Copying local cache'),
+    cache: L('复用本机权重', 'Reusing cached weights'),
+    loading: L('加载模型', 'Loading model'),
+    failed: L('准备失败，等待自动重试', 'Prep failed, retrying automatically')
+  };
+  const gb = n => (n / 1e9).toFixed(1) + ' GB';
+  const now = Math.floor(Date.now() / 1000) + serverClockOffset;
+  for (const p of list || []) {
+    const kind = p.mode === 'bf16' ? L('视频 · 原始 BF16', 'Video · BF16') : L('视频 · 量化版', 'Video · Quantized');
+    const box = tx('div', '', 'jobLive preparation');
+    const title = kind + ' GPU · ' + (labels[p.stage] || L('等待执行端回报', 'Waiting for worker'));
+    const top = tx('div', '', 'samplerTop');
+    top.append(tx('b', title));
+    box.append(top);
+    if (p.bytes_total > 0) {
+      const bar = document.createElement('progress');
+      bar.max = p.bytes_total;
+      bar.value = p.bytes_done;
+      bar.setAttribute('aria-label', title + L('，按完整文件统计', ', counted by completed files'));
+      box.append(bar, tx('p', L(`权重已就绪 ${gb(p.bytes_done)} / ${gb(p.bytes_total)} · ${p.files_done} / ${p.files_total} 个文件`, `Weights ready ${gb(p.bytes_done)} / ${gb(p.bytes_total)} · ${p.files_done} / ${p.files_total} files`), 'statusLine'));
+      if (p.reused_bytes > 0) box.append(tx('p', L(`其中 ${gb(p.reused_bytes)} 已复用本机缓存`, `${gb(p.reused_bytes)} reused from local cache`), 'statusLine'));
+      box.append(tx('p', L('按完整文件更新，不含尚未完成的文件', 'Updates per completed file'), 'statusLine'));
+    } else {
+      const detail = p.stage === 'failed'
+        ? L('任务已保留，后台会重新尝试。', 'Job preserved, retrying in background.')
+        : p.stage === 'loading'
+          ? L('正在将模型载入内存和显存，完成后自动生成。', 'Loading model into RAM/VRAM, generation starts automatically.')
+          : L('正在安装依赖或启动执行环境，完成后自动进入下一阶段。', 'Setting up worker environment, proceeding automatically.');
+      box.append(tx('p', detail, 'statusLine'));
+    }
+    const age = Math.max(0, Math.floor(now - p.seen));
+    const elapsed = age < 60 ? L(`${age} 秒`, `${age}s`) : L(`${Math.floor(age / 60)} 分 ${age % 60} 秒`, `${Math.floor(age / 60)}m ${age % 60}s`);
+    box.append(tx('p', (p.stale ? L('准备进度回报已中断，以上为最后一次实测 · ', 'Progress heartbeat stalled, last update ') : L('最近回报：', 'Last update: ')) + elapsed + L('前', ' ago'), 'statusLine' + (p.stale ? ' statusWarn' : '')));
+    container.append(box);
+  }
+}
+
+function buildLiveBox(j) {
+  const isImage = j.kind === 'image';
+  if (j.state === 'planning') {
+    const box = tx('div', '', 'jobLive');
+    const n = j.shots?.length || 0;
+    box.append(tx(
+      'p',
+      isImage
+        ? L('正在扩写构图、光线与画面细节…', 'Expanding composition, lighting, and details…')
+        : (n ? L(`正在编排分镜（已写出 ${n} 段）…`, `Planning storyboard (${n} shots drafted)…`) : L('已收到创意，导演正在编排分镜…', 'Brief received, directing storyboard…')),
+      'statusLine'
+    ));
+    return box;
+  }
+
+  if (j.state === 'queued') {
+    const box = tx('div', '', 'jobLive');
+    box.append(tx('p', conciseQueueMsg(j), 'statusLine' + (j.recovering ? ' statusWarn' : '')));
+    return box;
+  }
+
+  if (j.state === 'running') {
+    const box = tx('div', '', 'jobLive');
+    const now = Math.floor(Date.now() / 1000) + serverClockOffset;
+    const age = Math.max(0, now - j.updated);
+    const samples = j.sampling || [];
+    const totalShots = Math.max(1, j.shots?.length || 1);
+
+    if (samples.length) {
+      const shown = samples.slice(0, 2);
+      for (const s of shown) {
+        const stale = now - s.seen > 80;
+        const leftText = isImage
+          ? L(`画面采样 · ${s.done}/${s.total} 步`, `Sampling · ${s.done}/${s.total} steps`)
+          : L(`第 ${s.shot}/${totalShots} 镜 · ${s.done}/${s.total} 步`, `Shot ${s.shot}/${totalShots} · ${s.done}/${s.total}`);
+        const rightText = stale
+          ? L('等待同步', 'Syncing')
+          : s.done === s.total
+            ? L('画面解码中…', 'Decoding…')
+            : s.sec_per_step
+              ? L('剩余' + fmtEta((s.total - s.done) * s.sec_per_step), fmtEta((s.total - s.done) * s.sec_per_step) + ' left')
+              : L('测速中…', 'Estimating…');
+
+        const wrap = tx('div', '', 'sampler');
+        const top = tx('div', '', 'samplerTop');
+        top.append(tx('b', leftText), tx('span', rightText));
+        const bar = document.createElement('progress');
+        bar.max = s.total;
+        bar.value = s.done;
+        bar.setAttribute('aria-label', leftText);
+        wrap.append(top, bar);
+        box.append(wrap);
+      }
+      if (samples.length > 2) {
+        box.append(tx('p', L(`另有 ${samples.length - 2} 个镜头正在并行加速`, `${samples.length - 2} more shots rendering in parallel`), 'statusLine'));
+      }
+    } else {
+      const pct = Math.max(0, Math.min(99, Number(j.progress) || 0));
+      const stage = conciseRunStage(j);
+      const wrap = tx('div', '', 'sampler');
+      const top = tx('div', '', 'samplerTop');
+      top.append(tx('b', stage), tx('span', pct > 0 ? pct + '%' : ''));
+      const bar = document.createElement('progress');
+      bar.max = 100;
+      bar.value = Math.max(5, pct);
+      bar.setAttribute('aria-label', stage);
+      wrap.append(top, bar);
+      box.append(wrap);
+    }
+
+    if (j.recovering || age > 100) {
+      box.append(tx('p', L('任务回报中断，正在检查 GPU；确认失联后自动重新调度', 'Worker heartbeat delayed, verifying GPU and rescheduling if lost'), 'statusLine statusWarn'));
+    }
+    return box;
+  }
+
+  if (j.state === 'done' && !j.media_ready) {
+    const box = tx('div', '', 'jobLive');
+    box.append(tx('p', L('作品已生成，正在回传同步…', 'Rendered, uploading media…'), 'statusLine'));
+    return box;
+  }
+
+  if (j.state === 'failed' && j.message) {
+    const box = tx('div', '', 'jobLive');
+    box.append(tx('p', cleanUserStatus(j.message) || L('生成未完成，请重试。', 'Generation failed, please retry.'), 'statusLine statusErr'));
+    return box;
+  }
+
+  return null;
+}
+
+function jobKind(j) {
+  return j?.kind === 'image' || j?.precision === 'image-bf16' ? 'image' : 'video';
+}
+
+function isActiveState(state) {
+  return ['planning', 'queued', 'running'].includes(state);
+}
+
+function isFailedState(state) {
+  return state === 'failed' || state === 'cancelled';
+}
+
+function setWorkKind(next, persist = true) {
+  workKind = next === 'image' ? 'image' : 'video';
+  workKindInitialized = true;
+  if (persist) localWrite('work-kind', workKind);
+}
+
+function updateWorkSwitch(videoJobs, imageJobs) {
+  const vFailed = videoJobs.filter(j => isFailedState(j.state)).length;
+  const iFailed = imageJobs.filter(j => isFailedState(j.state)).length;
+  const vValid = videoJobs.length - vFailed;
+  const iValid = imageJobs.length - iFailed;
+  const vTotal = Math.max(vValid, (Number(jobTotals?.video) || 0) - vFailed);
+  const iTotal = Math.max(iValid, (Number(jobTotals?.image) || 0) - iFailed);
+  const vActive = videoJobs.filter(j => isActiveState(j.state)).length;
+  const iActive = imageJobs.filter(j => isActiveState(j.state)).length;
+
+  $('videoKindCount').textContent = String(vTotal);
+  $('imageKindCount').textContent = String(iTotal);
+
+  const vBadge = $('videoActiveBadge');
+  vBadge.hidden = !vActive;
+  vBadge.textContent = vActive ? String(vActive) : '';
+
+  const iBadge = $('imageActiveBadge');
+  iBadge.hidden = !iActive;
+  iBadge.textContent = iActive ? String(iActive) : '';
+
+  const dBadge = $('directActiveBadge');
+  if (dBadge) {
+    const totalActive = vActive + iActive;
+    dBadge.hidden = !totalActive;
+    dBadge.textContent = totalActive ? String(totalActive) : '';
+  }
+
+  $('kindVideoTab').setAttribute('aria-selected', String(workKind === 'video'));
+  $('kindImageTab').setAttribute('aria-selected', String(workKind === 'image'));
+
+  const lib = $('workLibrary');
+  lib.dataset.kind = workKind;
+  lib.setAttribute('aria-labelledby', workKind === 'image' ? 'kindImageTab' : 'kindVideoTab');
+}
+
+function updateFilterTabs(kindJobs) {
+  const curFilter = filters[workKind] || 'all';
+  const totalCount = kindJobs.length;
+  const activeCount = kindJobs.filter(j => isActiveState(j.state)).length;
+  const doneCount = kindJobs.filter(j => j.state === 'done').length;
+  for (const btn of $('tabs').children) {
+    const f = btn.dataset.filter;
+    btn.setAttribute('aria-pressed', String(f === curFilter));
+    if (f === 'active') btn.textContent = activeCount ? L(`进行中 ${activeCount}`, `Active ${activeCount}`) : L('进行中', 'Active');
+    else if (f === 'done') btn.textContent = doneCount ? L(`已完成 ${doneCount}`, `Done ${doneCount}`) : L('已完成', 'Done');
+    else btn.textContent = totalCount ? L(`全部 ${totalCount}`, `All ${totalCount}`) : L('全部', 'All');
+  }
+}
+
+function inferAspectFromJob(j) {
+  if (['square', 'landscape', 'portrait'].includes(j?.aspect)) return j.aspect;
+  const sh = j?.shots?.[0];
+  if (sh?.width && sh?.height) {
+    if (sh.width > sh.height) return 'landscape';
+    if (sh.height > sh.width) return 'portrait';
+    return 'square';
+  }
+  return 'landscape';
+}
+
+function buildPageItems(page, totalPages) {
+  if (totalPages <= 7) return Array.from({ length: totalPages }, (_, i) => i + 1);
+  if (page <= 4) return [1, 2, 3, 4, 5, '…', totalPages];
+  if (page >= totalPages - 3) return [1, '…', totalPages - 4, totalPages - 3, totalPages - 2, totalPages - 1, totalPages];
+  return [1, '…', page - 1, page, page + 1, '…', totalPages];
+}
+
+function goToPage(nextPage) {
+  pages[workKind] = Math.max(1, Number(nextPage) || 1);
+  renderJobs();
+  const anchor = $('workLibrary');
+  if (anchor && anchor.getBoundingClientRect().top < 0) {
+    anchor.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
+function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
+  const lib = $('workLibrary');
+  const pager = $('jobPager');
+  const topPager = $('topPager');
+  const info = $('pagerInfo');
+  const controls = $('pagerControls');
+
+  if (!totalItems) {
+    lib.dataset.paged = '0';
+    pager.hidden = true;
+    topPager.hidden = true;
+    topPager.replaceChildren();
+    controls.replaceChildren();
+    return;
+  }
+
+  lib.dataset.paged = '1';
+  pager.hidden = false;
+  topPager.hidden = totalPages <= 1;
+  topPager.replaceChildren();
+  if (totalPages > 1) {
+    const tPrev = tx('button', '‹', 'topPageBtn');
+    tPrev.type = 'button';
+    tPrev.disabled = page <= 1;
+    tPrev.setAttribute('aria-label', L('上一页', 'Previous page'));
+    tPrev.onclick = () => goToPage(page - 1);
+    const tText = tx('span', L(`${page} / ${totalPages} 页`, `${page} / ${totalPages}`));
+    const tNext = tx('button', '›', 'topPageBtn');
+    tNext.type = 'button';
+    tNext.disabled = page >= totalPages;
+    tNext.setAttribute('aria-label', L('下一页', 'Next page'));
+    tNext.onclick = () => goToPage(page + 1);
+    topPager.append(tPrev, tText, tNext);
+  }
+
+  const isImg = workKind === 'image';
+  const unit = isImg ? L('张图片', totalItems === 1 ? 'image' : 'images') : L('个视频', totalItems === 1 ? 'video' : 'videos');
+  const shortUnit = isImg ? '张' : '个';
+  if (isMobileViewport()) {
+    info.textContent = L(`第 ${page}/${totalPages} 页 · 共 ${totalItems} ${shortUnit}`, `Page ${page}/${totalPages} · ${totalItems} total`);
+  } else if (totalPages > 1) {
+    info.textContent = L(
+      `第 ${page} / ${totalPages} 页 · 显示 ${startIdx + 1}–${startIdx + shownCount}（共 ${totalItems} ${unit}）`,
+      `Page ${page} / ${totalPages} · Showing ${startIdx + 1}–${startIdx + shownCount} of ${totalItems} ${unit}`
+    );
+  } else {
+    info.textContent = L(`共 ${totalItems} ${unit} · 第 1 / 1 页`, `${totalItems} ${unit} · Page 1 / 1`);
+  }
+
+  controls.replaceChildren();
+  const prev = tx('button', L('上一页', 'Prev'), 'pageBtn');
+  prev.type = 'button';
+  prev.disabled = page <= 1;
+  prev.onclick = () => goToPage(page - 1);
+  controls.append(prev);
+
+  for (const item of buildPageItems(page, totalPages)) {
+    if (item === '…') {
+      const dots = tx('span', '…', 'pageDots');
+      dots.setAttribute('aria-hidden', 'true');
+      controls.append(dots);
+    } else {
+      const b = tx('button', String(item), 'pageBtn pageNum' + (item === page ? ' isCurrent' : ''));
+      b.type = 'button';
+      b.setAttribute('aria-label', L(`第 ${item} 页`, `Page ${item}`));
+      if (item === page) b.setAttribute('aria-current', 'page');
+      else b.onclick = () => goToPage(item);
+      controls.append(b);
+    }
+  }
+
+  const next = tx('button', L('下一页', 'Next'), 'pageBtn');
+  next.type = 'button';
+  next.disabled = page >= totalPages;
+  next.onclick = () => goToPage(page + 1);
+  controls.append(next);
+}
+
+function emptyLibraryText(isImage, curFilter) {
+  if (curFilter === 'active') return L('暂无进行中任务', 'No active jobs');
+  if (curFilter === 'done') return isImage ? L('暂无已完成图片', 'No completed images') : L('暂无已完成视频', 'No completed videos');
+  return isImage ? L('暂无图片', 'No images yet') : L('暂无视频', 'No videos yet');
+}
+
+async function rerunJob(j) {
+  if (rerunningJobs.has(j.id)) return;
+  const k = jobKind(j);
+  const isImage = k === 'image';
+  const brief = (j.brief || j.prompt || '').trim();
+  if (!brief) return;
+  rerunningJobs.add(j.id);
+  renderJobs();
+  try {
+    const r = await api('create', {
+      prompt: brief,
+      kind: isImage ? 'image' : 'video',
+      engine: 'auto',
+      aspect: isImage ? inferAspectFromJob(j) : 'landscape',
+      precision: modelMode,
+      ...(isImage ? {} : { quality: ['hd_fast', 'hd', 'fast'].includes(j.quality) ? j.quality : videoQuality }),
+      seconds: isImage ? 0 : snapDuration(j.seconds),
+      parent: isImage ? '' : (j.parent || ''),
+      request_id: crypto.randomUUID()
+    });
+    rememberJobs([r.job]);
+    setWorkKind(k, true);
+    if (filters[k] === 'done') filters[k] = 'all';
+    pages[k] = 1;
+    boardManual = null;
+    showJobsMsg(L('已用相同创意重新发起任务，正在生成全新提示词…', 'Rerunning with the same brief and a fresh prompt…'), 5000);
+    watchJob(r.job, true);
+    await refresh();
+    const newEl = document.querySelector(`[data-job-id="${r.job.id}"]`);
+    if (newEl) newEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  } catch (e) {
+    showJobsMsg(formatUserError(e, '重新生成失败，请重试。', 'Retry failed. Please try again.'), 5500);
+  } finally {
+    rerunningJobs.delete(j.id);
+    renderJobs();
+  }
+}
+
+function fillComposerFromJob(j) {
+  const isImage = jobKind(j) === 'image';
+  const brief = j.brief || j.prompt || '';
+  setStudioMode('direct');
+  if ($('prompt').value.trim() && $('prompt').value !== brief && !confirm(L('要用这条任务的提示词替换当前输入框内容吗？', 'Replace current input with this job prompt?'))) return;
+  creationKind = isImage ? 'image' : 'video';
+  if (isImage) imageAspect = inferAspectFromJob(j);
+  else videoQuality = ['hd_fast', 'hd', 'fast'].includes(j.quality) ? j.quality : 'hd_fast';
+  setWorkKind(creationKind, true);
+  paintMode();
+  parentId = isImage ? '' : (j.parent || '');
+  paintReply();
+  if (!isImage) {
+    duration = snapDuration(j.seconds);
+    durations();
+  }
+  $('prompt').value = brief;
+  changed();
+  showFormMsg(L('已填入创意，可修改后直接重新生成。', 'Brief loaded into composer. Edit and regenerate anytime.'), 4000);
+  $('prompt').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  $('prompt').focus();
+}
+
+function buildJobCard(j) {
+  const isImage = jobKind(j) === 'image';
+  const failed = isFailedState(j.state);
+  const expanded = openShotJobs.has(j.id);
+  const card = tx('div', '', 'job' + (expanded ? ' isExpanded' : '') + (failed ? ' isFailed' : ''));
+  card.dataset.jobId = j.id;
+
+  const head = tx('div', '', 'jobHead');
+  const pill = tx('span', j.recovering ? L('自动恢复', 'Recovering') : stateLabel(j.state), 'pill');
+  pill.dataset.state = j.recovering ? 'queued' : j.state;
+  head.append(pill, tx('span', detailDate(j.created), 'jobTime'));
+  card.append(head);
+
+  const metaRow = tx('div', '', 'jobMetaRow');
+  if (!isImage && j.parent) metaRow.append(tx('span', L('续拍', 'Sequel'), 'seqBadge'));
+  const specs = tx('span', '', 'specGroup');
+  const modelRaw = isImage
+    ? (j.renderer === 'flow' ? j.gpu : '')
+    : (j.renderer === 'flow'
+        ? (j.gpu || flowInfo?.video || '')
+        : (j.quality === 'hd_fast' ? 'H3 · 768p' : j.quality === 'fast' ? 'H3 · 448p' : j.quality === 'hd' ? 'H3 · 768p' : 'H3'));
+  const specItems = isImage
+    ? [aspectLabel(inferAspectFromJob(j))]
+    : [
+        L((j.total_seconds || j.seconds) + ' 秒', (j.total_seconds || j.seconds) + 's'),
+        j.shots?.length ? L(j.shots.length + ' 镜', j.shots.length + (j.shots.length === 1 ? ' shot' : ' shots')) : '',
+        j.precision === 'bf16' ? 'BF16' : ''
+      ].filter(Boolean);
+  for (const item of specItems) specs.append(tx('span', item, 'spec'));
+  const modelChip = modelBadgeEl(modelRaw, 'spec');
+  if (modelChip) specs.append(modelChip);
+  metaRow.append(specs);
+  card.append(metaRow);
+
+  const fullTitle = j.brief || j.prompt || L('未命名创意', 'Untitled Brief');
+  const promptEl = tx('p', fullTitle, 'jobPrompt' + (openPromptJobs.has(j.id) ? ' isOpen' : ''));
+  promptEl.title = L('点击展开或收起完整提示词', 'Click to expand or collapse full prompt');
+  promptEl.onclick = () => {
+    if (openPromptJobs.has(j.id)) openPromptJobs.delete(j.id);
+    else openPromptJobs.add(j.id);
+    promptEl.classList.toggle('isOpen');
+  };
+  card.append(promptEl);
+
+  const segs = (j.shots || []).map(x => x.seconds).filter(n => n > 0);
+  if (j.renderer === 'flow' && flowInfo?.online && !j.gpu?.startsWith('Gemini API') && !isImage && j.credits > 0 && (j.state === 'queued' || j.state === 'running')) {
+    const n10 = segs.filter(n => n <= 10).length;
+    card.append(tx('p', L(
+      `预计消耗约 ${j.credits} 积分 · ${segs.length} 段（${[n10 ? n10 + '×10 秒' : '', segs.length - n10 ? segs.length - n10 + '×15 秒' : ''].filter(Boolean).join(' + ')}）`,
+      `Est. ~${j.credits} credits · ${segs.length} ${segs.length === 1 ? 'clip' : 'clips'} (${[n10 ? n10 + '×10s' : '', segs.length - n10 ? segs.length - n10 + '×15s' : ''].filter(Boolean).join(' + ')})`
+    ), 'statusLine'));
+  }
+  if (j.frame || j.refs) {
+    card.append(tx('p', isImage
+      ? L(`图生图 · ${j.refs} 张参考图`, `Image-to-Image · ${j.refs} refs`)
+      : (j.frame ? L('图生视频 · 首帧图', 'Image-to-Video · First frame') : L(`参考图生视频 · ${j.refs} 张参考图`, `Ref-to-Video · ${j.refs} refs`)), 'statusLine'));
+  }
+  for (const rawLine of String(j.note || '').split('\n').filter(Boolean)) {
+    if (j.state !== 'failed' && (/^Flow\s*(?:正忙|不可用|未登录|未启用|未响应)/i.test(rawLine) || /并行走.*API/i.test(rawLine))) continue;
+    const line = cleanUserStatus(rawLine, { forNote: true });
+    if (!line) continue;
+    card.append(tx('p', line, 'statusLine' + (/回退|切换|改用|跳变|未能|审核|繁忙|失败|switch|fallback|jump|blocked|busy|failed|policy/i.test(line) ? ' statusWarn' : '')));
+  }
+
+  if (j.preparation?.length && !j.sampling?.length && j.state !== 'planning') {
+    preparationDetail(j.preparation, card);
+  } else {
+    const live = buildLiveBox(j);
+    if (live) card.append(live);
+  }
+
+  if (expanded && j.shots?.length) {
+    const shotBox = tx('div', '', 'jobShots');
+    renderShotRows(shotBox, j.shots, isImage, j.state === 'planning');
+    card.append(shotBox);
+  }
+
+  const actions = tx('div', '', 'jobActions');
+
+  if (j.state === 'done') {
+    if (j.media_ready) {
+      const pb = isImage
+        ? tx('button', L('查看', 'View'), 'actBtn actPrimary')
+        : iconBtn('play', L('播放', 'Play'), 'actBtn actPrimary', 12);
+      pb.type = 'button';
+      pb.onclick = () => openPreview(j);
+      if (!isImage) bindHoverWarm(pb, j);
+      actions.append(pb);
+    }
+
+    const busy = rerunningJobs.has(j.id);
+    const rb = tx('button', busy ? L('提交中…', 'Sending…') : L('重试', 'Retry'), 'actBtn');
+    rb.type = 'button';
+    rb.disabled = busy;
+    rb.title = L('使用相同创意，重新生成全新提示词再跑一遍', 'Rerun the same brief with a newly generated prompt');
+    rb.onclick = () => rerunJob(j);
+    actions.append(rb);
+
+    if (isImage && j.media_ready) {
+      const useRef = tx('button', L('设为参考', 'Use as Ref'), 'actBtn');
+      useRef.type = 'button';
+      useRef.title = L('加入当前主题素材图，用于发散创意、图生图或图生视频', 'Add to current project references');
+      useRef.onclick = () => addRefFromJob(j);
+      actions.append(useRef);
+
+      if ((currentTopic().directions || []).length) {
+        const pinBtn = tx('button', L('挂入方向', 'Attach'), 'actBtn');
+        pinBtn.type = 'button';
+        pinBtn.title = L('把这张图挂进当前创意方向卡里', 'Attach this frame to the active creative angle');
+        pinBtn.onclick = () => attachImageJobToDirection(j);
+        actions.append(pinBtn);
+      }
+    }
+
+    if (!isImage && j.media_ready) {
+      const seq = tx('button', L('续拍', 'Extend'), 'actBtn');
+      seq.type = 'button';
+      seq.onclick = () => {
+        setStudioMode('direct');
+        if ($('prompt').value.trim() && $('prompt').value !== j.brief && !confirm(L('当前输入框已有内容，要清空并从这条成片结尾续拍吗？', 'Clear current input and continue from the end of this video?'))) return;
+        creationKind = 'video';
+        setWorkKind('video', true);
+        paintMode();
+        parentId = j.id;
+        $('prompt').value = '';
+        paintReply();
+        changed();
+        showFormMsg(L('写下接下来发生什么，所选时长为新增片段长度。', 'Describe what happens next. Selected duration sets the new segment length.'));
+        $('prompt').scrollIntoView({ behavior: 'smooth', block: 'center' });
+        $('prompt').focus();
+      };
+      actions.append(seq);
+    }
+  }
+
+  if (failed) {
+    const busy = rerunningJobs.has(j.id);
+    const rb = tx('button', busy ? L('提交中…', 'Sending…') : L('重试', 'Retry'), 'actBtn');
+    rb.type = 'button';
+    rb.disabled = busy;
+    rb.onclick = () => rerunJob(j);
+    actions.append(rb);
+
+    const retry = tx('button', L('修改创意', 'Edit Brief'), 'actBtn');
+    retry.type = 'button';
+    retry.onclick = () => fillComposerFromJob(j);
+    actions.append(retry);
+  }
+
+  if (j.shots?.length) {
+    const btnText = isImage
+      ? (expanded ? L('收起', 'Hide') : L('描述', 'Prompt'))
+      : (expanded ? L('收起', 'Hide') : L(`分镜(${j.shots.length})`, `Shots (${j.shots.length})`));
+    const sb = tx('button', btnText, 'actBtn');
+    sb.type = 'button';
+    sb.onclick = () => {
+      if (openShotJobs.has(j.id)) openShotJobs.delete(j.id);
+      else openShotJobs.add(j.id);
+      renderJobs();
+    };
+    actions.append(sb);
+
+    const toTopic = tx('button', L('发散', 'Pitch'), 'actBtn');
+    toTopic.type = 'button';
+    toTopic.onclick = () => startTopicFromJob(j);
+    actions.append(toTopic);
+  }
+
+  if (j.state === 'queued') {
+    const cancelBtn = tx('button', L('取消排队', 'Cancel'), 'actBtn');
+    cancelBtn.type = 'button';
+    cancelBtn.onclick = async () => {
+      try {
+        const tok = j.watch_token || jobToken(j.id);
+        await api('cancel', { id: j.id, ...(tok ? { watch_token: tok } : {}) });
+        await refresh();
+      } catch (e) {
+        showJobsMsg(formatUserError(e, '取消任务失败，请重试。', 'Could not cancel task. Please retry.'));
+      }
+    };
+    actions.append(cancelBtn);
+  }
+
+  const tok = j.watch_token || jobToken(j.id);
+  if (tok) {
+    const lk = copiedJobId === j.id
+      ? iconBtn('check', L('已复制', 'Copied'), 'actBtn actSubtle', 13)
+      : tx('button', L('分享', 'Share'), 'actBtn actSubtle');
+    lk.type = 'button';
+    lk.onclick = async () => {
+      const url = location.origin + location.pathname + '#job=' + j.id + '.' + tok;
+      try {
+        await navigator.clipboard.writeText(url);
+        copiedJobId = j.id;
+        setIconLabel(lk, 'check', L('已复制', 'Copied'), 13);
+        setTimeout(() => {
+          if (copiedJobId === j.id) copiedJobId = '';
+          lk.textContent = L('分享', 'Share');
+        }, 1600);
+      } catch {
+        showJobsMsg(L('分享链接：', 'Share link: ') + url, 8000);
+      }
+    };
+    actions.append(lk);
+  }
+
+  if (actions.childElementCount) card.append(actions);
+  return card;
+}
+
+function renderFailedDrawer(failedList) {
+  const wrap = $('failedWrap');
+  if (!wrap) return;
+  wrap.replaceChildren();
+  const curFilter = filters[workKind] || 'all';
+  if (curFilter !== 'all' || !failedList.length) return;
+
+  const details = document.createElement('details');
+  details.className = 'failedFold';
+  details.open = openFailedSections.has(workKind);
+
+  const summary = document.createElement('summary');
+  summary.className = 'failedSummary';
+  const sumLeft = tx('span', L(`未完成 / 失败记录 (${failedList.length})`, `Incomplete / Failed (${failedList.length})`));
+  const sumRight = tx('span', '', 'foldToggleText');
+  const paintFoldLabel = () => {
+    sumRight.replaceChildren(
+      document.createTextNode(details.open ? L('收起', 'Hide') : L('展开', 'Show')),
+      svgIcon('chevronDown', 13, 'foldChevron')
+    );
+  };
+  paintFoldLabel();
+  summary.append(sumLeft, sumRight);
+  details.append(summary);
+
+  const kindSnapshot = workKind;
+  details.ontoggle = () => {
+    if (details.open) openFailedSections.add(kindSnapshot);
+    else openFailedSections.delete(kindSnapshot);
+    paintFoldLabel();
+  };
+
+  const fGrid = tx('div', '', 'jobGrid failedGrid');
+  for (const j of failedList) fGrid.append(buildJobCard(j));
+  details.append(fGrid);
+  wrap.append(details);
+}
+
+function renderJobs() {
+  const c = $('jobs');
+  c.replaceChildren();
+
+  const videoJobs = jobs.filter(j => jobKind(j) === 'video');
+  const imageJobs = jobs.filter(j => jobKind(j) === 'image');
+  updateWorkSwitch(videoJobs, imageJobs);
+
+  const isImageView = workKind === 'image';
+  const kindJobs = isImageView ? imageJobs : videoJobs;
+  const activeDone = kindJobs.filter(j => !isFailedState(j.state));
+  const failedList = kindJobs.filter(j => isFailedState(j.state));
+  updateFilterTabs(activeDone);
+
+  const curFilter = filters[workKind] || 'all';
+  const seen = activeDone.filter(j =>
+    curFilter === 'all' ||
+    (curFilter === 'active' ? isActiveState(j.state) : j.state === 'done')
+  );
+
+  renderFailedDrawer(failedList);
+
+  if (!seen.length) {
+    renderPager(0, 1, 1, 0, 0);
+    c.append(tx('div', emptyLibraryText(isImageView, curFilter), 'empty'));
+    return;
+  }
+
+  const totalPages = Math.max(1, Math.ceil(seen.length / PAGE_SIZE));
+  const page = Math.min(Math.max(1, pages[workKind] || 1), totalPages);
+  pages[workKind] = page;
+  const startIdx = (page - 1) * PAGE_SIZE;
+  const pageItems = seen.slice(startIdx, startIdx + PAGE_SIZE);
+
+  for (const j of pageItems) c.append(buildJobCard(j));
+  renderPager(seen.length, page, totalPages, startIdx, pageItems.length);
+}
+
+async function recoverGuestJobs(current) {
+  const known = new Set(current.map(j => j.id));
+  const wanted = new Map();
+  for (const x of localRead('tokens', []).slice(-12)) {
+    if (x?.id && x?.token && !known.has(x.id)) wanted.set(x.id, x.token);
+  }
+  const cur = currentTopic();
+  for (const d of cur.directions || []) {
+    for (const ref of [...(d.imageJobs || []), ...(d.videoJobs || [])]) {
+      const tok = ref.token || jobToken(ref.id);
+      if (ref.id && tok && !known.has(ref.id)) wanted.set(ref.id, tok);
+    }
+  }
+  const missing = [...wanted.entries()].slice(0, 16);
+  if (!missing.length) return current;
+  const found = await Promise.all(missing.map(async ([id, tok]) => {
+    try {
+      return (await api('creation/' + encodeURIComponent(id) + '?token=' + encodeURIComponent(tok))).job;
+    } catch (e) {
+      if (String(e?.message || '').includes('没有此任务')) forgetJobToken(id);
+      return null;
+    }
+  }));
+  const merged = [...current, ...found.filter(Boolean)];
+  merged.sort((a, b) => (b.created || 0) - (a.created || 0));
+  return merged;
+}
+
+async function refresh(first = false) {
+  try {
+    const d = await api('state');
+    const prev = role;
+    if (Number.isFinite(d.now)) serverClockOffset = d.now - Math.floor(Date.now() / 1000);
+    showRole(d.role || 'guest');
+    const owner = role === 'owner';
+    jobTotals = d.job_totals || null;
+    rememberJobs(d.jobs || []);
+    jobs = owner ? (d.jobs || []) : await recoverGuestJobs(d.jobs || []);
+    rememberJobs(jobs);
+
+    const w = d.worker || {};
+    onlineModes = d.online_modes || null;
+    flowInfo = d.flow || null;
+    paintMode();
+    paintWorkerStatus(w);
+    $('preparation').replaceChildren();
+    preparationDetail(w.preparation, $('preparation'));
+    $('preparation').hidden = !w.preparation?.length;
+
+    if (focusJobId) {
+      const target = jobs.find(j => j.id === focusJobId);
+      focusJobId = '';
+      if (target) {
+        warmPreview(target);
+        const k = jobKind(target);
+        setWorkKind(k, true);
+        filters[k] = 'all';
+        if (isFailedState(target.state)) {
+          openFailedSections.add(k);
+        } else {
+          const idx = jobs.filter(j => jobKind(j) === k && !isFailedState(j.state)).findIndex(j => j.id === target.id);
+          pages[k] = idx >= 0 ? Math.floor(idx / PAGE_SIZE) + 1 : 1;
+        }
+      }
+    }
+
+    if (first || prev !== role) {
+      if (Array.isArray(d.topics) && d.topics.length) {
+        mergeServerTopics(d.topics);
+      }
+      if (!topics.length) {
+        const local = localRead('draft', null);
+        const draft = owner ? (d.draft || (local ? { ...local, parent: '' } : null)) : local;
+        topics = [newTopic(draft || {})];
+        loadTopicIntoDom(topics[0], first);
+      } else {
+        loadTopicIntoDom(currentTopic(), first);
+      }
+      const cur = currentTopic();
+      setDraftStatus(topicHasContent(cur) ? 'synced' : '');
+      if (Array.isArray(d.topics) && d.topics.length) {
+        TopicStore.persist({ activeId: cur.id, topics }).catch(() => {});
+      }
+      const current = jobs.find(j => j.state === 'planning') ||
+        jobs.find(j => j.state === 'running') ||
+        jobs.find(j => j.state === 'queued');
+      if (!workKindInitialized) {
+        const hasVideos = jobs.some(j => jobKind(j) === 'video');
+        const hasImages = jobs.some(j => jobKind(j) === 'image');
+        const initialKind = current
+          ? jobKind(current)
+          : (cur.kind === 'image' || (!hasVideos && hasImages))
+            ? 'image'
+            : 'video';
+        setWorkKind(initialKind, false);
+      }
+      if (current) watchJob(current);
+      else renderShots(null);
+    } else if (activeJob) {
+      const live = jobs.find(j => j.id === activeJob);
+      if (live) renderShots(live);
+    }
+
+    renderExploreStage(true);
+    renderTopicTray();
+    renderJobs();
+    if (previewJob) {
+      const current = jobs.find(j => j.id === previewJob);
+      if (current) renderPreview(current);
+    }
+    if (first) $('submit').disabled = false;
+  } catch {
+    if (first) {
+      if (!topics.length) topics = [newTopic(localRead('draft', null) || {})];
+      loadTopicIntoDom(currentTopic());
+      $('submit').disabled = false;
+    }
+    $('workerSeen').dataset.online = '0';
+    $('workerSeen').textContent = L('重连中…', 'Reconnecting…');
+  }
+}

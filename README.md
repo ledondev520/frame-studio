@@ -8,7 +8,7 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| `index.html`、`style.css`、`app.js` | 页面、时长选择、任务列表、分镜进度与播放 |
+| `index.html`、`css/*.css`、`js/*.js`、`app.js` | 零构建前端页面、按域拆分的样式与交互模块、时长选择、作品库与预览播放 |
 | `director.py`、`h3_guidance.py` | Gemini 调用、导演提示词、分镜输出与校验 |
 | `server.py` | HTTP API、SQLite、任务状态、设备绑定 |
 | `sampling.py` | 采样设置 |
@@ -66,7 +66,8 @@ python3 validate_scale.py
 python3 validate_multiuser.py
 python3 validate_worker_loop.py
 python3 validate_flow.py   # 假 gflow，不登录、不扣 Flow 额度
-node --check app.js
+python3 validate_filesize.py
+for f in app.js admin.js theme.js js/*.js; do node --check "$f"; done
 # 片段中转测试需要提供一段很小的测试 MP4：
 python3 validate_relay.py /path/to/small-test.mp4
 ```

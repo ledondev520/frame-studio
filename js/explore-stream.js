@@ -1,0 +1,558 @@
+'use strict';
+
+// ---------- Creative Exploration & Branching Tree (Parallel Streaming) ----------
+function updateStreamBar() {
+  const bar = $('streamBar');
+  if (!bar) return;
+  const active = [...streamTasks.values()];
+  if (!active.length) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const earliest = Math.min(...active.map(s => s.startedAt));
+  const elapsed = Math.max(0, Math.floor((Date.now() - earliest) / 1000));
+  const msg = active.length > 1
+    ? L(`正在并行流式生成 ${active.length} 路创意方向…`, `Streaming ${active.length} creative tracks in parallel…`)
+    : (active[0].status || L('正在流式生成创意方向…', 'Streaming creative angles…'));
+  if ($('streamText')) $('streamText').textContent = msg;
+  if ($('streamElapsed')) $('streamElapsed').textContent = `${elapsed}s`;
+}
+
+function buildStreamingCard(item, idx, isLast) {
+  const card = tx('article', '', 'angleCard isStreaming');
+  const head = tx('div', '', 'angleHead');
+  const tags = tx('div', '', 'angleTags');
+  tags.append(tx('span', item.tag || L(`方向 ${idx + 1}`, `Angle ${idx + 1}`), 'angleTag'));
+  if (item.recommended_seconds) tags.append(tx('span', `${item.recommended_seconds}s`, 'angleSec'));
+  head.append(tags, tx('span', isLast ? L('生成中…', 'Streaming…') : L('已成型', 'Ready'), 'streamBadge'));
+  card.append(head);
+
+  if (item.title) {
+    const h = tx('h4', item.title, 'angleTitle' + (isLast && !item.why_unexpected ? ' streamCaret' : ''));
+    card.append(h);
+  } else {
+    const sk = tx('div', '', 'streamSkelLine');
+    sk.style.width = '68%';
+    sk.style.height = '18px';
+    card.append(sk);
+  }
+
+  if (item.why_unexpected) {
+    card.append(tx('p', item.why_unexpected, 'angleWhy' + (isLast && !item.visual_metaphor ? ' streamCaret' : '')));
+  } else if (item.title) {
+    const sk = tx('div', '', 'streamSkelLine');
+    sk.style.width = '92%';
+    card.append(sk);
+  }
+
+  if (item.visual_metaphor || item.hook_line) {
+    const vBox = tx('div', '', 'angleVisualBox');
+    if (item.visual_metaphor) {
+      vBox.append(tx('p', item.visual_metaphor, 'angleVisual' + (isLast && !item.hook_line ? ' streamCaret' : '')));
+    }
+    if (item.hook_line) {
+      vBox.append(tx('blockquote', L(`“${item.hook_line}”`, `"${item.hook_line}"`), 'angleHook' + (isLast ? ' streamCaret' : '')));
+    }
+    card.append(vBox);
+  } else if (item.why_unexpected) {
+    const sk = tx('div', '', 'streamSkelLine');
+    sk.style.width = '84%';
+    card.append(sk);
+  }
+  return card;
+}
+
+function renderStreamingPreview() {
+  if (!streamTasks.size || studioMode !== 'pitch') return;
+  const topic = currentTopic();
+  const stage = $('exploreStage');
+  const tree = $('branchTree');
+  stage.hidden = false;
+  updateStreamBar();
+
+  const diagBar = $('diagnosisBar');
+  const rootTask = streamTasks.get('root');
+  if (rootTask) {
+    const p = rootTask.partial || {};
+    const showDiag = Boolean(p.topic_title || p.diagnosis || p.style_anchor || topic.diagnosis || topic.directions.length);
+    if (diagBar) diagBar.hidden = !showDiag;
+    if (showDiag) {
+      $('topicHeading').textContent = p.topic_title || topicDisplayTitle(topic);
+      const diagText = p.diagnosis || topic.diagnosis || '';
+      $('diagnosisText').textContent = diagText;
+      $('diagnosisText').hidden = !diagText;
+      $('diagnosisText').classList.toggle('streamCaret', Boolean(p.diagnosis && !(p.directions && p.directions.length)));
+      if ($('styleAnchorInput') && p.style_anchor && document.activeElement !== $('styleAnchorInput')) {
+        $('styleAnchorInput').value = p.style_anchor;
+      }
+    }
+  } else if (diagBar) {
+    diagBar.hidden = false;
+  }
+
+  for (const task of streamTasks.values()) {
+    const p = task.partial || {};
+    const dirs = Array.isArray(p.directions) && p.directions.length
+      ? p.directions
+      : [{ tag: L('构思中', 'Thinking'), title: '', why_unexpected: '' }];
+
+    const streamBox = tx('div', '', 'branchGrid');
+    streamBox.dataset.streamGrid = '1';
+    dirs.forEach((item, idx) => {
+      streamBox.append(buildStreamingCard(item, idx, idx === dirs.length - 1));
+    });
+
+    if (task.parentId) {
+      const parentCard = tree.querySelector(`.angleCard[data-dir-id="${task.parentId}"]`);
+      let container = tree.querySelector(`[data-stream-branch="${task.parentId}"]`);
+      if (!container) {
+        container = tx('div', '', 'branchChildren');
+        container.dataset.streamBranch = task.parentId;
+        const existingSub = tree.querySelector(`[data-branch-of="${task.parentId}"]`);
+        if (existingSub) {
+          existingSub.append(container);
+        } else if (parentCard && parentCard.parentElement) {
+          parentCard.parentElement.after(container);
+        } else {
+          tree.append(container);
+        }
+      }
+      const parentDir = topic.directions.find(d => d.id === task.parentId);
+      const crumb = tx('div', '', 'branchCrumb');
+      crumb.append(svgIcon('cornerDownRight', 13), document.createTextNode(L(`正在延展「${parentDir?.title || '该方向'}」…`, `Branching from "${parentDir?.title || 'this angle'}"…`)));
+      container.replaceChildren(crumb, streamBox);
+      if (!task.scrolled) {
+        task.scrolled = true;
+        container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    } else {
+      let holder = tree.querySelector('[data-stream-root="1"]');
+      if (!holder) {
+        holder = tx('div', '', 'branchGroup');
+        holder.dataset.streamRoot = '1';
+        if (topic.directions.length) tree.append(holder);
+        else tree.replaceChildren(holder);
+      }
+      holder.replaceChildren(streamBox);
+      if (!task.scrolled) {
+        task.scrolled = true;
+        stage.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }
+  }
+}
+
+async function consumeInspireStream(payload, onEvent) {
+  const res = await fetch('api/inspire', {
+    method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: {
+      'Content-Type': 'application/json',
+      'Accept': 'application/x-ndjson'
+    },
+    body: JSON.stringify(payload)
+  });
+  const ctype = (res.headers.get('Content-Type') || '').toLowerCase();
+  if (!res.ok) {
+    let errMsg = L('创意发散请求未成功，请稍后重试。', 'Creative exploration request failed. Please retry.');
+    try {
+      const data = await res.json();
+      if (data?.error) errMsg = data.error;
+    } catch {}
+    throw new Error(errMsg);
+  }
+  if (!ctype.includes('ndjson') || !res.body) {
+    return await res.json();
+  }
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  let finalData = null;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (value) buf += dec.decode(value, { stream: !done });
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      let ev;
+      try { ev = JSON.parse(line); } catch { continue; }
+      if (ev.type === 'error') throw new Error(ev.error || L('创意发散中断，请重试。', 'Creative stream interrupted. Please retry.'));
+      if (ev.type === 'done') finalData = ev.data || ev;
+      else if (onEvent) onEvent(ev);
+    }
+    if (done) break;
+  }
+  if (buf.trim()) {
+    try {
+      const ev = JSON.parse(buf.trim());
+      if (ev.type === 'error') throw new Error(ev.error || L('创意发散中断，请重试。', 'Creative stream interrupted. Please retry.'));
+      if (ev.type === 'done') finalData = ev.data || ev;
+    } catch {}
+  }
+  if (!finalData) throw new Error(L('创意流式输出未完整结束，请重试。', 'Creative stream ended unexpectedly. Please retry.'));
+  return finalData;
+}
+
+async function exploreDirections(parentDir = null, steerText = '') {
+  const taskKey = parentDir ? parentDir.id : 'root';
+  if (streamTasks.has(taskKey)) return;
+  if (studioMode !== 'pitch') setStudioMode('pitch');
+  const topic = currentTopic();
+  const typedBrief = $('prompt').value.trim();
+  const brief = typedBrief || (topic.brief || '').trim();
+  const refIds = (topic.refs || []).map(r => r.id).slice(0, 4);
+  if (!brief && !parentDir && !refIds.length) {
+    showFormMsg(L('先输入客户需求、主题或上传参考图。', 'Enter a brief, topic, or upload a reference image first.'), 3500);
+    $('prompt').focus();
+    return;
+  }
+  const clearedTyped = Boolean(!parentDir && typedBrief);
+  if (clearedTyped) {
+    topic.brief = typedBrief;
+    topic.pitchDraft = '';
+    $('prompt').value = '';
+    syncComposerMeta();
+  }
+
+  const busyKey = parentDir ? 'branch:' + parentDir.id : 'root';
+  busyDirActions.add(busyKey);
+  const task = {
+    key: taskKey,
+    parentId: parentDir ? parentDir.id : '',
+    status: parentDir
+      ? L(`正在沿「${parentDir.title.slice(0, 14)}」深挖细分方向…`, `Branching deeper from "${parentDir.title.slice(0, 20)}"…`)
+      : L('正在分析需求并构思破局切口…', 'Analyzing brief and crafting fresh angles…'),
+    startedAt: Date.now(),
+    partial: null,
+    scrolled: false
+  };
+  streamTasks.set(taskKey, task);
+  if (!streamTickTimer) streamTickTimer = setInterval(updateStreamBar, 1000);
+
+  const mainBtn = $('exploreBtn');
+  const moreBtn = $('exploreMoreBtn');
+  if (!parentDir) {
+    if (mainBtn) {
+      mainBtn.disabled = true;
+      mainBtn.dataset.busy = '1';
+      mainBtn.textContent = L('流式发散中…', 'Exploring…');
+    }
+    if (moreBtn) moreBtn.disabled = true;
+  } else {
+    renderExploreStage();
+  }
+  renderStreamingPreview();
+
+  try {
+    const branchRefs = [...refIds];
+    if (parentDir && branchRefs.length < 4) {
+      const parentImg = [...(parentDir.imageJobs || [])].reverse()
+        .map(x => findJobById(x.id))
+        .find(j => j && j.state === 'done' && j.media_ready);
+      if (parentImg) {
+        const tok = parentImg.watch_token || jobToken(parentImg.id);
+        try {
+          const refRes = await api('refs/from-job', { job_id: parentImg.id, ...(tok ? { watch_token: tok } : {}) });
+          if (refRes?.id && !branchRefs.includes(refRes.id)) branchRefs.push(refRes.id);
+        } catch {}
+      }
+    }
+    const existingTitles = (topic.directions || []).map(d => d.title).filter(Boolean).slice(-24);
+    const payload = {
+      brief,
+      lang,
+      style: ($('styleAnchorInput')?.value || topic.styleAnchor || '').trim(),
+      refs: branchRefs.slice(0, 4),
+      existing_titles: existingTitles,
+      ...(steerText ? { steer: steerText.trim() } : {}),
+      ...(parentDir ? {
+        parent_angle: {
+          title: parentDir.title,
+          why_unexpected: parentDir.why_unexpected,
+          visual_metaphor: parentDir.visual_metaphor,
+          hook_line: parentDir.hook_line
+        }
+      } : {})
+    };
+    const res = await consumeInspireStream(payload, ev => {
+      if (!streamTasks.has(taskKey)) return;
+      if (ev.type === 'status' && ev.message) {
+        task.status = cleanUserStatus(ev.message) || task.status;
+        updateStreamBar();
+      } else if (ev.type === 'partial' && ev.data) {
+        task.partial = ev.data;
+        const n = Array.isArray(ev.data.directions) ? ev.data.directions.length : 0;
+        if (n > 0) {
+          task.status = parentDir
+            ? L(`正在流式生成「${parentDir.title.slice(0, 10)}」第 ${n} 个子方向…`, `Streaming branch #${n} for "${parentDir.title.slice(0, 16)}"…`)
+            : L(`已锁定破局切口，正在流式输出第 ${n} 个创意方向…`, `Streaming creative angle #${n}…`);
+        } else if (ev.data.diagnosis) {
+          task.status = L('已产出避坑诊断与视觉基调，即将生成方向卡片…', 'Diagnosis and visual tone ready, generating angle cards…');
+        }
+        renderStreamingPreview();
+      }
+    });
+    if (!parentDir) {
+      if (res.topic_title && !topic.title) topic.title = res.topic_title;
+      else if (res.topic_title && !topic.directions.length) topic.title = res.topic_title;
+      if (res.diagnosis) topic.diagnosis = res.diagnosis;
+      if (res.style_anchor && !topic.styleAnchor) {
+        topic.styleAnchor = res.style_anchor;
+        if ($('styleAnchorInput')) $('styleAnchorInput').value = res.style_anchor;
+      }
+    }
+    const created = (res.directions || []).map(item => newDirection({
+      ...item,
+      parentId: parentDir ? parentDir.id : ''
+    }));
+    if (!created.length) throw new Error(L('未能产出新的创意方向，请再试一次。', 'No new angles returned. Please try again.'));
+    topic.directions.push(...created);
+    if (parentDir) {
+      openSteerDirs.delete(parentDir.id);
+      steerDrafts.delete(parentDir.id);
+    }
+    streamTasks.delete(taskKey);
+    changed();
+    renderExploreStage();
+    renderTopicTray();
+    showFormMsg(
+      parentDir
+        ? L(`已延展 ${created.length} 个子方向。`, `Expanded ${created.length} sub-angles.`)
+        : L(`已生成 ${created.length} 个创意方向。`, `Generated ${created.length} creative angles.`),
+      3500
+    );
+    if (parentDir) {
+      const branchEl = document.querySelector(`[data-branch-of="${parentDir.id}"]`);
+      if (branchEl) branchEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } else {
+      $('exploreStage').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  } catch (e) {
+    streamTasks.delete(taskKey);
+    if (clearedTyped && !$('prompt').value.trim() && currentTopic().id === topic.id && studioMode === 'pitch') {
+      $('prompt').value = typedBrief;
+      topic.pitchDraft = typedBrief;
+      syncComposerMeta();
+    }
+    showFormMsg(formatUserError(e, '创意发散失败，请重试。', 'Exploration failed. Please retry.'), 6000);
+  } finally {
+    streamTasks.delete(taskKey);
+    busyDirActions.delete(busyKey);
+    if (!streamTasks.size) {
+      clearInterval(streamTickTimer);
+      streamTickTimer = null;
+    }
+    updateStreamBar();
+    if (!streamTasks.has('root')) {
+      if (mainBtn) {
+        mainBtn.disabled = false;
+        delete mainBtn.dataset.busy;
+        setIconLabel(mainBtn, 'sparkles', L('发散方向', 'Explore'), 14);
+      }
+      if (moreBtn) moreBtn.disabled = false;
+    }
+    renderExploreStage();
+  }
+}
+
+async function batchGenerateImages() {
+  const topic = currentTopic();
+  const dirs = topic.directions || [];
+  if (!dirs.length) return;
+  const starred = dirs.filter(d => d.starred);
+  const pool = starred.length ? starred : dirs.filter(d => !d.parentId);
+  const targets = (pool.length ? pool : dirs).filter(d => {
+    if (busyDirActions.has('img:' + d.id)) return false;
+    return !(d.imageJobs || []).some(ref => {
+      const j = findJobById(ref.id);
+      return j && (j.state === 'done' || isActiveState(j.state));
+    });
+  }).slice(0, 6);
+  if (!targets.length) {
+    showFormMsg(L('当前方向都已有概念图或在生成中。', 'All selected angles already have concept frames or are rendering.'), 3000);
+    return;
+  }
+  const btn = $('batchImagesBtn');
+  if (btn) { btn.disabled = true; btn.textContent = L(`并行提交 (${targets.length})…`, `Submitting (${targets.length})…`); }
+  try {
+    await Promise.all(targets.map(d => generateDirectionImage(d)));
+    showFormMsg(L(`已并行提交 ${targets.length} 张概念图，正在同时生成。`, `Submitted ${targets.length} concept frames, rendering in parallel.`), 4500);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = L('批量出图', 'Batch Images'); }
+  }
+}
+
+async function generateDirectionImage(dir) {
+  const key = 'img:' + dir.id;
+  if (busyDirActions.has(key)) return;
+  const topic = currentTopic();
+  const basePrompt = (dir.image_prompt || dir.visual_metaphor || dir.title || '').trim();
+  if (!basePrompt) {
+    showFormMsg(L('这个方向缺少画面描述。', 'This angle is missing an image prompt.'), 3500);
+    return;
+  }
+  const fullPrompt = combineWithStyle(topic.styleAnchor, basePrompt).slice(0, 8000);
+  const aspect = inferAspectFromStyle(topic.styleAnchor + ' ' + basePrompt) || imageAspect;
+  const refIds = (topic.refs || []).map(r => r.id).slice(0, 4);
+
+  busyDirActions.add(key);
+  patchExploreMediaOnly();
+  renderExploreStage(true);
+  try {
+    let r;
+    let droppedExpiredRefs = false;
+    try {
+      r = await api('create', {
+        prompt: fullPrompt,
+        kind: 'image',
+        direct: true,
+        engine: imageEngine,
+        aspect,
+        seconds: 0,
+        ...(dir.slug ? { slug: dir.slug } : {}),
+        ...(refIds.length ? { refs: refIds } : {}),
+        request_id: crypto.randomUUID()
+      });
+    } catch (err) {
+      if (refIds.length && String(err?.message || '').includes('参考图无效或已过期')) {
+        droppedExpiredRefs = true;
+        r = await api('create', {
+          prompt: fullPrompt,
+          kind: 'image',
+          direct: true,
+          engine: imageEngine,
+          aspect,
+          seconds: 0,
+          ...(dir.slug ? { slug: dir.slug } : {}),
+          request_id: crypto.randomUUID()
+        });
+      } else {
+        throw err;
+      }
+    }
+    rememberJobs([r.job]);
+    dir.imageJobs.push({ id: r.job.id, token: r.job.watch_token || '' });
+    changed();
+    setWorkKind('image', true);
+    showFormMsg(
+      droppedExpiredRefs
+        ? L(`原参考图已超过有效期，已按文字描述为「${dir.title}」提交概念图生成。`, `Expired reference dropped. Submitted concept image for "${dir.title}" from text.`)
+        : L(`已为「${dir.title}」提交概念图，生成后将直接展示在方向卡片中。`, `Submitted concept frame for "${dir.title}". It will appear on the card when ready.`),
+      5000
+    );
+    watchJob(r.job);
+    await refresh();
+  } catch (e) {
+    showFormMsg(formatUserError(e, '概念图提交失败，请重试。', 'Could not start image generation. Please retry.'), 5500);
+  } finally {
+    busyDirActions.delete(key);
+    renderExploreStage(true);
+  }
+}
+
+function attachHookLine(promptText, hookLine) {
+  const base = String(promptText || '').trim();
+  const hook = String(hookLine || '').trim().replace(/^[“"「『]+|[”"」』]+$/g, '').trim();
+  if (!hook) return base;
+  const norm = s => s.toLowerCase().replace(/[\s“”"‘’'「」『』，。！？,.!?:：;；—\-…]/g, '');
+  if (norm(base).includes(norm(hook))) return base;
+  const cue = L(
+    `开场旁白/台词（原声自然念出，语气契合画面情绪，画面不叠加文字字幕）：“${hook}”`,
+    `Opening spoken voiceover (delivered naturally in matching tone, no on-screen captions): "${hook}"`
+  );
+  return base ? `${base}\n${cue}` : cue;
+}
+
+async function generateDirectionVideo(dir, specificImgJob = null) {
+  const key = 'vid:' + dir.id;
+  if (busyDirActions.has(key)) return;
+  const topic = currentTopic();
+  const basePrompt = (dir.video_prompt || dir.visual_metaphor || dir.title || '').trim();
+  if (!basePrompt) {
+    showFormMsg(L('这个方向缺少动态画面描述。', 'This angle is missing a video prompt.'), 3500);
+    return;
+  }
+  const withVoice = attachHookLine(basePrompt, dir.hook_line);
+  const fullPrompt = combineWithStyle(topic.styleAnchor, withVoice).slice(0, 8000);
+  const sec = dir.recommended_seconds === 10 ? 10 : 15;
+  const maxRefN = flowInfo?.online ? 7 : 6;
+  const topicRefIds = (topic.refs || []).map(r => r.id).filter(Boolean).slice(0, maxRefN);
+
+  busyDirActions.add(key);
+  renderExploreStage(true);
+  try {
+    let frameId = '';
+    const candidateImg = specificImgJob || (() => {
+      for (const ref of [...(dir.imageJobs || [])].reverse()) {
+        const j = findJobById(ref.id);
+        if (j && j.state === 'done' && j.media_ready) return j;
+      }
+      return null;
+    })();
+
+    if (candidateImg && videoEngine !== 'h3') {
+      const tok = candidateImg.watch_token || jobToken(candidateImg.id);
+      try {
+        const refRes = await api('refs/from-job', { job_id: candidateImg.id, ...(tok ? { watch_token: tok } : {}) });
+        frameId = refRes.id;
+      } catch {
+        frameId = '';
+      }
+    }
+
+    const useTopicRefs = !frameId && videoEngine !== 'h3' && topicRefIds.length > 0;
+    const makePayload = includeRefs => ({
+      prompt: fullPrompt,
+      kind: 'video',
+      engine: videoEngine,
+      quality: videoQuality,
+      precision: modelMode,
+      seconds: sec,
+      ...(dir.slug ? { slug: dir.slug } : {}),
+      shots: [{
+        seconds: sec,
+        prompt: fullPrompt,
+        ...(frameId ? { frame: frameId } : includeRefs ? { refs: topicRefIds } : {})
+      }],
+      request_id: crypto.randomUUID()
+    });
+
+    let r;
+    let droppedExpiredRefs = false;
+    try {
+      r = await api('create', makePayload(useTopicRefs));
+    } catch (err) {
+      if (useTopicRefs && String(err?.message || '').includes('参考图无效或已过期')) {
+        droppedExpiredRefs = true;
+        r = await api('create', makePayload(false));
+      } else {
+        throw err;
+      }
+    }
+    rememberJobs([r.job]);
+    dir.videoJobs.push({ id: r.job.id, token: r.job.watch_token || '' });
+    changed();
+    setWorkKind('video', true);
+    showFormMsg(
+      frameId
+        ? L(`已基于概念帧为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel from frame for "${dir.title}".`)
+        : useTopicRefs && !droppedExpiredRefs
+          ? L(`已结合参考图为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel using reference images for "${dir.title}".`)
+          : droppedExpiredRefs
+            ? L(`原参考图已超过有效期，已按文字描述为「${dir.title}」提交 ${sec} 秒动态样片。`, `Expired reference dropped. Submitted ${sec}s concept reel for "${dir.title}" from text.`)
+            : L(`已为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel for "${dir.title}".`),
+      5000
+    );
+    watchJob(r.job);
+    await refresh();
+  } catch (e) {
+    showFormMsg(formatUserError(e, '动态样片提交失败，请重试。', 'Could not start video generation. Please retry.'), 5500);
+  } finally {
+    busyDirActions.delete(key);
+    renderExploreStage(true);
+  }
+}

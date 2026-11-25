@@ -1,0 +1,494 @@
+'use strict';
+
+// ---------- Preview modal & ultra-light fast loading ----------
+let previewWatch = 0;
+let previewAbort = null;
+let previewBlobUrl = '';
+let previewLoadGen = 0;
+
+function clearPreview() {
+  previewLoadGen++;
+  if (previewAbort) {
+    try { previewAbort.abort(); } catch {}
+    previewAbort = null;
+  }
+  if (previewBlobUrl) {
+    try { URL.revokeObjectURL(previewBlobUrl); } catch {}
+    previewBlobUrl = '';
+  }
+  stopPlaybackCheck();
+  stopPlaybackCheck = () => {};
+  clearInterval(previewWatch);
+  previewWatch = 0;
+  const frame = $('frame');
+  for (const v of frame.querySelectorAll('video')) {
+    v.onwaiting = null;
+    v.onplaying = null;
+    v.onerror = null;
+    v.onloadedmetadata = null;
+    v.pause();
+    v.removeAttribute('src');
+    v.load();
+  }
+  frame.replaceChildren();
+}
+
+function mediaUrl(j, preview = false, bust = 0) {
+  const tok = j.watch_token || jobToken(j.id);
+  const q = [];
+  if (preview && j.media_ver) q.push('v=' + encodeURIComponent(j.media_ver));
+  if (tok) q.push('token=' + encodeURIComponent(tok));
+  if (bust) q.push('r=' + bust);
+  return 'api/' + (preview ? 'preview/' : 'media/') + encodeURIComponent(j.id) + (q.length ? '?' + q.join('&') : '');
+}
+
+function thumbUrl(j, size = 'sm') {
+  const tok = j.watch_token || jobToken(j.id);
+  const q = ['size=' + (size === 'lg' ? 'lg' : 'sm')];
+  if (j.media_ver) q.push('v=' + encodeURIComponent(j.media_ver));
+  if (tok) q.push('token=' + encodeURIComponent(tok));
+  return 'api/thumb/' + encodeURIComponent(j.id) + '?' + q.join('&');
+}
+
+function stripUrl(j) {
+  const tok = j.watch_token || jobToken(j.id);
+  const q = [];
+  if (j.media_ver) q.push('v=' + encodeURIComponent(j.media_ver));
+  if (tok) q.push('token=' + encodeURIComponent(tok));
+  return 'api/strip/' + encodeURIComponent(j.id) + (q.length ? '?' + q.join('&') : '');
+}
+
+const PREVIEW_CACHE_MAX_BYTES = 1.5 * 1024 * 1024;
+const IMAGE_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+const PreviewCache = (() => {
+  const NAME = 'yingshi-preview-v2';
+  const MAX_DISK = 48;
+  const MAX_MEM = 24;
+  const mem = new Map();
+  function keyFor(j, kind = 'video') {
+    const path = kind === 'image'
+      ? 'api/thumb/' + encodeURIComponent(j.id) + '?size=lg&v=' + encodeURIComponent(j.media_ver || 'v2')
+      : 'api/preview/' + encodeURIComponent(j.id) + '?v=' + encodeURIComponent(j.media_ver || 'v2');
+    return new URL(path, location.href).href;
+  }
+  function touchMem(k, blob) {
+    mem.delete(k);
+    mem.set(k, blob);
+    while (mem.size > MAX_MEM) mem.delete(mem.keys().next().value);
+  }
+  async function get(j, kind = 'video') {
+    const k = keyFor(j, kind);
+    if (mem.has(k)) return mem.get(k);
+    if (typeof caches === 'undefined') return null;
+    try {
+      const box = await caches.open(NAME);
+      const hit = await box.match(k);
+      if (!hit) return null;
+      const blob = await hit.blob();
+      if (blob.size > 0) {
+        touchMem(k, blob);
+        return blob;
+      }
+    } catch {}
+    return null;
+  }
+  async function put(j, blob, kind = 'video') {
+    const limit = kind === 'image' ? IMAGE_CACHE_MAX_BYTES : PREVIEW_CACHE_MAX_BYTES;
+    if (!blob || blob.size <= 0 || blob.size > limit) return;
+    const k = keyFor(j, kind);
+    touchMem(k, blob);
+    if (typeof caches === 'undefined') return;
+    try {
+      const box = await caches.open(NAME);
+      const ctype = blob.type || (kind === 'image' ? 'image/jpeg' : 'video/mp4');
+      await box.put(k, new Response(blob, { headers: { 'Content-Type': ctype } }));
+      const keys = await box.keys();
+      if (keys.length > MAX_DISK) {
+        await Promise.all(keys.slice(0, keys.length - MAX_DISK).map(old => box.delete(old)));
+      }
+    } catch {}
+  }
+  return { get, put };
+})();
+
+const warmingPreviews = new Map();
+
+function warmPreview(j) {
+  if (!j || jobKind(j) !== 'video' || j.state !== 'done' || !j.media_ready || j.preview_status !== 'ready') return;
+  if ((j.total_seconds || j.seconds || 0) > 45) return;
+  if (warmingPreviews.has(j.id)) return;
+  const p = (async () => {
+    try {
+      if (await PreviewCache.get(j)) return;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 12000);
+      try {
+        const res = await fetch(mediaUrl(j, true), { credentials: 'same-origin', signal: ctrl.signal });
+        if (!res.ok) return;
+        const total = Number(res.headers.get('Content-Length') || 0);
+        if (total > PREVIEW_CACHE_MAX_BYTES) {
+          ctrl.abort();
+          return;
+        }
+        const blob = await res.blob();
+        if (blob.size > 0 && blob.size <= PREVIEW_CACHE_MAX_BYTES) {
+          await PreviewCache.put(j, blob);
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {} finally {
+      warmingPreviews.delete(j.id);
+    }
+  })();
+  warmingPreviews.set(j.id, p);
+}
+
+function bindHoverWarm(el, j) {
+  if (!el || !j || jobKind(j) !== 'video') return;
+  let t = 0;
+  el.addEventListener('pointerenter', e => {
+    if (e.pointerType !== 'mouse') return;
+    clearTimeout(t);
+    t = setTimeout(() => warmPreview(j), 150);
+  });
+  el.addEventListener('pointerleave', () => clearTimeout(t));
+}
+
+function playPreview(v, readyMsg = '') {
+  v.play().catch(e => {
+    if (!$('frame').contains(v)) return;
+    v.dataset.playError = e.name;
+    $('previewStatus').textContent = e.name === 'NotAllowedError'
+      ? (readyMsg || L('点画面即可播放', 'Tap video to play'))
+      : L('播放失败，请重试', 'Playback failed, please retry');
+    $('retryPreview').hidden = false;
+  });
+}
+
+function checkPlayback(v, j) {
+  const run = new URLSearchParams(location.search).get('playback_check');
+  if (!/^[a-f0-9]{16}$/.test(run || '')) return () => {};
+  const start = performance.now();
+  const events = [];
+  const controller = new AbortController();
+  let active = true;
+  let probeTimer;
+  for (const event of ['loadedmetadata', 'loadeddata', 'playing', 'waiting', 'stalled', 'error']) {
+    v.addEventListener(event, () => {
+      events.push([event, Math.round(v.currentTime * 10) / 10, v.readyState]);
+      if (events.length > 12) events.shift();
+    });
+  }
+  const timer = setTimeout(async () => {
+    let bytes = 0;
+    let status = 0;
+    let probeError = '';
+    let total = 0;
+    const began = performance.now();
+    probeTimer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch(mediaUrl(j, true), {
+        headers: { Range: 'bytes=0-65535' },
+        cache: 'no-store',
+        signal: controller.signal
+      });
+      status = res.status;
+      total = Number((res.headers.get('Content-Range') || '').split('/')[1]) || 0;
+      if (res.ok) {
+        const reader = res.body.getReader();
+        while (true) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          bytes += chunk.value.length;
+        }
+      }
+    } catch (e) {
+      probeError = e.name;
+    } finally {
+      clearTimeout(probeTimer);
+    }
+    if (!active) return;
+    const report = {
+      run,
+      elapsed: Math.round(performance.now() - start),
+      seconds: Math.round(v.currentTime * 10) / 10,
+      ready: v.readyState,
+      network: v.networkState,
+      paused: v.paused,
+      error: v.error?.code || 0,
+      playError: v.dataset.playError || '',
+      buffered: v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0,
+      status,
+      bytes,
+      total,
+      bps: Math.round(bytes / ((performance.now() - began) / 1000)),
+      probeError,
+      events
+    };
+    try {
+      const res = await fetch('api/health?playback_check=' + encodeURIComponent(btoa(JSON.stringify(report))), { cache: 'no-store' });
+      if (active && res.ok) $('previewStatus').textContent += L(' 检测结果已送达。', ' Diagnostics delivered.');
+    } catch {
+      if (active) $('previewStatus').textContent += L(' 检测结果发送失败。', ' Diagnostics failed.');
+    }
+  }, 10000);
+  return () => {
+    active = false;
+    clearTimeout(timer);
+    clearTimeout(probeTimer);
+    controller.abort();
+  };
+}
+
+function syncPreviewChrome(j) {
+  const image = j.kind === 'image';
+  $('previewHeading').textContent = image ? L('图片', 'Image') : L('视频', 'Video');
+  $('downloadFilm').download = mediaDownloadName(j);
+  $('downloadFilm').textContent = image ? L('下载原图', 'Download') : L('下载高清', 'Download HD');
+  const saveBtn = $('saveToPhotos');
+  if (saveBtn && !saveBtn.disabled) saveBtn.textContent = L('存相册', 'Save to Photos');
+  if (!$('retryPreview').hidden) $('retryPreview').textContent = L('重试', 'Retry');
+}
+
+function renderPreview(j, forceReload = false) {
+  const image = j.kind === 'image';
+  const frame = $('frame');
+  const state = image ? 'ready' : (j.preview_status || 'pending');
+  const key = j.id + ':' + state;
+  if (!forceReload && frame.dataset.preview === key) return;
+  frame.dataset.preview = key;
+
+  clearPreview();
+  const gen = previewLoadGen;
+  $('retryPreview').hidden = true;
+  $('retryPreview').textContent = L('重试', 'Retry');
+
+  const rawUrl = mediaUrl(j);
+  const canSave = canShareMediaFile(image);
+  const saveBtn = $('saveToPhotos');
+  if (saveBtn) {
+    saveBtn.hidden = !canSave;
+    saveBtn.disabled = false;
+    saveBtn.textContent = L('存相册', 'Save to Photos');
+    saveBtn.onclick = canSave ? () => saveMediaToPhotos(j, saveBtn, m => { $('previewStatus').textContent = m; }) : null;
+  }
+  $('downloadFilm').hidden = canSave;
+  $('downloadFilm').href = rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'download=1';
+  $('downloadFilm').download = mediaDownloadName(j);
+  $('previewHeading').textContent = image ? L('图片', 'Image') : L('视频', 'Video');
+  $('downloadFilm').textContent = image ? L('下载原图', 'Download') : L('下载高清', 'Download HD');
+
+  if (image) {
+    const img = document.createElement('img');
+    const lightUrl = thumbUrl(j, 'lg');
+    img.alt = j.brief || L('生成图片', 'Generated image');
+    $('previewStatus').textContent = L('加载中…', 'Loading…');
+    img.onload = () => {
+      if (gen !== previewLoadGen) return;
+      $('previewStatus').textContent = '';
+      $('retryPreview').hidden = true;
+    };
+    img.onerror = () => {
+      if (gen !== previewLoadGen) return;
+      if (!img.dataset.fb) {
+        img.dataset.fb = '1';
+        img.src = rawUrl;
+        return;
+      }
+      $('previewStatus').textContent = L('加载中断，请重试', 'Load interrupted, please retry');
+      $('retryPreview').hidden = false;
+      $('retryPreview').textContent = L('重试', 'Retry');
+    };
+    frame.replaceChildren(img);
+    (async () => {
+      if (!forceReload) {
+        const cached = await PreviewCache.get(j, 'image');
+        if (gen !== previewLoadGen || previewJob !== j.id) return;
+        if (cached) {
+          const blobUrl = URL.createObjectURL(cached);
+          previewBlobUrl = blobUrl;
+          img.src = blobUrl;
+          return;
+        }
+      }
+      const ctrl = new AbortController();
+      previewAbort = ctrl;
+      try {
+        const res = await fetch(lightUrl + (forceReload ? '&r=' + Date.now() : ''), { credentials: 'same-origin', signal: ctrl.signal });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const blob = await res.blob();
+        if (gen !== previewLoadGen || previewJob !== j.id) return;
+        if (blob.size > 0) {
+          PreviewCache.put(j, blob, 'image');
+          const blobUrl = URL.createObjectURL(blob);
+          previewBlobUrl = blobUrl;
+          img.src = blobUrl;
+          return;
+        }
+      } catch {
+        if (gen !== previewLoadGen || previewJob !== j.id) return;
+      }
+      img.src = lightUrl + (forceReload ? '&r=' + Date.now() : '');
+    })();
+    return;
+  }
+
+  const readyText = canSave ? L('点「存相册」后选「保存视频」', 'Tap "Save to Photos", then "Save Video"') : '';
+  $('previewStatus').textContent = state === 'ready'
+    ? L('加载中…', 'Loading…')
+    : state === 'failed'
+      ? L('暂无法播放，可直接保存原片', 'Preview unavailable, download HD directly')
+      : L('处理中，稍等几秒', 'Preparing preview, just a few seconds');
+
+  if (state !== 'ready') return;
+
+  const loadBox = tx('div', '', 'previewLoadBox');
+  const posterImg = document.createElement('img');
+  posterImg.className = 'previewPosterBg';
+  posterImg.src = thumbUrl(j, 'sm');
+  posterImg.alt = '';
+  posterImg.onerror = () => posterImg.remove();
+  const overlay = tx('div', '', 'previewLoadOverlay');
+  const titleEl = tx('strong', L('视频加载中…', 'Loading video…'));
+  const track = tx('div', '', 'previewProgTrack');
+  const fill = tx('div', '', 'previewProgFill');
+  track.append(fill);
+  const subEl = tx('span', '');
+  overlay.append(titleEl, track, subEl);
+  const stripWrap = tx('div', '', 'previewStripWrap');
+  stripWrap.hidden = true;
+  const stripImg = document.createElement('img');
+  stripImg.className = 'previewStripImg';
+  stripImg.alt = L('画面预览', 'Frame preview');
+  stripImg.onload = () => {
+    if (gen === previewLoadGen) stripWrap.hidden = false;
+  };
+  stripImg.onerror = () => stripWrap.remove();
+  stripWrap.append(stripImg, tx('span', L('缓冲中…', 'Buffering…'), 'previewStripCap'));
+  loadBox.append(posterImg, overlay, stripWrap);
+  frame.replaceChildren(loadBox);
+
+  const attachVideo = (srcUrl, _sizeText = '', _fromCache = false, streaming = false) => {
+    if (gen !== previewLoadGen || previewJob !== j.id) return;
+    const v = document.createElement('video');
+    v.src = srcUrl;
+    v.poster = thumbUrl(j, 'sm');
+    v.controls = true;
+    v.playsInline = true;
+    v.preload = 'auto';
+    v.setAttribute('aria-label', j.brief || L('成片预览', 'Video preview'));
+    if (streaming) {
+      v.onwaiting = () => {
+        if (gen === previewLoadGen) $('previewStatus').textContent = L('缓冲中…', 'Buffering…');
+      };
+    }
+    v.onplaying = () => {
+      if (gen !== previewLoadGen) return;
+      delete v.dataset.playError;
+      $('previewStatus').textContent = readyText;
+      $('retryPreview').hidden = true;
+    };
+    v.onerror = () => {
+      if (gen !== previewLoadGen) return;
+      $('previewStatus').textContent = L('播放中断，请重试', 'Playback interrupted, please retry');
+      $('retryPreview').textContent = L('重试', 'Retry');
+      $('retryPreview').hidden = false;
+    };
+    frame.replaceChildren(v);
+    stopPlaybackCheck = checkPlayback(v, j);
+    $('previewStatus').textContent = readyText;
+    playPreview(v, L('点画面即可播放', 'Tap video to play'));
+  };
+
+  (async () => {
+    if (!forceReload) {
+      let cached = await PreviewCache.get(j);
+      if (gen !== previewLoadGen || previewJob !== j.id) return;
+      if (!cached && warmingPreviews.has(j.id)) {
+        stripImg.src = stripUrl(j);
+        await warmingPreviews.get(j.id);
+        if (gen !== previewLoadGen || previewJob !== j.id) return;
+        cached = await PreviewCache.get(j);
+      }
+      if (cached) {
+        const blobUrl = URL.createObjectURL(cached);
+        previewBlobUrl = blobUrl;
+        attachVideo(blobUrl, '', true);
+        return;
+      }
+    }
+    if (gen !== previewLoadGen || previewJob !== j.id) return;
+    if (!stripImg.src) stripImg.src = stripUrl(j);
+
+    const ctrl = new AbortController();
+    previewAbort = ctrl;
+    const pUrl = mediaUrl(j, true, forceReload ? Date.now() : 0);
+    let lastByteAt = Date.now();
+    const stallGuard = setInterval(() => {
+      if (gen !== previewLoadGen) {
+        clearInterval(stallGuard);
+        return;
+      }
+      if (Date.now() - lastByteAt > 15000) {
+        clearInterval(stallGuard);
+        try { ctrl.abort(); } catch {}
+      }
+    }, 2000);
+
+    try {
+      const res = await fetch(pUrl, { credentials: 'same-origin', signal: ctrl.signal });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const total = Number(res.headers.get('Content-Length') || 0);
+      if (total > PREVIEW_CACHE_MAX_BYTES || !res.body) {
+        clearInterval(stallGuard);
+        try { ctrl.abort(); } catch {}
+        attachVideo(pUrl, '', false, true);
+        return;
+      }
+      const reader = res.body.getReader();
+      const chunks = [];
+      let received = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (gen !== previewLoadGen) return;
+        if (done) break;
+        chunks.push(value);
+        received += value.byteLength;
+        lastByteAt = Date.now();
+        const pct = total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 50;
+        fill.style.width = Math.max(8, pct) + '%';
+        subEl.textContent = total > 0 ? `${pct}%` : '';
+        $('previewStatus').textContent = total > 0 ? L(`加载中 ${pct}%`, `Loading ${pct}%`) : L('加载中…', 'Loading…');
+      }
+      clearInterval(stallGuard);
+      if (gen !== previewLoadGen) return;
+      fill.style.width = '100%';
+      const blob = new Blob(chunks, { type: 'video/mp4' });
+      PreviewCache.put(j, blob);
+      const blobUrl = URL.createObjectURL(blob);
+      previewBlobUrl = blobUrl;
+      attachVideo(blobUrl, '', false);
+    } catch {
+      clearInterval(stallGuard);
+      if (gen !== previewLoadGen || previewJob !== j.id) return;
+      titleEl.textContent = L('加载中断', 'Load interrupted');
+      subEl.textContent = L('请点击下方重试', 'Tap retry below');
+      fill.style.width = '0%';
+      $('previewStatus').textContent = L('加载中断，请重试', 'Load interrupted, please retry');
+      $('retryPreview').textContent = L('重试', 'Retry');
+      $('retryPreview').hidden = false;
+    }
+  })();
+}
+
+function openPreview(j) {
+  if (!j.media_ready || !j.id) return;
+  previewJob = j.id;
+  delete $('frame').dataset.preview;
+  const dlg = $('preview');
+  dlg.showModal();
+  if (document.activeElement === $('closePreview')) $('closePreview').blur();
+  dlg.focus({ preventScroll: true });
+  renderPreview(j);
+}

@@ -483,7 +483,14 @@ class Handler(BaseHTTPRequestHandler):
    return self.send(200,(ROOT/p[1:]).read_bytes(),'application/octet-stream',{'Content-Disposition':'attachment; filename="'+p[1:]+'"'})
   if self.command in ('GET','HEAD') and p=='/admin/':
    return self.send(302,b'','text/plain; charset=utf-8',{'Location':'../admin'})
-  if self.command in ('GET','HEAD') and p in ('/','/index.html','/theme.js','/app.js','/style.css','/studio-art.svg','/logo.png','/admin','/admin.html','/admin.js','/admin.css'):
+  asset_m=re.fullmatch(r'/(js|css)/([a-z0-9_-]+)\.(js|css)',p)
+  if self.command in ('GET','HEAD') and asset_m and asset_m[1]==asset_m[3]:
+   asset_path=ROOT/asset_m[1]/f'{asset_m[2]}.{asset_m[3]}'
+   if asset_path.is_file():
+    cc='public, max-age=31536000, immutable' if qver else 'public, max-age=3600'
+    ctype='application/javascript; charset=utf-8' if asset_m[3]=='js' else 'text/css; charset=utf-8'
+    return self.send(200,asset_path.read_bytes(),ctype,{'Cache-Control':cc})
+  if self.command in ('GET','HEAD') and p in ('/','/index.html','/theme.js','/app.js','/studio-art.svg','/logo.png','/admin','/admin.html','/admin.js','/admin.css'):
    name='index.html' if p in ('/','/index.html') else ('admin.html' if p in ('/admin','/admin.html') else p[1:])
    cc='no-cache' if name in ('index.html','admin.html') else ('public, max-age=31536000, immutable' if qver else 'public, max-age=3600')
    return self.send(200,(ROOT/name).read_bytes(),{'html':'text/html; charset=utf-8','js':'application/javascript; charset=utf-8','css':'text/css; charset=utf-8','svg':'image/svg+xml','png':'image/png'}[name.split('.')[-1]],{'Cache-Control':cc})
