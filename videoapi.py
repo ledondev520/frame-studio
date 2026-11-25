@@ -36,6 +36,19 @@ def _extract_mp4(response, out):
     return False
 
 
+def _fail_msg(prefix, resp):
+    err = resp.get('error') if isinstance(resp, dict) else None
+    detail = ''
+    if isinstance(err, dict):
+        detail = str(err.get('message') or err.get('code') or '').strip()
+    elif err:
+        detail = str(err).strip()
+    elif isinstance(resp, dict) and resp.get('status'):
+        detail = f"status={resp['status']}"
+    detail = imgapi.scrub(detail)[:160]
+    return f'{prefix}（{detail}）' if detail else f'{prefix}，请核对本次生成记录'
+
+
 def render(prompt, seconds, aspect, resolution, frame, references, out):
     has_vertex = imgapi.has_vertex_video()
     keys = imgapi.rotated_gemini_keys()
@@ -55,6 +68,7 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
         body['generation_config'] = {'video_config': {'task': task}}
     payload = json.dumps(body).encode()
 
+    vresp = None
     if has_vertex:
         proj = imgapi.vertex_project()
         submitted = False
@@ -70,14 +84,14 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
                 return {'provider': 'vertex', 'model': MODEL, 'key_label': 'vertex',
                         'duration_sec': int(seconds), 'renderer_name': VERTEX_NAME}
             if not (keys and isinstance(vresp, dict) and vresp.get('status') in ('failed', 'cancelled')):
-                raise imgapi.Failed('Vertex AI 未交付有效 MP4，请核对本次生成记录')
+                raise imgapi.Failed(_fail_msg('Vertex AI 未交付有效 MP4', vresp))
         except imgapi.Failed as exc:
             # Fall back to Gemini Developer API only when rejected pre-charge (or token mint failed before POST).
             if not (keys and (not submitted or exc.code in (400, 401, 403, 404, 429, 500, 502, 503))):
                 raise
 
     if not keys:
-        raise imgapi.Failed('Vertex AI 未交付有效 MP4，请核对本次生成记录')
+        raise imgapi.Failed(_fail_msg('Vertex AI 未交付有效 MP4', vresp))
     response = None
     used_label = 'primary'
     for idx, (label, key) in enumerate(keys):
@@ -94,4 +108,4 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
     if _extract_mp4(response, out):
         return {'provider': 'gemini', 'model': MODEL, 'key_label': used_label,
                 'duration_sec': int(seconds), 'renderer_name': NAME}
-    raise imgapi.Failed('Gemini API 未交付有效 MP4，请核对本次生成记录')
+    raise imgapi.Failed(_fail_msg('Gemini API 未交付有效 MP4', response))

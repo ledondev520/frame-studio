@@ -43,6 +43,8 @@ if a[:2] == ['data', 'download']:
 if a[0] == 'video' and (mode == 'cap' or opt('--max-credits') == '0'): fail(45, charged='no', next_action='fix_input', quoted=80, max_credits=int(opt('--max-credits')))
 if mode == 'terminal':
     print(json.dumps(dict(status='fail', succeeded=False, generation_status='MEDIA_GENERATION_STATUS_FAILED',failure_reasons=['INTERNAL_ERROR'],charged='maybe', next_action='reconcile')));sys.exit(1)
+if mode == 'migrated-i2v-4' and a[0] == 'video' and a[1] == 'i2v':
+    print(json.dumps(dict(status='fail', succeeded=False, generation_status='MEDIA_GENERATION_STATUS_FAILED',failure_reasons=[],error_message='migrated host reported status 4',charged='maybe', next_action='reconcile')));sys.exit(1)
 if mode == 'policy': fail(4, type='https://gflow-cli.dev/errors/content-policy', charged='maybe', next_action='fix_input')
 if mode == 'maybe': fail(9, charged='maybe', next_action='reconcile', detail='poll timed out')
 if mode == 'auth': fail(3, charged='no', next_action='reauth', detail='session expired')
@@ -437,6 +439,7 @@ def run():
                     if isinstance(vm, dict): vm = vm.get(self.headers.get('x-goog-api-key', ''), 'ok')
                     if vm == 'timeout': return send(504, {'error': {'message': 'timeout'}})
                     if vm == 'quota': return send(429, {'error': {'message': 'quota'}})
+                    if vm == '400': return send(400, {'error': {'message': 'safety filter blocked'}})
                     if vm == 'error': return send(500, {'error': {'message': 'internal'}})
                     return send(200, {'status': 'completed', 'steps': [{'type': 'model_output', 'content': [
                         {'type': 'video', 'mime_type': 'video/mp4', 'data': base64.b64encode((root / 'base.mp4').read_bytes()).decode()}]}]})
@@ -485,6 +488,17 @@ def run():
         assert r['state'] == 'failed' and not seen_req
         r = check_video('api-terminal', 'terminal', 'ok')
         assert r['state'] == 'done' and r['gpu'] == fw.videoapi.NAME and len(seen_req) == 1
+        # Migrated flow.google.com numeric status (e.g. i2v status 4) falls back to API on engine='auto', surfaces shot index & detail on engine='flow' or API 400 refusal.
+        add('mig-auto', 'flow', [{'seconds': 10, 'prompt': 'shot1'}, {'seconds': 10, 'prompt': 'shot2'}])
+        fw.set_auth(True); seen_req.clear(); mode('migrated-i2v-4'); am['video'] = 'ok'
+        fw.work(fw.claim()); r = row('mig-auto')
+        assert r['state'] == 'done' and len(seen_req) == 1 and 'status 4' in (r['note'] or '') and media.ready(root, r), dict(r)
+        add('mig-flow', 'flow', [{'seconds': 10, 'prompt': 'shot1'}, {'seconds': 10, 'prompt': 'shot2'}]); colset('mig-flow', engine='flow')
+        seen_req.clear(); mode('migrated-i2v-4'); fw.work(fw.claim()); r = row('mig-flow')
+        assert r['state'] == 'failed' and not seen_req and '第 2/2 镜' in r['message'] and 'status 4' in r['message'], dict(r)
+        add('mig-400', 'flow', [{'seconds': 10, 'prompt': 'shot1'}, {'seconds': 10, 'prompt': 'shot2'}])
+        seen_req.clear(); mode('migrated-i2v-4'); am['video'] = '400'; fw.work(fw.claim()); r = row('mig-400')
+        assert r['state'] == 'failed' and r['renderer'] == 'flow' and '第 2/2 镜' in r['message'] and 'safety filter blocked' in r['message'], dict(r)
         r = check_video('api-policy', 'policy', 'ok')
         assert r['state'] == 'failed' and not seen_req
         r = check_video('api-video-timeout', 'auth', 'timeout')

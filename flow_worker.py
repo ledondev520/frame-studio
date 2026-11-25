@@ -253,11 +253,17 @@ def render(job, args, out, what, profile=None, home=None):
         if args[0] == 'video' and e.get('type') == 'https://gflow-cli.dev/errors/content-policy':
             raise ClipDeliveryError(f'Flow 拒绝了这段内容：{why}')
         if args[0] == 'video' and e.get('generation_status') == 'MEDIA_GENERATION_STATUS_FAILED':
-            # Only technical terminal failures qualify. Policy or unspecified refusals stay on the job.
-            reasons = e.get('failure_reasons') or [e.get('error_message') or '']
-            if all(re.fullmatch(r'(?:PUBLIC_ERROR_)?(?:INTERNAL(?:_ERROR)?|BACKEND_ERROR|SERVICE_UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED)', str(r), re.I) for r in reasons):
-                raise FlowUnavailable('Flow 已确认生成失败：' + ', '.join(reasons))
-            raise ClipDeliveryError('Flow 未能生成这个镜头，请核对生成记录')
+            # Technical terminal failures and migrated-host numeric statuses (flow.google.com omits failure_reasons)
+            # are confirmed failed clips, eligible for single-shot API fallback on engine='auto'.
+            reasons = [str(r).strip() for r in (e.get('failure_reasons') or [e.get('error_message') or '']) if str(r).strip()]
+            detail = imgapi.scrub(', '.join(reasons))[:180] or why
+            if reasons and all(re.fullmatch(
+                r'(?:PUBLIC_ERROR_)?(?:INTERNAL(?:_ERROR)?|BACKEND_ERROR|SERVICE_UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED)'
+                r'|migrated host reported status \d+',
+                r, re.I,
+            ) for r in reasons):
+                raise FlowUnavailable(f'Flow 已确认生成失败（{detail}）')
+            raise ClipDeliveryError(f'Flow 未能生成这个镜头（{detail}），请核对生成记录')
         if code == 45: raise ClipError(f"单镜报价 {e.get('quoted')} 积分，超过上限 {CAP}，未扣积分：{why}", pre_charge=True)
         if code in (3, 8, 12, 14) or nxt == 'reauth':
             if charged == 'no': raise FlowUnavailable('Google Flow 登录已失效，服务端正在恢复，稍后自动重试', requeue=True)
@@ -343,8 +349,10 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
                 if exc.code in (429, 500, 502, 503):
                     delay = _note_api_backoff('video', exc.code, getattr(exc, 'retry_after', 0))
                     raise ClipError(f'Gemini 视频 API 繁忙（HTTP {exc.code}），已自动排回队尾等待重试', requeue=True, pre_charge=True, auth_lost=False, retry_after=delay) from exc
+                if exc.code == 400:
+                    raise ClipDeliveryError(f'{api_short} 拒绝了该镜头：{exc}') from exc
                 raise ClipError(f'Gemini 视频 API 未受理请求：{exc}', pre_charge=True) from exc
-            raise ClipDeliveryError(f'Gemini 视频 API 未交付成片，请核对结果：{exc}') from exc
+            raise ClipDeliveryError(f'{api_short} 未交付成片，请核对结果：{exc}') from exc
         except imgapi.Unavailable as exc:
             raise ClipError(str(exc), pre_charge=True) from exc
         except LeaseLost:
@@ -472,7 +480,17 @@ def process_video(job, scratch, profile=None, home=None, force_api=False, overfl
         elif continues(job, shots, ix):
             frame = scratch / f'{ix}.png'; last_frame(checkpoints.path(server.DATA, jid, ix - 1, fp), frame)
         out = scratch / f'{ix}.mp4'
-        render_clip(job, ix, fp, shot, out, aspect, frame, profile=profile, home=home, force_api=force_api, overflow_reason=overflow_reason)
+        try:
+            render_clip(job, ix, fp, shot, out, aspect, frame, profile=profile, home=home, force_api=force_api, overflow_reason=overflow_reason)
+        except ClipError as exc:
+            if len(shots) > 1 and not str(exc).startswith(f'第 {ix + 1}/{len(shots)} 镜'):
+                prefix = f'第 {ix + 1}/{len(shots)} 镜：'
+                if isinstance(exc, FlowUnavailable):
+                    raise FlowUnavailable(prefix + str(exc), requeue=exc.requeue) from exc
+                if isinstance(exc, ClipDeliveryError):
+                    raise ClipDeliveryError(prefix + str(exc)) from exc
+                raise ClipError(prefix + str(exc), requeue=exc.requeue, pre_charge=exc.pre_charge, auth_lost=exc.auth_lost, retry_after=exc.retry_after) from exc
+            raise
         keep(job, ix, out)
     beat(job, 95, '正在拼接成片')
     stitch(job, fp, shots)
