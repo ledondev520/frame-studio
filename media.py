@@ -700,31 +700,55 @@ def serve_strip(h,jid,data,db,fail,watch_ok=False,ver='',keys=None):
 
 # ---- Segment stitching and the seam check (Flow renders one clip per segment; the GPU path stitches on its worker) ----
 FPS=24
-EDGE_FADE=0.01   # seconds of audio fade at each join, enough to avoid a click without audibly dipping continuous music
+EDGE_FADE=0.015  # seconds of audio micro-fade on outer edges & hard cuts to prevent clicks
+SEAM_BLEND=1/FPS # 1-frame (41.7ms) synchronized visual xfade + audio acrossfade on continuous i2v joins
 
 def _probe(path,entries,stream):
  o=subprocess.run(['ffprobe','-v','error','-select_streams',stream,'-show_entries',entries,'-of','default=nw=1:nk=1',str(path)],capture_output=True,text=True,check=True).stdout.split()
  return o
 
 def stitch(clips,dest,continued):
- """Join clips in order into one MP4 with no visible seam. A clip that continues from the previous clip's last frame (continued[i])
- opens with a copy of that frame, so its first frame is dropped; every clip is normalised to one size, frame rate and stereo 48 kHz
- audio (a clip without audio gets silence, never a failed stitch) and its audio edges get a short fade. Returns the join times (s)."""
+ """Join clips in order into one MP4 with no visible or audible seam.
+ On a continuous join (continued[i]), clip i opens with a copy of clip i-1's last frame, so we overlap that
+ single frame via synchronized xfade + triangular acrossfade (melting tiny VAE exposure shifts & removing any
+ audio silence dip while preserving exact total duration and A/V sync). Non-continued joins use a crisp cut
+ with 15ms audio edge fade. Returns the join times (s)."""
  w,h=[int(x) for x in _probe(clips[0],'stream=width,height','v:0')[:2]]
- cmd=['ffmpeg','-y','-nostdin','-loglevel','error'];parts=[];times=[];total=0.0;extra=len(clips)
+ cmd=['ffmpeg','-y','-nostdin','-loglevel','error'];parts=[];times=[];durs=[];extra=len(clips)
  for p in clips:cmd+=['-i',str(p)]
  for i,p in enumerate(clips):
-  trim=1/FPS if continued[i] else 0.0
-  vdur=float((_probe(p,'stream=duration','v:0') or _probe(p,'format=duration','v:0') or ['0'])[0])-trim
+  vdur=float((_probe(p,'stream=duration','v:0') or _probe(p,'format=duration','v:0') or ['0'])[0])
   has_audio=bool(_probe(p,'stream=codec_type','a:0'))
-  if not has_audio:cmd+=['-f','lavfi','-t',f'{vdur+trim:.3f}','-i','anullsrc=r=48000:cl=stereo'];asrc=extra;extra+=1
+  if not has_audio:cmd+=['-f','lavfi','-t',f'{vdur:.3f}','-i','anullsrc=r=48000:cl=stereo'];asrc=extra;extra+=1
   else:asrc=i
-  parts.append(f'[{i}:v]'+(f'trim=start_frame=1,' if trim else '')+f'setpts=PTS-STARTPTS,fps={FPS},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{i}]')
-  parts.append(f'[{asrc}:a]'+(f'atrim=start={trim:.5f},' if trim else '')+f'asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,atrim=end={vdur:.5f},afade=t=in:d={EDGE_FADE},afade=t=out:st={max(vdur-EDGE_FADE,0):.5f}:d={EDGE_FADE}[a{i}]')
-  total+=vdur
-  if i<len(clips)-1:times.append(total)
- parts.append(''.join(f'[v{i}][a{i}]' for i in range(len(clips)))+f'concat=n={len(clips)}:v=1:a=1[v][a]')
- cmd+=['-filter_complex',';'.join(parts),'-map','[v]','-map','[a]','-c:v','libx264','-preset','veryfast','-crf','18','-c:a','aac','-b:a','192k','-movflags','+faststart','-f','mp4',str(dest)]
+  # Only add edge fades where there is no crossfade on that boundary
+  fade_in=not continued[i]
+  fade_out=(i==len(clips)-1) or (not continued[i+1])
+  af=f'[{asrc}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,atrim=end={vdur:.5f}'
+  if fade_in:af+=f',afade=t=in:d={EDGE_FADE}'
+  if fade_out:af+=f',afade=t=out:st={max(vdur-EDGE_FADE,0):.5f}:d={EDGE_FADE}'
+  parts.append(f'[{i}:v]setpts=PTS-STARTPTS,fps={FPS},settb=1/{FPS},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{i}]')
+  parts.append(af+f'[a{i}]')
+  durs.append(vdur)
+ if len(clips)==1:
+  v_out,a_out='v0','a0'
+ else:
+  v_cur,a_cur,cur_dur='v0','a0',durs[0]
+  for i in range(1,len(clips)):
+   nv,na=f'vx{i}',f'ax{i}'
+   if continued[i] and cur_dur>SEAM_BLEND*2 and durs[i]>SEAM_BLEND*2:
+    off=cur_dur-SEAM_BLEND
+    times.append(off+SEAM_BLEND/2)
+    parts.append(f'[{v_cur}][v{i}]xfade=transition=fade:duration={SEAM_BLEND:.6f}:offset={off:.6f},settb=1/{FPS}[{nv}]')
+    parts.append(f'[{a_cur}][a{i}]acrossfade=d={SEAM_BLEND:.6f}:c1=tri:c2=tri[{na}]')
+    cur_dur=off+durs[i]
+   else:
+    times.append(cur_dur)
+    parts.append(f'[{v_cur}][{a_cur}][v{i}][a{i}]concat=n=2:v=1:a=1[vc{i}][{na}];[vc{i}]fps={FPS},settb=1/{FPS}[{nv}]')
+    cur_dur+=durs[i]
+   v_cur,a_cur=nv,na
+  v_out,a_out=v_cur,a_cur
+ cmd+=['-filter_complex',';'.join(parts),'-map',f'[{v_out}]','-map',f'[{a_out}]','-c:v','libx264','-preset','veryfast','-crf','18','-c:a','aac','-b:a','192k','-movflags','+faststart','-f','mp4',str(dest)]
  subprocess.run(cmd,check=True,capture_output=True)
  return times
 

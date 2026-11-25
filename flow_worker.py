@@ -384,7 +384,15 @@ def have(job, ix, clip):
     except ClipError: clip.unlink(); return False
 
 def last_frame(clip, png):
-    subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-sseof', '-0.5', '-i', str(clip), '-update', '1', '-q:v', '1', str(png)], check=True, capture_output=True)
+    for seek in (['-sseof', '-0.5'], ['-sseof', '-2.0'], []):
+        png.unlink(missing_ok=True)
+        res = subprocess.run(
+            ['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', *seek, '-i', str(clip), '-update', '1', '-q:v', '1', str(png)],
+            capture_output=True,
+        )
+        if res.returncode == 0 and png.is_file() and png.stat().st_size > 0:
+            return
+    raise ClipError('无法从上一段提取末帧，已停止以免画面断层')
 
 def finish(job, tmp, sha, image=False, note='', by='Google Flow', name=None):
     """Publish a finished file to media.py and mark the job done in one transaction."""

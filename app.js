@@ -208,10 +208,18 @@ function updateHeroCopy(animate = false) {
 function applyTheme(next, persist = true) {
   const prev = theme;
   theme = next === 'light' ? 'light' : 'dark';
-  if (theme === 'light') document.documentElement.dataset.theme = 'light';
+  const isLight = theme === 'light';
+  const bg = isLight ? '#f4f5ef' : '#101310';
+  if (isLight) document.documentElement.dataset.theme = 'light';
   else delete document.documentElement.dataset.theme;
-  const metaTheme = document.querySelector('meta[name="theme-color"]');
-  if (metaTheme) metaTheme.content = theme === 'light' ? '#f4f5ef' : '#101310';
+  // Explicitly sync root surface, color-scheme, and replace meta[name="theme-color"] so iOS Safari repaints the top status bar immediately.
+  document.documentElement.style.backgroundColor = bg;
+  document.documentElement.style.colorScheme = isLight ? 'light' : 'dark';
+  for (const old of document.querySelectorAll('meta[name="theme-color"]')) old.remove();
+  const freshMeta = document.createElement('meta');
+  freshMeta.name = 'theme-color';
+  freshMeta.content = bg;
+  document.head.appendChild(freshMeta);
   if (persist) localWrite('theme', theme);
   updateThemeButton();
   updateHeroCopy(prev !== theme && persist);
@@ -1142,8 +1150,13 @@ function renderTopicTray() {
 
 function syncActiveTopicFromDom() {
   const t = currentTopic();
-  if (studioMode === 'direct') t.directPrompt = $('prompt').value;
-  else t.brief = $('prompt').value;
+  const val = $('prompt').value;
+  if (studioMode === 'direct') {
+    t.directPrompt = val;
+  } else {
+    t.pitchDraft = val;
+    if (val.trim()) t.brief = val;
+  }
   if ($('styleAnchorInput')) t.styleAnchor = $('styleAnchorInput').value;
   t.kind = creationKind;
   t.videoEngine = videoEngine;
@@ -1161,7 +1174,8 @@ function loadTopicIntoDom(t) {
   videoQuality = ['hd_fast', 'hd', 'fast'].includes(t.quality) ? t.quality : 'hd_fast';
   duration = snapDuration(t.seconds);
   parentId = '';
-  $('prompt').value = studioMode === 'direct' ? (t.directPrompt || '') : (t.brief || '');
+  const pitchBoxText = t.pitchDraft !== undefined ? t.pitchDraft : (t.brief || '');
+  $('prompt').value = studioMode === 'direct' ? (t.directPrompt || '') : pitchBoxText;
   if ($('styleAnchorInput')) $('styleAnchorInput').value = t.styleAnchor || '';
   openSteerDirs.clear();
   steerDrafts.clear();
@@ -1179,10 +1193,16 @@ function setStudioMode(nextMode, persist = true) {
   const prev = studioMode;
   if (prev !== normalized) {
     const t = currentTopic();
-    if (prev === 'direct') t.directPrompt = $('prompt').value;
-    else t.brief = $('prompt').value;
+    const curVal = $('prompt').value;
+    if (prev === 'direct') {
+      t.directPrompt = curVal;
+    } else {
+      t.pitchDraft = curVal;
+      if (curVal.trim()) t.brief = curVal;
+    }
     studioMode = normalized;
-    $('prompt').value = studioMode === 'direct' ? (t.directPrompt || '') : (t.brief || '');
+    const pitchBoxText = t.pitchDraft !== undefined ? t.pitchDraft : (t.brief || '');
+    $('prompt').value = studioMode === 'direct' ? (t.directPrompt || '') : pitchBoxText;
   } else {
     studioMode = normalized;
   }
@@ -1686,12 +1706,20 @@ async function exploreDirections(parentDir = null, steerText = '') {
   if (streamTasks.has(taskKey)) return;
   if (studioMode !== 'pitch') setStudioMode('pitch');
   const topic = currentTopic();
-  const brief = $('prompt').value.trim();
+  const typedBrief = $('prompt').value.trim();
+  const brief = typedBrief || (topic.brief || '').trim();
   const refIds = (topic.refs || []).map(r => r.id).slice(0, 4);
   if (!brief && !parentDir && !refIds.length) {
     showFormMsg(L('先输入客户需求、主题或上传参考图。', 'Enter a brief, topic, or upload a reference image first.'), 3500);
     $('prompt').focus();
     return;
+  }
+  const clearedTyped = Boolean(!parentDir && typedBrief);
+  if (clearedTyped) {
+    topic.brief = typedBrief;
+    topic.pitchDraft = '';
+    $('prompt').value = '';
+    syncComposerMeta();
   }
 
   const busyKey = parentDir ? 'branch:' + parentDir.id : 'root';
@@ -1809,6 +1837,11 @@ async function exploreDirections(parentDir = null, steerText = '') {
     }
   } catch (e) {
     streamTasks.delete(taskKey);
+    if (clearedTyped && !$('prompt').value.trim() && currentTopic().id === topic.id && studioMode === 'pitch') {
+      $('prompt').value = typedBrief;
+      topic.pitchDraft = typedBrief;
+      syncComposerMeta();
+    }
     showFormMsg(formatUserError(e, '创意发散失败，请重试。', 'Exploration failed. Please retry.'), 6000);
   } finally {
     streamTasks.delete(taskKey);
@@ -3744,20 +3777,6 @@ function renderJobs() {
 
   renderFailedDrawer(failedList);
 
-  const bundleBtn = $('bundleDownloadBtn');
-  if (bundleBtn) {
-    const readyList = seen.filter(j => j.state === 'done' && j.media_ready).slice(0, 30);
-    bundleBtn.hidden = readyList.length < 2;
-    if (readyList.length >= 2) {
-      bundleBtn.textContent = L(`打包下载 (${readyList.length})`, `Download ZIP (${readyList.length})`);
-      bundleBtn.onclick = () => {
-        const ids = readyList.map(j => j.id).join(',');
-        const toks = readyList.map(j => j.watch_token || jobToken(j.id) || '').join(',');
-        location.href = 'api/bundle?ids=' + encodeURIComponent(ids) + '&tokens=' + encodeURIComponent(toks);
-      };
-    }
-  }
-
   if (!seen.length) {
     renderPager(0, 1, 1, 0, 0);
     c.append(tx('div', emptyLibraryText(isImageView, curFilter), 'empty'));
@@ -4131,7 +4150,10 @@ $('submit').onclick = async () => {
     requestId = null;
     rememberJobs([r.job]);
     parentId = '';
+    $('prompt').value = '';
+    topic.directPrompt = '';
     paintReply();
+    syncComposerMeta();
     save('local');
 
     setWorkKind(jobKind(r.job), true);

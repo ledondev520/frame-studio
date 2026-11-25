@@ -3055,7 +3055,7 @@ header.top {
 }
 
 html[data-theme="light"] header.top {
-  background: rgba(244, 245, 239, .82);
+  background: rgba(244, 245, 239, .92);
   border-bottom: 1px solid rgba(46, 78, 29, .14);
 }
 
