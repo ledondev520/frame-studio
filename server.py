@@ -320,7 +320,7 @@ def run_planner(images=False):
   if not r:
    plan_wake.wait(2);plan_wake.clear();continue
   try:
-   start=time.monotonic(); first=None; last=0
+   start=time.monotonic(); first=None; last=-1.0
    def progress(parts):
     nonlocal first,last
     t=time.monotonic()
@@ -342,7 +342,7 @@ def run_planner(images=False):
     plan_aspect=result.get('aspect') if result.get('aspect') in image_director.SIZES else None
     with db() as c:
      c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route=?,director_model=?,slug=COALESCE(NULLIF(slug,''),?),aspect=CASE WHEN aspect='auto' AND ? IS NOT NULL THEN ? ELSE aspect END,state='queued',updated=?,message=? WHERE id=? AND state='planning'",(pack(result['shots']),qual,result['route'],result['model'],plan_slug,plan_aspect,plan_aspect,now(),'创作描述已完成，等待 '+wait_target,r['id']))
-     usage_ledger.record(c,action='plan_image' if images else 'plan_video',job_id=r['id'],visitor=r['visitor'],client_ip=r['client_ip'],user_id=r['user_id'],**u_meta)
+     usage_ledger.record(c,action='plan_image' if images else 'plan_video',job_id=r['id'],visitor=r['visitor'],client_ip=r['client_ip'],user_id=r['user_id'],elapsed_ms=int((time.monotonic()-start)*1000),ttft_ms=int(first*1000) if first is not None else 0,**u_meta)
     if not plan_slug:slug_wake.set()
     print('director model=%s first_s=%s total_s=%.3f shots=%d'%(result['model'],first,time.monotonic()-start,len(result['shots'])),flush=True)
    except Exception as e:
@@ -610,29 +610,31 @@ class Handler(BaseHTTPRequestHandler):
      try:dir_vis=self.visitor(c)
      except Problem:dir_vis=None
      _throttle(c,'director',req_ip,MAX_IP_DIRECTOR,'本小时分镜编排次数较多，请稍后再试。')
+   t_dir=time.monotonic()
    ck=_prompt_cache_key('plan_video',d,DATA)
    hit=None
    if ck:
     with db() as c:hit=usage_ledger.cache_get(c,ck)
    if hit is not None:
     res_cached,est_saved=hit
+    el_ms=max(1,int((time.monotonic()-t_dir)*1000))
     try:
-     with db() as c:usage_ledger.record(c,action='plan_video',provider='cache',model='prompt_cache',key_label='sqlite',visitor=dir_vis,client_ip=req_ip,cost_usd=0.0,saved_usd=est_saved)
+     with db() as c:usage_ledger.record(c,action='plan_video',provider='cache',model='prompt_cache',key_label='sqlite',visitor=dir_vis,client_ip=req_ip,cost_usd=0.0,saved_usd=est_saved,elapsed_ms=el_ms,ttft_ms=el_ms)
     except Exception:pass
     if self.headers.get('Accept')!='application/x-ndjson':return self.send(200,res_cached)
     self.send_response(200);self.send_header('Content-Type','application/x-ndjson; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Accel-Buffering','no');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Connection','close');self.end_headers();self.close_connection=True
     self.wfile.write((pack({'type':'done',**res_cached})+'\n').encode());self.wfile.flush()
     return
-   def _log_dir(res):
+   def _log_dir(res,el_ms=0,tf_ms=0):
     u=director.pop_usage() or {'provider':'vertex','model':res.get('model') or 'vertex','key_label':'vertex'}
     try:
      with db() as c:
-      cost=usage_ledger.record(c,action='plan_video',visitor=dir_vis,client_ip=req_ip,**u)
+      cost=usage_ledger.record(c,action='plan_video',visitor=dir_vis,client_ip=req_ip,elapsed_ms=el_ms,ttft_ms=tf_ms,**u)
       if ck:usage_ledger.cache_put(c,ck,'plan_video',res,est_saved_usd=cost,ttl=PROMPT_CACHE_TTL)
     except Exception:pass
    if self.headers.get('Accept')!='application/x-ndjson':
-    director.pop_usage();res=director.plan(d,KEYS,fail);_log_dir(res);return self.send(200,res)
-   start=time.monotonic();first=None;started=False
+    director.pop_usage();res=director.plan(d,KEYS,fail);_log_dir(res,int((time.monotonic()-t_dir)*1000));return self.send(200,res)
+   start=t_dir;first=None;started=False
    def event(obj):
     nonlocal started
     if not started:
@@ -645,8 +647,8 @@ class Handler(BaseHTTPRequestHandler):
    try:
     director.pop_usage()
     result=director.plan(d,KEYS,fail,preview)
-    _log_dir(result)
     elapsed=round(time.monotonic()-start,3)
+    _log_dir(result,int(elapsed*1000),int(first*1000) if first is not None else 0)
     event({'type':'done',**result})
     print('director model=%s first_s=%s total_s=%s shots=%d'%(result['model'],first,elapsed,len(result['shots'])),flush=True)
    except (ConnectionResetError,BrokenPipeError):pass
@@ -655,6 +657,7 @@ class Handler(BaseHTTPRequestHandler):
     event({'type':'error','error':str(e) if isinstance(e,Problem) else '分镜输出中断，请重试。'})
    return
   if p=='/api/inspire' and self.command=='POST':
+   t_insp=time.monotonic()
    req_ip=self.headers.get('X-Real-IP') or self.client_address[0]
    with db() as c:
     try:visitor=self.visitor(c)
@@ -671,32 +674,36 @@ class Handler(BaseHTTPRequestHandler):
     with db() as c:hit=usage_ledger.cache_get(c,ck)
    if hit is not None:
     res_cached,est_saved=hit
+    el_ms=max(1,int((time.monotonic()-t_insp)*1000))
     try:
-     with db() as c:usage_ledger.record(c,action='inspire',provider='cache',model='prompt_cache',key_label='sqlite',visitor=vis_log,client_ip=req_ip,cost_usd=0.0,saved_usd=est_saved)
+     with db() as c:usage_ledger.record(c,action='inspire',provider='cache',model='prompt_cache',key_label='sqlite',visitor=vis_log,client_ip=req_ip,cost_usd=0.0,saved_usd=est_saved,elapsed_ms=el_ms,ttft_ms=el_ms)
     except Exception:pass
     if self.headers.get('Accept')!='application/x-ndjson':return self.send(200,res_cached)
     self.send_response(200);self.send_header('Content-Type','application/x-ndjson; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Accel-Buffering','no');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Connection','close');self.end_headers();self.close_connection=True
     self.wfile.write((pack({'type':'done','data':res_cached})+'\n').encode());self.wfile.flush()
     return
-   def _log_inspire(res):
+   def _log_inspire(res,el_ms=0,tf_ms=0):
     u=director.pop_usage() or {'provider':'vertex','model':'gemini-3.8-flash','key_label':'vertex'}
     try:
      with db() as c:
-      cost=usage_ledger.record(c,action='inspire',visitor=vis_log,client_ip=req_ip,**u)
+      cost=usage_ledger.record(c,action='inspire',visitor=vis_log,client_ip=req_ip,elapsed_ms=el_ms,ttft_ms=tf_ms,**u)
       if ck:usage_ledger.cache_put(c,ck,'inspire',res,est_saved_usd=cost,ttl=PROMPT_CACHE_TTL)
     except Exception:pass
+    print('inspire model=%s ttft_ms=%d total_ms=%d'%(u.get('model'),tf_ms,el_ms),flush=True)
    if self.headers.get('Accept')!='application/x-ndjson':
-    director.pop_usage();res=director.inspire(d,KEYS,fail,data=DATA);_log_inspire(res);return self.send(200,res)
-   started=False
+    director.pop_usage();res=director.inspire(d,KEYS,fail,data=DATA);_log_inspire(res,int((time.monotonic()-t_insp)*1000));return self.send(200,res)
+   started=False;first_partial=None
    def event(obj):
-    nonlocal started
+    nonlocal started,first_partial
+    if obj.get('type')=='partial' and first_partial is None:first_partial=int((time.monotonic()-t_insp)*1000)
     if not started:
      self.send_response(200);self.send_header('Content-Type','application/x-ndjson; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Accel-Buffering','no');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Connection','close');self.end_headers();started=True;self.close_connection=True
     self.wfile.write((pack(obj)+'\n').encode());self.wfile.flush()
    try:
     director.pop_usage()
     result=director.inspire(d,KEYS,fail,data=DATA,emit=event)
-    _log_inspire(result)
+    el_ms=int((time.monotonic()-t_insp)*1000)
+    _log_inspire(result,el_ms,first_partial or el_ms)
     event({'type':'done','data':result})
    except (ConnectionResetError,BrokenPipeError):pass
    except Exception as e:

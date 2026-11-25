@@ -57,10 +57,11 @@ def run():
             ul.record(c, action='render_image', provider='gemini', model='gemini-nano-banana-2.1', key_label='key2',
                       visitor=vis_b, client_ip='198.51.100.7', job_id='j3', output_tokens=1120, image_count=1)
             ul.record(c, action='inspire', provider='vertex', model='gemini-3.8-flash', key_label='vertex',
-                      visitor=vis_b, client_ip='198.51.100.7', input_tokens=2000, output_tokens=1000)
+                      visitor=vis_b, client_ip='198.51.100.7', input_tokens=2000, output_tokens=1000, elapsed_ms=12400, ttft_ms=3200)
             s = ul.summary(c, days=7)
             assert s['totals']['range']['videos'] == 2 and s['totals']['range']['videos_api'] == 1 and s['totals']['range']['videos_flow'] == 1, s['totals']
             assert s['totals']['range']['images'] == 1 and s['totals']['range']['inspires'] == 1 and s['totals']['range']['flow_credits'] == 30
+            assert s['totals']['range']['avg_inspire_ms'] == 12400 and s['totals']['range']['avg_inspire_ttft_ms'] == 3200, s['totals']
             assert abs(s['totals']['range']['cost_usd'] - (1.05 + 0.0336 + 0.00525)) < 0.001, s['totals']
             actors = {a['actor']: a for a in s['by_actor']}
             assert '203.0.113.10' in actors and actors['203.0.113.10']['actor_type'] == 'ip'
@@ -113,7 +114,8 @@ def run():
             usage_json = json.loads(call('/api/admin/usage?days=7', cookie=sid)[0])
             assert usage_json['totals']['range']['videos'] == 2 and any(x['actor'] == 'helena' for x in usage_json['by_actor'])
             csv_raw, csv_hdr = call('/api/admin/usage.csv?days=7', cookie=sid)
-            assert 'text/csv' in csv_hdr['Content-Type'] and 'helena' in csv_raw.decode('utf-8-sig') and '198.51.100.7' in csv_raw.decode('utf-8-sig')
+            csv_txt = csv_raw.decode('utf-8-sig')
+            assert 'text/csv' in csv_hdr['Content-Type'] and 'helena' in csv_txt and '198.51.100.7' in csv_txt and '首字耗时(ms)' in csv_txt and '总耗时(ms)' in csv_txt
 
             # /api/inspire automatically records a usage event tied to client_ip!
             inspire_mock = json.dumps({

@@ -13,6 +13,7 @@ from pathlib import Path
 
 MODEL = 'gemini-4-hydrogen'
 INSPIRE_MODEL = 'gemini-4-neon'
+INSPIRE_THINKING = 'LOW'
 VERTEX_FALLBACKS = (
     ('global', 'gemini-3.8-flash', True),
     ('global', 'gemini-3.5-flash', False),
@@ -174,7 +175,10 @@ def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought
     url = f'https://{host}/v1/projects/{proj}/locations/{location}/publishers/google/models/{model_name}:generateContent'
     gcfg = {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}
     if with_thinking:
-        gcfg['thinkingConfig'] = {'thinkingLevel': thinking_level}
+        tcfg = {'thinkingLevel': thinking_level}
+        if on_thought:
+            tcfg['includeThoughts'] = True
+        gcfg['thinkingConfig'] = tcfg
     req_body = {**body, 'generationConfig': gcfg}
     if not on_raw:
         return generate(url, key_path, req_body, None)
@@ -185,7 +189,7 @@ def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought
         headers={'Content-Type': 'application/json', 'X-goog-api-key': key_path.read_text().strip()},
     )
     meta = {}
-    with urllib.request.urlopen(req, timeout=120) as r:
+    with urllib.request.urlopen(req, timeout=45) as r:
         out = _stream_sse(r, on_raw, on_thought, usage_out=meta)
         _set_usage('vertex', model_name, 'vertex', meta)
         return out
@@ -219,7 +223,10 @@ def _call_gemini_text(body, on_raw=None, on_thought=None, model_name=None, think
     url = f'{imgapi.GEMINI_BASE}/models/{gmodel}{suffix}'
     gcfg = {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}
     if thinking_level:
-        gcfg['thinkingConfig'] = {'thinkingLevel': thinking_level}
+        tcfg = {'thinkingLevel': thinking_level}
+        if on_thought:
+            tcfg['includeThoughts'] = True
+        gcfg['thinkingConfig'] = tcfg
     gbody = {**body, 'generationConfig': gcfg}
     payload = json.dumps(gbody).encode()
     last_err = None
@@ -227,7 +234,7 @@ def _call_gemini_text(body, on_raw=None, on_thought=None, model_name=None, think
         req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json', 'x-goog-api-key': gkey})
         try:
             meta = {}
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with urllib.request.urlopen(req, timeout=45 if on_raw else 120) as r:
                 if on_raw:
                     out = _stream_sse(r, on_raw, on_thought, usage_out=meta)
                     _set_usage('gemini', gmodel, label, meta)
@@ -560,22 +567,27 @@ def _call_text_model(keys, body, on_raw=None, on_thought=None):
     proj = _resolve_project(keys)
     if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
         try:
-            return _call_vertex_model(proj, key_path, INSPIRE_MODEL, body, on_raw, on_thought, with_thinking=True, thinking_level='HIGH')
+            return _call_vertex_model(proj, key_path, INSPIRE_MODEL, body, on_raw, on_thought, with_thinking=True, thinking_level=INSPIRE_THINKING)
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503, 504):
-                fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level='HIGH')
+                fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
                 if fb is not None:
                     return fb
             raise
         except StreamTransientError as e:
             if e.code in (429, 500, 502, 503, 504):
-                fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level='HIGH')
+                fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
                 if fb is not None:
                     return fb
             raise
+        except (TimeoutError, urllib.error.URLError):
+            fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
+            if fb is not None:
+                return fb
+            raise
     fb = None
     try:
-        fb = _call_gemini_text(body, on_raw, on_thought, model_name=INSPIRE_MODEL, thinking_level='HIGH')
+        fb = _call_gemini_text(body, on_raw, on_thought, model_name=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
     except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
         fb = _call_gemini_text(body, on_raw, on_thought)
     if fb is None:
@@ -817,7 +829,7 @@ def inspire(d, keys, fail, data=None, emit=None):
         def on_raw(cur_raw):
             nonlocal last_snap, last_emit
             now_m = time.monotonic()
-            if now_m - last_emit < 0.12:
+            if last_snap is not None and now_m - last_emit < 0.12:
                 return
             snap = _partial_inspire_snapshot(cur_raw)
             if snap and snap != last_snap:

@@ -319,6 +319,7 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
                              (job['id'], spec, ix)).rowcount:
                 raise ClipDeliveryError('此镜已有 Gemini API 提交记录，请核对结果后再生成')
         try:
+            t_vid = time.monotonic()
             _pace_video_api(job)
             with ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(videoapi.render, shot['prompt'], clip_len(shot['seconds']), aspect, RESOLUTION, frame, references, out)
@@ -326,7 +327,8 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
                 uinfo = future.result() or {}
             _note_api_ok('video')
             _record_usage(job, action='render_video', provider='gemini', model=uinfo.get('model') or videoapi.MODEL,
-                          key_label=uinfo.get('key_label') or 'primary', duration_sec=clip_len(shot['seconds']))
+                          key_label=uinfo.get('key_label') or 'primary', duration_sec=clip_len(shot['seconds']),
+                          elapsed_ms=int((time.monotonic() - t_vid) * 1000))
         except imgapi.Failed as exc:
             if exc.code in (400, 401, 403, 404, 429, 500, 502, 503):
                 # Confirmed rejected before generation/billing: free the reservation so Flow or a later retry can run this shot.
@@ -357,10 +359,12 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
         if not signed_in():
             if eng == 'auto' and imgapi.gemini_key(): raise FlowUnavailable('Flow 未登录')
             if eng == 'flow': raise FlowUnavailable('Flow 未登录')
+        t_flow = time.monotonic()
         render(job, clip_args(shot['seconds'], aspect, out, CAP, frame, references, profile=profile) + ['--', shot['prompt']], out, '视频生成', profile=profile, home=home)
         sec_billed = clip_len(shot['seconds'])
         _record_usage(job, action='render_video', provider='flow', model=MODEL, key_label=profile or PROFILE,
-                      duration_sec=sec_billed, flow_credits=director.flow_credits(sec_billed))
+                      duration_sec=sec_billed, flow_credits=director.flow_credits(sec_billed),
+                      elapsed_ms=int((time.monotonic() - t_flow) * 1000))
         return
     except ClipError as exc:
         if exc.auth_lost and not profile: set_auth(False, str(exc))
@@ -485,10 +489,11 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
         msg = overflow_reason or f'正在通过 {imgapi.NAMES.get(eng, imgapi.NAMES[providers[0]])} 生成图片'
         beat(job, 25, msg)
         try:
+            t_img = time.monotonic()
             name, trail = imgapi.render(prompt, aspect, files, out, providers=providers)
             _note_api_ok('image')
             u = imgapi.pop_usage() or {'provider': providers[0], 'model': imgapi.GEMINI_MODEL if providers[0] == 'gemini' else imgapi.OPENAI_MODEL, 'image_count': 1}
-            _record_usage(job, action='render_image', **u)
+            _record_usage(job, action='render_image', elapsed_ms=int((time.monotonic() - t_img) * 1000), **u)
         except imgapi.Failed as f:
             if eng == 'auto' and getattr(f, 'retryable', False):
                 delay = _note_api_backoff('image', f.code, f.retry_after)
@@ -501,9 +506,11 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
             if not signed_in(): raise ClipError('Flow 未登录')
             beat(job, 10, 'Flow 正在生成图片')
             requested = scratch / 'flow.png'
+            t_fimg = time.monotonic()
             source = render(job, image_args(aspect, requested, files, profile=profile) + ['--', prompt], requested, '图片生成', profile=profile, home=home)
             imgapi.save_png(source, out)
-            _record_usage(job, action='render_image', provider='flow', model=IMAGE_MODEL, key_label=profile or PROFILE, image_count=1)
+            _record_usage(job, action='render_image', provider='flow', model=IMAGE_MODEL, key_label=profile or PROFILE, image_count=1,
+                          elapsed_ms=int((time.monotonic() - t_fimg) * 1000))
         except LeaseLost: raise
         except Exception as e:
             if eng == 'flow': raise
@@ -512,10 +519,11 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
             out.unlink(missing_ok=True)
             beat(job, 30, 'Flow 不可用，改用图像 API 生成')
             try:
+                t_fb = time.monotonic()
                 name, trail = imgapi.render(prompt, aspect, files, out)
                 _note_api_ok('image')
                 u = imgapi.pop_usage() or {'provider': 'gemini', 'model': imgapi.GEMINI_MODEL, 'image_count': 1}
-                _record_usage(job, action='render_image', **u)
+                _record_usage(job, action='render_image', elapsed_ms=int((time.monotonic() - t_fb) * 1000), **u)
             except imgapi.Failed as f:
                 if eng == 'auto' and getattr(f, 'retryable', False):
                     delay = _note_api_backoff('image', f.code, f.retry_after)

@@ -40,6 +40,26 @@ function fmtTime(ts) {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+function fmtDur(ms) {
+  const n = Number(ms || 0);
+  if (!n || n <= 0) return '-';
+  if (n < 1000) return `${Math.round(n)}ms`;
+  const s = n / 1000;
+  if (s < 60) return `${s.toFixed(1)}s`;
+  const m = Math.floor(s / 60);
+  const rem = Math.round(s - m * 60);
+  return rem ? `${m}m ${rem}s` : `${m}m`;
+}
+
+function fmtLatency(e) {
+  const el = Number(e?.elapsed_ms || 0);
+  const tf = Number(e?.ttft_ms || 0);
+  if (!el && !tf) return '-';
+  if (e?.provider === 'cache') return fmtDur(el || tf);
+  if (tf > 0 && el > 0 && tf < el) return `首字 ${fmtDur(tf)} / ${fmtDur(el)}`;
+  return fmtDur(el || tf);
+}
+
 async function reqJson(path, body) {
   const res = await fetch(BASE + 'api/' + path, {
     credentials: 'same-origin',
@@ -124,7 +144,7 @@ function renderKpis(data) {
     {
       label: '发散与分镜',
       val: `${fmtNum(r.inspires + r.plans)} 次`,
-      sub: `发散 ${fmtNum(r.inspires)} · 编排 ${fmtNum(r.plans)} · 访客主体 ${fmtNum(r.unique_actors)}`
+      sub: `发散 ${fmtNum(r.inspires)} · 编排 ${fmtNum(r.plans)}${r.avg_inspire_ttft_ms > 0 ? ` · 首字均 ${fmtDur(r.avg_inspire_ttft_ms)}` : ''}${r.avg_inspire_ms > 0 ? ` / 总均 ${fmtDur(r.avg_inspire_ms)}` : ''}`
     },
     {
       label: 'Flow 积分消耗',
@@ -191,7 +211,7 @@ function renderKeys(rows) {
         : `请求 ${fmtNum(r.requests)} · 视频 ${r.videos} · 图片 ${r.images}`;
     meta.append(
       tx('span', leftText),
-      tx('span', `区间请求 ${fmtNum(r.requests)} 次`)
+      tx('span', `区间请求 ${fmtNum(r.requests)} 次${r.avg_elapsed_ms > 0 ? ` · 均耗时 ${fmtDur(r.avg_elapsed_ms)}` : ''}`)
     );
     row.append(top, meta);
     if (isGem) {
@@ -251,7 +271,7 @@ function renderEvents(rows) {
   if (!rows.length) {
     const tr = document.createElement('tr');
     const td = tx('td', '暂无流水记录。', 'emptyRow');
-    td.colSpan = 7;
+    td.colSpan = 8;
     tr.append(td);
     tbody.replaceChildren(tr);
     return;
@@ -274,6 +294,7 @@ function renderEvents(rows) {
       tx('td', ACTION_LABELS[e.action] || e.action),
       tx('td', `${e.provider} / ${e.model}`),
       tx('td', e.key_label || '-'),
+      tx('td', fmtLatency(e), 'num'),
       tx('td', usageParts.join(' · ') || '-', 'num'),
       tx('td', usd(e.cost_usd), 'num costCell')
     );

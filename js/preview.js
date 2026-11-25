@@ -254,6 +254,8 @@ function syncPreviewChrome(j) {
 function renderPreview(j, forceReload = false) {
   const image = j.kind === 'image';
   const frame = $('frame');
+  const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+  if (!forceReload && fsEl && frame.contains(fsEl)) return;
   const state = image ? 'ready' : (j.preview_status || 'pending');
   const key = j.id + ':' + state;
   if (!forceReload && frame.dataset.preview === key) return;
@@ -482,12 +484,42 @@ function renderPreview(j, forceReload = false) {
   })();
 }
 
+function isPreviewOpen() {
+  const dlg = $('preview');
+  return Boolean(dlg && !dlg.hidden);
+}
+
+function isFullscreenActive() {
+  return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+}
+
+function syncPreviewFullscreen() {
+  const dlg = $('preview');
+  if (dlg) dlg.classList.toggle('isFullscreen', isFullscreenActive());
+}
+
+function closePreview() {
+  const dlg = $('preview');
+  if (!dlg || dlg.hidden) return;
+  if (isFullscreenActive()) {
+    try {
+      (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
+    } catch {}
+  }
+  dlg.hidden = true;
+  dlg.classList.remove('isFullscreen');
+  previewJob = '';
+  clearPreview();
+  delete $('frame').dataset.preview;
+}
+
 function openPreview(j) {
   if (!j.media_ready || !j.id) return;
   previewJob = j.id;
   delete $('frame').dataset.preview;
   const dlg = $('preview');
-  dlg.showModal();
+  dlg.hidden = false;
+  syncPreviewFullscreen();
   if (document.activeElement === $('closePreview')) $('closePreview').blur();
   dlg.focus({ preventScroll: true });
   renderPreview(j);

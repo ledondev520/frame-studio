@@ -16,19 +16,13 @@ $('retryPreview').onclick = () => {
   if (j) renderPreview(j, true);
 };
 
-$('closePreview').onclick = () => $('preview').close();
+$('closePreview').onclick = () => closePreview();
 $('preview').addEventListener('click', e => {
-  const dlg = $('preview');
-  if (e.target !== dlg) return;
-  const r = dlg.getBoundingClientRect();
-  const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
-  if (!inside) dlg.close();
+  if (isFullscreenActive()) return;
+  if (e.target === $('preview') || e.target.classList.contains('previewBackdrop')) closePreview();
 });
-$('preview').onclose = () => {
-  previewJob = '';
-  clearPreview();
-  delete $('frame').dataset.preview;
-};
+document.addEventListener('fullscreenchange', syncPreviewFullscreen);
+document.addEventListener('webkitfullscreenchange', syncPreviewFullscreen);
 
 $('newIdea').onclick = () => {
   parentId = '';
@@ -62,7 +56,14 @@ document.addEventListener('click', e => {
   renderTopicTray();
 });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && trayOpen && !$('preview')?.open) {
+  if (e.key !== 'Escape') return;
+  if (isFullscreenActive()) return;
+  if (isPreviewOpen()) {
+    e.preventDefault();
+    closePreview();
+    return;
+  }
+  if (trayOpen) {
     trayOpen = false;
     renderTopicTray();
   }

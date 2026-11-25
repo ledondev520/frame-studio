@@ -7,30 +7,30 @@
   <meta name="theme-color" content="#101310" media="(prefers-color-scheme: dark)">
   <meta name="description" content="飞幕 · 商业创意发散与影像生成工作台">
   <title>飞幕</title>
-  <link rel="icon" type="image/png" href="logo.png?v=clean37">
-  <link rel="apple-touch-icon" href="logo.png?v=clean37">
-  <script src="theme.js?v=clean37"></script>
-  <link rel="stylesheet" href="css/base.css?v=clean37">
-  <link rel="stylesheet" href="css/controls.css?v=clean37">
-  <link rel="stylesheet" href="css/composer.css?v=clean37">
-  <link rel="stylesheet" href="css/explore.css?v=clean37">
-  <link rel="stylesheet" href="css/library.css?v=clean37">
-  <link rel="stylesheet" href="css/overlays.css?v=clean37">
-  <script src="js/core.js?v=clean37" defer></script>
-  <script src="js/status.js?v=clean37" defer></script>
-  <script src="js/composer.js?v=clean37" defer></script>
-  <script src="js/explore-stream.js?v=clean37" defer></script>
-  <script src="js/explore-tree.js?v=clean37" defer></script>
-  <script src="js/export.js?v=clean37" defer></script>
-  <script src="js/library.js?v=clean37" defer></script>
-  <script src="js/preview.js?v=clean37" defer></script>
-  <script src="app.js?v=clean37" defer></script>
+  <link rel="icon" type="image/png" href="logo.png?v=clean38">
+  <link rel="apple-touch-icon" href="logo.png?v=clean38">
+  <script src="theme.js?v=clean38"></script>
+  <link rel="stylesheet" href="css/base.css?v=clean38">
+  <link rel="stylesheet" href="css/controls.css?v=clean38">
+  <link rel="stylesheet" href="css/composer.css?v=clean38">
+  <link rel="stylesheet" href="css/explore.css?v=clean38">
+  <link rel="stylesheet" href="css/library.css?v=clean38">
+  <link rel="stylesheet" href="css/overlays.css?v=clean38">
+  <script src="js/core.js?v=clean38" defer></script>
+  <script src="js/status.js?v=clean38" defer></script>
+  <script src="js/composer.js?v=clean38" defer></script>
+  <script src="js/explore-stream.js?v=clean38" defer></script>
+  <script src="js/explore-tree.js?v=clean38" defer></script>
+  <script src="js/export.js?v=clean38" defer></script>
+  <script src="js/library.js?v=clean38" defer></script>
+  <script src="js/preview.js?v=clean38" defer></script>
+  <script src="app.js?v=clean38" defer></script>
 </head>
 <body>
   <header class="top">
     <div class="brand">
       <span class="brandLogoWrap" aria-hidden="true">
-        <img class="brandLogo brandLogoNight" src="logo.png?v=clean37" width="34" height="34" alt="">
+        <img class="brandLogo brandLogoNight" src="logo.png?v=clean38" width="34" height="34" alt="">
         <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="34" height="34" fill="none">
           <defs>
             <radialGradient id="sproutSunGlow" cx="50%" cy="50%" r="50%">
@@ -344,7 +344,14 @@
       </section>
     </div>
 
-    <dialog id="preview" tabindex="-1">
+    <footer>
+      <span id="footerBrand">飞幕</span>
+    </footer>
+  </main>
+
+  <div id="preview" class="previewModal" role="dialog" aria-modal="true" aria-labelledby="previewHeading" tabindex="-1" hidden>
+    <div class="previewBackdrop" aria-hidden="true"></div>
+    <div class="previewCard">
       <div class="playerHead">
         <strong id="previewHeading">视频</strong>
         <button id="closePreview" type="button" class="iconCloseBtn" aria-label="关闭"><svg class="uiIcon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M19.0068 5L5.00684 19"/><path d="M19 19L5 5"/></g></svg></button>
@@ -358,11 +365,7 @@
           <a id="downloadFilm" class="secondary downloadBtn" href="#" download>下载高清</a>
         </div>
       </div>
-    </dialog>
-
-    <footer>
-      <span id="footerBrand">飞幕</span>
-    </footer>
-  </main>
+    </div>
+  </div>
 </body>
 </html>
