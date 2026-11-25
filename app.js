@@ -4493,3 +4493,55 @@ $('newIdea').onclick = () => {
     }
   });
 })();
+
+/* Tactile spring sliding pill thumbs for segmented controls (CSS-var driven, zero DOM mutation) */
+(() => {
+  const TRACKS = ['#studioModeSwitch', '#kindSeg', '#refUse', '#imageCanvas', '#durationStops', '#workSwitch', '#tabs'];
+  const getActive = el =>
+    el.querySelector('[aria-selected="true"], [aria-pressed="true"]') ||
+    el.querySelector('label:has(:checked)');
+
+  function syncTrack(el, instant) {
+    if (!el || el.hidden || !el.offsetWidth) return;
+    const active = getActive(el);
+    if (!active || !active.offsetWidth) {
+      el.style.setProperty('--thumb-o', '0');
+      return;
+    }
+    const firstInit = !el.classList.contains('hasSlideThumb');
+    if (instant || firstInit) el.classList.add('isThumbInstant');
+    el.style.setProperty('--thumb-x', `${active.offsetLeft}px`);
+    el.style.setProperty('--thumb-w', `${active.offsetWidth}px`);
+    el.style.setProperty('--thumb-o', '1');
+    el.classList.add('hasSlideThumb');
+    if (instant || firstInit) {
+      el.getBoundingClientRect();
+      el.classList.remove('isThumbInstant');
+    }
+  }
+
+  let rafId = 0;
+  function syncAll(instant = false) {
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      for (const sel of TRACKS) syncTrack(document.querySelector(sel), instant);
+    });
+  }
+
+  const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => syncAll(true)) : null;
+  const mo = new MutationObserver(() => syncAll(false));
+  for (const sel of TRACKS) {
+    const el = document.querySelector(sel);
+    if (!el) continue;
+    if (ro) ro.observe(el);
+    mo.observe(el, { attributes: true, subtree: true, attributeFilter: ['aria-selected', 'aria-pressed', 'hidden'] });
+    el.addEventListener('change', () => syncTrack(el, false));
+    el.addEventListener('click', () => requestAnimationFrame(() => syncTrack(el, false)));
+  }
+  const desk = document.getElementById('desk');
+  if (desk) mo.observe(desk, { attributes: true, attributeFilter: ['data-mode'] });
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => syncAll(true));
+  window.addEventListener('resize', () => syncAll(true), { passive: true });
+  syncAll(true);
+})();
