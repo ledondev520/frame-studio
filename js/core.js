@@ -120,6 +120,8 @@ const openSteerDirs = new Set();
 const steerDrafts = new Map();
 const openPromptDirs = new Set();
 const busyDirActions = new Set();
+const promptEnrichTasks = new Map();
+let thoughtPumpTimer = null;
 
 const openShotJobs = new Set();
 const openPromptJobs = new Set();
@@ -481,8 +483,8 @@ function newDirection(d = {}) {
     visual_metaphor: String(d.visual_metaphor || '').trim().slice(0, 1500),
     hook_line: String(d.hook_line || '').trim().slice(0, 400),
     recommended_seconds: sec === 10 ? 10 : 15,
-    image_prompt: String(d.image_prompt || d.visual_metaphor || '').trim().slice(0, 3000),
-    video_prompt: String(d.video_prompt || d.visual_metaphor || '').trim().slice(0, 3000),
+    image_prompt: String(d.image_prompt || '').trim().slice(0, 3000),
+    video_prompt: String(d.video_prompt || '').trim().slice(0, 3000),
     starred: Boolean(d.starred),
     imageJobs: Array.isArray(d.imageJobs)
       ? d.imageJobs.filter(x => x?.id).slice(-8).map(x => ({ id: String(x.id), token: String(x.token || '') }))

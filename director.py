@@ -34,6 +34,17 @@ PROJECT = _resolve_project()
 URL = f'https://aiplatform.googleapis.com/v1/projects/{PROJECT}/locations/global/publishers/google/models/{MODEL}:generateContent'
 _gate = threading.BoundedSemaphore(16)
 _usage_tls = threading.local()
+_vertex_cool_lock = threading.Lock()
+_vertex_cool = {}
+
+def _cool_vertex(model_name, sec=60):
+    if not model_name: return
+    with _vertex_cool_lock:
+        _vertex_cool[model_name] = time.monotonic() + max(5, int(sec or 60))
+
+def _vertex_cooled(model_name):
+    with _vertex_cool_lock:
+        return time.monotonic() < _vertex_cool.get(model_name, 0.0)
 
 def _set_usage(provider, model, key_label, meta=None):
     m = meta if isinstance(meta, dict) else {}
@@ -392,6 +403,7 @@ def plan(d, keys, fail, emit=None):
                         if e.code==400 and re.search(r'safety|prohibited|blocked|policy|recitation',detail,re.I):
                             raise BlockedError('HTTP_400_SAFETY')
                         if e.code == 429:
+                            _cool_vertex(MODEL, 60)
                             try:
                                 fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None,preferred_model=MODEL,thinking_level='MEDIUM')
                                 if fb is not None:raw=fb;break
@@ -570,12 +582,20 @@ def _partial_inspire_snapshot(raw):
 
 def _call_text_model(keys, body, on_raw=None, on_thought=None):
     """Use Vertex API key (same key as director.plan) when present, falling back to high-quota Vertex GA models & GEMINI_API_KEY on 429/5xx."""
+    import imgapi
     key_path = Path(keys) / 'vertex-api-key'
     proj = _resolve_project(keys)
+    has_gkeys = bool(imgapi.sticky_gemini_keys())
     if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
+        if _vertex_cooled(INSPIRE_MODEL) and has_gkeys:
+            fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
+            if fb is not None:
+                return fb
         try:
             return _call_vertex_model(proj, key_path, INSPIRE_MODEL, body, on_raw, on_thought, with_thinking=True, thinking_level=INSPIRE_THINKING)
         except urllib.error.HTTPError as e:
+            if e.code == 429:
+                _cool_vertex(INSPIRE_MODEL, 60)
             if e.code in (429, 500, 502, 503, 504):
                 fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
                 if fb is not None:
@@ -695,7 +715,7 @@ _INSPIRE_BASE_INSTRUCTIONS = (
     'topic_title（16字以内的项目短标题）、'
     'diagnosis（一句话犀利避坑诊断：常规拍法容易陷入什么俗套，本案真正的破局切口是什么）、'
     'style_anchor（一句全片统一的视觉质感与声音基调，如画幅、光影、色温、材质、节奏与禁忌项，供后续生图和生片统一画风）、'
-    'directions（数组，按用户输入中的方向数量要求输出 3 到 4 个方向）。'
+    'directions（数组，按用户输入中的方向数量要求输出 3 个彼此拉开明显差异的破局方向）。'
     '每个方向包含字段：'
     'tag（4字以内的切口标签，如「反差切口」「视觉隐喻」「情绪钩子」「微距物证」「跨界叙事」）、'
     'title（让人停下来看的短片标题/核心钩子，18字以内）、'
@@ -703,9 +723,7 @@ _INSPIRE_BASE_INSTRUCTIONS = (
     'why_unexpected（1-2句犀利说明：为什么这个角度反常规、能打动甲方和观众）、'
     'visual_metaphor（最抓人的核心标志性画面设想，具体到主体、材质、光线与构图）、'
     'hook_line（开场前5秒可直接念给甲方听的抓人旁白或金句）、'
-    'recommended_seconds（推荐样片秒数，整数 10 或 15）、'
-    'image_prompt（用于立刻生成概念关键帧的详细中文画面描述：写清主体、构图留白、景别、光影、材质与色调，无乱码文字和水印）、'
-    'video_prompt（用于把该画面拉动为10-15秒动态概念样片的连续镜头描述：写清起幅动作、运镜轨迹、物理微变化与环境声景，并必须把该方向的 hook_line 原文用引号自然融入开场原声旁白或角色台词中，注明说话人音色与情绪节奏，画面不加文字字幕）。'
+    'recommended_seconds（推荐样片秒数，整数 10 或 15）。'
     '严格遵循用户输入中指定的「输出语言」要求；只输出合法 JSON 对象，不要 Markdown 代码块。'
 )
 
@@ -747,7 +765,7 @@ def inspire(d, keys, fail, data=None, emit=None):
         fail(400, '参考图无效或已过期，请重新上传参考图或输入文字需求。')
 
     is_branch = bool(parent)
-    count_hint = '3 个更深入、风格各异的子方向' if is_branch else '3 到 4 个彼此拉开明显差异的破局创意方向'
+    count_hint = '3 个更深入、风格各异的子方向' if is_branch else '3 个彼此拉开明显差异的破局创意方向'
     playbook = _inspire_playbook()
     instructions = _INSPIRE_BASE_INSTRUCTIONS + ('\n\n' + playbook if playbook else '')
     # Keep unchanging topic context (brief, style, refs, parent) first in contents and variable steer/exclusions last to maximize implicit prefix caching across branches.
@@ -768,7 +786,7 @@ def inspire(d, keys, fail, data=None, emit=None):
     req_tail = {
         '方向数量要求': count_hint,
         '输出语言': (
-            'English — write all JSON text values (topic_title, diagnosis, style_anchor, tag, title, why_unexpected, visual_metaphor, hook_line, image_prompt, video_prompt) in concise, idiomatic commercial advertising English; keep tag within 2-3 words and title within 8 words.'
+            'English — write all JSON text values (topic_title, diagnosis, style_anchor, tag, title, why_unexpected, visual_metaphor, hook_line) in concise, idiomatic commercial advertising English; keep tag within 2-3 words and title within 8 words.'
             if lang == 'en' else '简体中文'
         ),
     }
@@ -795,7 +813,7 @@ def inspire(d, keys, fail, data=None, emit=None):
             'directions': {
                 'type': 'ARRAY',
                 'minItems': 2,
-                'maxItems': 4,
+                'maxItems': 3,
                 'items': {
                     'type': 'OBJECT',
                     'properties': {
@@ -806,10 +824,8 @@ def inspire(d, keys, fail, data=None, emit=None):
                         'visual_metaphor': {'type': 'STRING'},
                         'hook_line': {'type': 'STRING'},
                         'recommended_seconds': {'type': 'INTEGER'},
-                        'image_prompt': {'type': 'STRING'},
-                        'video_prompt': {'type': 'STRING'},
                     },
-                    'required': ['tag', 'title', 'slug', 'why_unexpected', 'visual_metaphor', 'hook_line', 'recommended_seconds', 'image_prompt', 'video_prompt'],
+                    'required': ['tag', 'title', 'slug', 'why_unexpected', 'visual_metaphor', 'hook_line', 'recommended_seconds'],
                 },
             },
         },
@@ -900,8 +916,8 @@ def inspire(d, keys, fail, data=None, emit=None):
                 continue
             title = str(item.get('title') or '').strip()[:80]
             vis = str(item.get('visual_metaphor') or '').strip()[:1500]
-            img_p = str(item.get('image_prompt') or vis).strip()[:3000]
-            vid_p = str(item.get('video_prompt') or vis).strip()[:3000]
+            img_p = str(item.get('image_prompt') or '').strip()[:3000]
+            vid_p = str(item.get('video_prompt') or '').strip()[:3000]
             if not title or not (vis or img_p):
                 continue
             sec = item.get('recommended_seconds')
@@ -914,8 +930,8 @@ def inspire(d, keys, fail, data=None, emit=None):
                 'visual_metaphor': vis or img_p[:300],
                 'hook_line': str(item.get('hook_line') or '').strip()[:400],
                 'recommended_seconds': sec,
-                'image_prompt': img_p or vis,
-                'video_prompt': vid_p or vis,
+                'image_prompt': img_p,
+                'video_prompt': vid_p,
             })
         if not directions:
             raise ValueError('empty directions')

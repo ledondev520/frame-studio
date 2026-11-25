@@ -5,6 +5,30 @@ function formatThoughtText(raw) {
   return String(raw || '').replace(/\*\*(.+?)\*\*/g, '$1').replace(/^\s*\n+/, '');
 }
 
+function stopThoughtPumpIfIdle() {
+  const needsPump = [...streamTasks.values()].some(s => s.thought && s.thoughtShownLen < s.thought.length);
+  if (!needsPump && thoughtPumpTimer) {
+    clearInterval(thoughtPumpTimer);
+    thoughtPumpTimer = null;
+  }
+}
+
+function startThoughtPump() {
+  if (thoughtPumpTimer) return;
+  thoughtPumpTimer = setInterval(() => {
+    let progressed = false;
+    for (const s of streamTasks.values()) {
+      if (!s.thought || s.thoughtShownLen >= s.thought.length) continue;
+      const rem = s.thought.length - s.thoughtShownLen;
+      const step = Math.max(2, Math.ceil(rem / 16));
+      s.thoughtShownLen = Math.min(s.thought.length, s.thoughtShownLen + step);
+      progressed = true;
+    }
+    if (progressed) updateStreamBar();
+    stopThoughtPumpIfIdle();
+  }, 25);
+}
+
 function updateStreamBar() {
   const bar = $('streamBar');
   if (!bar) return;
@@ -20,6 +44,7 @@ function updateStreamBar() {
       thoughtText.textContent = '';
       thoughtText.classList.remove('isThinking');
     }
+    stopThoughtPumpIfIdle();
     return;
   }
   bar.hidden = false;
@@ -46,9 +71,11 @@ function updateStreamBar() {
   if (thoughtBox && thoughtText) {
     const nearBottom = thoughtBox.hidden || (thoughtBox.scrollHeight - thoughtBox.scrollTop - thoughtBox.clientHeight < 40);
     thoughtBox.hidden = !open;
-    const cleaned = formatThoughtText(focusTask.thought);
-    if (thoughtText.textContent !== cleaned) thoughtText.textContent = cleaned;
-    thoughtText.classList.toggle('isThinking', !focusTask.partial);
+    const shown = focusTask.partial
+      ? focusTask.thought
+      : focusTask.thought.slice(0, Math.max(1, focusTask.thoughtShownLen || 0));
+    if (thoughtText.textContent !== shown) thoughtText.textContent = shown;
+    thoughtText.classList.toggle('isThinking', !focusTask.partial || (focusTask.thoughtShownLen < focusTask.thought.length));
     if (open && nearBottom) thoughtBox.scrollTop = thoughtBox.scrollHeight;
   }
 }
@@ -108,17 +135,21 @@ function renderStreamingPreview() {
   const diagBar = $('diagnosisBar');
   const rootTask = streamTasks.get('root');
   if (rootTask) {
+    const fp = rootTask.fastPreview || {};
     const p = rootTask.partial || {};
-    const showDiag = Boolean(p.topic_title || p.diagnosis || p.style_anchor || topic.diagnosis || topic.directions.length);
+    const titleVal = p.topic_title || fp.topic_title || '';
+    const diagVal = p.diagnosis || fp.diagnosis || '';
+    const styleVal = p.style_anchor || fp.style_anchor || '';
+    const showDiag = Boolean(titleVal || diagVal || styleVal || topic.diagnosis || topic.directions.length);
     if (diagBar) diagBar.hidden = !showDiag;
     if (showDiag) {
-      $('topicHeading').textContent = p.topic_title || topicDisplayTitle(topic);
-      const diagText = p.diagnosis || topic.diagnosis || '';
+      $('topicHeading').textContent = titleVal || topicDisplayTitle(topic);
+      const diagText = diagVal || topic.diagnosis || '';
       $('diagnosisText').textContent = diagText;
       $('diagnosisText').hidden = !diagText;
-      $('diagnosisText').classList.toggle('streamCaret', Boolean(p.diagnosis && !(p.directions && p.directions.length)));
-      if ($('styleAnchorInput') && p.style_anchor && document.activeElement !== $('styleAnchorInput')) {
-        $('styleAnchorInput').value = p.style_anchor;
+      $('diagnosisText').classList.toggle('streamCaret', Boolean(diagVal && !(p.directions && p.directions.length)));
+      if ($('styleAnchorInput') && styleVal && document.activeElement !== $('styleAnchorInput')) {
+        $('styleAnchorInput').value = styleVal;
       }
     }
   } else if (diagBar) {
@@ -262,7 +293,9 @@ async function exploreDirections(parentDir = null, steerText = '') {
       : L('正在分析需求并构思破局切口…', 'Analyzing brief and crafting fresh angles…'),
     startedAt: Date.now(),
     partial: null,
+    fastPreview: null,
     thought: '',
+    thoughtShownLen: 0,
     thoughtOpen: true,
     thoughtManual: false,
     scrolled: false
@@ -321,15 +354,31 @@ async function exploreDirections(parentDir = null, steerText = '') {
       if (ev.type === 'status' && ev.message) {
         task.status = cleanUserStatus(ev.message) || task.status;
         updateStreamBar();
+      } else if (ev.type === 'fast_preview' && ev.data) {
+        if (!task.partial) {
+          task.fastPreview = ev.data;
+          if (!task.thought) {
+            task.status = L('初判诊断已出，导演正在深度推演破局方向…', 'Initial diagnosis ready, director crafting deep angles…');
+          }
+          renderStreamingPreview();
+        }
       } else if (ev.type === 'thought') {
-        if (ev.reset) task.thought = '';
+        if (ev.reset) {
+          task.thought = '';
+          task.thoughtShownLen = 0;
+        }
         if (ev.delta) {
-          task.thought = (task.thought + String(ev.delta)).slice(-8000);
+          task.thought = formatThoughtText(task.thought + String(ev.delta)).slice(-8000);
+          if (task.thoughtShownLen > task.thought.length) task.thoughtShownLen = task.thought.length;
           if (!task.partial && !task.thoughtManual) task.thoughtOpen = true;
+          startThoughtPump();
         }
         updateStreamBar();
       } else if (ev.type === 'partial' && ev.data) {
-        if (!task.partial && task.thought && !task.thoughtManual) task.thoughtOpen = false;
+        if (!task.partial && task.thought) {
+          task.thoughtShownLen = task.thought.length;
+          if (!task.thoughtManual) task.thoughtOpen = false;
+        }
         task.partial = ev.data;
         const n = Array.isArray(ev.data.directions) ? ev.data.directions.length : 0;
         if (n > 0) {
@@ -365,6 +414,9 @@ async function exploreDirections(parentDir = null, steerText = '') {
     changed();
     renderExploreStage();
     renderTopicTray();
+    for (const d of created) {
+      if (!d.image_prompt || !d.video_prompt) ensureDirectionPrompts(d, topic);
+    }
     showFormMsg(
       parentDir
         ? L(`已延展 ${created.length} 个子方向。`, `Expanded ${created.length} sub-angles.`)
@@ -432,25 +484,73 @@ async function batchGenerateImages() {
   }
 }
 
+function syncDirectionPromptInputs(dir) {
+  const card = document.querySelector(`.angleCard[data-dir-id="${dir.id}"]`);
+  if (!card) return;
+  const imgTa = card.querySelector('textarea[data-prompt-field="image"]');
+  const vidTa = card.querySelector('textarea[data-prompt-field="video"]');
+  if (imgTa && !imgTa.value.trim() && dir.image_prompt && document.activeElement !== imgTa) {
+    imgTa.value = dir.image_prompt;
+  }
+  if (vidTa && !vidTa.value.trim() && dir.video_prompt && document.activeElement !== vidTa) {
+    vidTa.value = dir.video_prompt;
+  }
+}
+
+function ensureDirectionPrompts(dir, topic = currentTopic()) {
+  if (!dir || (dir.image_prompt && dir.video_prompt)) return Promise.resolve(dir);
+  if (promptEnrichTasks.has(dir.id)) return promptEnrichTasks.get(dir.id);
+  const p = (async () => {
+    try {
+      const res = await api('inspire/prompts', {
+        brief: topic?.brief || '',
+        style_anchor: ($('styleAnchorInput')?.value || topic?.styleAnchor || '').trim(),
+        lang,
+        aspect: imageAspect,
+        direction: {
+          tag: dir.tag,
+          title: dir.title,
+          why_unexpected: dir.why_unexpected,
+          visual_metaphor: dir.visual_metaphor,
+          hook_line: dir.hook_line,
+          recommended_seconds: dir.recommended_seconds
+        }
+      });
+      let updated = false;
+      if (!dir.image_prompt && res?.image_prompt) { dir.image_prompt = String(res.image_prompt).trim().slice(0, 3000); updated = true; }
+      if (!dir.video_prompt && res?.video_prompt) { dir.video_prompt = String(res.video_prompt).trim().slice(0, 3000); updated = true; }
+      if (updated) {
+        syncDirectionPromptInputs(dir);
+        changed();
+      }
+    } catch {} finally {
+      promptEnrichTasks.delete(dir.id);
+    }
+    return dir;
+  })();
+  promptEnrichTasks.set(dir.id, p);
+  return p;
+}
+
 async function generateDirectionImage(dir) {
   const key = 'img:' + dir.id;
   if (busyDirActions.has(key)) return;
   const topic = currentTopic();
-  const basePrompt = (dir.image_prompt || dir.visual_metaphor || dir.title || '').trim();
-  if (!basePrompt) {
-    showFormMsg(L('这个方向缺少画面描述。', 'This angle is missing an image prompt.'), 3500);
-    return;
-  }
-  const fullPrompt = combineWithStyle(topic.styleAnchor, basePrompt).slice(0, 8000);
-  const aspect = imageAspect !== 'auto'
-    ? imageAspect
-    : (inferAspectFromStyle(topic.styleAnchor + ' ' + basePrompt) || 'auto');
-  const refIds = (topic.refs || []).map(r => r.id).slice(0, 4);
-
   busyDirActions.add(key);
   patchExploreMediaOnly();
   renderExploreStage(true);
   try {
+    if (!dir.image_prompt) await ensureDirectionPrompts(dir, topic);
+    const basePrompt = (dir.image_prompt || dir.visual_metaphor || dir.title || '').trim();
+    if (!basePrompt) {
+      showFormMsg(L('这个方向缺少画面描述。', 'This angle is missing an image prompt.'), 3500);
+      return;
+    }
+    const fullPrompt = combineWithStyle(topic.styleAnchor, basePrompt).slice(0, 8000);
+    const aspect = imageAspect !== 'auto'
+      ? imageAspect
+      : (inferAspectFromStyle(topic.styleAnchor + ' ' + basePrompt) || 'auto');
+    const refIds = (topic.refs || []).map(r => r.id).slice(0, 4);
     let r;
     let droppedExpiredRefs = false;
     try {
@@ -519,20 +619,20 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
   const key = 'vid:' + dir.id;
   if (busyDirActions.has(key)) return;
   const topic = currentTopic();
-  const basePrompt = (dir.video_prompt || dir.visual_metaphor || dir.title || '').trim();
-  if (!basePrompt) {
-    showFormMsg(L('这个方向缺少动态画面描述。', 'This angle is missing a video prompt.'), 3500);
-    return;
-  }
-  const withVoice = attachHookLine(basePrompt, dir.hook_line);
-  const fullPrompt = combineWithStyle(topic.styleAnchor, withVoice).slice(0, 8000);
-  const sec = dir.recommended_seconds === 10 ? 10 : 15;
-  const maxRefN = flowInfo?.online ? 7 : 6;
-  const topicRefIds = (topic.refs || []).map(r => r.id).filter(Boolean).slice(0, maxRefN);
-
   busyDirActions.add(key);
   renderExploreStage(true);
   try {
+    if (!dir.video_prompt) await ensureDirectionPrompts(dir, topic);
+    const basePrompt = (dir.video_prompt || dir.visual_metaphor || dir.title || '').trim();
+    if (!basePrompt) {
+      showFormMsg(L('这个方向缺少动态画面描述。', 'This angle is missing a video prompt.'), 3500);
+      return;
+    }
+    const withVoice = attachHookLine(basePrompt, dir.hook_line);
+    const fullPrompt = combineWithStyle(topic.styleAnchor, withVoice).slice(0, 8000);
+    const sec = dir.recommended_seconds === 10 ? 10 : 15;
+    const maxRefN = flowInfo?.online ? 7 : 6;
+    const topicRefIds = (topic.refs || []).map(r => r.id).filter(Boolean).slice(0, maxRefN);
     let frameId = '';
     const candidateImg = specificImgJob || (() => {
       for (const ref of [...(dir.imageJobs || [])].reverse()) {

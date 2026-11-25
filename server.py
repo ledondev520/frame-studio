@@ -696,27 +696,23 @@ class Handler(BaseHTTPRequestHandler):
     print('inspire model=%s ttft_ms=%d partial_ms=%d total_ms=%d'%(u.get('model'),tf_ms,part_ms,el_ms),flush=True)
    if self.headers.get('Accept')!='application/x-ndjson':
     director.pop_usage();res=director.inspire(d,KEYS,fail,data=DATA);_log_inspire(res,int((time.monotonic()-t_insp)*1000));return self.send(200,res)
-   started=False;first_thought=None;first_partial=None
-   def event(obj):
-    nonlocal started,first_thought,first_partial
-    tp=obj.get('type')
-    if tp=='thought' and obj.get('delta') and first_thought is None:first_thought=int((time.monotonic()-t_insp)*1000)
-    elif tp=='partial' and first_partial is None:first_partial=int((time.monotonic()-t_insp)*1000)
-    if not started:
-     self.send_response(200);self.send_header('Content-Type','application/x-ndjson; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Accel-Buffering','no');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Connection','close');self.end_headers();started=True;self.close_connection=True
-    self.wfile.write((pack(obj)+'\n').encode());self.wfile.flush()
-   try:
-    director.pop_usage()
-    result=director.inspire(d,KEYS,fail,data=DATA,emit=event)
-    el_ms=int((time.monotonic()-t_insp)*1000)
-    ttft_ms=first_thought if first_thought is not None else (first_partial if first_partial is not None else el_ms)
-    _log_inspire(result,el_ms,ttft_ms,first_partial or el_ms)
-    event({'type':'done','data':result})
-   except (ConnectionResetError,BrokenPipeError):pass
-   except Exception as e:
-    if not started:raise
-    event({'type':'error','error':str(e) if isinstance(e,Problem) else '创意发散中断，请重试。'})
+   import inspire_fast
+   inspire_fast.stream_inspire(self,d,KEYS,DATA,db,fail,pack,Problem,_log_inspire,vis_log,req_ip,t_insp)
    return
+  if p=='/api/inspire/prompts' and self.command=='POST':
+   req_ip=self.headers.get('X-Real-IP') or self.client_address[0]
+   with db() as c:
+    try:visitor=self.visitor(c)
+    except Problem:visitor=None
+    vis_log=visitor if visitor else None
+    if visitor is not None:_throttle(c,'inspire',req_ip,MAX_IP_DIRECTOR*3,'本小时操作较多，请稍后再试。')
+   import inspire_fast
+   out,u=inspire_fast.expand_prompts(d,KEYS,fail)
+   if u:
+    try:
+     with db() as c:usage_ledger.record(c,action='inspire_prompts',visitor=vis_log,client_ip=req_ip,**u)
+    except Exception:pass
+   return self.send(200,out)
   at_root=self.headers.get('X-Studio-Root')=='1' or self.headers.get('Origin')==PUBLIC_ORIGIN
   cookie_path='/' if at_root else f'{PREFIX}/'
   cookie_attr=f'; Path={cookie_path}; HttpOnly; SameSite=Strict'+('; Secure' if ORIGIN.startswith('https:') else '')

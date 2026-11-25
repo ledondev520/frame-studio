@@ -301,8 +301,12 @@ function buildAngleCard(dir, childCount) {
   fold.className = 'anglePromptFold';
   fold.open = openPromptDirs.has(dir.id);
   fold.ontoggle = () => {
-    if (fold.open) openPromptDirs.add(dir.id);
-    else openPromptDirs.delete(dir.id);
+    if (fold.open) {
+      openPromptDirs.add(dir.id);
+      if (!dir.image_prompt || !dir.video_prompt) ensureDirectionPrompts(dir, topic);
+    } else {
+      openPromptDirs.delete(dir.id);
+    }
   };
   fold.append(tx('summary', L('提示词与台词', 'Prompts & Line')));
   const foldBody = tx('div', '', 'anglePromptBody');
@@ -321,11 +325,15 @@ function buildAngleCard(dir, childCount) {
   const imgLbl = tx('label', L('生图提示词', 'Image Prompt'));
   const imgTa = document.createElement('textarea');
   imgTa.rows = 2;
+  imgTa.dataset.promptField = 'image';
+  imgTa.placeholder = L('正在后台自动补全专业生图提示词…', 'Auto-generating production image prompt…');
   imgTa.value = dir.image_prompt || '';
   imgTa.oninput = () => { dir.image_prompt = imgTa.value; changed(); };
   const vidLbl = tx('label', L('样片提示词', 'Video Prompt'));
   const vidTa = document.createElement('textarea');
   vidTa.rows = 2;
+  vidTa.dataset.promptField = 'video';
+  vidTa.placeholder = L('正在后台自动补全专业样片提示词…', 'Auto-generating production video prompt…');
   vidTa.value = dir.video_prompt || '';
   vidTa.oninput = () => { dir.video_prompt = vidTa.value; changed(); };
   foldBody.append(hookLbl, hookInp, imgLbl, imgTa, vidLbl, vidTa);
