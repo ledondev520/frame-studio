@@ -51,6 +51,10 @@ if [ -s "$KEYS_DIR/gcp-project" ]; then
   mkdir -p "/etc/systemd/system/${STUDIO_UNIT}.d"
   printf '[Service]\nEnvironment=H3_GCP_PROJECT=%s\n' "$GCP_PROJ" > "/etc/systemd/system/${STUDIO_UNIT}.d/gcp-project.conf"
 fi
+if [ -s /root/.gemini.env ]; then
+  mkdir -p "/etc/systemd/system/${STUDIO_UNIT}.d"
+  printf '[Service]\nEnvironmentFile=-/root/.gemini.env\n' > "/etc/systemd/system/${STUDIO_UNIT}.d/gemini-env.conf"
+fi
 
 COLAB_PROJ_FILE="$KEYS_DIR/colab-project"
 [ ! -s "$COLAB_PROJ_FILE" ] && COLAB_PROJ_FILE="$KEYS_DIR/gcp-project"

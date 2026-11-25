@@ -248,10 +248,16 @@ def _call_gemini_text(body, on_raw=None, on_thought=None, model_name=None, think
                 return text
         except urllib.error.HTTPError as e:
             last_err = e
-            if e.code in (401, 403, 429):
-                imgapi.cool_gemini_key(label, 300 if e.code in (401, 403) else 60)
+            if e.code in (401, 403, 429, 500, 502, 503, 504):
+                imgapi.cool_gemini_key(label, 300 if e.code in (401, 403) else (60 if e.code == 429 else 20))
                 if idx + 1 < len(keys):
                     continue
+            raise
+        except (StreamTransientError, TimeoutError, urllib.error.URLError) as e:
+            last_err = e
+            imgapi.cool_gemini_key(label, 20)
+            if idx + 1 < len(keys):
+                continue
             raise
     if last_err: raise last_err
     return None

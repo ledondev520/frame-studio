@@ -971,7 +971,8 @@ class StudioHTTPServer(ThreadingHTTPServer):
  daemon_threads=True
  request_queue_size=128
 if __name__=='__main__':
- import signal
+ import signal, imgapi
+ imgapi.hold_keys()
  setup()
  for images in (False,False,False,False,True,True,True,True):threading.Thread(target=run_planner,args=(images,),daemon=True).start()
  for _ in range(3):threading.Thread(target=media.run_previews,args=(DATA,db),daemon=True).start()
