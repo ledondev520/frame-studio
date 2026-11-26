@@ -675,36 +675,6 @@ html[data-theme="light"] .angleHook {
   color: #213c15;
   box-shadow: inset 0 0 0 1px rgba(46, 78, 29, .08);
 }
-.angleHookWrap {
-  display: grid;
-  gap: 6px;
-}
-.hookTtsBtn {
-  justify-self: start;
-  padding: 3px 10px;
-  border-radius: 999px;
-  border: 1px solid rgba(223, 244, 156, .28);
-  background: rgba(223, 244, 156, .08);
-  color: #dce9b8;
-  font: 500 11.5px var(--sans);
-  cursor: pointer;
-}
-.hookTtsBtn:hover { border-color: rgba(223, 244, 156, .58); }
-.hookTtsBtn[data-playing="1"] {
-  background: var(--accent);
-  color: var(--accent-ink);
-  border-color: var(--accent);
-}
-html[data-theme="light"] .hookTtsBtn {
-  border-color: rgba(46, 78, 29, .22);
-  background: rgba(255, 255, 255, .82);
-  color: #264818;
-}
-html[data-theme="light"] .hookTtsBtn[data-playing="1"] {
-  background: #2b5a1e;
-  color: #ffffff;
-  border-color: #2b5a1e;
-}
 .cardMedia { gap: 12px; }
 .mediaTile {
   padding: 7px 7px 0;

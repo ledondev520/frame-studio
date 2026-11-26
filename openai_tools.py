@@ -1,7 +1,5 @@
-"""OpenAI non-creative utilities for Feimu: TTS voiceover, speaker-diarized transcription,
-moderation pre-check, fast English slugging, and owner-gated Realtime Voice client secrets.
-All calls use imgapi.openai_keys() (automatic monthly reset-day rotation + 401/403/429 failover)."""
-import calendar
+"""Owner-gated OpenAI voice & audio utilities (Realtime WebRTC client secrets, TTS, speaker-diarized transcription).
+All calls reuse imgapi.openai_keys() (automatic monthly reset-day rotation + 401/403/429 failover)."""
 from datetime import datetime, timedelta, timezone
 import json
 import mimetypes
@@ -13,13 +11,10 @@ import urllib.request
 import uuid
 
 import imgapi
-import media
 
 TTS_MODEL = os.environ.get('H3_OPENAI_TTS_MODEL', 'gpt-4o-mini-tts')
 DIARIZE_MODEL = os.environ.get('H3_OPENAI_DIARIZE_MODEL', 'gpt-4o-transcribe-diarize')
 TRANSCRIBE_FALLBACK_MODEL = os.environ.get('H3_OPENAI_TRANSCRIBE_FALLBACK', 'gpt-4o-mini-transcribe')
-MODERATION_MODEL = os.environ.get('H3_OPENAI_MODERATION_MODEL', 'omni-moderation-latest')
-SLUG_MODEL = os.environ.get('H3_OPENAI_SLUG_MODEL', 'gpt-5.4-nano')
 REALTIME_MODEL = os.environ.get('H3_OPENAI_REALTIME_MODEL', 'gpt-realtime-2.1')
 REALTIME_TRANSLATE_MODEL = os.environ.get('H3_OPENAI_REALTIME_TRANSLATE_MODEL', 'gpt-realtime-translate')
 
@@ -32,7 +27,6 @@ TTS_STYLES = {
     'english': 'Speak in natural, polished commercial voiceover English with warm studio presence and crisp pacing.',
 }
 MAX_AUDIO_BYTES = 15 * 1024 * 1024
-AUDIO_EXTS = {'.mp3', '.m4a', '.wav', '.ogg', '.oga', '.opus', '.webm', '.flac', '.aac', '.mp4', '.mpeg'}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -43,12 +37,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def _request_raw(url, data, ctype='application/json', timeout=60, key_required=True):
+def _request_raw(url, data, ctype='application/json', timeout=60):
     keys = imgapi.openai_keys()
     if not keys:
-        if key_required:
-            raise imgapi.Unavailable('未配置 OpenAI API Key')
-        return None, None, ''
+        raise imgapi.Unavailable('未配置 OpenAI API Key')
     notes = []
     for n, (label, key) in enumerate(keys):
         req = urllib.request.Request(
@@ -90,7 +82,7 @@ def _request_raw(url, data, ctype='application/json', timeout=60, key_required=T
 def tts(text, style='commercial', voice='nova'):
     clean = str(text or '').strip()[:1500]
     if not clean:
-        raise ValueError('请输入需要试听的旁白文字')
+        raise ValueError('请输入需要合成的旁白文字')
     v = voice if voice in TTS_VOICES else 'nova'
     st = style if style in TTS_STYLES else 'commercial'
     payload = {
@@ -191,87 +183,12 @@ def transcribe(audio_bytes, filename='audio.mp3', diarize=True):
     raise last_err or imgapi.Failed('音频转写失败')
 
 
-def moderate(text, timeout=3.5):
-    """Fail-open safety pre-check via omni-moderation-latest before burning paid video/image credits."""
-    clean = str(text or '').strip()[:6000]
-    if not clean or not imgapi.openai_keys():
-        return False, []
-    try:
-        raw, _, _ = _request_raw(
-            imgapi.OPENAI_BASE + '/moderations',
-            json.dumps({'model': MODERATION_MODEL, 'input': clean}, ensure_ascii=False).encode('utf-8'),
-            timeout=timeout,
-            key_required=False,
-        )
-        if not raw:
-            return False, []
-        obj = json.loads(raw.decode('utf-8', 'ignore'))
-        res = (obj.get('results') or [{}])[0]
-        if not res.get('flagged'):
-            return False, []
-        cats = [k for k, v in (res.get('categories') or {}).items() if v]
-        # Only hard-block severe categories so artistic/commercial briefs are never over-blocked.
-        severe = {
-            'sexual/minors', 'self-harm/intent', 'self-harm/instructions',
-            'violence/graphic', 'hate/threatening', 'illicit/violent',
-        }
-        hit = [c for c in cats if c in severe]
-        return bool(hit), hit
-    except Exception:
-        return False, []
-
-
-def make_slug(brief):
-    """Fast non-creative 2-3 word lowercase English filename slug via OpenAI nano model."""
-    text = str(brief or '').strip()[:500]
-    if not text or not imgapi.openai_keys():
-        return '', None
-    payload = {
-        'model': SLUG_MODEL,
-        'instructions': (
-            'Output only a short 2-3 word lowercase English hyphenated filename slug (max 24 chars, a-z and hyphens only, e.g. tea-pour) '
-            'capturing the core visual subject of the user brief. No quotes, no file extension, no explanation.'
-        ),
-        'input': text,
-        'max_output_tokens': 24,
-    }
-    try:
-        raw, _, label = _request_raw(
-            imgapi.OPENAI_BASE + '/responses',
-            json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-            timeout=10,
-            key_required=False,
-        )
-        if not raw:
-            return '', None
-        obj = json.loads(raw.decode('utf-8', 'ignore'))
-        texts = [
-            c.get('text', '')
-            for it in (obj.get('output') or [])
-            if it.get('type') == 'message'
-            for c in (it.get('content') or [])
-            if c.get('type') in ('output_text', 'text')
-        ]
-        first_line = ''.join(texts).strip().splitlines()[0] if ''.join(texts).strip() else ''
-        slug = media.sanitize_slug(first_line)
-        u = obj.get('usage') if isinstance(obj.get('usage'), dict) else {}
-        usage = {
-            'provider': 'openai',
-            'model': SLUG_MODEL,
-            'key_label': label,
-            'input_tokens': int(u.get('input_tokens') or 0),
-            'output_tokens': int(u.get('output_tokens') or 0),
-        }
-        return slug, usage
-    except Exception:
-        return '', None
-
-
-def realtime_client_secret(mode='interview', voice='marin', context='', direction='en2zh'):
+def realtime_client_secret(mode='interview', voice='marin', context='', direction='en2zh', instructions=''):
     """Mint a short-lived ephemeral Realtime client secret (browser never sees real OpenAI keys)."""
     m = mode if mode in ('interview', 'assistant', 'translate') else 'interview'
     v = voice if voice in REALTIME_VOICES else 'marin'
-    ctx = str(context or '').strip()[:2500]
+    ctx = str(context or '').strip()[:5000]
+    custom_ins = str(instructions or '').strip()[:6000]
 
     if m == 'translate':
         model_name = REALTIME_TRANSLATE_MODEL
@@ -280,10 +197,10 @@ def realtime_client_secret(mode='interview', voice='marin', context='', directio
             'zh2en': 'You are a real-time simultaneous interpreter. Translate incoming Chinese speech cleanly and naturally into natural business English immediately without extra commentary.',
             'auto': 'You are a real-time bilingual simultaneous interpreter between Chinese and English. Translate English into Simplified Chinese and Chinese into natural English immediately without extra commentary.',
         }.get(direction, 'Translate incoming speech naturally between English and Simplified Chinese.')
-        instructions = dir_text + (f'\nDomain context / glossary:\n{ctx}' if ctx else '')
+        final_ins = custom_ins or (dir_text + (f'\nDomain context / glossary:\n{ctx}' if ctx else ''))
     elif m == 'interview':
         model_name = REALTIME_MODEL
-        instructions = (
+        final_ins = custom_ins or (
             '你是一位资深一线互联网/AI 团队的真实面试官，正在进行低延迟实时语音模拟面试。'
             '规则：1）一次只问一个聚焦且有追问深度的问题，口语简洁自然，每次回复控制在 20–40 秒内；'
             '2）根据候选人的回答动态追问真实业务细节、指标取舍和失败复盘；'
@@ -293,7 +210,7 @@ def realtime_client_secret(mode='interview', voice='marin', context='', directio
         )
     else:
         model_name = REALTIME_MODEL
-        instructions = (
+        final_ins = custom_ins or (
             '你是一个干练、自然的实时中文语音助手，擅长头脑风暴、结构化整理和即问即答。'
             '用自然口语回复，精炼直接，每次回答控制在 25 秒内，随时欢迎用户打断。'
             + (f'\n补充背景：\n{ctx}' if ctx else '')
@@ -302,7 +219,7 @@ def realtime_client_secret(mode='interview', voice='marin', context='', directio
     session_cfg = {
         'type': 'realtime',
         'model': model_name,
-        'instructions': instructions,
+        'instructions': final_ins,
         'audio': {
             'input': {'transcription': {'model': 'gpt-4o-mini-transcribe'}},
             'output': {'voice': v},
@@ -359,8 +276,6 @@ def pool_status(now_dt=None):
             'translate': REALTIME_TRANSLATE_MODEL,
             'tts': TTS_MODEL,
             'diarize': DIARIZE_MODEL,
-            'moderation': MODERATION_MODEL,
-            'slug': SLUG_MODEL,
         },
     }
 
@@ -410,12 +325,7 @@ def handle_transcribe_http(handler, db_fn, fail_fn, throttle_fn, valid_origin_fn
         fail_fn(403, '来源不匹配')
     req_ip = handler.headers.get('X-Real-IP') or handler.client_address[0]
     with db_fn() as c:
-        try:
-            vis = handler.visitor(c)
-        except Exception:
-            vis = None
-        if vis is not None:
-            throttle_fn(c, 'transcribe', req_ip, min(60, max_uploads), '本小时音频转写次数较多，请稍后再试。')
+        handler.session(c)
     audio_bytes, fname, diarize = _extract_uploaded_audio(handler, fail_fn)
     t0 = time.monotonic()
     try:
@@ -449,12 +359,7 @@ def handle_json_http(handler, path, d, db_fn, fail_fn, throttle_fn, valid_origin
         if not valid_origin_fn(handler.headers.get('Origin')):
             fail_fn(403, '来源不匹配')
         with db_fn() as c:
-            try:
-                vis = handler.visitor(c)
-            except Exception:
-                vis = None
-            if vis is not None:
-                throttle_fn(c, 'tts', req_ip, min(90, max_director), '本小时旁白试听次数较多，请稍后再试。')
+            handler.session(c)
         t0 = time.monotonic()
         try:
             mp3, u = tts(d.get('text', ''), style=d.get('style', 'commercial'), voice=d.get('voice', 'nova'))
@@ -495,6 +400,7 @@ def handle_json_http(handler, path, d, db_fn, fail_fn, throttle_fn, valid_origin
                 voice=d.get('voice', 'marin'),
                 context=d.get('context', ''),
                 direction=d.get('direction', 'en2zh'),
+                instructions=d.get('instructions', ''),
             )
         except imgapi.Unavailable as e:
             fail_fn(503, str(e))

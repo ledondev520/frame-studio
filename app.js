@@ -109,40 +109,6 @@ $('refInput').onchange = e => {
   e.target.value = '';
 };
 
-if ($('audioBriefInput')) {
-  $('audioBriefInput').onchange = async e => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    if (file.size > 15 * 1024 * 1024) {
-      showFormMsg(L('音频文件超过 15MB，请压缩或分段后再转写。', 'Audio file exceeds 15MB limit.'));
-      return;
-    }
-    const lbl = $('audioBriefLabel');
-    if (lbl) lbl.textContent = L('转写中…', 'Transcribing…');
-    showFormMsg(L(`正在用 OpenAI 分角色转写 ${file.name}…`, `Transcribing ${file.name}…`));
-    try {
-      const fd = new FormData();
-      fd.append('file', file, file.name);
-      fd.append('diarize', '1');
-      const res = await fetch(BASE + 'api/transcribe', { method: 'POST', credentials: 'same-origin', body: fd });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
-      const out = String(data.diarized_text || data.text || '').trim();
-      if (!out) throw new Error(L('未识别到有效语音内容', 'No speech detected'));
-      const cur = $('prompt').value.trim();
-      $('prompt').value = (cur ? cur + '\n\n' : '') + out;
-      changed();
-      const spk = data.speakers ? L(`（识别 ${data.speakers} 位发言人）`, ` (${data.speakers} speakers)`) : '';
-      showFormMsg(L(`录音转写完成${spk}，已填入需求框。`, `Transcription added to brief${spk}.`));
-    } catch (err) {
-      showFormMsg(err.message || L('录音转写失败', 'Transcription failed'));
-    } finally {
-      if (lbl) lbl.textContent = L('录音转写', 'Audio Brief');
-    }
-  };
-}
-
 document.querySelectorAll('[name=refUse]').forEach(el => {
   el.onchange = () => {
     savePrefs({ refUse: el.value });

@@ -907,7 +907,6 @@ class Handler(BaseHTTPRequestHandler):
       total=(prior['total_seconds'] or prior['seconds'])+sec
       prompt='仅编排原片之后新增的 '+str(sec)+' 秒。第一镜从原片最后一帧继续，保持角色、机位和画幅。原片背景：'+prior['prompt'][-3000:]+'。接下来发生：'+brief
      jid=uuid.uuid4().hex
-     if openai_tools.moderate(brief)[0]:fail(422,'内容触发安全预检限制，已拦截以免浪费积分；请调整措辞后重试。')
      req_ip=self.headers.get('X-Real-IP') or self.client_address[0]
      job_slug=media.sanitize_slug(s(d.get('slug'),80)) or None
      c.execute("INSERT INTO jobs(precision,visitor,client_ip,id,request,parent,brief,prompt,seconds,state,progress,shots,message,created,updated) VALUES(?,?,?,?,?,?,?,?,?,'planning',0,'[]','已收到创意，等待编排',?,?)",(mode,visitor,req_ip,jid,req,parent,brief,prompt,sec,now(),now()))
@@ -950,7 +949,6 @@ class Handler(BaseHTTPRequestHandler):
       _throttle(c,'public',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_SUBMISSIONS,'本小时提交较多，请稍后再试。')
       if c.execute("SELECT COUNT(*) FROM jobs WHERE visitor=? AND state IN ('planning','queued','running')",(visitor,)).fetchone()[0]>=MAX_VISITOR_PENDING:fail(429,f'已有 {MAX_VISITOR_PENDING} 个任务等待或生成，请等任务完成后再提交。')
      jid=uuid.uuid4().hex;rd=pick_renderer(c,'video',visitor,parent,engine) if mode=='quantized' else 'h3'
-     if openai_tools.moderate(brief)[0]:fail(422,'内容触发安全预检限制，已拦截以免浪费积分；请调整措辞后重试。')
      req_ip=self.headers.get('X-Real-IP') or self.client_address[0]
      job_slug=media.sanitize_slug(s(d.get('slug'),80)) or None
      c.execute("INSERT INTO jobs(id,visitor,client_ip,request,prompt,shots,seconds,state,progress,message,created,updated) VALUES(?,?,?,?,?,?,?,'queued',0,?,?,?)",(jid,visitor,req_ip,req,prompt,pack(shots),sec,'已保存，等待 '+('Gemini API' if engine=='api' else 'Flow' if rd=='flow' else 'GPU'),now(),now()));c.execute('UPDATE jobs SET parent=?,brief=?,quality=?,audio_mode=?,precision=?,renderer=?,engine=?,slug=? WHERE id=?',(parent,brief,quality,audio_mode,mode,rd,engine,job_slug,jid));r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
