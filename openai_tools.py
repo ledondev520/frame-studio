@@ -14,8 +14,9 @@ import imgapi
 
 TTS_MODEL = os.environ.get('H3_OPENAI_TTS_MODEL', 'gpt-4o-mini-tts')
 DIARIZE_MODEL = os.environ.get('H3_OPENAI_DIARIZE_MODEL', 'gpt-4o-transcribe-diarize')
-TRANSCRIBE_FALLBACK_MODEL = os.environ.get('H3_OPENAI_TRANSCRIBE_FALLBACK', 'gpt-4o-mini-transcribe')
+TRANSCRIBE_FALLBACK_MODEL = os.environ.get('H3_OPENAI_TRANSCRIBE_FALLBACK', 'gpt-transcribe')
 REALTIME_MODEL = os.environ.get('H3_OPENAI_REALTIME_MODEL', 'gpt-realtime-2.1')
+REALTIME_TRANSCRIBE_MODEL = os.environ.get('H3_OPENAI_REALTIME_TRANSCRIBE_MODEL', 'gpt-transcribe')
 REALTIME_TRANSLATE_MODEL = os.environ.get('H3_OPENAI_REALTIME_TRANSLATE_MODEL', 'gpt-realtime-translate')
 
 TTS_VOICES = ('nova', 'alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'onyx', 'sage', 'shimmer', 'verse', 'marin', 'cedar')
@@ -183,7 +184,7 @@ def transcribe(audio_bytes, filename='audio.mp3', diarize=True):
     raise last_err or imgapi.Failed('音频转写失败')
 
 
-def realtime_client_secret(mode='interview', voice='marin', context='', direction='en2zh', instructions='', audio_mode='speaker', speed=1.12, lang=''):
+def realtime_client_secret(mode='interview', voice='marin', context='', direction='en2zh', instructions='', audio_mode='speaker', speed=1.12, lang='', transcribe_prompt='', reasoning_effort='low'):
     """Mint a short-lived ephemeral Realtime client secret (browser never sees real OpenAI keys)."""
     m = mode if mode in ('interview', 'assistant', 'translate') else 'interview'
     v = voice if voice in REALTIME_VOICES else 'marin'
@@ -195,9 +196,15 @@ def realtime_client_secret(mode='interview', voice='marin', context='', directio
     except (TypeError, ValueError):
         spd = 1.12
     tr_lang = str(lang or '').strip().lower()
-    transcription = {'model': 'gpt-4o-mini-transcribe'}
+    tr_prompt = str(transcribe_prompt or '').strip()[:400]
+    eff = str(reasoning_effort or 'low').strip().lower()
+    if eff not in ('minimal', 'low', 'medium'):
+        eff = 'low'
+    transcription = {'model': REALTIME_TRANSCRIBE_MODEL}
     if tr_lang in ('zh', 'en'):
         transcription['language'] = tr_lang
+    if tr_prompt:
+        transcription['prompt'] = tr_prompt
 
     if m == 'translate':
         model_name = REALTIME_TRANSLATE_MODEL
@@ -258,6 +265,8 @@ def realtime_client_secret(mode='interview', voice='marin', context='', directio
             'output': {'voice': v, 'speed': spd},
         },
     }
+    if m != 'translate':
+        session_cfg['reasoning'] = {'effort': eff}
     raw, _, label = _request_raw(
         imgapi.OPENAI_BASE + '/realtime/client_secrets',
         json.dumps({'session': session_cfg}, ensure_ascii=False).encode('utf-8'),
@@ -437,6 +446,8 @@ def handle_json_http(handler, path, d, db_fn, fail_fn, throttle_fn, valid_origin
                 audio_mode=d.get('audio_mode', 'speaker'),
                 speed=d.get('speed', 1.12),
                 lang=d.get('lang', ''),
+                transcribe_prompt=d.get('transcribe_prompt', ''),
+                reasoning_effort=d.get('reasoning_effort', 'low'),
             )
         except imgapi.Unavailable as e:
             fail_fn(503, str(e))

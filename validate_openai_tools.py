@@ -81,10 +81,13 @@ def test_unit_tools():
         assert tr['ok'] and tr['diarized'] and tr['speakers'] == 2
         assert '[发言人 A]' in tr['diarized_text'] and '[发言人 B]' in tr['diarized_text']
 
-        rt1 = openai_tools.realtime_client_secret(mode='interview', voice='marin', instructions='CUSTOM_AIA_PROMPT', audio_mode='speaker', speed=1.15, lang='zh')
+        rt1 = openai_tools.realtime_client_secret(mode='interview', voice='marin', instructions='CUSTOM_AIA_PROMPT', audio_mode='speaker', speed=1.15, lang='zh', transcribe_prompt='ARK, COT Mark, FYF', reasoning_effort='low')
         assert rt1['client_secret'] == 'ek_test_ephemeral_secret' and rt1['model'] == openai_tools.REALTIME_MODEL
         last_body = json.loads(seen[-1][2].decode('utf-8'))
         assert last_body['session']['instructions'] == 'CUSTOM_AIA_PROMPT'
+        assert last_body['session']['reasoning'] == {'effort': 'low'}
+        assert last_body['session']['audio']['input']['transcription']['model'] == 'gpt-transcribe'
+        assert last_body['session']['audio']['input']['transcription']['prompt'] == 'ARK, COT Mark, FYF'
         assert last_body['session']['audio']['input']['noise_reduction']['type'] == 'far_field'
         assert last_body['session']['audio']['input']['turn_detection']['interrupt_response'] is False
         assert last_body['session']['audio']['output']['speed'] == 1.15
