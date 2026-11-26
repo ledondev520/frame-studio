@@ -17,6 +17,7 @@ import media
 
 MAX_IP_PACKAGER = int(os.environ.get('H3_MAX_IP_PACKAGER', '8'))
 MAX_VISITOR_ACTIVE = int(os.environ.get('H3_MAX_VISITOR_PACKAGER_ACTIVE', '2'))
+DEFAULT_RENDER_BUCKET = 'hyperframes-render-project-3f3b5aad-2484-4d31-bdc'
 PACK_ID_RE = re.compile(r'^pk-[a-f0-9]{16}$')
 JOB_ID_RE = re.compile(r'^[A-Za-z0-9_-]{4,120}$')
 
@@ -97,6 +98,30 @@ def service_url(keys):
 
 def service_token(keys):
     return _read_cfg(keys, 'H3_PACKAGER_TOKEN', 'packager-token')
+
+
+def render_bucket(keys):
+    return _read_cfg(keys, 'H3_PACKAGER_BUCKET', 'packager-bucket') or DEFAULT_RENDER_BUCKET
+
+
+def _accel_gcs_video(h, remote_pack_id, local_id, keys, download):
+    """Serve packaged MP4 directly from GCS via nginx X-Accel-Redirect (bypasses Cloud Run 32 MiB limit)."""
+    if h.headers.get('X-H3-Accel-GCS') != '1' or not gcs_store.enabled(keys):
+        return False
+    rb = render_bucket(keys)
+    obj = f'renders/{remote_pack_id}/final.mp4'
+    method = 'HEAD' if h.command == 'HEAD' else 'GET'
+    disp = f'attachment; filename="feimu-{local_id}.mp4"' if download else None
+    url = gcs_store.sign_url(obj, method=method, expires=3600, disposition=disp, bucket=rb, keys=keys)
+    u = urllib.parse.urlsplit(url)
+    h.send_response(200)
+    h.send_header('X-Accel-Redirect', f'/_gcs_internal{u.path}?{u.query}')
+    h.send_header('Content-Length', '0')
+    h.send_header('Cache-Control', 'private, max-age=3600')
+    h.send_header('X-Content-Type-Options', 'nosniff')
+    h.send_header('Cross-Origin-Resource-Policy', 'same-origin')
+    h.end_headers()
+    return True
 
 
 def enabled(keys):
@@ -380,6 +405,8 @@ def _dispatch_job_async(local_id, db, data, keys, watch_token_fn, origin, prefix
 
 
 def _proxy_video(h, remote_pack_id, local_id, keys, download, fail):
+    if _accel_gcs_video(h, remote_pack_id, local_id, keys, download):
+        return
     base = service_url(keys)
     tok = service_token(keys)
     if not base or not tok:

@@ -1,6 +1,6 @@
 'use strict';
 
-// ---------- Pipeline 1 v2: Zero-Wait Async AI Packaging (Preview + Explore + Library) ----------
+// ---------- Pipeline 1 v2.2: Concise, Zero-Overflow Async AI Packaging ----------
 let packagerStatus = { enabled: false, is_admin: false, voices: [], styles: [], retention_days: 7 };
 let packagerStatusLoaded = false;
 let packagerItems = [];
@@ -22,7 +22,7 @@ function showPackToast(msg) {
   el.textContent = msg;
   el.hidden = false;
   clearTimeout(packagerToastTimer);
-  packagerToastTimer = setTimeout(() => { el.hidden = true; }, 3800);
+  packagerToastTimer = setTimeout(() => { el.hidden = true; }, 3600);
 }
 
 function packJobsForSource(sourceId) {
@@ -177,34 +177,20 @@ async function submitPackJob(sourceJob, opts = {}, dirCtx = null) {
   }
 }
 
-async function quickPackJob(sourceJob, dirCtx = null) {
-  if (!sourceJob) return;
-  try {
-    const created = await submitPackJob(sourceJob, { auto_plan: true, bgm: 'auto', style: 'auto', voice: 'auto', aspect: 'auto' }, dirCtx);
-    if (created) {
-      showPackToast(L('已后台启动 AI 精包装，进度会实时刷新在卡片上', 'AI cloud packaging started in background. Progress updates live.'));
-    }
-  } catch (err) {
-    showPackToast(formatUserError(err, '精包装启动失败，请重试', 'Could not start packaging. Please retry.'));
-  }
-}
-
 function packagerBtnForJob(j) {
   if (!packagerStatus.enabled || j.state !== 'done' || !j.media_ready) return null;
   const latest = latestPackJob(j.id);
   const submitting = packagerSubmittingSources.has(j.id);
   const active = submitting || (latest && (latest.status === 'queued' || latest.status === 'running'));
   const label = submitting
-    ? L('启动中…', 'Starting…')
+    ? L('启动中', 'Starting')
     : active
       ? L(`精包装 ${latest.progress || 4}%`, `Packing ${latest.progress || 4}%`)
       : (latest && latest.status === 'done')
-        ? L('精包装 · 已成片', 'Packaged')
+        ? L('精包装 · 已完成', 'Packaged')
         : L('精包装', 'Package');
   const btn = iconBtn('sparkles', label, 'actBtn packActBtn' + (active ? ' isPacking' : (latest?.status === 'done' ? ' isPacked' : '')), 13);
-  btn.title = active
-    ? _packStageText(latest)
-    : L('AI 自动策划口播、配音配乐与动态字幕精包装', 'One-click AI voiceover, BGM, captions & motion packaging');
+  btn.title = active ? _packStageText(latest) : L('AI 一键精包装', 'One-click AI packaging');
   btn.onclick = () => openPackagerModal(j);
   return btn;
 }
@@ -222,9 +208,7 @@ function packagerTileBtnForJob(j, dir) {
         ? L('已精装', 'Packaged')
         : L('精包装', 'Package');
   const btn = iconBtn('sparkles', label, 'mediaTileBtn mediaPackBtn' + (active ? ' isPacking' : (latest?.status === 'done' ? ' isPacked' : '')), 11);
-  btn.title = active
-    ? _packStageText(latest)
-    : L('打开 AI 精包装（支持一键后台生成）', 'Open AI cloud packaging');
+  btn.title = active ? _packStageText(latest) : L('精包装', 'Package');
   btn.onclick = e => {
     e.stopPropagation();
     openPackagerModal(j, '', dir);
@@ -247,37 +231,34 @@ function syncPreviewPackBtn(j) {
   const done = Boolean(latest && latest.status === 'done');
 
   const label = submitting
-    ? L('启动中…', 'Starting…')
+    ? L('启动中', 'Starting')
     : active
       ? L(`精包装 ${latest.progress || 4}%`, `Packing ${latest.progress || 4}%`)
       : done
-        ? L('查看精装成片', 'View Packaged')
-        : L('一键精包装', 'One-Click Package');
+        ? L('查看精装', 'Packaged')
+        : L('一键精包装', 'Package');
   btn.replaceChildren(svgIcon('sparkles', 14), document.createTextNode(label));
   btn.disabled = submitting;
   btn.classList.toggle('isPacking', active);
-  btn.title = active
-    ? _packStageText(latest)
-    : done
-      ? L('播放或下载已完成精包装成片', 'Play or download packaged reel')
-      : L('AI 自动策划口播、配乐与动态字幕，后台立即开跑', 'Instant background AI packaging (script, voice, BGM, captions)');
   btn.onclick = async () => {
     if (active || done) {
       closePreview();
       openPackagerModal(j, latest.id);
       return;
     }
-    const created = await submitPackJob(j, { auto_plan: true, bgm: 'auto', style: 'auto', voice: 'auto', aspect: 'auto' });
-    if (created) {
-      if ($('previewStatus')) {
-        $('previewStatus').textContent = L('已后台启动 AI 精包装，进度会实时刷新', 'AI packaging started in background. Progress updates live.');
+    try {
+      const created = await submitPackJob(j, { auto_plan: true, bgm: 'auto', style: 'auto', voice: 'auto', aspect: 'auto' });
+      if (created) {
+        if ($('previewStatus')) $('previewStatus').textContent = L('已后台启动精包装', 'Packaging started in background');
+        showPackToast(L('已后台启动精包装', 'Packaging started in background'));
       }
-      showPackToast(L('已后台启动 AI 精包装，点按钮可随时看进度', 'AI packaging started in background.'));
+    } catch (err) {
+      showPackToast(formatUserError(err, '精包装启动失败', 'Failed to start packaging'));
     }
   };
 
   cfgBtn.replaceChildren(svgIcon('sliders', 15));
-  const cfgTip = L('自定义精包装参数（风格 / 双语 / 串剪）', 'Customize packaging (style, bilingual, multi-clip)');
+  const cfgTip = L('自定义精包装', 'Customize packaging');
   cfgBtn.title = cfgTip;
   cfgBtn.setAttribute('aria-label', cfgTip);
   cfgBtn.onclick = () => {
@@ -301,10 +282,7 @@ function ensurePackagerModal() {
     <div class="previewBackdrop" aria-hidden="true"></div>
     <div class="previewCard packCard">
       <div class="playerHead packHead">
-        <div class="packTitleWrap">
-          <strong id="packModalHeading"></strong>
-          <span class="packEngineTag">AI Director · Lyria · Cloud Run 5x</span>
-        </div>
+        <strong id="packModalHeading"></strong>
         <button id="closePackager" type="button" class="iconCloseBtn"></button>
       </div>
       <div id="packBody" class="packBody"></div>
@@ -341,41 +319,50 @@ function closePackagerModal() {
 
 function _shortJobTitle(j) {
   const raw = String(j?.brief || j?.prompt || '').replace(/\s+/g, ' ').trim();
-  if (!raw) return L('未命名素材', 'Untitled Clip');
-  return raw.split(/[。！？!?\n]/)[0].trim().slice(0, 28) || raw.slice(0, 28);
+  if (!raw) return L('未命名素材', 'Untitled');
+  return raw.split(/[。！？!?\n]/)[0].trim().slice(0, 24) || raw.slice(0, 24);
+}
+
+function _cleanPackError(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return L('生成未完成，请重试。', 'Generation failed. Please retry.');
+  if (/timeout|timed?\s*out/i.test(s)) return L('云端渲染超时，请重试。', 'Cloud render timed out. Please retry.');
+  if (/429|rate exceeded|quota|busy/i.test(s)) return L('云端渲染繁忙，请重试。', 'Cloud renderer is busy. Please retry.');
+  if (/404|not found|不存在|过期/i.test(s)) return L('素材不存在或已过期。', 'Source media not found or expired.');
+  if (/[\u4e00-\u9fff]/.test(s) && s.length <= 60) return s;
+  return L('生成未完成，请重试。', 'Generation failed. Please retry.');
 }
 
 function _packStageText(job) {
   if (!job) return '';
   const map = {
-    dispatching: L('已接收，正在后台调度云端', 'Accepted, dispatching to cloud'),
-    queued: L('已提交云端，等待渲染启动', 'Queued in cloud'),
-    download: L('正在拉取素材并识别画幅', 'Loading media & detecting aspect'),
-    plan: L('AI 导演正在策划口播、配乐与版式', 'AI Director crafting script, style & music'),
-    tts: L('正在并行合成高清人声与 AI 原创配乐', 'Synthesizing Chirp 3 HD voice & Lyria BGM'),
-    stt: L('正在声学词级字幕对齐', 'Aligning word-level captions'),
-    compose: L('正在组装动态包装与侧链混音', 'Composing overlays & ducking mix'),
-    render: L('Cloud Run 5 并发无损渲染中', 'Rendering on 5x Cloud Run instances'),
-    deliver: L('云端音画封装与交付中', 'Muxing & delivering in cloud'),
-    done: L('精包装成片已完成', 'Packaged reel ready'),
-    failed: L('精包装未完成', 'Packaging failed')
+    dispatching: L('正在提交云端', 'Submitting'),
+    queued: L('排队准备中', 'Queued'),
+    download: L('加载素材中', 'Loading media'),
+    plan: L('AI 策划脚本与配乐', 'AI directing'),
+    tts: L('合成配音与配乐', 'Voice & BGM'),
+    stt: L('字幕对齐中', 'Syncing captions'),
+    compose: L('组装工程中', 'Composing'),
+    render: L('云端渲染中', 'Rendering'),
+    deliver: L('封装成片中', 'Finalizing'),
+    done: L('已完成', 'Done'),
+    failed: L('生成失败', 'Failed')
   };
-  if (lang === 'en') return map[job.stage] || map[job.status] || job.stage_label || 'Processing';
-  return job.stage_label || map[job.stage] || map[job.status] || '处理中';
+  return map[job.stage] || map[job.status] || L('处理中', 'Processing');
 }
 
 function _styleLabel(st) {
   const map = {
-    auto: L('AI 自动', 'AI Auto'),
-    'noir-gold': L('黑金暗房', 'Noir Gold'),
-    'editorial-light': L('极简杂志', 'Editorial'),
-    'pop-vivid': L('活力轻快', 'Pop Vivid')
+    auto: L('自动', 'Auto'),
+    'noir-gold': L('黑金', 'Noir'),
+    'editorial-light': L('杂志', 'Editorial'),
+    'pop-vivid': L('活力', 'Vivid')
   };
   return map[st] || st;
 }
 
 function _aspectLabel(a) {
-  const map = { portrait: '9:16', landscape: '16:9', square: '1:1', auto: L('自动画幅', 'Auto') };
+  const map = { portrait: '9:16', landscape: '16:9', square: '1:1', auto: L('自动', 'Auto') };
   return map[a] || a;
 }
 
@@ -408,10 +395,9 @@ function openPackagerModal(sourceJob, focusPackId = '', dirCtx = null) {
 function renderPackagerModal(sourceJob) {
   const j = sourceJob || findJobById(packagerModalSourceId);
   if (!j || !isPackagerOpen()) return;
-  $('packModalHeading').textContent = L('精包装成片', 'Package Reel');
+  $('packModalHeading').textContent = L('精包装', 'Package');
   $('closePackager').setAttribute('aria-label', L('关闭', 'Close'));
   const body = $('packBody');
-  // Preserve form edits while user is typing if staying on form view
   const activeJobObj = packagerActiveId ? packJobsForSource(j.id).find(x => x.id === packagerActiveId) : null;
   if (!activeJobObj && body.querySelector('.packForm') && body.dataset.renderedFor === `form:${j.id}:${lang}:${packagerStatus.is_admin ? 1 : 0}`) {
     return;
@@ -424,11 +410,11 @@ function renderPackagerModal(sourceJob) {
 
   const srcBar = tx('div', '', 'packSourceBar');
   srcBar.append(
-    tx('span', isImgSource ? L('图片源', 'Image') : L('视频源', 'Video'), 'packBadge'),
+    tx('span', isImgSource ? L('图片', 'Image') : L('视频', 'Video'), 'packBadge'),
     tx('span', packagerModalDir?.title || _shortJobTitle(j), 'packSourceTitle')
   );
   if (activeJobObj) {
-    const backBtn = tx('button', L('新建包装', 'New Version'), 'ghostBtn packSmallBtn');
+    const backBtn = tx('button', L('新建', 'New'), 'ghostBtn packSmallBtn');
     backBtn.type = 'button';
     backBtn.onclick = () => {
       packagerActiveId = '';
@@ -446,7 +432,7 @@ function renderPackagerModal(sourceJob) {
 
   if (related.length) {
     const hist = tx('div', '', 'packHistory');
-    hist.append(tx('div', L(`本作品精包装记录（${related.length}）`, `Packaged Versions (${related.length})`), 'packHistTitle'));
+    hist.append(tx('div', L(`历史记录 (${related.length})`, `History (${related.length})`), 'packHistTitle'));
     const list = tx('div', '', 'packHistList');
     for (const item of related.slice(0, 6)) {
       const row = tx('button', '', 'packHistItem' + (item.id === packagerActiveId ? ' isCurrent' : ''));
@@ -457,15 +443,15 @@ function renderPackagerModal(sourceJob) {
           ? L('失败', 'Failed')
           : `${item.progress || 4}%`;
       const meta = [
+        stTxt,
         _aspectLabel(item.aspect),
         item.four_k ? '4K' : '1080p',
-        item.bilingual ? L('双语', 'Bi') : '',
         item.duration ? `${item.duration}s` : '',
         _fmtBytes(item.size_bytes)
       ].filter(Boolean).join(' · ');
       row.append(
         tx('span', item.title || item.id, 'packHistName'),
-        tx('span', meta ? `${stTxt} · ${meta}` : stTxt, 'packHistMeta')
+        tx('span', meta, 'packHistMeta')
       );
       row.onclick = () => {
         packagerActiveId = item.id;
@@ -481,16 +467,19 @@ function renderPackagerModal(sourceJob) {
 function renderPackagerJobView(body, sourceJob, item) {
   const box = tx('div', '', 'packStatusBox');
   const head = tx('div', '', 'packStageHead');
-  head.append(tx('strong', _packStageText(item)), tx('span', `${Math.max(0, Math.min(100, Number(item.progress) || 0))}%`, 'packPct'));
+  head.append(tx('strong', _packStageText(item)));
+  if (item.status === 'queued' || item.status === 'running') {
+    head.append(tx('span', `${Math.max(0, Math.min(100, Number(item.progress) || 0))}%`, 'packPct'));
+  }
   box.append(head);
 
   const tags = [
-    _aspectLabel(item.aspect),
-    _styleLabel(item.style),
+    item.aspect && item.aspect !== 'auto' ? _aspectLabel(item.aspect) : '',
+    item.style && item.style !== 'auto' ? _styleLabel(item.style) : '',
     item.four_k ? '4K' : '1080p',
-    item.bgm !== 'off' ? L('AI 配乐', 'AI BGM') : '',
-    item.bilingual ? L('中英双语', 'Bilingual') : '',
-    (item.extra_job_ids?.length ? L(`${item.extra_job_ids.length + 1} 段串剪`, `${item.extra_job_ids.length + 1} Clips`) : '')
+    item.bgm !== 'off' ? L('配乐', 'BGM') : '',
+    item.bilingual ? L('双语', 'Bi') : '',
+    (item.extra_job_ids?.length ? L(`${item.extra_job_ids.length + 1} 段`, `${item.extra_job_ids.length + 1} clips`) : '')
   ].filter(Boolean);
   if (tags.length) {
     const tagRow = tx('div', '', 'packMetaTags');
@@ -505,11 +494,11 @@ function renderPackagerJobView(body, sourceJob, item) {
     bar.value = Math.max(4, Number(item.progress) || 4);
     box.append(bar);
     const steps = [
-      ['plan', L('AI 策划', 'AI Plan')],
-      ['tts', L('配音+配乐', 'Voice+BGM')],
-      ['stt', L('词级字幕', 'Captions')],
-      ['render', L('5 并发渲染', '5x Render')],
-      ['deliver', L('封装交付', 'Deliver')]
+      ['plan', L('策划', 'Plan')],
+      ['tts', L('配音', 'Voice')],
+      ['stt', L('字幕', 'Sub')],
+      ['render', L('渲染', 'Render')],
+      ['deliver', L('交付', 'Mux')]
     ];
     const idxMap = { dispatching: -1, queued: -1, download: -1, plan: 0, tts: 1, stt: 2, compose: 2, render: 3, deliver: 4, done: 5 };
     const curIdx = idxMap[item.stage] ?? 0;
@@ -519,34 +508,33 @@ function renderPackagerJobView(body, sourceJob, item) {
       stepper.append(tx('span', label, cls));
     });
     box.append(stepper);
-    if (item.script) {
-      box.append(tx('p', L('AI 口播稿：', 'AI Script: ') + item.script, 'packScriptPreview'));
-    }
-    box.append(tx('p', L('后台全自动执行中，关闭此窗不影响进度，作品卡片会实时同步。', 'Running automatically in background. Safe to close; cards update live.'), 'packHint'));
+    if (item.script) box.append(tx('p', item.script, 'packScriptPreview'));
+    box.append(tx('p', L('后台生成中，可先关闭窗口。', 'Running in background. Safe to close.'), 'packHint'));
   } else if (item.status === 'done') {
     const vid = document.createElement('video');
     vid.className = 'packVideo';
     vid.controls = true;
     vid.playsInline = true;
     vid.preload = 'metadata';
+    if (sourceJob && typeof thumbUrl === 'function') vid.poster = thumbUrl(sourceJob, 'sm');
     vid.src = item.media_url;
     box.append(vid);
 
     const metaBits = [
       item.title || '',
-      item.duration ? L(`${item.duration} 秒`, `${item.duration}s`) : '',
+      item.duration ? `${item.duration}s` : '',
       _fmtBytes(item.size_bytes)
     ].filter(Boolean);
     if (metaBits.length) box.append(tx('p', metaBits.join(' · '), 'packMetaLine'));
 
     const acts = tx('div', '', 'packDoneActions');
-    const dl = tx('a', L('下载成片 MP4', 'Download MP4'), 'primary downloadBtn');
+    const dl = tx('a', L('下载 MP4', 'Download'), 'primary downloadBtn');
     dl.href = item.download_url;
     dl.setAttribute('download', `feimu-${item.id}.mp4`);
     acts.append(dl);
 
     if (item.drive_link) {
-      const dr = tx('a', L('打开 Google Drive', 'Open in Google Drive'), 'ghostBtn downloadBtn');
+      const dr = tx('a', L('打开 Drive', 'Drive'), 'ghostBtn downloadBtn');
       dr.href = item.drive_link;
       dr.target = '_blank';
       dr.rel = 'noopener noreferrer';
@@ -554,11 +542,11 @@ function renderPackagerJobView(body, sourceJob, item) {
     }
     box.append(acts);
     if (!item.drive_link) {
-      box.append(tx('p', L(`云端成片保留 ${packagerStatus.retention_days} 天，请及时下载保存。`, `Cloud files stay for ${packagerStatus.retention_days} days; please download to keep.`), 'packHint'));
+      box.append(tx('p', L(`成片云端保留 ${packagerStatus.retention_days} 天`, `Kept in cloud for ${packagerStatus.retention_days} days`), 'packHint'));
     }
   } else {
-    box.append(tx('p', item.error || L('精包装未能完成，请重试。', 'Packaging failed. Please retry.'), 'packErr'));
-    const retry = tx('button', L('重新发起', 'Try Again'), 'ghostBtn');
+    box.append(tx('p', _cleanPackError(item.error), 'packErr'));
+    const retry = tx('button', L('重新发起', 'Retry'), 'ghostBtn');
     retry.type = 'button';
     retry.onclick = () => {
       packagerActiveId = '';
@@ -574,23 +562,14 @@ function renderPackagerForm(body, sourceJob) {
   const form = document.createElement('form');
   form.className = 'packForm';
 
-  // Hero zero-think callout
-  const heroBox = tx('div', '', 'packAutoHero');
-  heroBox.append(
-    tx('strong', L('点一下直接出片，AI 全权操刀', 'One Click, AI Directs Everything')),
-    tx('p', L('自动按画面与时长撰写口播旁白、匹配 Chirp 3 HD 人声与 Lyria-002 原创配乐、自动识别 9:16 竖屏/16:9 横屏并做词级高亮字幕。', 'AI automatically writes duration-fit narration, selects studio voice & Lyria-002 BGM, adapts 9:16/16:9 aspect, and adds highlighted captions.'))
-  );
-  form.append(heroBox);
-
-  // Compact 1-tap style selector
   const styleField = tx('div', '', 'packField');
-  styleField.append(tx('label', L('视觉风格', 'Visual Style')));
+  styleField.append(tx('label', L('风格', 'Style')));
   const styleSeg = tx('div', '', 'segGroup miniSeg packWrapSeg');
-  const styleList = packagerStatus.styles.length ? packagerStatus.styles : [
-    { id: 'auto', zh: 'AI 自动', en: 'AI Auto' },
-    { id: 'noir-gold', zh: '黑金暗房', en: 'Noir Gold' },
-    { id: 'editorial-light', zh: '极简杂志', en: 'Editorial' },
-    { id: 'pop-vivid', zh: '活力轻快', en: 'Pop Vivid' }
+  const styleList = [
+    { id: 'auto', zh: '自动', en: 'Auto' },
+    { id: 'noir-gold', zh: '黑金', en: 'Noir' },
+    { id: 'editorial-light', zh: '杂志', en: 'Editorial' },
+    { id: 'pop-vivid', zh: '活力', en: 'Vivid' }
   ];
   styleList.forEach((st, idx) => {
     const lbl = document.createElement('label');
@@ -605,7 +584,6 @@ function renderPackagerForm(body, sourceJob) {
   styleField.append(styleSeg);
   form.append(styleField);
 
-  // Quick toggles row: AI BGM (on), Bilingual (off), 4K (off)
   const toggles = tx('div', '', 'packQuickToggles');
   const makeChip = (id, zh, en, checked = false) => {
     const lbl = tx('label', '', 'packChipToggle');
@@ -616,50 +594,42 @@ function renderPackagerForm(body, sourceJob) {
     lbl.append(inp, tx('span', L(zh, en)));
     return { lbl, inp };
   };
-  const bgmTog = makeChip('packBgm', 'AI 原创配乐（自动避让人声）', 'AI BGM (Auto-Duck)', true);
-  const biTog = makeChip('packBi', '中英双语字幕', 'Bilingual Captions', false);
-  const fkTog = makeChip('pack4k', '4K 超清', '4K UHD', false);
+  const bgmTog = makeChip('packBgm', 'AI 配乐', 'AI BGM', true);
+  const biTog = makeChip('packBi', '双语字幕', 'Bilingual', false);
+  const fkTog = makeChip('pack4k', '4K', '4K', false);
   toggles.append(bgmTog.lbl, biTog.lbl, fkTog.lbl);
-  form.append(toggles);
 
-  // Admin-only Drive toggle
   let driveChk = null;
   if (packagerStatus.is_admin) {
-    const driveRow = tx('label', '', 'packDriveToggle');
-    driveChk = document.createElement('input');
-    driveChk.type = 'checkbox';
-    driveChk.checked = true;
-    driveRow.append(
-      driveChk,
-      tx('span', L('同步归档 30 TiB Google Drive（ai-workspace/renders）并登记台账', 'Archive to 30 TiB Google Drive & append ledger'))
-    );
-    form.append(driveRow);
-  } else {
-    form.append(tx('p', L(`公开访客模式：成片在云端保留 ${packagerStatus.retention_days} 天，完成后可在线播放并下载 MP4。`, `Guest mode: packaged reels stay in cloud for ${packagerStatus.retention_days} days.`), 'packHint'));
+    const drTog = makeChip('packDrive', '存 Drive', 'Save Drive', true);
+    driveChk = drTog.inp;
+    toggles.append(drTog.lbl);
+  }
+  form.append(toggles);
+
+  if (!packagerStatus.is_admin) {
+    form.append(tx('p', L(`AI 自动配音配乐与字幕，成片云端保留 ${packagerStatus.retention_days} 天`, `AI auto-directs voice, BGM & captions. Kept ${packagerStatus.retention_days}d.`), 'packHint'));
   }
 
-  // Collapsible advanced customization drawer (hidden by default so user never has to think)
   const adv = document.createElement('details');
   adv.className = 'packAdvFold';
-  adv.append(tx('summary', L('高级自定义（留空即由 AI 自动决定：旁白 / 声线 / 画幅 / 多片段串剪 / 尾版图）', 'Advanced Overrides (Optional: Script, Voice, Multi-Clip, Outro)')));
+  adv.append(tx('summary', L('更多设置', 'More Options')));
   const advBody = tx('div', '', 'packAdvBody');
 
-  // Optional custom script
   const scField = tx('div', '', 'packField');
-  scField.append(tx('label', L('自定义旁白文案（留空由 AI 导演自动撰写）', 'Custom Narration (Leave blank for AI Director)')));
+  scField.append(tx('label', L('旁白文案', 'Narration')));
   const scriptInput = document.createElement('textarea');
   scriptInput.rows = 2;
   scriptInput.maxLength = 600;
-  scriptInput.placeholder = L('留空即可，AI 会按视频时长和画面内容写出自然口播稿…', 'Leave blank — AI writes duration-fit narration automatically…');
+  scriptInput.placeholder = L('留空由 AI 自动撰写', 'Auto-written if blank');
   scField.append(scriptInput);
   advBody.append(scField);
 
-  // Voice + Aspect row
   const rVA = tx('div', '', 'packGrid2');
   const vField = tx('div', '', 'packField');
-  vField.append(tx('label', L('人声声线', 'Voice')));
+  vField.append(tx('label', L('声线', 'Voice')));
   const voiceSel = document.createElement('select');
-  for (const v of (packagerStatus.voices.length ? packagerStatus.voices : [{ id: 'auto', zh: 'AI 自动匹配声线', en: 'AI Auto Voice' }])) {
+  for (const v of (packagerStatus.voices.length ? packagerStatus.voices : [{ id: 'auto', zh: '自动匹配', en: 'Auto' }])) {
     const opt = document.createElement('option');
     opt.value = v.id;
     opt.textContent = lang === 'en' ? (v.en || v.id) : (v.zh || v.id);
@@ -668,13 +638,13 @@ function renderPackagerForm(body, sourceJob) {
   vField.append(voiceSel);
 
   const aField = tx('div', '', 'packField');
-  aField.append(tx('label', L('输出画幅', 'Canvas Aspect')));
+  aField.append(tx('label', L('画幅', 'Aspect')));
   const aspectSel = document.createElement('select');
   for (const [val, zh, en] of [
-    ['auto', '自动识别原片画幅（推荐）', 'Auto-detect from source'],
-    ['portrait', '9:16 竖屏（抖音/小红书）', '9:16 Portrait'],
-    ['landscape', '16:9 横屏', '16:9 Landscape'],
-    ['square', '1:1 方形', '1:1 Square']
+    ['auto', '自动识别', 'Auto'],
+    ['portrait', '9:16 竖屏', '9:16'],
+    ['landscape', '16:9 横屏', '16:9'],
+    ['square', '1:1 方形', '1:1']
   ]) {
     const opt = document.createElement('option');
     opt.value = val;
@@ -685,27 +655,25 @@ function renderPackagerForm(body, sourceJob) {
   rVA.append(vField, aField);
   advBody.append(rVA);
 
-  // Title + Tag overrides
   const rTT = tx('div', '', 'packGrid2');
   const tField = tx('div', '', 'packField');
-  tField.append(tx('label', L('主标题（留空 AI 生成）', 'Main Title (Optional)')));
+  tField.append(tx('label', L('主标题', 'Title')));
   const titleInput = document.createElement('input');
   titleInput.type = 'text';
   titleInput.maxLength = 60;
-  titleInput.placeholder = L('留空自动起商业标题', 'Auto-generated if blank');
+  titleInput.placeholder = L('留空自动生成', 'Auto');
   tField.append(titleInput);
 
   const tgField = tx('div', '', 'packField');
-  tgField.append(tx('label', L('顶部角标（留空 AI 生成）', 'Top Kicker (Optional)')));
+  tgField.append(tx('label', L('角标', 'Tag')));
   const tagInput = document.createElement('input');
   tagInput.type = 'text';
   tagInput.maxLength = 36;
-  tagInput.placeholder = L('留空自动生成角标', 'Auto-generated if blank');
+  tagInput.placeholder = L('留空自动生成', 'Auto');
   tgField.append(tagInput);
   rTT.append(tField, tgField);
   advBody.append(rTT);
 
-  // Outro image + multi-clip stitching (for video sources)
   let outroSel = null;
   let outroTitleInput = null;
   const extraChecks = [];
@@ -714,27 +682,27 @@ function renderPackagerForm(body, sourceJob) {
     const doneImages = jobs.filter(x => jobKind(x) === 'image' && x.state === 'done' && x.media_ready);
     const rOut = tx('div', '', 'packGrid2');
     const oField = tx('div', '', 'packField');
-    oField.append(tx('label', L('尾版定帧图', 'Outro Card Image')));
+    oField.append(tx('label', L('尾版图', 'Outro Image')));
     outroSel = document.createElement('select');
     const noneOpt = document.createElement('option');
     noneOpt.value = '';
-    noneOpt.textContent = L('不添加片尾图', 'No outro image');
+    noneOpt.textContent = L('无', 'None');
     outroSel.append(noneOpt);
     for (const img of doneImages.slice(0, 24)) {
       const opt = document.createElement('option');
       opt.value = img.id;
-      opt.textContent = _shortJobTitle(img) + ' (' + detailDate(img.created) + ')';
+      opt.textContent = _shortJobTitle(img);
       if (defaultOutro && img.id === defaultOutro.id) opt.selected = true;
       outroSel.append(opt);
     }
     oField.append(outroSel);
 
     const otField = tx('div', '', 'packField');
-    otField.append(tx('label', L('尾版标题（留空 AI 生成）', 'Outro Title (Optional)')));
+    otField.append(tx('label', L('尾版标题', 'Outro Title')));
     outroTitleInput = document.createElement('input');
     outroTitleInput.type = 'text';
     outroTitleInput.maxLength = 60;
-    outroTitleInput.placeholder = L('留空自动写尾版金句', 'Auto-generated if blank');
+    outroTitleInput.placeholder = L('留空自动生成', 'Auto');
     otField.append(outroTitleInput);
     rOut.append(oField, otField);
     advBody.append(rOut);
@@ -742,7 +710,7 @@ function renderPackagerForm(body, sourceJob) {
     const otherVideos = jobs.filter(x => jobKind(x) === 'video' && x.id !== sourceJob.id && x.state === 'done' && x.media_ready).slice(0, 12);
     if (otherVideos.length) {
       const mField = tx('div', '', 'packField');
-      mField.append(tx('label', L('多片段串剪（可选，最多额外勾选 4 个视频按序无缝淡入衔接）', 'Multi-Clip Stitch (Optional, pick up to 4 more videos)')));
+      mField.append(tx('label', L('串剪更多视频（最多 4 段）', 'Stitch Clips (up to 4)')));
       const mList = tx('div', '', 'packMultiList');
       for (const ov of otherVideos) {
         const row = tx('label', '', 'packMultiItem');
@@ -750,8 +718,7 @@ function renderPackagerForm(body, sourceJob) {
         cb.type = 'checkbox';
         cb.value = ov.id;
         cb.onchange = () => {
-          const picked = extraChecks.filter(x => x.checked);
-          if (picked.length > 4) cb.checked = false;
+          if (extraChecks.filter(x => x.checked).length > 4) cb.checked = false;
         };
         extraChecks.push(cb);
         row.append(cb, tx('span', `${_shortJobTitle(ov)} · ${ov.total_seconds || ov.seconds}s`));
@@ -773,7 +740,7 @@ function renderPackagerForm(body, sourceJob) {
   const cancelBtn = tx('button', L('取消', 'Cancel'), 'ghostBtn');
   cancelBtn.type = 'button';
   cancelBtn.onclick = () => closePackagerModal();
-  const submitBtn = iconBtn('sparkles', L('立即启动 AI 精包装', 'Start AI Packaging'), 'primary', 14);
+  const submitBtn = iconBtn('sparkles', L('一键精包装', 'Start'), 'primary', 14);
   submitBtn.type = 'submit';
   foot.append(cancelBtn, submitBtn);
   form.append(foot);
@@ -805,7 +772,7 @@ function renderPackagerForm(body, sourceJob) {
         renderPackagerModal(sourceJob);
       }
     } catch (err) {
-      msgEl.textContent = formatUserError(err, '精包装提交失败，请稍后重试。', 'Could not start packaging. Please retry.');
+      msgEl.textContent = formatUserError(err, '提交失败，请重试。', 'Submit failed. Please retry.');
       msgEl.hidden = false;
       submitBtn.disabled = false;
     }

@@ -226,6 +226,23 @@ def run():
             assert code == 206 and body == sample_mp4[:16]
             assert hdrs.get('content-range') == f'bytes 0-15/{len(sample_mp4)}'
 
+            # 5b) X-Accel-Redirect path for GCS direct streaming (bypasses Cloud Run 32 MiB limit)
+            import gcs_store
+            orig_enabled = gcs_store.enabled
+            orig_sign = gcs_store.sign_url
+            try:
+                gcs_store.enabled = lambda keys=None: True
+                gcs_store.sign_url = lambda obj, **kw: f'https://storage.googleapis.com/{kw.get("bucket","b")}/{obj}?X-Goog-Signature=mock'
+                code, hdrs, body = req(
+                    port, 'GET', f'/api/packager/media/{pj["id"]}',
+                    headers={'Cookie': f'h3_vid={vis_a_tok}', 'X-H3-Accel-GCS': '1'},
+                )
+                assert code == 200 and body == b'', (code, len(body))
+                assert hdrs.get('x-accel-redirect', '').startswith('/_gcs_internal/hyperframes-render-project-3f3b5aad-2484-4d31-bdc/renders/'), hdrs
+            finally:
+                gcs_store.enabled = orig_enabled
+                gcs_store.sign_url = orig_sign
+
             # 6) Admin submits with save_to_drive=True -> allowed & gets Drive link
             code, _, raw = req(
                 port, 'POST', '/api/packager/submit',
