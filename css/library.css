@@ -7,10 +7,21 @@ summary:focus-visible { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent)
   padding-top: 6px;
 }
 .shot summary {
+  list-style: none;
   cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
   font-size: 12px;
   color: var(--dim);
   user-select: none;
+}
+.shot summary::-webkit-details-marker { display: none; }
+.shotSumLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 .shot details p {
   margin-top: 6px;

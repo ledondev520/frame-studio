@@ -65,6 +65,26 @@ button:active:not(:disabled) { transform: scale(.985); }
 }
 @keyframes uiSpin { to { transform: rotate(360deg); } }
 .isSpin .uiIcon { animation: uiSpin .9s linear infinite; }
+.copyIconBtn {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: var(--muted);
+  flex-shrink: 0;
+  transition: background-color .15s ease, color .15s ease;
+}
+.copyIconBtn:hover {
+  background: rgba(255, 255, 255, .08);
+  color: var(--ink);
+}
+.copyIconBtn.isCopied { color: var(--accent); }
+html[data-theme="light"] .copyIconBtn:hover {
+  background: rgba(24, 32, 24, .08);
+  color: var(--ink);
+}
 .ghostBtn {
   display: inline-flex;
   align-items: center;

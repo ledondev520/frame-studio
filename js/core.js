@@ -23,7 +23,8 @@ const ICON_PATHS = {
   folder: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M3 7a2 2 0 0 1 2-2h4.2l2 2.2H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>',
   refresh: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65" d="M20 11a8 8 0 0 0-14.5-4.5L3 9m0-5v5h5M4 13a8 8 0 0 0 14.5 4.5L21 15m0 5v-5h-5"/>',
   download: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65" d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>',
-  sliders: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M4 6h9m4 0h3M13 6a2 2 0 1 0 4 0 2 2 0 0 0-4 0ZM4 12h3m4 0h9M7 12a2 2 0 1 0 4 0 2 2 0 0 0-4 0ZM4 18h10m4 0h2M14 18a2 2 0 1 0 4 0 2 2 0 0 0-4 0Z"/>'
+  sliders: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M4 6h9m4 0h3M13 6a2 2 0 1 0 4 0 2 2 0 0 0-4 0ZM4 12h3m4 0h9M7 12a2 2 0 1 0 4 0 2 2 0 0 0-4 0ZM4 18h10m4 0h2M14 18a2 2 0 1 0 4 0 2 2 0 0 0-4 0Z"/>',
+  copy: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></g>'
 };
 
 const MODEL_ICON_SVGS = {
@@ -79,6 +80,60 @@ function removeBtn(title) {
   b.title = title;
   b.setAttribute('aria-label', title);
   b.append(svgIcon('x', 13));
+  return b;
+}
+
+async function copyPlainText(text) {
+  const val = String(text || '').trim();
+  if (!val) return false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(val);
+      return true;
+    } catch {}
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = val;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+    document.body.append(ta);
+    ta.select();
+    ta.setSelectionRange(0, val.length);
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function makeCopyIconBtn(getText, labelText, size = 13) {
+  const b = tx('button', '', 'copyIconBtn');
+  b.type = 'button';
+  const tip = L(`复制${labelText}`, `Copy ${labelText}`);
+  b.title = tip;
+  b.setAttribute('aria-label', tip);
+  b.append(svgIcon('copy', size));
+  let resetTimer = null;
+  b.onclick = async e => {
+    e.preventDefault();
+    e.stopPropagation();
+    const text = typeof getText === 'function' ? getText() : getText;
+    const ok = await copyPlainText(text);
+    if (!ok) {
+      if (typeof showFloatToast === 'function') showFloatToast(L('复制失败，请手动选中复制', 'Copy failed, please select manually'), 2600);
+      return;
+    }
+    b.classList.add('isCopied');
+    b.replaceChildren(svgIcon('check', size));
+    if (typeof showFloatToast === 'function') showFloatToast(L(`已复制${labelText}`, `Copied ${labelText}`), 2000);
+    clearTimeout(resetTimer);
+    resetTimer = setTimeout(() => {
+      b.classList.remove('isCopied');
+      b.replaceChildren(svgIcon('copy', size));
+    }, 1500);
+  };
   return b;
 }
 

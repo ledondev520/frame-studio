@@ -330,25 +330,32 @@ function buildAngleCard(dir, childCount) {
   };
   fold.append(tx('summary', L('提示词与台词', 'Prompts & Line')));
   const foldBody = tx('div', '', 'anglePromptBody');
-  const addPromptRow = (labelText, text, field, pendingText) => {
+  const addPromptRow = (labelText, getText, text, field, pendingText) => {
     const item = tx('div', '', 'anglePromptItem');
-    item.append(tx('span', labelText, 'anglePromptLabel'));
+    const headRow = tx('div', '', 'anglePromptHead');
+    headRow.append(tx('span', labelText, 'anglePromptLabel'));
+    const cp = makeCopyIconBtn(getText, labelText, 13);
+    if (field) cp.dataset.copyField = field;
+    cp.hidden = !text;
+    headRow.append(cp);
     const body = tx('p', text || pendingText || '', 'anglePromptText' + (text ? '' : ' isPending'));
     if (field) body.dataset.promptField = field;
-    item.append(body);
+    item.append(headRow, body);
     foldBody.append(item);
   };
   if (dir.hook_line) {
-    addPromptRow(L('开场旁白 / 台词', 'Opening Voiceover / Line'), dir.hook_line);
+    addPromptRow(L('开场旁白 / 台词', 'Opening Voiceover / Line'), () => dir.hook_line || '', dir.hook_line);
   }
   addPromptRow(
     L('生图提示词', 'Image Prompt'),
+    () => dir.image_prompt || '',
     dir.image_prompt || '',
     'image',
     L('正在后台自动补全专业生图提示词…', 'Auto-generating production image prompt…')
   );
   addPromptRow(
     L('样片提示词', 'Video Prompt'),
+    () => dir.video_prompt || '',
     dir.video_prompt || '',
     'video',
     L('正在后台自动补全专业样片提示词…', 'Auto-generating production video prompt…')

@@ -131,6 +131,14 @@ textarea:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--bg), 0 0 0 4
   font-variant-numeric: tabular-nums;
 }
 .shot > div { min-width: 0; }
+.shotHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+.shotHead label { margin-bottom: 0; }
 .shot label {
   display: block;
   color: #96a58e;

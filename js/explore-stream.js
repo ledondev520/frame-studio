@@ -503,13 +503,17 @@ function syncDirectionPromptInputs(dir) {
   if (!card) return;
   const imgEl = card.querySelector('[data-prompt-field="image"]');
   const vidEl = card.querySelector('[data-prompt-field="video"]');
+  const imgCp = card.querySelector('[data-copy-field="image"]');
+  const vidCp = card.querySelector('[data-copy-field="video"]');
   if (imgEl && dir.image_prompt) {
     imgEl.textContent = dir.image_prompt;
     imgEl.classList.remove('isPending');
+    if (imgCp) imgCp.hidden = false;
   }
   if (vidEl && dir.video_prompt) {
     vidEl.textContent = dir.video_prompt;
     vidEl.classList.remove('isPending');
+    if (vidCp) vidCp.hidden = false;
   }
 }
 
