@@ -183,12 +183,21 @@ def transcribe(audio_bytes, filename='audio.mp3', diarize=True):
     raise last_err or imgapi.Failed('音频转写失败')
 
 
-def realtime_client_secret(mode='interview', voice='marin', context='', direction='en2zh', instructions=''):
+def realtime_client_secret(mode='interview', voice='marin', context='', direction='en2zh', instructions='', audio_mode='speaker', speed=1.12, lang=''):
     """Mint a short-lived ephemeral Realtime client secret (browser never sees real OpenAI keys)."""
     m = mode if mode in ('interview', 'assistant', 'translate') else 'interview'
     v = voice if voice in REALTIME_VOICES else 'marin'
     ctx = str(context or '').strip()[:5000]
     custom_ins = str(instructions or '').strip()[:6000]
+    am = audio_mode if audio_mode in ('speaker', 'headset') else 'speaker'
+    try:
+        spd = round(max(0.9, min(1.3, float(speed or 1.12))), 2)
+    except (TypeError, ValueError):
+        spd = 1.12
+    tr_lang = str(lang or '').strip().lower()
+    transcription = {'model': 'gpt-4o-mini-transcribe'}
+    if tr_lang in ('zh', 'en'):
+        transcription['language'] = tr_lang
 
     if m == 'translate':
         model_name = REALTIME_TRANSLATE_MODEL
@@ -216,13 +225,37 @@ def realtime_client_secret(mode='interview', voice='marin', context='', directio
             + (f'\n补充背景：\n{ctx}' if ctx else '')
         )
 
+    if am == 'headset':
+        noise_red = {'type': 'near_field'}
+        turn_det = {
+            'type': 'semantic_vad',
+            'eagerness': 'high',
+            'create_response': True,
+            'interrupt_response': True,
+        }
+    else:
+        # Phone speaker / noisy room: far-field noise suppression + strict VAD threshold + no accidental mid-sentence interrupts.
+        noise_red = {'type': 'far_field'}
+        turn_det = {
+            'type': 'server_vad',
+            'threshold': 0.78,
+            'prefix_padding_ms': 300,
+            'silence_duration_ms': 800,
+            'create_response': True,
+            'interrupt_response': False,
+        }
+
     session_cfg = {
         'type': 'realtime',
         'model': model_name,
         'instructions': final_ins,
         'audio': {
-            'input': {'transcription': {'model': 'gpt-4o-mini-transcribe'}},
-            'output': {'voice': v},
+            'input': {
+                'noise_reduction': noise_red,
+                'transcription': transcription,
+                'turn_detection': turn_det,
+            },
+            'output': {'voice': v, 'speed': spd},
         },
     }
     raw, _, label = _request_raw(
@@ -401,6 +434,9 @@ def handle_json_http(handler, path, d, db_fn, fail_fn, throttle_fn, valid_origin
                 context=d.get('context', ''),
                 direction=d.get('direction', 'en2zh'),
                 instructions=d.get('instructions', ''),
+                audio_mode=d.get('audio_mode', 'speaker'),
+                speed=d.get('speed', 1.12),
+                lang=d.get('lang', ''),
             )
         except imgapi.Unavailable as e:
             fail_fn(503, str(e))

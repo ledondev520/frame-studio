@@ -81,13 +81,18 @@ def test_unit_tools():
         assert tr['ok'] and tr['diarized'] and tr['speakers'] == 2
         assert '[发言人 A]' in tr['diarized_text'] and '[发言人 B]' in tr['diarized_text']
 
-        rt1 = openai_tools.realtime_client_secret(mode='interview', voice='marin', instructions='CUSTOM_AIA_PROMPT')
+        rt1 = openai_tools.realtime_client_secret(mode='interview', voice='marin', instructions='CUSTOM_AIA_PROMPT', audio_mode='speaker', speed=1.15, lang='zh')
         assert rt1['client_secret'] == 'ek_test_ephemeral_secret' and rt1['model'] == openai_tools.REALTIME_MODEL
         last_body = json.loads(seen[-1][2].decode('utf-8'))
         assert last_body['session']['instructions'] == 'CUSTOM_AIA_PROMPT'
+        assert last_body['session']['audio']['input']['noise_reduction']['type'] == 'far_field'
+        assert last_body['session']['audio']['input']['turn_detection']['interrupt_response'] is False
+        assert last_body['session']['audio']['output']['speed'] == 1.15
 
-        rt2 = openai_tools.realtime_client_secret(mode='translate', direction='en2zh')
+        rt2 = openai_tools.realtime_client_secret(mode='translate', direction='en2zh', audio_mode='headset')
         assert rt2['model'] == openai_tools.REALTIME_TRANSLATE_MODEL
+        last_body2 = json.loads(seen[-1][2].decode('utf-8'))
+        assert last_body2['session']['audio']['input']['turn_detection']['type'] == 'semantic_vad'
 
         st = openai_tools.pool_status()
         assert st['count'] == 2 and 'sk-backup-ok-1234567890' not in json.dumps(st)
