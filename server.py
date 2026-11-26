@@ -26,12 +26,12 @@ ALLOWED_ORIGINS={o.strip() for o in os.environ.get("STUDIO_ALLOWED_ORIGINS",f"{O
 PORT=int(os.environ.get("STUDIO_PORT","18763"))
 def valid_origin(o):return bool(o) and (o==ORIGIN or o in ALLOWED_ORIGINS)
 MAX_PENDING=600
-MAX_VISITOR_PENDING=10
-MAX_IP_SUBMISSIONS=120
-MAX_IP_DIRECTOR=120
-MAX_IP_INSPIRE=120
-MAX_IP_UPLOADS=120
-MAX_IP_TOPICS=180
+MAX_VISITOR_PENDING=20
+MAX_IP_SUBMISSIONS=300
+MAX_IP_DIRECTOR=300
+MAX_IP_INSPIRE=300
+MAX_IP_UPLOADS=300
+MAX_IP_TOPICS=360
 def key(n):return (KEYS/n).read_text().strip()
 def now():return int(time.time())
 def pack(x):return json.dumps(x,ensure_ascii=False,separators=(",",":"))

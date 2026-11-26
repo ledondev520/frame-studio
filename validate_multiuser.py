@@ -86,7 +86,7 @@ def run():
                 assert tuple(row) == ('queued', None, None, 8)
 
             cookie = cookies[0]
-            for _ in range(10 - len(users[cookie])):
+            for _ in range(server.MAX_VISITOR_PENDING - len(users[cookie])):
                 create(cookie)
             create(cookie, status=429)
             with server.db() as c:

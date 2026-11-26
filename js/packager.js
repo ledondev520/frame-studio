@@ -1,7 +1,7 @@
 'use strict';
 
 // ---------- Pipeline 1 v2.2: Concise, Zero-Overflow Async AI Packaging ----------
-let packagerStatus = { enabled: false, is_admin: false, voices: [], styles: [], retention_days: 7 };
+let packagerStatus = { enabled: false, is_admin: false, voices: [], styles: [], retention_days: 30 };
 let packagerStatusLoaded = false;
 let packagerItems = [];
 let packagerModalSourceId = '';
@@ -113,7 +113,7 @@ async function syncPackagerState(forceStatus = false) {
         is_admin: Boolean(st?.is_admin),
         voices: Array.isArray(st?.voices) ? st.voices : [],
         styles: Array.isArray(st?.styles) ? st.styles : [],
-        retention_days: Number(st?.retention_days) || 7
+        retention_days: Number(st?.retention_days) || 30
       };
       packagerStatusLoaded = true;
     }

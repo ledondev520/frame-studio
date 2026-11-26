@@ -15,8 +15,9 @@ from pathlib import Path
 import gcs_store
 import media
 
-MAX_IP_PACKAGER = int(os.environ.get('H3_MAX_IP_PACKAGER', '8'))
-MAX_VISITOR_ACTIVE = int(os.environ.get('H3_MAX_VISITOR_PACKAGER_ACTIVE', '2'))
+MAX_IP_PACKAGER = int(os.environ.get('H3_MAX_IP_PACKAGER', '60'))
+MAX_VISITOR_ACTIVE = int(os.environ.get('H3_MAX_VISITOR_PACKAGER_ACTIVE', '6'))
+RETENTION_DAYS = int(os.environ.get('H3_PACKAGER_RETENTION_DAYS', '30'))
 DEFAULT_RENDER_BUCKET = 'hyperframes-render-project-3f3b5aad-2484-4d31-bdc'
 PACK_ID_RE = re.compile(r'^pk-[a-f0-9]{16}$')
 JOB_ID_RE = re.compile(r'^[A-Za-z0-9_-]{4,120}$')
@@ -302,7 +303,7 @@ def sync_active_once(db, keys):
     now_ts = int(time.time())
     with db() as c:
         rows = c.execute(
-            "SELECT id, remote_id, save_to_drive, state, stage, updated FROM pack_jobs WHERE state IN ('queued','running') ORDER BY created DESC LIMIT 16"
+            "SELECT id, remote_id, save_to_drive, state, stage, updated FROM pack_jobs WHERE state IN ('queued','running') ORDER BY created DESC LIMIT 64"
         ).fetchall()
     if not rows:
         return False
@@ -312,7 +313,7 @@ def sync_active_once(db, keys):
     for r in rows:
         rkey = _remote_key(r)
         if not rkey:
-            if now_ts - (r['updated'] or now_ts) > 150:
+            if now_ts - (r['updated'] or now_ts) > 240:
                 stale_dispatch.append(r['id'])
         else:
             to_poll.append((r['id'], rkey, bool(r['save_to_drive'])))
@@ -329,7 +330,7 @@ def sync_active_once(db, keys):
                 pass
             return None
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_poll))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(to_poll))) as pool:
             for res in pool.map(_fetch, to_poll):
                 if res:
                     results.append(res)
@@ -400,7 +401,7 @@ def _dispatch_job_async(local_id, db, data, keys, watch_token_fn, origin, prefix
 
         last_err = ''
         res = None
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 code, resp = _svc_json(keys, 'POST', '/api/pack', payload=payload, timeout=45)
                 if code in (200, 202) and isinstance(resp, dict) and PACK_ID_RE.fullmatch(str(resp.get('id') or '')):
@@ -409,8 +410,8 @@ def _dispatch_job_async(local_id, db, data, keys, watch_token_fn, origin, prefix
                 last_err = str(resp.get('error') or f'HTTP {code}')[:200]
             except Exception as exc:
                 last_err = str(exc)[:200]
-            if attempt == 0:
-                time.sleep(2.0)
+            if attempt < 2:
+                time.sleep(2.0 * (attempt + 1))
 
         if res is None:
             raise RuntimeError(last_err or '云端精包装服务暂时无响应')
@@ -452,7 +453,7 @@ def _proxy_video(h, remote_pack_id, local_id, keys, download, fail):
         conn.request('HEAD' if h.command == 'HEAD' else 'GET', path, headers=hdrs)
         resp = conn.getresponse()
         if resp.status == 404:
-            fail(404, '成片尚未生成或已超过 7 天保留期')
+            fail(404, f'成片尚未生成或已超过 {RETENTION_DAYS} 天保留期')
         if resp.status == 416:
             h.send_response(416)
             if resp.getheader('Content-Range'):
@@ -501,7 +502,7 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
             'is_admin': is_admin,
             'voices': VOICES,
             'styles': STYLES,
-            'retention_days': 7,
+            'retention_days': RETENTION_DAYS,
             'ai_director': True,
         })
 
@@ -638,10 +639,10 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
                 throttle(c, 'packager', req_ip, MAX_IP_PACKAGER, '本小时精包装次数较多，请稍后再试。')
                 active_n = c.execute(
                     "SELECT COUNT(*) FROM pack_jobs WHERE visitor=? AND state IN ('queued','running') AND updated>?",
-                    (visitor, int(time.time()) - 1200),
+                    (visitor, int(time.time()) - 3600),
                 ).fetchone()[0]
                 if active_n >= MAX_VISITOR_ACTIVE:
-                    fail(429, f'已有 {MAX_VISITOR_ACTIVE} 个精包装任务在云端渲染中，请等完成后再提交。')
+                    fail(429, f'已有 {MAX_VISITOR_ACTIVE} 个精包装任务在云端排队或渲染中，请等部分完成后再提交。')
 
             src = c.execute('SELECT * FROM jobs WHERE id=?', (source_job_id,)).fetchone()
             src_watch_ok = valid_watch(source_job_id, source_tok)

@@ -1,7 +1,7 @@
-"""Reference images for Flow image-to-video, reference-to-video and image-to-image. Private files, 1-day retention, no public URLs."""
+"""Reference images for Flow image-to-video, reference-to-video and image-to-image. Private files, 7-day retention, no public URLs."""
 import os, re, secrets, shutil, time
 MAX=32*1024*1024
-RETENTION_DAYS=1
+RETENTION_DAYS=7
 MIN_FREE_BYTES=5*1024**3
 MAX_DIR_BYTES=2*1024**3
 EVICT_TRIGGER_BYTES=int(MAX_DIR_BYTES*0.9)

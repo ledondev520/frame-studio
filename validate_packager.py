@@ -171,11 +171,13 @@ def run():
         port = app_srv.server_port
 
         try:
-            # 1) Public status exposes AI director + voices + styles
+            # 1) Public status exposes AI director + voices + styles + relaxed 30d retention
+            assert packager.RETENTION_DAYS == 30 and packager.MAX_VISITOR_ACTIVE == 6
             code, _, raw = req(port, 'GET', '/api/packager/status')
             assert code == 200
             st = json.loads(raw)
             assert st['enabled'] is True and st['is_admin'] is False and st['ai_director'] is True and len(st['styles']) == 4
+            assert st['retention_days'] == 30, st
 
             # 2) Visitor A submits one-click AI pack (empty script, multi-clip, save_to_drive=True stripped!)
             t_sub = time.monotonic()
