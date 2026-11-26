@@ -104,9 +104,10 @@
 .starBtn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font-size: 11.5px;
-  padding: 3px 9px;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
   border-radius: 999px;
   border: 1px solid #354234;
   background: #192019;
@@ -241,6 +242,11 @@
   background: #202c1b;
   border: 1px solid #3c5131;
 }
+.mediaTileBtn.iconOnlyBtn {
+  min-width: 22px;
+  height: 22px;
+  padding: 0;
+}
 .mediaTileBtn:hover:not(:disabled) { background: #2b3c24; }
 .mediaVideoBadge {
   display: inline-flex;
@@ -308,9 +314,12 @@
 }
 .streamText { flex: 1 1 auto; min-width: 0; }
 .streamThoughtToggle {
-  font-size: 11.5px;
-  line-height: 1;
-  padding: 4px 9px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border-radius: 999px;
   border: 1px solid rgba(223, 244, 156, .28);
   background: rgba(255, 255, 255, .05);
@@ -747,6 +756,7 @@ html[data-theme="light"] .anglePromptBody textarea:focus {
   .diagnosisBar { border-radius: 16px; padding: 16px 16px 16px 18px; }
   .diagActions { width: 100%; gap: 6px; }
   .diagActions > button { padding: 6px 10px; font-size: 12px; }
+  .diagActions > button.iconOnlyBtn { min-width: 32px; padding: 0; }
   .topicHeading { font-size: 20px; }
   .angleCard {
     border-radius: 16px;

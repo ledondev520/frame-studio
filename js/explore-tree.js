@@ -92,8 +92,11 @@ function buildDirectionMedia(dir, prevMedia = null) {
       acts.style.gap = '4px';
       acts.style.alignItems = 'center';
       if (j?.state === 'failed') {
-        const retryBtn = tx('button', L('重试', 'Retry'), 'mediaTileBtn');
+        const retryBtn = tx('button', '', 'mediaTileBtn iconOnlyBtn');
         retryBtn.type = 'button';
+        retryBtn.title = L('重试', 'Retry');
+        retryBtn.setAttribute('aria-label', retryBtn.title);
+        retryBtn.append(svgIcon('refresh', 12));
         retryBtn.onclick = () => {
           dir.imageJobs.splice(idx, 1);
           generateDirectionImage(dir);
@@ -168,8 +171,11 @@ function buildDirectionMedia(dir, prevMedia = null) {
       acts.style.gap = '4px';
       acts.style.alignItems = 'center';
       if (j?.state === 'failed') {
-        const retryBtn = tx('button', L('重试', 'Retry'), 'mediaTileBtn');
+        const retryBtn = tx('button', '', 'mediaTileBtn iconOnlyBtn');
         retryBtn.type = 'button';
+        retryBtn.title = L('重试', 'Retry');
+        retryBtn.setAttribute('aria-label', retryBtn.title);
+        retryBtn.append(svgIcon('refresh', 12));
         retryBtn.onclick = () => {
           dir.videoJobs.splice(idx, 1);
           generateDirectionVideo(dir);
@@ -266,8 +272,13 @@ function buildAngleCard(dir, childCount) {
   if (childCount > 0) tags.append(tx('span', L(`${childCount} 支`, `${childCount} sub`), 'angleSec'));
 
   const tools = tx('div', '', 'angleHeadTools');
-  const starBtn = iconBtn(dir.starred ? 'starFilled' : 'star', dir.starred ? L('已选', 'Picked') : L('提案', 'Pick'), 'starBtn', 12);
+  const starTip = dir.starred ? L('已入选提案（点击取消）', 'Picked for pitch (click to remove)') : L('加入提案', 'Pick for pitch');
+  const starBtn = tx('button', '', 'starBtn');
+  starBtn.type = 'button';
+  starBtn.title = starTip;
+  starBtn.setAttribute('aria-label', starTip);
   starBtn.setAttribute('aria-pressed', String(Boolean(dir.starred)));
+  starBtn.append(svgIcon(dir.starred ? 'starFilled' : 'star', 13));
   starBtn.onclick = () => {
     dir.starred = !dir.starred;
     changed();
@@ -471,9 +482,7 @@ function renderExploreStage(fromPoll = false) {
   }
 
   const starredN = topic.directions.filter(d => d.starred).length;
-  const pitchLabel = starredN ? L(`导出提案 (${starredN})`, `Export Deck (${starredN})`) : L('导出提案', 'Export Deck');
-  if ($('exportPitchBtn') && !$('exportPitchBtn').dataset.busy) $('exportPitchBtn').textContent = pitchLabel;
-  if ($('exportPitchBtn2') && !$('exportPitchBtn2').dataset.busy) $('exportPitchBtn2').textContent = pitchLabel;
+  paintExportPitchBtns(starredN);
 
   const sKey = exploreStructKey(topic);
   if (fromPoll && (sKey === lastExploreStructKey || tree.contains(document.activeElement))) {

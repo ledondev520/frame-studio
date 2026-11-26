@@ -42,6 +42,29 @@ button:active:not(:disabled) { transform: scale(.985); }
   background: rgba(255, 255, 255, .08);
   color: var(--ink);
 }
+.iconOnlyBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  padding: 5px 7px;
+  gap: 0;
+}
+.iconBadgeBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  padding: 6px 10px;
+  gap: 5px;
+}
+.btnBadge {
+  font: 11px/1 var(--mono);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+@keyframes uiSpin { to { transform: rotate(360deg); } }
+.isSpin .uiIcon { animation: uiSpin .9s linear infinite; }
 .ghostBtn {
   display: inline-flex;
   align-items: center;
@@ -203,6 +226,7 @@ button:active:not(:disabled) { transform: scale(.985); }
 .segGroup.miniSeg { padding: 2px; border-radius: 8px; }
 .segGroup.miniSeg label {
   padding: 4px 9px;
+  min-height: 26px;
   font-size: 12px;
   border-radius: 6px;
 }
@@ -331,10 +355,11 @@ button:active:not(:disabled) { transform: scale(.985); }
 .modeSwitch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .modeSwitch > button {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  text-align: left;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  text-align: center;
   color: var(--dim);
   transition: background-color .16s ease, color .16s ease, box-shadow .16s ease;
 }
@@ -534,7 +559,7 @@ html[data-theme="light"] .ghostBtn:active:not(:disabled) {
 .modeSwitch > button {
   position: relative;
   z-index: 1;
-  padding: 11px 16px;
+  padding: 9px 14px;
   border-radius: 11px;
   background: transparent;
 }

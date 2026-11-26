@@ -148,18 +148,33 @@ function downloadTextFile(filename, text, mime = 'text/plain;charset=utf-8') {
   setTimeout(() => URL.revokeObjectURL(a.href), 2500);
 }
 
+function paintExportPitchBtns(starredN, busy = false) {
+  const tip = busy
+    ? L('打包中…', 'Packing…')
+    : (starredN ? L(`导出提案 (${starredN})`, `Export Deck (${starredN})`) : L('导出提案', 'Export Deck'));
+  for (const b of [$('exportPitchBtn'), $('exportPitchBtn2')].filter(Boolean)) {
+    b.disabled = busy;
+    if (busy) b.dataset.busy = '1';
+    else delete b.dataset.busy;
+    b.classList.toggle('isSpin', busy);
+    b.title = tip;
+    b.setAttribute('aria-label', tip);
+    if (starredN > 0 && !busy) {
+      b.replaceChildren(svgIcon('download', 14), tx('b', String(starredN), 'btnBadge'));
+    } else {
+      b.replaceChildren(svgIcon(busy ? 'refresh' : 'download', 14));
+    }
+  }
+}
+
 async function exportPitchHtml() {
   const topic = currentTopic();
   if (!topic.directions.length) {
     showFormMsg(L('先发散出至少一个创意方向，再导出提案。', 'Generate at least one creative angle before exporting.'), 3500);
     return;
   }
-  const btns = [$('exportPitchBtn'), $('exportPitchBtn2')].filter(Boolean);
-  for (const b of btns) {
-    b.disabled = true;
-    b.dataset.busy = '1';
-    b.textContent = L('打包中…', 'Packing…');
-  }
+  const initStarred = topic.directions.filter(d => d.starred).length;
+  paintExportPitchBtns(initStarred, true);
   showFormMsg(L('正在打包视觉提案页…', 'Packaging visual pitch deck…'));
   try {
     const starred = topic.directions.filter(d => d.starred);
@@ -281,12 +296,6 @@ async function exportPitchHtml() {
   } catch (e) {
     showFormMsg(L('导出提案页失败：', 'Export failed: ') + formatUserError(e, '请重试', 'please retry'), 5000);
   } finally {
-    const starredN = topic.directions.filter(d => d.starred).length;
-    const pitchLabel = starredN ? L(`导出提案 (${starredN})`, `Export Deck (${starredN})`) : L('导出提案', 'Export Deck');
-    for (const b of btns) {
-      b.disabled = false;
-      delete b.dataset.busy;
-      b.textContent = pitchLabel;
-    }
+    paintExportPitchBtns(topic.directions.filter(d => d.starred).length, false);
   }
 }

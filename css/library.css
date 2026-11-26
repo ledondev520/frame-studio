@@ -321,6 +321,11 @@ summary:focus-visible { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent)
   background: #1d241d;
   color: #d4e3c5;
 }
+.actBtn.iconOnlyBtn {
+  min-width: 30px;
+  width: 30px;
+  padding: 0;
+}
 .actBtn:hover:not(:disabled) {
   background: #273127;
   border-color: #4c5d4a;
@@ -402,6 +407,11 @@ details[open] > summary .foldChevron { transform: rotate(180deg); }
     padding: 4px 8px;
     min-height: 27px;
     border-radius: 6px;
+  }
+  .actBtn.iconOnlyBtn {
+    min-width: 27px;
+    width: 27px;
+    padding: 0;
   }
   .actSubtle { padding: 4px 5px; }
   .failedFold {

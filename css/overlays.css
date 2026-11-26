@@ -72,11 +72,13 @@
   flex-wrap: wrap;
 }
 .downloadBtn { font-size: 12.5px; padding: 7px 13px; }
+.downloadBtn.iconOnlyBtn { width: 34px; height: 34px; padding: 0; }
 @media (max-width: 760px) {
   .previewModal { padding: 10px; }
   .previewCard { width: 95vw; padding: 14px; }
   .playerActions { width: 100%; }
-  .playerActions .downloadBtn { flex: 1 1 auto; }
+  .playerActions .downloadBtn:not(.iconOnlyBtn) { flex: 1 1 auto; }
+  .playerActions .downloadBtn.iconOnlyBtn { flex: 0 0 auto; }
 }
 .previewLoadBox {
   position: relative;

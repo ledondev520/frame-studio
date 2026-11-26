@@ -241,44 +241,23 @@ function paintWorkerStatus(w) {
   }
 
   $('gpuDot').dataset.online = (on || flowOn) ? '1' : '0';
-  if (on) {
-    const gpuBase = n > 1 ? L(`${n} 卡在线`, `${n} GPUs`) : `${shortGpuName(w?.gpu)}`;
-    $('gpu').textContent = (flowInfo?.online && credits !== null)
-      ? (isMobileViewport() ? `${gpuBase} · ${fmtCredits}` : L(`${gpuBase} · ${fmtCredits} 积分`, `${gpuBase} · ${fmtCredits} cr`))
-      : gpuBase;
-  } else if (flowInfo?.online) {
-    $('gpu').textContent = credits !== null
-      ? (isMobileViewport() ? `${flowLabel} · ${fmtCredits}` : L(`${flowLabel} · ${fmtCredits} 积分`, `${flowLabel} · ${fmtCredits} cr`))
-      : L(`${flowLabel} 在线`, `${flowLabel} Online`);
-  } else if (flowInfo?.video_api || flowInfo?.image_gemini) {
-    $('gpu').textContent = L('API 就绪', 'API Ready');
+  if (on || flowInfo?.online || flowInfo?.video_api || flowInfo?.image_gemini || flowInfo?.image_openai) {
+    $('gpu').textContent = '';
+    if (gpuPill && !gpuPill.title) gpuPill.title = L('服务在线就绪', 'Studio ready');
   } else if (loading > 0) {
-    $('gpu').textContent = L('GPU 准备中', 'GPU Loading');
+    $('gpu').textContent = L('准备中', 'Warming');
   } else if (requesting > 0) {
-    $('gpu').textContent = L('申请 GPU', 'Starting GPU');
+    $('gpu').textContent = L('启动中', 'Starting');
   } else if (limit) {
-    $('gpu').textContent = L('等待空闲卡', 'Waiting GPU');
+    $('gpu').textContent = L('排队中', 'Queued');
   } else {
-    $('gpu').textContent = L('按需唤醒', 'On-Demand');
+    $('gpu').textContent = L('待唤醒', 'Standby');
   }
 
   const tag = $('workerSeen');
-  tag.dataset.online = (on || flowOn) ? '1' : '0';
-  if (on) {
-    if (run > 0) tag.textContent = n > 1 ? L(`${n} 卡 · ${run} 生成中`, `${n} GPUs · ${run} active`) : L(`${run} 个生成中`, `${run} active`);
-    else if (loading > 0) tag.textContent = L(`${n} 卡在线 · 新卡准备中`, `${n} GPUs · warming`);
-    else if (q > 0) tag.textContent = L('GPU 即将接单', 'GPU picking up');
-    else tag.textContent = n > 1 ? L(`${n} 卡就绪`, `${n} GPUs Ready`) : L('GPU 就绪', 'GPU Ready');
-  } else if (flowInfo?.online || flowInfo?.video_api || flowInfo?.image_gemini || flowInfo?.image_openai) {
-    tag.textContent = L('就绪', 'Ready');
-  } else if (loading > 0) {
-    tag.textContent = loading > 1 ? L(`${loading} 卡准备中`, `${loading} GPUs loading`) : L('GPU 准备中', 'GPU Loading');
-  } else if (requesting > 0) {
-    tag.textContent = L('申请 GPU 中', 'Requesting GPU');
-  } else if (limit) {
-    tag.textContent = L('等待空闲卡', 'Waiting for GPU');
-  } else {
-    tag.textContent = q > 0 ? L('唤醒 GPU 中', 'Waking GPU') : L('按需唤醒', 'On-Demand');
+  if (tag) {
+    tag.dataset.online = (on || flowOn) ? '1' : '0';
+    tag.textContent = (on || flowOn) ? '' : $('gpu').textContent;
   }
 }
 

@@ -17,8 +17,12 @@ const ICON_PATHS = {
   star: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5" d="M6.67589 7.62805L6.03954 7.77203C3.57986 8.32856 2.35002 8.60682 2.05742 9.54773C1.76482 10.4886 2.60325 11.4691 4.2801 13.4299L4.71392 13.9372C5.19043 14.4944 5.42868 14.773 5.53586 15.1177C5.64305 15.4624 5.60703 15.8341 5.53498 16.5776L5.4694 17.2544C5.21588 19.8706 5.08912 21.1787 5.85515 21.7602C6.62118 22.3417 7.77268 21.8115 10.0757 20.7512L10.6715 20.4768C11.3259 20.1755 11.6531 20.0248 12 20.0248C12.3469 20.0248 12.6741 20.1755 13.3285 20.4768L13.9243 20.7512C16.2273 21.8115 17.3788 22.3417 18.1449 21.7602C18.9109 21.1787 18.7841 19.8706 18.5306 17.2544L18.465 16.5776C18.393 15.8341 18.357 15.4624 18.4641 15.1177C18.5713 14.773 18.8096 14.4944 19.2861 13.9372L19.7199 13.4299C21.3968 11.4691 22.2352 10.4886 21.9426 9.54773C21.65 8.60682 20.4201 8.32856 17.9605 7.77203L17.3241 7.62805C16.6251 7.4699 16.2757 7.39083 15.9951 7.17781C15.7144 6.96479 15.5345 6.64193 15.1745 5.99623L14.8468 5.40837C13.5802 3.13612 12.9469 2 12 2C11.0531 2 10.4198 3.13613 9.15316 5.40838L8.82547 5.99623C8.46553 6.64194 8.28555 6.96479 8.00494 7.17781C7.72433 7.39083 7.37485 7.4699 6.67589 7.62805Z"/>',
   starFilled: '<path fill="currentColor" d="M9.15316 5.40838C10.4198 3.13613 11.0531 2 12 2C12.9469 2 13.5802 3.13612 14.8468 5.40837L15.1745 5.99623C15.5345 6.64193 15.7144 6.96479 15.9951 7.17781C16.2757 7.39083 16.6251 7.4699 17.3241 7.62805L17.9605 7.77203C20.4201 8.32856 21.65 8.60682 21.9426 9.54773C22.2352 10.4886 21.3968 11.4691 19.7199 13.4299L19.2861 13.9372C18.8096 14.4944 18.5713 14.773 18.4641 15.1177C18.357 15.4624 18.393 15.8341 18.465 16.5776L18.5306 17.2544C18.7841 19.8706 18.9109 21.1787 18.1449 21.7602C17.3788 22.3417 16.2273 21.8115 13.9243 20.7512L13.3285 20.4768C12.6741 20.1755 12.3469 20.0248 12 20.0248C11.6531 20.0248 11.3259 20.1755 10.6715 20.4768L10.0757 20.7512C7.77268 21.8115 6.62118 22.3417 5.85515 21.7602C5.08912 21.1787 5.21588 19.8706 5.4694 17.2544L5.53498 16.5776C5.60703 15.8341 5.64305 15.4624 5.53586 15.1177C5.42868 14.773 5.19043 14.4944 4.71392 13.9372L4.2801 13.4299C2.60325 11.4691 1.76482 10.4886 2.05742 9.54773C2.35002 8.60682 3.57986 8.32856 6.03954 7.77203L6.67589 7.62805C7.37485 7.4699 7.72433 7.39083 8.00494 7.17781C8.28555 6.96479 8.46553 6.64194 8.82547 5.99623L9.15316 5.40838Z"/>',
   check: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M5 13L9 17L19 7"/>',
-  chevronDown: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19 9L12 15L5 9"/>',
-  cornerDownRight: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 6L18 18M9 18L18 18L18 9"/>'
+  chevronDown: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M19 9L12 15L5 9"/>',
+  chevronUp: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M5 15L12 9L19 15"/>',
+  cornerDownRight: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 6L18 18M9 18L18 18L18 9"/>',
+  folder: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M3 7a2 2 0 0 1 2-2h4.2l2 2.2H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>',
+  refresh: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65" d="M20 11a8 8 0 0 0-14.5-4.5L3 9m0-5v5h5M4 13a8 8 0 0 0 14.5 4.5L21 15m0 5v-5h-5"/>',
+  download: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65" d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>'
 };
 
 const MODEL_ICON_SVGS = {
@@ -205,9 +209,7 @@ function updateThemeButton() {
 function updateLangButton() {
   const btn = $('langToggle');
   if (!btn) return;
-  for (const opt of btn.querySelectorAll('[data-lang-opt]')) {
-    opt.dataset.active = opt.dataset.langOpt === lang ? '1' : '0';
-  }
+  btn.textContent = lang === 'en' ? '中' : 'EN';
   const tip = lang === 'en' ? '切换为中文' : 'Switch to English';
   btn.title = tip;
   btn.setAttribute('aria-label', tip);
@@ -269,7 +271,8 @@ function applyStaticI18n() {
   if (desc) desc.content = L('飞幕 · 商业创意发散与影像生成工作台', 'Frame · Commercial Creative Pitch & Visual Generation Studio');
 
   setText('brandName', '飞幕', 'Frame');
-  setText('historyLabel', '项目', 'Projects');
+  setAttr('historyToggle', 'aria-label', '项目列表', 'Projects');
+  setAttr('historyToggle', 'title', '项目列表', 'Projects');
   setAttr('topicTray', 'aria-label', '项目列表', 'Projects');
   setText('trayTitle', '项目', 'Projects');
   setIconLabel($('newTopicBtn'), 'plus', L('新建', 'New'), 13);
@@ -279,14 +282,14 @@ function applyStaticI18n() {
 
   setAttr('studioModeSwitch', 'aria-label', '工作模式', 'Workspace mode');
   setIconLabel($('pitchTabTitle'), 'sparkles', L('创意提案', 'Creative Pitch'), 14);
-  setText('pitchTabSub', '流式发散 · 概念帧 · 导出提案', 'Live angles · Concept frames · Export deck');
   setIconLabel($('directTabText'), 'play', L('直接生成', 'Direct Studio'), 13);
-  setText('directTabSub', '直出视频 / 图片 · 作品库', 'Direct video & image · Library');
 
   setAttr('kindSeg', 'aria-label', '创作类型', 'Creation type');
   setSelText('#kindSeg input[value="video"] + span', '视频', 'Video');
   setSelText('#kindSeg input[value="image"] + span', '图片', 'Image');
-  setText('clearPrompt', '清空', 'Clear');
+  if ($('clearPrompt')) $('clearPrompt').replaceChildren(svgIcon('x', 13));
+  setAttr('clearPrompt', 'aria-label', '清空', 'Clear');
+  setAttr('clearPrompt', 'title', '清空', 'Clear');
   if ($('newIdea')) $('newIdea').replaceChildren(svgIcon('x', 14));
   setAttr('newIdea', 'aria-label', '取消续拍', 'Cancel sequel');
   setAttr('newIdea', 'title', '取消续拍', 'Cancel sequel');
@@ -299,8 +302,14 @@ function applyStaticI18n() {
 
   setAttr('imageCanvas', 'aria-label', '画幅比例', 'Aspect ratio');
   setText('aspectAutoLabel', '自动', 'Auto');
-  setText('aspectLandLabel', '横屏', 'Wide');
-  setText('aspectPortLabel', '竖屏', 'Tall');
+  const setLblTip = (val, zh, en) => {
+    const lbl = document.querySelector(`#imageCanvas input[value="${val}"]`)?.closest('label');
+    if (lbl) lbl.title = L(zh, en);
+  };
+  setLblTip('auto', '自动判定画幅', 'Auto framing');
+  setLblTip('landscape', '横屏（16:9 / 4:3）', 'Wide (16:9 / 4:3)');
+  setLblTip('portrait', '竖屏（9:16 / 3:4）', 'Tall (9:16 / 3:4)');
+  setLblTip('square', '方形（1:1）', 'Square (1:1)');
   updateAspectHint();
 
   setAttr('durationStops', 'aria-label', '成片时长', 'Video duration');
@@ -312,7 +321,11 @@ function applyStaticI18n() {
   setSelText('.styleAnchorRow label', '基调', 'Tone');
   setAttr('styleAnchorInput', 'placeholder', '画面与声音基调', 'Visual & audio tone');
   if ($('batchImagesBtn') && !$('batchImagesBtn').disabled) setText('batchImagesBtn', '批量出图', 'Batch Images');
-  setText('exploreMoreBtn', '换一批', 'More Angles');
+  if ($('exploreMoreBtn')) {
+    $('exploreMoreBtn').replaceChildren(svgIcon('refresh', 14));
+    setAttr('exploreMoreBtn', 'aria-label', '换一批', 'More angles');
+    setAttr('exploreMoreBtn', 'title', '换一批', 'More angles');
+  }
 
   setAttr('workLibrary', 'aria-label', '作品列表', 'Works library');
   setAttr('workSwitch', 'aria-label', '作品类型', 'Media type');
@@ -340,10 +353,7 @@ function applyLang(next, persist = true) {
   paintRefs();
   durations();
   if (lastWorkerState !== null) paintWorkerStatus(lastWorkerState);
-  else {
-    if ($('gpu')) $('gpu').textContent = L('就绪', 'Ready');
-    if ($('workerSeen')) $('workerSeen').textContent = L('就绪', 'Ready');
-  }
+  else if ($('gpu')) $('gpu').textContent = '';
   renderTopicTray();
   lastExploreStructKey = '';
   renderExploreStage(false);

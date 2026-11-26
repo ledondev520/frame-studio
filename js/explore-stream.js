@@ -66,7 +66,13 @@ function updateStreamBar() {
   if (toggleBtn) {
     toggleBtn.hidden = false;
     toggleBtn.setAttribute('aria-expanded', String(open));
-    toggleBtn.textContent = open ? L('收起思考', 'Hide thinking') : L('查看思考', 'View thinking');
+    const tip = open ? L('收起思考', 'Hide thinking') : L('查看思考', 'View thinking');
+    toggleBtn.title = tip;
+    toggleBtn.setAttribute('aria-label', tip);
+    if (toggleBtn.dataset.open !== String(open)) {
+      toggleBtn.dataset.open = String(open);
+      toggleBtn.replaceChildren(svgIcon(open ? 'chevronUp' : 'chevronDown', 14));
+    }
   }
   if (thoughtBox && thoughtText) {
     const nearBottom = thoughtBox.hidden || (thoughtBox.scrollHeight - thoughtBox.scrollTop - thoughtBox.clientHeight < 40);
@@ -313,7 +319,10 @@ async function exploreDirections(parentDir = null, steerText = '') {
       mainBtn.dataset.busy = '1';
       mainBtn.textContent = L('流式发散中…', 'Exploring…');
     }
-    if (moreBtn) moreBtn.disabled = true;
+    if (moreBtn) {
+      moreBtn.disabled = true;
+      moreBtn.classList.add('isSpin');
+    }
   } else {
     renderExploreStage();
   }
@@ -453,7 +462,10 @@ async function exploreDirections(parentDir = null, steerText = '') {
         delete mainBtn.dataset.busy;
         setIconLabel(mainBtn, 'sparkles', L('发散方向', 'Explore'), 14);
       }
-      if (moreBtn) moreBtn.disabled = false;
+      if (moreBtn) {
+        moreBtn.disabled = false;
+        moreBtn.classList.remove('isSpin');
+      }
     }
     renderExploreStage();
   }

@@ -433,6 +433,7 @@ function durations() {
 function syncComposerMeta() {
   const len = $('prompt').value.length;
   $('count').textContent = len + ' / 8000';
+  $('count').hidden = len < 500;
   $('clearPrompt').hidden = !len && !parentId;
 }
 

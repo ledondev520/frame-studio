@@ -335,9 +335,11 @@ function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
   }
 
   controls.replaceChildren();
-  const prev = tx('button', L('上一页', 'Prev'), 'pageBtn');
+  const prev = tx('button', '‹', 'pageBtn');
   prev.type = 'button';
   prev.disabled = page <= 1;
+  prev.setAttribute('aria-label', L('上一页', 'Previous page'));
+  prev.title = L('上一页', 'Previous page');
   prev.onclick = () => goToPage(page - 1);
   controls.append(prev);
 
@@ -356,9 +358,11 @@ function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
     }
   }
 
-  const next = tx('button', L('下一页', 'Next'), 'pageBtn');
+  const next = tx('button', '›', 'pageBtn');
   next.type = 'button';
   next.disabled = page >= totalPages;
+  next.setAttribute('aria-label', L('下一页', 'Next page'));
+  next.title = L('下一页', 'Next page');
   next.onclick = () => goToPage(page + 1);
   controls.append(next);
 }
@@ -529,10 +533,12 @@ function buildJobCard(j) {
     }
 
     const busy = rerunningJobs.has(j.id);
-    const rb = tx('button', busy ? L('提交中…', 'Sending…') : L('重试', 'Retry'), 'actBtn');
+    const rb = tx('button', '', 'actBtn iconOnlyBtn' + (busy ? ' isSpin' : ''));
     rb.type = 'button';
     rb.disabled = busy;
-    rb.title = L('使用相同创意，重新生成全新提示词再跑一遍', 'Rerun the same brief with a newly generated prompt');
+    rb.title = L('重新生成（新提示词）', 'Rerun with a fresh prompt');
+    rb.setAttribute('aria-label', L('重试', 'Retry'));
+    rb.append(svgIcon('refresh', 13));
     rb.onclick = () => rerunJob(j);
     actions.append(rb);
 
@@ -575,9 +581,12 @@ function buildJobCard(j) {
 
   if (failed) {
     const busy = rerunningJobs.has(j.id);
-    const rb = tx('button', busy ? L('提交中…', 'Sending…') : L('重试', 'Retry'), 'actBtn');
+    const rb = tx('button', '', 'actBtn iconOnlyBtn' + (busy ? ' isSpin' : ''));
     rb.type = 'button';
     rb.disabled = busy;
+    rb.title = L('重试', 'Retry');
+    rb.setAttribute('aria-label', L('重试', 'Retry'));
+    rb.append(svgIcon('refresh', 13));
     rb.onclick = () => rerunJob(j);
     actions.append(rb);
 
@@ -843,7 +852,11 @@ async function refresh(first = false) {
       loadTopicIntoDom(currentTopic());
       $('submit').disabled = false;
     }
-    $('workerSeen').dataset.online = '0';
-    $('workerSeen').textContent = L('重连中…', 'Reconnecting…');
+    if ($('gpuDot')) $('gpuDot').dataset.online = '0';
+    if ($('gpu')) $('gpu').textContent = L('重连中…', 'Reconnecting…');
+    if ($('workerSeen')) {
+      $('workerSeen').dataset.online = '0';
+      $('workerSeen').textContent = L('重连中…', 'Reconnecting…');
+    }
   }
 }

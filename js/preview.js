@@ -244,11 +244,21 @@ function checkPlayback(v, j) {
 function syncPreviewChrome(j) {
   const image = j.kind === 'image';
   $('previewHeading').textContent = image ? L('图片', 'Image') : L('视频', 'Video');
-  $('downloadFilm').download = mediaDownloadName(j);
-  $('downloadFilm').textContent = image ? L('下载原图', 'Download') : L('下载高清', 'Download HD');
+  const dl = $('downloadFilm');
+  const dlTip = image ? L('下载原图', 'Download') : L('下载高清', 'Download HD');
+  dl.download = mediaDownloadName(j);
+  dl.title = dlTip;
+  dl.setAttribute('aria-label', dlTip);
+  dl.replaceChildren(svgIcon('download', 15));
   const saveBtn = $('saveToPhotos');
   if (saveBtn && !saveBtn.disabled) saveBtn.textContent = L('存相册', 'Save to Photos');
-  if (!$('retryPreview').hidden) $('retryPreview').textContent = L('重试', 'Retry');
+  const rt = $('retryPreview');
+  if (rt) {
+    const rTip = L('重试', 'Retry');
+    rt.title = rTip;
+    rt.setAttribute('aria-label', rTip);
+    rt.replaceChildren(svgIcon('refresh', 15));
+  }
 }
 
 function renderPreview(j, forceReload = false) {
@@ -264,7 +274,6 @@ function renderPreview(j, forceReload = false) {
   clearPreview();
   const gen = previewLoadGen;
   $('retryPreview').hidden = true;
-  $('retryPreview').textContent = L('重试', 'Retry');
 
   const rawUrl = mediaUrl(j);
   const canSave = canShareMediaFile(image);
@@ -277,9 +286,7 @@ function renderPreview(j, forceReload = false) {
   }
   $('downloadFilm').hidden = canSave;
   $('downloadFilm').href = rawUrl + (rawUrl.includes('?') ? '&' : '?') + 'download=1';
-  $('downloadFilm').download = mediaDownloadName(j);
-  $('previewHeading').textContent = image ? L('图片', 'Image') : L('视频', 'Video');
-  $('downloadFilm').textContent = image ? L('下载原图', 'Download') : L('下载高清', 'Download HD');
+  syncPreviewChrome(j);
 
   if (image) {
     const img = document.createElement('img');
@@ -300,7 +307,6 @@ function renderPreview(j, forceReload = false) {
       }
       $('previewStatus').textContent = L('加载中断，请重试', 'Load interrupted, please retry');
       $('retryPreview').hidden = false;
-      $('retryPreview').textContent = L('重试', 'Retry');
     };
     frame.replaceChildren(img);
     (async () => {
@@ -394,7 +400,6 @@ function renderPreview(j, forceReload = false) {
     v.onerror = () => {
       if (gen !== previewLoadGen) return;
       $('previewStatus').textContent = L('播放中断，请重试', 'Playback interrupted, please retry');
-      $('retryPreview').textContent = L('重试', 'Retry');
       $('retryPreview').hidden = false;
     };
     frame.replaceChildren(v);
@@ -478,7 +483,6 @@ function renderPreview(j, forceReload = false) {
       subEl.textContent = L('请点击下方重试', 'Tap retry below');
       fill.style.width = '0%';
       $('previewStatus').textContent = L('加载中断，请重试', 'Load interrupted, please retry');
-      $('retryPreview').textContent = L('重试', 'Retry');
       $('retryPreview').hidden = false;
     }
   })();
