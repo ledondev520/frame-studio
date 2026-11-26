@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#e8f3e3">
   <title>飞幕 · 管理员后台</title>
-  <link rel="stylesheet" href="admin.css?v=5">
-  <script src="admin.js?v=9" defer></script>
+  <link rel="stylesheet" href="admin.css?v=6">
+  <script src="admin.js?v=10" defer></script>
 </head>
 <body>
   <section id="loginView" class="loginWrap" hidden>
@@ -38,25 +38,25 @@
     <header class="topbar">
       <div class="brand">
         <span class="brandDot" aria-hidden="true"></span>
-        <div>
-          <strong>飞幕 · 费用后台</strong>
+        <div class="brandText">
+          <strong>飞幕后台</strong>
           <small id="flowSummary">加载中…</small>
         </div>
       </div>
       <div class="topActions">
-        <a id="backToStudio" class="ghostBtn" href="./">工作台</a>
-        <a class="ghostBtn" href="voice">语音</a>
-        <button id="exportCsvBtn" type="button" class="ghostBtn">CSV</button>
-        <button id="refreshBtn" type="button" class="ghostBtn">刷新</button>
-        <button id="logoutBtn" type="button" class="ghostBtn dangerGhost">退出</button>
+        <a id="backToStudio" class="iconBtn" href="./" title="返回工作台" aria-label="返回工作台"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/><path d="M9 21v-6h6v6"/></svg></a>
+        <a class="iconBtn" href="voice" title="实时语音" aria-label="实时语音"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3.5M9 21.5h6"/></svg></a>
+        <button id="exportCsvBtn" type="button" class="iconBtn" title="导出 CSV" aria-label="导出 CSV"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></button>
+        <button id="refreshBtn" type="button" class="iconBtn" title="刷新" aria-label="刷新"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.5-4.5L3 9m0-5v5h5"/><path d="M4 13a8 8 0 0 0 14.5 4.5L21 15m0 5v-5h-5"/></svg></button>
+        <button id="logoutBtn" type="button" class="iconBtn dangerGhost" title="退出登录" aria-label="退出登录"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5M21 12H9"/></svg></button>
       </div>
     </header>
 
     <section class="filterBar" aria-label="时间范围筛选">
       <div class="rangePills" id="rangePills">
         <button type="button" data-days="1">今天</button>
-        <button type="button" data-days="7" aria-pressed="true">近 7 天</button>
-        <button type="button" data-days="30">近 30 天</button>
+        <button type="button" data-days="7" aria-pressed="true">7天</button>
+        <button type="button" data-days="30">30天</button>
         <button type="button" data-days="0">全部</button>
       </div>
       <div class="filterRight">

@@ -138,7 +138,7 @@ function renderKpis(data) {
   const savePart = r.saved_usd > 0 ? ` · 省 ${usd(r.saved_usd)}` : '';
   const cards = [
     {
-      label: selectedDay ? `${selectedDay} 费用` : (currentDays === 1 ? '今日估算费用' : currentDays === 0 ? '累计估算费用' : `近 ${currentDays} 天估算费用`),
+      label: selectedDay ? `${selectedDay} 费用` : (currentDays === 1 ? '今日费用' : currentDays === 0 ? '累计费用' : `${currentDays}天费用`),
       val: usd(r.cost_usd),
       accent: true,
       sub: `今 ${usd(t.cost_usd)} · 累 ${usd(all.cost_usd)}${savePart}`
@@ -388,7 +388,7 @@ async function loadUsage() {
     const flow = data.flow || {};
     const accts = Array.isArray(flow.accounts) ? flow.accounts.filter(a => a.online) : [];
     const flowPart = flow.online
-      ? `Flow ${accts.length || 1} 账号${Number.isFinite(flow.credits) ? ' · 剩 ' + fmtNum(flow.credits) + ' 积分' : ''}`
+      ? `Flow ${accts.length || 1} 账号${Number.isFinite(flow.credits) ? ' · 余 ' + fmtNum(flow.credits) : ''}`
       : 'Flow 离线';
     $('flowSummary').textContent = `${flowPart} · ${fmtTime(Math.floor(Date.now() / 1000)).slice(6, 11)}`;
     renderKpis(data);
