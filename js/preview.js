@@ -259,6 +259,7 @@ function syncPreviewChrome(j) {
     rt.setAttribute('aria-label', rTip);
     rt.replaceChildren(svgIcon('refresh', 15));
   }
+  if (typeof syncPreviewPackBtn === 'function') syncPreviewPackBtn(j);
 }
 
 function renderPreview(j, forceReload = false) {

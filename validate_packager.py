@@ -1,4 +1,4 @@
-"""Validation tests for Feimu cloud packager proxy (public isolation, admin Drive sync, Range proxy, throttling)."""
+"""Validation tests for Feimu cloud packager v2 (instant async submit, bg syncer, AI auto-plan, multi-clip, public isolation, Range 206)."""
 import hashlib
 import http.client
 import json
@@ -49,6 +49,11 @@ def make_mock_packager(expected_token, received_payloads, sample_bytes):
                 'stage': 'done',
                 'stage_label': '精包装成片已完成',
                 'progress': 100,
+                'title': body.get('title') or 'AI 策划成品标题',
+                'voice': 'cmn-CN-Chirp3-HD-Leda',
+                'style': 'pop-vivid',
+                'aspect': 'portrait',
+                'script': body.get('script') or 'AI 自动生成的自然口播稿',
                 'duration': 12.5,
                 'size_bytes': len(sample_bytes),
                 'drive_link': 'https://drive.google.com/file/d/mock123/view' if body.get('save_to_drive') else '',
@@ -58,7 +63,7 @@ def make_mock_packager(expected_token, received_payloads, sample_bytes):
                 'status': 'queued',
                 'stage': 'queued',
                 'stage_label': '已提交，云端准备中',
-                'progress': 5,
+                'progress': 6,
             })
 
         def do_HEAD(self):
@@ -103,6 +108,13 @@ def req(port, method, path, body=None, headers=None):
     return r.status, out_hdrs, data
 
 
+def wait_dispatched(received, expected_len, timeout=3.0):
+    t0 = time.monotonic()
+    while len(received) < expected_len and time.monotonic() - t0 < timeout:
+        time.sleep(0.03)
+    assert len(received) >= expected_len, f'async dispatch timeout ({len(received)} < {expected_len})'
+
+
 def run():
     with tempfile.TemporaryDirectory(prefix='feimu-pkg-test-') as td:
         td_path = Path(td)
@@ -127,105 +139,122 @@ def run():
         os.environ['H3_MAX_IP_PACKAGER'] = '2'
 
         import server
+        import packager
         server.DATA = data_dir
         server.KEYS = keys_dir
         server.setup()
 
-        # Seed a finished video job owned by visitor A and an admin session
         vis_a_tok = secrets.token_hex(32)
         vis_b_tok = secrets.token_hex(32)
         vis_a_dig = server.digest(vis_a_tok)
         admin_tok = secrets.token_urlsafe(24)
 
         job_id = 'a' * 32
-        mp4_path = server.media.path(data_dir, job_id, False)
-        mp4_path.write_bytes(sample_mp4)
+        job2_id = 'b' * 32
+        for jid in (job_id, job2_id):
+            mp4_path = server.media.path(data_dir, jid, False)
+            mp4_path.write_bytes(sample_mp4)
         sha = hashlib.sha256(sample_mp4).hexdigest()
         now = int(time.time())
         with server.db() as c:
             c.execute('INSERT INTO sessions(digest,expiry) VALUES(?,?)', (server.digest(admin_tok), now + 3600))
-            c.execute(
-                """INSERT INTO jobs(id,request,prompt,shots,seconds,state,progress,message,created,updated,
-                   visitor,precision,renderer,media_sha,brief)
-                   VALUES(?,?,?,?,?,'done',100,'ok',?,?,?,?,?,?,?)""",
-                (job_id, 'req-' + job_id, 'test prompt', '[]', 10, now, now, vis_a_dig, 'quantized', 'flow', sha, '桂花茶雨夜短片'),
-            )
+            for jid, br in ((job_id, '9:16竖屏可爱小猫喝桂花茶'), (job2_id, '窗边阳光特写')):
+                c.execute(
+                    """INSERT INTO jobs(id,request,prompt,shots,seconds,state,progress,message,created,updated,
+                       visitor,precision,renderer,media_sha,brief)
+                       VALUES(?,?,?,?,?,'done',100,'ok',?,?,?,?,?,?,?)""",
+                    (jid, 'req-' + jid, br, '[]', 10, now, now, vis_a_dig, 'quantized', 'flow', sha, br),
+                )
 
         app_srv = server.StudioHTTPServer(('127.0.0.1', 0), server.Handler)
         threading.Thread(target=app_srv.serve_forever, daemon=True).start()
         port = app_srv.server_port
 
         try:
-            # 1) Public status shows enabled=True, is_admin=False
+            # 1) Public status exposes AI director + voices + styles
             code, _, raw = req(port, 'GET', '/api/packager/status')
-            assert code == 200, code
+            assert code == 200
             st = json.loads(raw)
-            assert st['enabled'] is True and st['is_admin'] is False and len(st['voices']) == 6
+            assert st['enabled'] is True and st['is_admin'] is False and st['ai_director'] is True and len(st['styles']) == 4
 
-            # 2) Visitor A submits with save_to_drive=True -> MUST be forcibly stripped to False!
+            # 2) Visitor A submits one-click AI pack (empty script, multi-clip, save_to_drive=True stripped!)
+            t_sub = time.monotonic()
             code, _, raw = req(
                 port, 'POST', '/api/packager/submit',
                 body={
                     'source_job_id': job_id,
-                    'script': '窗外细雨落下，一杯温热桂花茶。',
-                    'title': '桂花茶',
+                    'extra_job_ids': [job2_id],
+                    'auto_plan': True,
+                    'bilingual': True,
+                    'bgm': 'auto',
                     'save_to_drive': True,
                     'ledger': True,
                 },
                 headers={'Origin': 'https://withkeya.com', 'Cookie': f'h3_vid={vis_a_tok}', 'X-Real-IP': '203.0.113.10'},
             )
-            assert code == 200, (code, raw)
+            elapsed_ms = (time.monotonic() - t_sub) * 1000
+            assert code == 200 and elapsed_ms < 500, (code, elapsed_ms, raw)
             pj = json.loads(raw)['job']
-            assert pj['save_to_drive'] is False
+            assert pj['stage'] == 'dispatching' and pj['save_to_drive'] is False
+
+            # Wait for background async dispatch thread to hit mock ultra-packager
+            wait_dispatched(received, 1)
             assert received[-1]['save_to_drive'] is False and received[-1]['ledger'] is False
+            assert received[-1]['auto_plan'] is True and received[-1]['bilingual'] is True
+            assert len(received[-1]['video_urls']) == 2
 
-            # 3) Visitor A polls job -> syncs to done with empty drive_link
-            code, _, raw = req(port, 'GET', f'/api/packager/job/{pj["id"]}', headers={'Cookie': f'h3_vid={vis_a_tok}'})
+            # 3) Background syncer updates SQLite without blocking /api/packager/list
+            time.sleep(0.05)
+            packager.sync_active_once(server.db, keys_dir)
+            code, _, raw = req(port, 'GET', '/api/packager/list', headers={'Cookie': f'h3_vid={vis_a_tok}'})
             assert code == 200
-            done_j = json.loads(raw)['job']
-            assert done_j['status'] == 'done' and done_j['drive_link'] == ''
+            items = json.loads(raw)['items']
+            assert items[0]['status'] == 'done' and items[0]['drive_link'] == ''
+            assert items[0]['title'] == 'AI 策划成品标题' and items[0]['aspect'] == 'portrait' and items[0]['style'] == 'pop-vivid'
 
-            # 4) Visitor B cannot inspect or stream Visitor A's pack job (strict ownership isolation)
+            # 4) Visitor B cannot access Visitor A's pack job or stream
             code, _, _ = req(port, 'GET', f'/api/packager/job/{pj["id"]}', headers={'Cookie': f'h3_vid={vis_b_tok}'})
-            assert code == 404, code
+            assert code == 404
             code, _, _ = req(port, 'GET', f'/api/packager/media/{pj["id"]}', headers={'Cookie': f'h3_vid={vis_b_tok}'})
-            assert code == 404, code
+            assert code == 404
 
-            # 5) Visitor A streams video with HTTP Range 206 Partial Content
+            # 5) Visitor A streams via Range 206 (resolving remote_id cleanly)
             code, hdrs, body = req(
                 port, 'GET', f'/api/packager/media/{pj["id"]}',
                 headers={'Cookie': f'h3_vid={vis_a_tok}', 'Range': 'bytes=0-15'},
             )
-            assert code == 206 and body == sample_mp4[:16], (code, len(body))
+            assert code == 206 and body == sample_mp4[:16]
             assert hdrs.get('content-range') == f'bytes 0-15/{len(sample_mp4)}'
 
             # 6) Admin submits with save_to_drive=True -> allowed & gets Drive link
             code, _, raw = req(
                 port, 'POST', '/api/packager/submit',
-                body={'source_job_id': job_id, 'script': '管理员成片测试', 'save_to_drive': True},
+                body={'source_job_id': job_id, 'auto_plan': True, 'save_to_drive': True},
                 headers={'Origin': 'https://withkeya.com', 'Cookie': f'h3_sid={admin_tok}'},
             )
-            assert code == 200, (code, raw)
+            assert code == 200
             admin_pj = json.loads(raw)['job']
+            wait_dispatched(received, 2)
             assert received[-1]['save_to_drive'] is True and received[-1]['ledger'] is True
+            packager.sync_active_once(server.db, keys_dir)
             code, _, raw = req(port, 'GET', f'/api/packager/job/{admin_pj["id"]}', headers={'Cookie': f'h3_sid={admin_tok}'})
             assert json.loads(raw)['job']['drive_link'].startswith('https://drive.google.com/')
 
-            # 7) Visitor rate limit enforced (H3_MAX_IP_PACKAGER=2: 2nd passes, 3rd returns 429)
+            # 7) Visitor rate limit enforced
             code, _, _ = req(
                 port, 'POST', '/api/packager/submit',
-                body={'source_job_id': job_id, 'script': '第二条'},
+                body={'source_job_id': job_id, 'auto_plan': True},
                 headers={'Origin': 'https://withkeya.com', 'Cookie': f'h3_vid={vis_a_tok}', 'X-Real-IP': '203.0.113.10'},
             )
-            assert code == 200, code
+            assert code == 200
             code, _, _ = req(
                 port, 'POST', '/api/packager/submit',
-                body={'source_job_id': job_id, 'script': '第三条应限流'},
+                body={'source_job_id': job_id, 'auto_plan': True},
                 headers={'Origin': 'https://withkeya.com', 'Cookie': f'h3_vid={vis_a_tok}', 'X-Real-IP': '203.0.113.10'},
             )
-            assert code == 429, code
+            assert code == 429
 
-            print('PASS validate_packager: public isolation, admin Drive sync, Range 206 proxy, and rate limit verified')
+            print('PASS validate_packager v2: instant async submit, bg syncer, AI auto-plan, multi-clip, public isolation, Range 206, rate limit')
         finally:
             app_srv.shutdown()
             mock_srv.shutdown()

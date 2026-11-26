@@ -2,7 +2,8 @@
 
 // ---------- Creative Exploration Branching Tree & Cards ----------
 function makeTileKey(kind, refId, j, extra = '') {
-  return `${lang}:${kind}:${refId}:${j ? `${j.state}:${j.media_ready ? 1 : 0}:${j.progress || 0}:${j.gpu || ''}:${j.message || ''}` : 'sync'}:${extra}`;
+  const pk = typeof packSigForSource === 'function' ? packSigForSource(refId) : '';
+  return `${lang}:${kind}:${refId}:${j ? `${j.state}:${j.media_ready ? 1 : 0}:${j.progress || 0}:${j.gpu || ''}:${j.message || ''}` : 'sync'}:${pk}:${extra}`;
 }
 
 function buildDirectionMedia(dir, prevMedia = null) {
@@ -56,6 +57,10 @@ function buildDirectionMedia(dir, prevMedia = null) {
       acts.style.display = 'inline-flex';
       acts.style.gap = '4px';
       acts.style.alignItems = 'center';
+      if (typeof packagerTileBtnForJob === 'function') {
+        const pTileBtn = packagerTileBtnForJob(j, dir);
+        if (pTileBtn) acts.append(pTileBtn);
+      }
       if (videoEngine !== 'h3') {
         const animBtn = busyDirActions.has('vid:' + dir.id)
           ? tx('button', L('提交中…', 'Sending…'), 'mediaTileBtn')
@@ -145,6 +150,10 @@ function buildDirectionMedia(dir, prevMedia = null) {
       acts.style.display = 'inline-flex';
       acts.style.gap = '6px';
       acts.style.alignItems = 'center';
+      if (typeof packagerTileBtnForJob === 'function') {
+        const pTileBtn = packagerTileBtnForJob(j, dir);
+        if (pTileBtn) acts.append(pTileBtn);
+      }
       const rm = removeBtn(L('从卡片移除', 'Remove from card'));
       rm.onclick = () => {
         dir.videoJobs.splice(idx, 1);

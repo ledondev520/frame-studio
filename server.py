@@ -980,6 +980,7 @@ if __name__=='__main__':
  for images in (False,False,False,False,True,True,True,True):threading.Thread(target=run_planner,args=(images,),daemon=True).start()
  for _ in range(3):threading.Thread(target=media.run_previews,args=(DATA,db),daemon=True).start()
  threading.Thread(target=media.run_gcs_sync,args=(DATA,db,KEYS),daemon=True).start()
+ threading.Thread(target=packager.run_sync_loop,args=(db,KEYS),daemon=True).start()
  threading.Thread(target=run_slugger,daemon=True).start()
  srv=StudioHTTPServer(('127.0.0.1',PORT),Handler)
  for sig in (signal.SIGTERM,signal.SIGINT):

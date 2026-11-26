@@ -1,19 +1,38 @@
-/* Pure-cloud Pipeline 1 Packaging Modal & Card Status */
+/* Pure-cloud Pipeline 1 v2 Packaging Modal, Preview CTA & Explore Tile Status */
 
-.packActBtn.isPacked {
-  border-color: rgba(223, 244, 156, .34);
+.packActBtn.isPacked,
+.mediaPackBtn.isPacked {
+  border-color: rgba(223, 244, 156, .36);
   color: var(--accent);
 }
-.packActBtn.isPacking {
-  border-color: rgba(223, 244, 156, .42);
-  background: rgba(223, 244, 156, .1);
+.packActBtn.isPacking,
+.mediaPackBtn.isPacking,
+.previewPackBtn.isPacking {
+  border-color: rgba(223, 244, 156, .48);
+  background: rgba(223, 244, 156, .14);
   color: var(--accent);
 }
 html[data-theme="light"] .packActBtn.isPacked,
-html[data-theme="light"] .packActBtn.isPacking {
+html[data-theme="light"] .packActBtn.isPacking,
+html[data-theme="light"] .mediaPackBtn.isPacked,
+html[data-theme="light"] .mediaPackBtn.isPacking {
   border-color: #6d9251;
   background: #eaf3de;
   color: #254615;
+}
+
+.previewPackBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.packFloatToast {
+  background: rgba(20, 26, 20, .94);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .42);
+}
+html[data-theme="light"] .packFloatToast {
+  background: rgba(34, 54, 24, .95);
 }
 
 .packCard {
@@ -45,7 +64,7 @@ html[data-theme="light"] .packCard {
 
 .packBody {
   display: grid;
-  gap: 14px;
+  gap: 13px;
 }
 .packSourceBar {
   display: flex;
@@ -76,6 +95,29 @@ html[data-theme="light"] .packCard {
   flex-shrink: 0;
 }
 
+.packAutoHero {
+  padding: 12px 14px;
+  border-radius: 13px;
+  border: 1px solid rgba(223, 244, 156, .24);
+  background: rgba(223, 244, 156, .06);
+  display: grid;
+  gap: 4px;
+}
+html[data-theme="light"] .packAutoHero {
+  border-color: #bfd3ae;
+  background: #eff6e7;
+}
+.packAutoHero strong {
+  font-size: 13.5px;
+  color: var(--ink);
+}
+.packAutoHero p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--dim);
+  line-height: 1.5;
+}
+
 .packForm {
   display: grid;
   gap: 12px;
@@ -88,26 +130,67 @@ html[data-theme="light"] .packCard {
   font-size: 12px;
   color: var(--dim);
 }
-.packFieldHead {
+.packWrapSeg {
+  flex-wrap: wrap;
+  width: fit-content;
+}
+.packQuickToggles {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
 }
-.packCounter {
-  font: 11.5px var(--mono);
-  color: var(--muted);
+.packChipToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+  cursor: pointer;
+  user-select: none;
 }
+.packChipToggle:has(:checked) {
+  border-color: var(--line-strong);
+  background: var(--panel2);
+}
+.packChipToggle input {
+  accent-color: var(--accent);
+  margin: 0;
+}
+
+.packAdvFold {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  padding: 8px 12px;
+}
+.packAdvFold summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--dim);
+  user-select: none;
+}
+.packAdvBody {
+  display: grid;
+  gap: 11px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
 .packForm textarea,
 .packForm input[type="text"],
 .packForm select {
   width: 100%;
   border: 1px solid var(--line);
   border-radius: 10px;
-  background: var(--surface);
+  background: var(--panel);
   color: var(--ink);
-  font: 13.5px/1.5 var(--sans);
-  padding: 8px 11px;
+  font: 13px/1.5 var(--sans);
+  padding: 8px 10px;
   outline: none;
 }
 .packForm textarea:focus,
@@ -120,8 +203,28 @@ html[data-theme="light"] .packCard {
   grid-template-columns: 1fr 1fr;
   gap: 10px;
 }
-.packResSeg {
-  width: fit-content;
+
+.packMultiList {
+  display: grid;
+  gap: 5px;
+  max-height: 128px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.packMultiItem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink);
+  cursor: pointer;
+}
+.packMultiItem input {
+  accent-color: var(--accent);
+  margin: 0;
 }
 
 .packDriveToggle {
@@ -164,10 +267,15 @@ html[data-theme="light"] .packErr {
   gap: 8px;
   margin-top: 2px;
 }
+.packFormFoot button.primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 
 .packStatusBox {
   display: grid;
-  gap: 12px;
+  gap: 11px;
   padding: 14px;
   border-radius: 14px;
   border: 1px solid var(--line);
@@ -183,6 +291,18 @@ html[data-theme="light"] .packErr {
 .packPct {
   font: 12.5px var(--mono);
   color: var(--accent);
+}
+.packMetaTags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.packMiniTag {
+  font: 11px var(--mono);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--dim);
 }
 .packProg {
   width: 100%;
@@ -209,6 +329,16 @@ html[data-theme="light"] .packErr {
 .packStep.isDone {
   border-color: var(--line-strong);
   color: var(--ink);
+}
+.packScriptPreview {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink);
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  line-height: 1.5;
 }
 
 .packVideo {

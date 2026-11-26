@@ -1,10 +1,11 @@
-"""Cloud Pipeline 1 video packaging proxy for Feimu (public visitors + admin Drive/Sheets sync)."""
-import hashlib
+"""Async cloud Pipeline 1 video packaging proxy for Feimu (instant submit + background syncer + public isolation)."""
+import concurrent.futures
 import http.client
 import json
 import os
 import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -20,6 +21,7 @@ PACK_ID_RE = re.compile(r'^pk-[a-f0-9]{16}$')
 JOB_ID_RE = re.compile(r'^[A-Za-z0-9_-]{4,120}$')
 
 VOICES = [
+    {'id': 'auto', 'zh': 'AI 自动匹配声线', 'en': 'AI Auto Voice'},
     {'id': 'cmn-CN-Chirp3-HD-Aoede', 'zh': 'Aoede · 女声温润自然', 'en': 'Aoede · Warm Female'},
     {'id': 'cmn-CN-Chirp3-HD-Leda', 'zh': 'Leda · 女声清亮知性', 'en': 'Leda · Clear Female'},
     {'id': 'cmn-CN-Chirp3-HD-Despina', 'zh': 'Despina · 女声柔缓叙事', 'en': 'Despina · Soft Narrative'},
@@ -27,7 +29,17 @@ VOICES = [
     {'id': 'cmn-CN-Chirp3-HD-Fenrir', 'zh': 'Fenrir · 男声叙事磁性', 'en': 'Fenrir · Resonant Male'},
     {'id': 'cmn-CN-Chirp3-HD-Achird', 'zh': 'Achird · 男声轻快现代', 'en': 'Achird · Modern Male'},
 ]
+STYLES = [
+    {'id': 'auto', 'zh': 'AI 自动', 'en': 'AI Auto'},
+    {'id': 'noir-gold', 'zh': '黑金暗房', 'en': 'Noir Gold'},
+    {'id': 'editorial-light', 'zh': '极简杂志', 'en': 'Editorial'},
+    {'id': 'pop-vivid', 'zh': '活力轻快', 'en': 'Pop Vivid'},
+]
 VALID_VOICE_IDS = {v['id'] for v in VOICES}
+VALID_STYLE_IDS = {s['id'] for s in STYLES}
+VALID_ASPECTS = {'auto', 'landscape', 'portrait', 'square'}
+
+SYNC_WAKE = threading.Event()
 
 
 def setup(c):
@@ -55,6 +67,18 @@ def setup(c):
     CREATE INDEX IF NOT EXISTS pack_jobs_owner ON pack_jobs(visitor, created DESC);
     CREATE INDEX IF NOT EXISTS pack_jobs_source ON pack_jobs(source_job_id, created DESC);
     """)
+    cols = {r[1] for r in c.execute('PRAGMA table_info(pack_jobs)')}
+    for col, typ in (
+        ('remote_id', 'TEXT'),
+        ('style', 'TEXT'),
+        ('aspect', 'TEXT'),
+        ('bilingual', 'INTEGER NOT NULL DEFAULT 0'),
+        ('bgm', 'TEXT'),
+        ('extra_job_ids', 'TEXT'),
+        ('script', 'TEXT'),
+    ):
+        if col not in cols:
+            c.execute(f'ALTER TABLE pack_jobs ADD COLUMN {col} {typ}')
 
 
 def _read_cfg(keys, env_name, file_name):
@@ -81,7 +105,7 @@ def enabled(keys):
     return bool(url.startswith(('https://', 'http://')) and tok)
 
 
-def _svc_json(keys, method, path, payload=None, timeout=30):
+def _svc_json(keys, method, path, payload=None, timeout=35):
     base = service_url(keys)
     tok = service_token(keys)
     if not base or not tok:
@@ -130,13 +154,39 @@ def _clean_text(v, limit):
     return v.strip()[:limit] if isinstance(v, str) else ''
 
 
+def _col(r, name, default=None):
+    return r[name] if name in r.keys() else default
+
+
+def _remote_key(r):
+    rid = _col(r, 'remote_id')
+    if rid:
+        return rid
+    return '' if r['stage'] == 'dispatching' else r['id']
+
+
 def _row_out(r, is_admin=False):
-    out = {
+    extras = []
+    raw_ex = _col(r, 'extra_job_ids')
+    if raw_ex:
+        try:
+            parsed = json.loads(raw_ex)
+            if isinstance(parsed, list):
+                extras = [str(x) for x in parsed]
+        except Exception:
+            pass
+    return {
         'id': r['id'],
         'source_job_id': r['source_job_id'],
+        'extra_job_ids': extras,
         'outro_job_id': r['outro_job_id'] or '',
         'title': r['title'] or '',
-        'voice': r['voice'] or VOICES[0]['id'],
+        'script': _col(r, 'script') or '',
+        'voice': r['voice'] or 'auto',
+        'style': _col(r, 'style') or 'auto',
+        'aspect': _col(r, 'aspect') or 'auto',
+        'bilingual': bool(_col(r, 'bilingual', 0)),
+        'bgm': _col(r, 'bgm') or 'auto',
         'four_k': bool(r['four_k']),
         'save_to_drive': bool(r['save_to_drive']) if is_admin else False,
         'status': r['state'],
@@ -152,37 +202,184 @@ def _row_out(r, is_admin=False):
         'media_url': f'api/packager/media/{r["id"]}' if r['state'] == 'done' else '',
         'download_url': f'api/packager/media/{r["id"]}?download=1' if r['state'] == 'done' else '',
     }
-    return out
 
 
-def _sync_remote(c, row, keys):
-    if row['state'] in ('done', 'failed'):
-        return row
-    try:
-        code, remote = _svc_json(keys, 'GET', f'/api/pack/{row["id"]}', timeout=15)
-    except Exception:
-        return row
-    if code != 200 or not isinstance(remote, dict):
-        return row
-    st = str(remote.get('status') or row['state'])
+def _apply_remote_update(c, local_id, save_to_drive, remote):
+    st = str(remote.get('status') or '')
     if st not in ('queued', 'running', 'done', 'failed'):
-        st = row['state']
-    stage = str(remote.get('stage') or row['stage'] or st)[:40]
-    label = str(remote.get('stage_label') or row['stage_label'] or '')[:120]
-    prog = max(0, min(100, int(remote.get('progress') or row['progress'] or 0)))
-    dur = remote.get('duration', row['duration'])
-    sz = remote.get('size_bytes', row['size_bytes'])
-    dlink = str(remote.get('drive_link') or row['drive_link'] or '')[:400] if row['save_to_drive'] else ''
-    err = str(remote.get('error') or row['error'] or '')[:400]
+        return
+    stage = str(remote.get('stage') or st)[:40]
+    label = str(remote.get('stage_label') or '')[:120]
+    prog = max(0, min(100, int(remote.get('progress') or 0)))
+    title = _clean_text(remote.get('title'), 60)
+    voice = _clean_text(remote.get('voice'), 80)
+    style = _clean_text(remote.get('style'), 32)
+    aspect = _clean_text(remote.get('aspect'), 24)
+    script = _clean_text(remote.get('script'), 600)
+    dur = remote.get('duration')
+    sz = remote.get('size_bytes')
+    dlink = str(remote.get('drive_link') or '')[:400] if save_to_drive else ''
+    err = str(remote.get('error') or '')[:400]
     t = int(time.time())
     c.execute(
-        'UPDATE pack_jobs SET state=?,stage=?,stage_label=?,progress=?,duration=?,size_bytes=?,drive_link=?,error=?,updated=? WHERE id=?',
-        (st, stage, label, prog, dur, sz, dlink, err, t, row['id']),
+        """UPDATE pack_jobs SET
+           state=?, stage=?, stage_label=?, progress=?,
+           title=CASE WHEN ?!='' THEN ? ELSE title END,
+           voice=CASE WHEN ?!='' THEN ? ELSE voice END,
+           style=CASE WHEN ?!='' THEN ? ELSE style END,
+           aspect=CASE WHEN ?!='' THEN ? ELSE aspect END,
+           script=CASE WHEN ?!='' THEN ? ELSE script END,
+           duration=COALESCE(?, duration),
+           size_bytes=COALESCE(?, size_bytes),
+           drive_link=CASE WHEN ?!='' THEN ? ELSE drive_link END,
+           error=CASE WHEN ?!='' THEN ? ELSE error END,
+           updated=?
+           WHERE id=?""",
+        (
+            st, stage, label, prog,
+            title, title, voice, voice, style, style, aspect, aspect, script, script,
+            dur, sz, dlink, dlink, err, err, t, local_id,
+        ),
     )
-    return c.execute('SELECT * FROM pack_jobs WHERE id=?', (row['id'],)).fetchone()
 
 
-def _proxy_video(h, pack_id, keys, download, fail):
+def sync_active_once(db, keys):
+    """Poll active pack jobs in parallel WITHOUT holding the SQLite lock during HTTP I/O."""
+    if not enabled(keys):
+        return False
+    now_ts = int(time.time())
+    with db() as c:
+        rows = c.execute(
+            "SELECT id, remote_id, save_to_drive, state, stage, updated FROM pack_jobs WHERE state IN ('queued','running') ORDER BY created DESC LIMIT 16"
+        ).fetchall()
+    if not rows:
+        return False
+
+    to_poll = []
+    stale_dispatch = []
+    for r in rows:
+        rkey = _remote_key(r)
+        if not rkey:
+            if now_ts - (r['updated'] or now_ts) > 150:
+                stale_dispatch.append(r['id'])
+        else:
+            to_poll.append((r['id'], rkey, bool(r['save_to_drive'])))
+
+    results = []
+    if to_poll:
+        def _fetch(item):
+            lid, rkey, sdrive = item
+            try:
+                code, data = _svc_json(keys, 'GET', f'/api/pack/{rkey}', timeout=12)
+                if code == 200 and isinstance(data, dict):
+                    return (lid, sdrive, data)
+            except Exception:
+                pass
+            return None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_poll))) as pool:
+            for res in pool.map(_fetch, to_poll):
+                if res:
+                    results.append(res)
+
+    if results or stale_dispatch:
+        with db() as c:
+            for lid, sdrive, data in results:
+                _apply_remote_update(c, lid, sdrive, data)
+            for lid in stale_dispatch:
+                c.execute(
+                    "UPDATE pack_jobs SET state='failed',stage='failed',stage_label='后台调度超时',error='云端调度超时，请重试',updated=? WHERE id=? AND remote_id IS NULL",
+                    (now_ts, lid),
+                )
+    return True
+
+
+def run_sync_loop(db, keys):
+    """Lightweight daemon syncing active pack jobs every 4s; sleeps silently when idle."""
+    while True:
+        had_active = False
+        try:
+            had_active = sync_active_once(db, keys)
+        except Exception as e:
+            print('packager sync failed:', type(e).__name__, flush=True)
+        SYNC_WAKE.wait(4.0 if had_active else 60.0)
+        SYNC_WAKE.clear()
+
+
+def _build_brief(src_dict, extra_dicts, angle_ctx):
+    parts = []
+    if isinstance(angle_ctx, dict):
+        if angle_ctx.get('title'):
+            parts.append('创意标题：' + _clean_text(angle_ctx.get('title'), 120))
+        if angle_ctx.get('hook_line'):
+            parts.append('开场金句：' + _clean_text(angle_ctx.get('hook_line'), 260))
+        if angle_ctx.get('why_unexpected'):
+            parts.append('创意卖点：' + _clean_text(angle_ctx.get('why_unexpected'), 300))
+    for item in [src_dict, *(extra_dicts or [])]:
+        b = _clean_text(item.get('brief') or item.get('prompt'), 900)
+        if b and b not in parts:
+            parts.append(b)
+    return '\n'.join(parts)[:2400]
+
+
+def _dispatch_job_async(local_id, db, data, keys, watch_token_fn, origin, prefix, src_dict, extra_dicts, outro_dict, payload_base):
+    """Resolve media URLs (including on-demand GCS upload) and submit to ultra-packager off the HTTP thread."""
+    try:
+        video_urls, outro_image_url = [], ''
+        if media.image_job(src_dict):
+            outro_image_url = _resolve_media_url(src_dict, data, keys, watch_token_fn, origin, prefix)
+        else:
+            u0 = _resolve_media_url(src_dict, data, keys, watch_token_fn, origin, prefix)
+            if u0:
+                video_urls.append(u0)
+            for ex in extra_dicts:
+                ux = _resolve_media_url(ex, data, keys, watch_token_fn, origin, prefix)
+                if ux:
+                    video_urls.append(ux)
+            if outro_dict:
+                outro_image_url = _resolve_media_url(outro_dict, data, keys, watch_token_fn, origin, prefix)
+
+        if not video_urls and not outro_image_url:
+            raise RuntimeError('源作品暂不支持云端拉取，请确认云存储已启用')
+
+        payload = {**payload_base, 'video_urls': video_urls, 'outro_image_url': outro_image_url}
+        if video_urls:
+            payload['video_url'] = video_urls[0]
+
+        last_err = ''
+        res = None
+        for attempt in range(2):
+            try:
+                code, resp = _svc_json(keys, 'POST', '/api/pack', payload=payload, timeout=45)
+                if code in (200, 202) and isinstance(resp, dict) and PACK_ID_RE.fullmatch(str(resp.get('id') or '')):
+                    res = resp
+                    break
+                last_err = str(resp.get('error') or f'HTTP {code}')[:200]
+            except Exception as exc:
+                last_err = str(exc)[:200]
+            if attempt == 0:
+                time.sleep(2.0)
+
+        if res is None:
+            raise RuntimeError(last_err or '云端精包装服务暂时无响应')
+
+        t = int(time.time())
+        with db() as c:
+            c.execute(
+                "UPDATE pack_jobs SET remote_id=?, state='queued', stage='queued', stage_label='已提交云端，等待渲染启动', progress=8, updated=? WHERE id=?",
+                (res['id'], t, local_id),
+            )
+        SYNC_WAKE.set()
+    except Exception as exc:
+        t = int(time.time())
+        with db() as c:
+            c.execute(
+                "UPDATE pack_jobs SET state='failed', stage='failed', stage_label='提交云端失败', error=?, updated=? WHERE id=?",
+                (str(exc)[:300], t, local_id),
+            )
+
+
+def _proxy_video(h, remote_pack_id, local_id, keys, download, fail):
     base = service_url(keys)
     tok = service_token(keys)
     if not base or not tok:
@@ -190,7 +387,7 @@ def _proxy_video(h, pack_id, keys, download, fail):
     parsed = urllib.parse.urlsplit(base)
     host = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == 'https' else 80)
-    path = parsed.path.rstrip('/') + f'/api/pack/{pack_id}/video' + ('?download=1' if download else '')
+    path = parsed.path.rstrip('/') + f'/api/pack/{remote_pack_id}/video' + ('?download=1' if download else '')
     conn_cls = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
     hdrs = {'Authorization': f'Bearer {tok}'}
     if h.headers.get('Range'):
@@ -218,7 +415,7 @@ def _proxy_video(h, pack_id, keys, download, fail):
         if resp.getheader('Content-Range'):
             h.send_header('Content-Range', resp.getheader('Content-Range'))
         if download:
-            h.send_header('Content-Disposition', f'attachment; filename="feimu-{pack_id}.mp4"')
+            h.send_header('Content-Disposition', f'attachment; filename="feimu-{local_id}.mp4"')
         h.send_header('Cache-Control', 'private, max-age=3600')
         h.send_header('X-Content-Type-Options', 'nosniff')
         h.end_headers()
@@ -248,7 +445,9 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
             'enabled': is_on,
             'is_admin': is_admin,
             'voices': VOICES,
+            'styles': STYLES,
             'retention_days': 7,
+            'ai_director': True,
         })
 
     if p == '/api/packager/list' and h.command == 'GET':
@@ -266,11 +465,12 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
                 ).fetchall()
             else:
                 rows = c.execute(
-                    'SELECT * FROM pack_jobs WHERE (? IS NULL OR visitor=?) ORDER BY created DESC LIMIT 40',
+                    'SELECT * FROM pack_jobs WHERE (? IS NULL OR visitor=?) ORDER BY created DESC LIMIT 50',
                     (visitor, visitor),
                 ).fetchall()
-            synced = [_sync_remote(c, r, keys) if is_on and r['state'] in ('queued', 'running') else r for r in rows]
-        return h.send(200, {'enabled': is_on, 'is_admin': is_admin, 'items': [_row_out(r, is_admin) for r in synced]})
+        if is_on and any(r['state'] in ('queued', 'running') for r in rows):
+            SYNC_WAKE.set()
+        return h.send(200, {'enabled': is_on, 'is_admin': is_admin, 'items': [_row_out(r, is_admin) for r in rows]})
 
     m_job = re.fullmatch(r'/api/packager/job/(pk-[a-f0-9]{16})', p)
     if m_job and h.command == 'GET':
@@ -281,8 +481,18 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
             row = c.execute('SELECT * FROM pack_jobs WHERE id=?', (pack_id,)).fetchone()
             if not row or (visitor is not None and row['visitor'] != visitor):
                 fail(404, '未找到该精包装任务')
-            if is_on:
-                row = _sync_remote(c, row, keys)
+            rkey = _remote_key(row)
+            need_poll = is_on and row['state'] in ('queued', 'running') and bool(rkey) and (int(time.time()) - (row['updated'] or 0) >= 2)
+            sdrive = bool(row['save_to_drive'])
+        if need_poll:
+            try:
+                code, remote = _svc_json(keys, 'GET', f'/api/pack/{rkey}', timeout=12)
+                if code == 200 and isinstance(remote, dict):
+                    with db() as c:
+                        _apply_remote_update(c, pack_id, sdrive, remote)
+                        row = c.execute('SELECT * FROM pack_jobs WHERE id=?', (pack_id,)).fetchone()
+            except Exception:
+                pass
         return h.send(200, {'job': _row_out(row, is_admin)})
 
     m_media = re.fullmatch(r'/api/packager/media/(pk-[a-f0-9]{16})', p)
@@ -293,7 +503,10 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
             row = c.execute('SELECT * FROM pack_jobs WHERE id=?', (pack_id,)).fetchone()
             if not row or (visitor is not None and row['visitor'] != visitor):
                 fail(404, '未找到该精包装成片')
-        return _proxy_video(h, pack_id, keys, qs.get('download') == ['1'], fail)
+            rkey = _remote_key(row)
+        if not rkey:
+            fail(404, '成片尚未就绪')
+        return _proxy_video(h, rkey, pack_id, keys, qs.get('download') == ['1'], fail)
 
     if p == '/api/packager/submit' and h.command == 'POST':
         if not valid_origin(h.headers.get('Origin')):
@@ -313,22 +526,39 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
         source_tok = _clean_text(d.get('source_watch_token'), 64)
         outro_job_id = _clean_text(d.get('outro_job_id'), 120)
         outro_tok = _clean_text(d.get('outro_watch_token'), 64)
-        script = _clean_text(d.get('script'), 600)
+        raw_extras = d.get('extra_job_ids') if isinstance(d.get('extra_job_ids'), list) else []
+        extra_ids = []
+        for x in raw_extras[:4]:
+            eid = _clean_text(x, 120)
+            if eid and eid != source_job_id and JOB_ID_RE.fullmatch(eid) and eid not in extra_ids:
+                extra_ids.append(eid)
+        extra_toks = d.get('extra_watch_tokens') if isinstance(d.get('extra_watch_tokens'), dict) else {}
+
         if not JOB_ID_RE.fullmatch(source_job_id):
             fail(400, '请选择有效的已完成作品')
         if outro_job_id and not JOB_ID_RE.fullmatch(outro_job_id):
             fail(400, '尾版定帧图编号无效')
-        if not script:
-            fail(400, '请输入旁白文案（1 至 600 字）')
 
-        voice = _clean_text(d.get('voice'), 80) or VOICES[0]['id']
+        script = _clean_text(d.get('script'), 600)
+        auto_plan = bool(d.get('auto_plan')) or (not script)
+        voice = _clean_text(d.get('voice'), 80) or ('auto' if auto_plan else 'cmn-CN-Chirp3-HD-Aoede')
         if voice not in VALID_VOICE_IDS:
-            voice = VOICES[0]['id']
+            voice = 'auto'
+        style = _clean_text(d.get('style'), 32) or 'auto'
+        if style not in VALID_STYLE_IDS:
+            style = 'auto'
+        aspect = _clean_text(d.get('aspect'), 24) or 'auto'
+        if aspect not in VALID_ASPECTS:
+            aspect = 'auto'
+        bgm = _clean_text(d.get('bgm'), 16).lower() or 'auto'
+        if bgm not in ('auto', 'off'):
+            bgm = 'auto'
+        bilingual = bool(d.get('bilingual'))
         four_k = bool(d.get('four_k'))
-        title = _clean_text(d.get('title'), 60) or '飞幕精装成片'
-        tag = _clean_text(d.get('tag'), 36) or '飞幕 · 精装短片'
-        outro_title = _clean_text(d.get('outro_title'), 60) or title
-        outro_sub = _clean_text(d.get('outro_sub'), 50) or 'FEIMU · CLOUD STUDIO'
+        title = _clean_text(d.get('title'), 60)
+        tag = _clean_text(d.get('tag'), 36)
+        outro_title = _clean_text(d.get('outro_title'), 60)
+        outro_sub = _clean_text(d.get('outro_sub'), 50)
         try:
             outro_sec = max(2.0, min(8.0, float(d.get('outro_sec') or 4.0)))
         except Exception:
@@ -339,6 +569,7 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
         cookie_attr = f'; Path={cookie_path}; HttpOnly; SameSite=Strict' + ('; Secure' if origin.startswith('https:') else '')
         extra_hdr = None
         req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
+        local_id = 'pk-' + secrets.token_hex(8)
 
         with db() as c:
             try:
@@ -364,6 +595,17 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
             if src['state'] != 'done' or not media.ready(data, src, keys):
                 fail(409, '源作品尚未同步就绪，请稍后再试')
 
+            extra_dicts = []
+            if extra_ids and not media.image_job(src):
+                for eid in extra_ids:
+                    er = c.execute('SELECT * FROM jobs WHERE id=?', (eid,)).fetchone()
+                    etok = _clean_text(extra_toks.get(eid), 64)
+                    if not er or (not is_admin and not valid_watch(eid, etok) and er['visitor'] != visitor):
+                        fail(404, '未找到附加串剪视频')
+                    if media.image_job(er) or er['state'] != 'done' or not media.ready(data, er, keys):
+                        fail(409, '附加串剪视频尚未就绪')
+                    extra_dicts.append(dict(er))
+
             outro_row = None
             if outro_job_id:
                 outro_row = c.execute('SELECT * FROM jobs WHERE id=?', (outro_job_id,)).fetchone()
@@ -372,65 +614,55 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
                     fail(404, '未找到所选尾版定帧图')
                 if not media.image_job(outro_row) or outro_row['state'] != 'done' or not media.ready(data, outro_row, keys):
                     fail(409, '所选尾版图片尚未就绪')
+
             src_dict = dict(src)
             outro_dict = dict(outro_row) if outro_row else None
+            save_to_drive = bool(is_admin and d.get('save_to_drive'))
+            display_title = title or ('AI 策划中…' if auto_plan else '飞幕精装成片')
+            t = int(time.time())
+            c.execute(
+                """INSERT INTO pack_jobs(
+                    id, visitor, source_job_id, outro_job_id, title, voice, four_k, save_to_drive,
+                    state, stage, stage_label, progress, created, updated,
+                    remote_id, style, aspect, bilingual, bgm, extra_job_ids, script
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    local_id, visitor, source_job_id, outro_job_id or None, display_title, voice,
+                    1 if four_k else 0, 1 if save_to_drive else 0,
+                    'queued', 'dispatching', '已接收，正在后台调度云端', 4, t, t,
+                    None, style, aspect, 1 if bilingual else 0, bgm,
+                    json.dumps(extra_ids) if extra_ids else None, script or None,
+                ),
+            )
+            row = c.execute('SELECT * FROM pack_jobs WHERE id=?', (local_id,)).fetchone()
 
-        # Strict public isolation: visitors can NEVER write to private 30 TiB Drive or Sheets ledger.
-        save_to_drive = bool(is_admin and d.get('save_to_drive'))
-        ledger = save_to_drive
-
-        video_url, outro_image_url = '', ''
-        if media.image_job(src_dict):
-            outro_image_url = _resolve_media_url(src_dict, data, keys, watch_token_fn, origin, prefix)
-        else:
-            video_url = _resolve_media_url(src_dict, data, keys, watch_token_fn, origin, prefix)
-            if outro_dict:
-                outro_image_url = _resolve_media_url(outro_dict, data, keys, watch_token_fn, origin, prefix)
-
-        if not video_url and not outro_image_url:
-            fail(503, '源作品暂不支持云端拉取，请确认云存储已启用')
-
+        # Instant async handoff: zero wait on GCS upload or Cloud Run cold start
+        brief = _build_brief(src_dict, extra_dicts, d.get('angle_context'))
         slug = media.topic_slug(src_dict) or source_job_id[:8]
-        drive_name = f'feimu-{slug}-{int(time.time())}.mp4'
-        payload = {
-            'video_url': video_url,
-            'outro_image_url': outro_image_url,
+        payload_base = {
+            'auto_plan': auto_plan,
+            'brief': brief,
             'script': script,
             'title': title,
             'tag': tag,
             'outro_title': outro_title,
             'outro_sub': outro_sub,
             'voice': voice,
+            'style': style,
+            'aspect': aspect,
+            'bilingual': bilingual,
+            'bgm': bgm,
             'four_k': four_k,
             'outro_sec': outro_sec,
             'save_to_drive': save_to_drive,
-            'ledger': ledger,
-            'drive_name': drive_name,
+            'ledger': save_to_drive,
+            'drive_name': f'feimu-{slug}-{t}.mp4',
         }
-        try:
-            code, res = _svc_json(keys, 'POST', '/api/pack', payload=payload, timeout=30)
-        except Exception:
-            fail(502, '云端精包装服务暂时无响应，请稍后重试')
-        if code not in (200, 202) or not isinstance(res, dict) or not PACK_ID_RE.fullmatch(str(res.get('id') or '')):
-            fail(502, str(res.get('error') or '云端精包装提交失败，请稍后重试')[:200])
-
-        pack_id = res['id']
-        t = int(time.time())
-        with db() as c:
-            c.execute(
-                """INSERT INTO pack_jobs(
-                    id,visitor,source_job_id,outro_job_id,title,voice,four_k,save_to_drive,
-                    state,stage,stage_label,progress,created,updated
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    pack_id, visitor, source_job_id, outro_job_id or None, title, voice,
-                    1 if four_k else 0, 1 if save_to_drive else 0,
-                    res.get('status') or 'queued', res.get('stage') or 'queued',
-                    res.get('stage_label') or '已提交，云端准备中', int(res.get('progress') or 5),
-                    t, t,
-                ),
-            )
-            row = c.execute('SELECT * FROM pack_jobs WHERE id=?', (pack_id,)).fetchone()
+        threading.Thread(
+            target=_dispatch_job_async,
+            args=(local_id, db, data, keys, watch_token_fn, origin, prefix, src_dict, extra_dicts, outro_dict, payload_base),
+            daemon=True,
+        ).start()
         return h.send(200, {'job': _row_out(row, is_admin)}, hdr=extra_hdr)
 
     fail(404, '无此接口')
