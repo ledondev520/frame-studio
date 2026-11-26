@@ -28,6 +28,16 @@ const ACTION_LABELS = {
 let currentDays = 7;
 let selectedDay = '';
 let selectedActor = '';
+let keysExpanded = false;
+const defaultEventsLimit = () => (window.innerWidth <= 640 ? 10 : 25);
+let eventsLimit = defaultEventsLimit();
+let lastKeys = [];
+let lastEvents = [];
+
+function shortModel(prov, model) {
+  const m = String(model || '').replace(/^gemini-/, '').replace(/^gpt-image-/, 'gpt-img-').replace(/-sunburst$/, '');
+  return prov === 'cache' ? 'cache' : `${prov}/${m}`;
+}
 
 function usd(v) {
   const n = Number(v || 0);
@@ -125,38 +135,33 @@ function renderKpis(data) {
   const t = data.totals.today;
   const all = data.totals.all_time;
   const flowCr = data.flow?.credits;
-  const cachePct = r.input_tokens > 0 ? Math.round((r.cached_input_tokens / r.input_tokens) * 100) : 0;
+  const savePart = r.saved_usd > 0 ? ` · 省 ${usd(r.saved_usd)}` : '';
   const cards = [
     {
-      label: selectedDay ? `${selectedDay} 估算费用` : (currentDays === 1 ? '今日估算费用' : currentDays === 0 ? '累计估算费用' : `近 ${currentDays} 天估算费用`),
+      label: selectedDay ? `${selectedDay} 费用` : (currentDays === 1 ? '今日估算费用' : currentDays === 0 ? '累计估算费用' : `近 ${currentDays} 天估算费用`),
       val: usd(r.cost_usd),
       accent: true,
-      sub: `今日 ${usd(t.cost_usd)} · 历史累计 ${usd(all.cost_usd)}`
+      sub: `今 ${usd(t.cost_usd)} · 累 ${usd(all.cost_usd)}${savePart}`
     },
     {
-      label: '缓存命中与节省',
-      val: `省 ${usd(r.saved_usd)}`,
-      sub: `前缀缓存 ${cachePct}%（${fmtNum(r.cached_input_tokens)} tok）· 结果秒回 ${fmtNum(r.app_cache_hits)} 次`
-    },
-    {
-      label: '视频生成',
+      label: '视频',
       val: `${fmtNum(r.videos)} 条`,
-      sub: `Flow ${fmtNum(r.videos_flow)} · API ${fmtNum(r.videos_api)}（今日 ${fmtNum(t.videos)}）`
+      sub: `Flow ${fmtNum(r.videos_flow)} · API ${fmtNum(r.videos_api)} · 今 ${fmtNum(t.videos)}`
     },
     {
-      label: '图片生成',
+      label: '图片',
       val: `${fmtNum(r.images)} 张`,
-      sub: `Flow ${fmtNum(r.images_flow)} · API ${fmtNum(r.images_api)}（今日 ${fmtNum(t.images)}）`
+      sub: `Flow ${fmtNum(r.images_flow)} · API ${fmtNum(r.images_api)} · 今 ${fmtNum(t.images)}`
     },
     {
-      label: '发散与分镜',
+      label: '发散 / 分镜',
       val: `${fmtNum(r.inspires + r.plans)} 次`,
-      sub: `发散 ${fmtNum(r.inspires)} · 编排 ${fmtNum(r.plans)}${r.avg_inspire_ttft_ms > 0 ? ` · 首字均 ${fmtDur(r.avg_inspire_ttft_ms)}` : ''}${r.avg_inspire_ms > 0 ? ` / 总均 ${fmtDur(r.avg_inspire_ms)}` : ''}`
+      sub: `${fmtNum(r.inspires)}/${fmtNum(r.plans)}${r.avg_inspire_ttft_ms > 0 ? ` · 首 ${fmtDur(r.avg_inspire_ttft_ms)}` : ''}${r.avg_inspire_ms > 0 ? ` / 均 ${fmtDur(r.avg_inspire_ms)}` : ''}`
     },
     {
-      label: 'Flow 积分消耗',
+      label: 'Flow 积分',
       val: fmtNum(r.flow_credits),
-      sub: Number.isFinite(flowCr) ? `当前账号余额 ${fmtNum(flowCr)} 积分` : 'API 账单计为 $0.00'
+      sub: Number.isFinite(flowCr) ? `余 ${fmtNum(flowCr)} 积分` : 'API 记 $0.00'
     }
   ];
   $('kpiGrid').replaceChildren(...cards.map(c => {
@@ -197,31 +202,41 @@ function renderDailyChart(daily) {
 }
 
 function renderKeys(rows) {
+  lastKeys = (rows || []).filter(r => r.provider !== 'cache');
   const box = $('keyList');
-  if (!rows.length) {
+  if (!lastKeys.length) {
     box.replaceChildren(tx('p', '当前时间范围内暂无通道调用记录。', 'muted'));
     return;
   }
-  box.replaceChildren(...rows.map(r => {
+  const visible = keysExpanded ? lastKeys : lastKeys.slice(0, 4);
+  const nodes = visible.map(r => {
     const row = tx('div', '', 'keyRow');
     const top = tx('div', '', 'keyRowTop');
     const isGem = r.provider === 'gemini';
+    const costTxt = r.today_cost_usd > 0 ? `${usd(r.cost_usd)}（今 ${usd(r.today_cost_usd)}）` : usd(r.cost_usd);
+    const keyTitle = r.key_label && r.key_label !== r.provider ? `${r.provider} · ${r.key_label}` : r.provider;
     top.append(
-      tx('span', `${r.provider} · ${r.key_label}`, 'keyName'),
-      tx('span', `${usd(r.cost_usd)}（今日 ${usd(r.today_cost_usd)}）`, 'costCell')
+      tx('span', keyTitle, 'keyName'),
+      tx('span', costTxt, 'costCell')
     );
     const meta = tx('div', '', 'keyMeta');
-    const leftText = isGem
-      ? `今日视频 ${r.today_videos} / 40 RPD · 今日生图 ${r.today_images}`
-      : r.provider === 'flow'
-        ? `消耗 ${fmtNum(r.flow_credits)} 积分 · 视频 ${r.videos} · 图片 ${r.images}`
-        : `请求 ${fmtNum(r.requests)} · 视频 ${r.videos} · 图片 ${r.images}`;
+    const parts = [];
+    if (r.provider === 'flow') {
+      parts.push(`${fmtNum(r.flow_credits)} 积分`);
+      if (r.videos) parts.push(`视 ${r.videos}`);
+      if (r.images) parts.push(`图 ${r.images}`);
+    } else {
+      if (isGem && r.today_videos > 0) parts.push(`今视 ${r.today_videos}/40`);
+      if (r.videos && !isGem) parts.push(`视 ${r.videos}`);
+      if (r.images) parts.push(`图 ${r.images}`);
+      if (!parts.length) parts.push(`文本/发散`);
+    }
     meta.append(
-      tx('span', leftText),
-      tx('span', `区间请求 ${fmtNum(r.requests)} 次${r.avg_elapsed_ms > 0 ? ` · 均耗时 ${fmtDur(r.avg_elapsed_ms)}` : ''}`)
+      tx('span', parts.join(' · ')),
+      tx('span', `${fmtNum(r.requests)} 次${r.avg_elapsed_ms > 0 ? ` · 均 ${fmtDur(r.avg_elapsed_ms)}` : ''}`)
     );
     row.append(top, meta);
-    if (isGem) {
+    if (isGem && r.today_videos > 0) {
       const meter = tx('div', '', 'meter');
       const fill = document.createElement('i');
       const pct = Math.min(100, Math.round((r.today_videos / 40) * 100));
@@ -232,7 +247,14 @@ function renderKeys(rows) {
       row.append(meter);
     }
     return row;
-  }));
+  });
+  if (lastKeys.length > 4) {
+    const btn = tx('button', keysExpanded ? '收起通道列表' : `展开其余 ${lastKeys.length - 4} 个通道`, 'moreBtn');
+    btn.type = 'button';
+    btn.onclick = () => { keysExpanded = !keysExpanded; renderKeys(lastKeys); };
+    nodes.push(btn);
+  }
+  box.replaceChildren(...nodes);
 }
 
 function renderActors(rows) {
@@ -250,12 +272,26 @@ function renderActors(rows) {
     const tr = tx('tr', '', 'clickable' + (selectedActor === r.actor ? ' isActiveRow' : ''));
     tr.onclick = () => {
       selectedActor = selectedActor === r.actor ? '' : r.actor;
+      eventsLimit = defaultEventsLimit();
       syncFilterUI();
       loadUsage();
     };
     const badge = tx('span', r.actor_type === 'user' ? '已注册用户' : '访客 IP', 'badge' + (r.actor_type === 'user' ? ' isUser' : ''));
     const tdType = document.createElement('td');
     tdType.append(badge);
+    const mTd = tx('td', '', 'mOnly');
+    const mTop = tx('div', '', 'mTop');
+    const mMain = tx('div', '', 'mMain');
+    mMain.append(tx('span', r.actor, 'mAct'));
+    if (r.actor_type === 'user') mMain.append(tx('span', '用户', 'badge isUser'));
+    mTop.append(mMain, tx('span', usd(r.cost_usd), 'mCost'));
+    const mParts = [`${fmtNum(r.requests)} 次`];
+    if (r.videos) mParts.push(`视 ${r.videos}(${r.videos_flow}/${r.videos_api})`);
+    if (r.images) mParts.push(`图 ${r.images}`);
+    if (r.inspires || r.plans) mParts.push(`散 ${r.inspires}/${r.plans}`);
+    if (r.flow_credits) mParts.push(`${fmtNum(r.flow_credits)} 积分`);
+    mParts.push(fmtTime(r.last_seen).slice(0, 11));
+    mTd.append(mTop, tx('div', mParts.join(' · '), 'mSub'));
     tr.append(
       tx('td', r.actor),
       tdType,
@@ -265,48 +301,76 @@ function renderActors(rows) {
       tx('td', `${r.inspires} / ${r.plans}`, 'num'),
       tx('td', fmtNum(r.flow_credits), 'num'),
       tx('td', usd(r.cost_usd), 'num costCell'),
-      tx('td', fmtTime(r.last_seen))
+      tx('td', fmtTime(r.last_seen)),
+      mTd
     );
     return tr;
   }));
 }
 
 function renderEvents(rows) {
-  $('eventsTitle').textContent = selectedActor ? `调用流水 · ${selectedActor}` : '近期调用流水';
-  $('eventsCount').textContent = `最近 ${rows.length} 条`;
+  lastEvents = rows || [];
+  $('eventsTitle').textContent = selectedActor ? `流水 · ${selectedActor}` : '近期调用流水';
+  $('eventsCount').textContent = `共 ${lastEvents.length} 条`;
   const tbody = $('eventsBody');
-  if (!rows.length) {
+  const moreBtn = $('eventsMoreBtn');
+  if (!lastEvents.length) {
     const tr = document.createElement('tr');
     const td = tx('td', '暂无流水记录。', 'emptyRow');
     td.colSpan = 8;
     tr.append(td);
     tbody.replaceChildren(tr);
+    if (moreBtn) moreBtn.hidden = true;
     return;
   }
-  tbody.replaceChildren(...rows.map(e => {
+  const shown = lastEvents.slice(0, eventsLimit);
+  tbody.replaceChildren(...shown.map(e => {
     const tr = document.createElement('tr');
     const usageParts = [];
     if (e.duration_sec > 0) usageParts.push(`${e.duration_sec}s`);
     if (e.image_count > 0) usageParts.push(`${e.image_count} 张`);
     if (e.flow_credits > 0) usageParts.push(`${e.flow_credits} 积分`);
     if (e.provider === 'cache') {
-      usageParts.push(e.saved_usd > 0 ? `结果缓存命中（省 ${usd(e.saved_usd)}）` : '结果缓存命中');
+      usageParts.push(e.saved_usd > 0 ? `缓存省 ${usd(e.saved_usd)}` : '缓存命中');
     } else if (e.input_tokens || e.output_tokens) {
       const cacheNote = e.cached_input_tokens > 0 ? `（含缓存 ${fmtNum(e.cached_input_tokens)}）` : '';
       usageParts.push(`${fmtNum(e.input_tokens)}/${fmtNum(e.output_tokens)} tok${cacheNote}`);
     }
+    const lat = fmtLatency(e);
+    const mTd = tx('td', '', 'mOnly');
+    const mTop = tx('div', '', 'mTop');
+    const mMain = tx('div', '', 'mMain');
+    mMain.append(
+      tx('span', ACTION_LABELS[e.action] || e.action, 'mAct'),
+      tx('span', `${shortModel(e.provider, e.model)}${e.key_label && e.key_label !== e.provider ? ' · ' + e.key_label : ''}`, 'mMod')
+    );
+    mTop.append(mMain, tx('span', usd(e.cost_usd), 'mCost'));
+    const mSubParts = [fmtTime(e.ts).slice(6)];
+    if (lat !== '-') mSubParts.push(lat.replace('首字 ', '首 '));
+    if (usageParts.length) mSubParts.push(usageParts.join(' · '));
+    if (!selectedActor && e.actor) mSubParts.push(e.actor);
+    mTd.append(mTop, tx('div', mSubParts.join(' · '), 'mSub'));
     tr.append(
       tx('td', fmtTime(e.ts)),
       tx('td', e.actor),
       tx('td', ACTION_LABELS[e.action] || e.action),
       tx('td', `${e.provider} / ${e.model}`),
       tx('td', e.key_label || '-'),
-      tx('td', fmtLatency(e), 'num'),
+      tx('td', lat, 'num'),
       tx('td', usageParts.join(' · ') || '-', 'num'),
-      tx('td', usd(e.cost_usd), 'num costCell')
+      tx('td', usd(e.cost_usd), 'num costCell'),
+      mTd
     );
     return tr;
   }));
+  if (moreBtn) {
+    const rem = lastEvents.length - shown.length;
+    moreBtn.hidden = rem <= 0;
+    if (rem > 0) {
+      moreBtn.textContent = `展开更多流水（剩余 ${rem} 条）`;
+      moreBtn.onclick = () => { eventsLimit += 30; renderEvents(lastEvents); };
+    }
+  }
 }
 
 function renderPricing(items) {
@@ -324,9 +388,9 @@ async function loadUsage() {
     const flow = data.flow || {};
     const accts = Array.isArray(flow.accounts) ? flow.accounts.filter(a => a.online) : [];
     const flowPart = flow.online
-      ? `Flow 在线（${accts.length || 1} 账号${Number.isFinite(flow.credits) ? ' · 剩 ' + fmtNum(flow.credits) + ' 积分' : ''}）`
+      ? `Flow ${accts.length || 1} 账号${Number.isFinite(flow.credits) ? ' · 剩 ' + fmtNum(flow.credits) + ' 积分' : ''}`
       : 'Flow 离线';
-    $('flowSummary').textContent = `${flowPart} · 更新于 ${fmtTime(Math.floor(Date.now() / 1000))}`;
+    $('flowSummary').textContent = `${flowPart} · ${fmtTime(Math.floor(Date.now() / 1000)).slice(6, 11)}`;
     renderKpis(data);
     renderDailyChart(data.daily || []);
     renderKeys(data.by_key || []);
@@ -371,18 +435,21 @@ $('rangePills').onclick = e => {
   if (!b) return;
   currentDays = Number(b.dataset.days);
   selectedDay = '';
+  eventsLimit = defaultEventsLimit();
   syncFilterUI();
   loadUsage();
 };
 
 $('dayInput').onchange = e => {
   selectedDay = e.target.value || '';
+  eventsLimit = defaultEventsLimit();
   syncFilterUI();
   loadUsage();
 };
 
 $('clearActorBtn').onclick = () => {
   selectedActor = '';
+  eventsLimit = defaultEventsLimit();
   syncFilterUI();
   loadUsage();
 };
