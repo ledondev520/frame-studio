@@ -7,6 +7,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -588,4 +589,39 @@ def handle_json_http(handler, path, d, db_fn, fail_fn, throttle_fn, valid_origin
         except Exception:
             pass
         return handler.send(200, out)
+    if path == '/api/cockpit/notes' and handler.command in ('GET', 'POST'):
+        if handler.command == 'POST' and not valid_origin_fn(handler.headers.get('Origin')):
+            fail_fn(403, '来源不匹配')
+        with db_fn() as c:
+            handler.session(c)
+            c.execute(
+                'CREATE TABLE IF NOT EXISTS cockpit_notes ('
+                'k TEXT PRIMARY KEY, data TEXT NOT NULL, updated INTEGER NOT NULL)'
+            )
+            if handler.command == 'GET':
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
+                key = str((qs.get('k') or [''])[0]).strip()
+                if not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', key):
+                    fail_fn(400, '无效的笔记标识')
+                row = c.execute('SELECT data, updated FROM cockpit_notes WHERE k=?', (key,)).fetchone()
+                if not row:
+                    return handler.send(200, {'ok': True, 'key': key, 'data': None, 'updated': 0})
+                try:
+                    parsed = json.loads(row['data'])
+                except Exception:
+                    parsed = None
+                return handler.send(200, {'ok': True, 'key': key, 'data': parsed, 'updated': int(row['updated'] or 0)})
+            key = str(d.get('key') or '').strip()
+            if not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', key):
+                fail_fn(400, '无效的笔记标识')
+            raw_json = json.dumps(d.get('data'), ensure_ascii=False)
+            if len(raw_json.encode('utf-8')) > 32768:
+                fail_fn(400, '保存内容过长（上限 32KB）')
+            ts = int(time.time())
+            c.execute(
+                'INSERT INTO cockpit_notes(k, data, updated) VALUES(?,?,?) '
+                'ON CONFLICT(k) DO UPDATE SET data=excluded.data, updated=excluded.updated',
+                (key, raw_json, ts),
+            )
+        return handler.send(200, {'ok': True, 'key': key, 'updated': ts})
     return None

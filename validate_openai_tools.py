@@ -137,6 +137,7 @@ def test_http_owner_gating():
             for ep, payload, ctype in (
                 ('/api/realtime/token', b'{"mode":"interview"}', 'application/json'),
                 ('/api/interview/turn', b'{"messages":[]}', 'application/json'),
+                ('/api/cockpit/notes', b'{"key":"aia1125_intro","data":{"beats":["a","b","c"]}}', 'application/json'),
                 ('/api/tts', b'{"text":"hi"}', 'application/json'),
                 ('/api/transcribe', b'FAKEWAV', 'audio/wav'),
             ):

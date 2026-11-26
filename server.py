@@ -759,7 +759,7 @@ class Handler(BaseHTTPRequestHandler):
      return self.send(200,blob,'text/csv; charset=utf-8',{'Content-Disposition':f'attachment; filename="{fname}"'})
     out={**usage_ledger.summary(c,days=days,day=day_q,actor=actor_q),'flow':flow_state(c,public=False)}
    return self.send(200,out)
-  if p in ('/api/tts','/api/realtime/token','/api/voice/status','/api/interview/turn'):
+  if p in ('/api/tts','/api/realtime/token','/api/voice/status','/api/interview/turn','/api/cockpit/notes'):
    handled=openai_tools.handle_json_http(self,p,d,db,fail,_throttle,valid_origin,MAX_IP_DIRECTOR,usage_ledger)
    if handled is not None:return handled
   extra_hdr=None
