@@ -523,6 +523,11 @@ function buildJobCard(j) {
       actions.append(pb);
     }
 
+    if (typeof packagerBtnForJob === 'function') {
+      const pkgBtn = packagerBtnForJob(j);
+      if (pkgBtn) actions.append(pkgBtn);
+    }
+
     const busy = rerunningJobs.has(j.id);
     const rb = tx('button', busy ? L('提交中…', 'Sending…') : L('重试', 'Retry'), 'actBtn');
     rb.type = 'button';
@@ -830,6 +835,8 @@ async function refresh(first = false) {
       if (current) renderPreview(current);
     }
     if (first) $('submit').disabled = false;
+    const needPackSync = first || prev !== role || (typeof hasActivePackJobs === 'function' && hasActivePackJobs());
+    if (typeof syncPackagerState === 'function' && needPackSync) syncPackagerState(first || prev !== role);
   } catch {
     if (first) {
       if (!topics.length) topics = [newTopic(localRead('draft', null) || {})];

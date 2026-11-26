@@ -357,6 +357,7 @@ function applyLang(next, persist = true) {
     const cur = findJobById(previewJob);
     if (cur) syncPreviewChrome(cur);
   }
+  if (typeof refreshPackagerI18n === 'function') refreshPackagerI18n();
 }
 
 const stateLabel = st => ({

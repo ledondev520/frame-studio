@@ -63,6 +63,11 @@ document.addEventListener('keydown', e => {
     closePreview();
     return;
   }
+  if (typeof isPackagerOpen === 'function' && isPackagerOpen()) {
+    e.preventDefault();
+    closePackagerModal();
+    return;
+  }
   if (trayOpen) {
     trayOpen = false;
     renderTopicTray();
