@@ -148,7 +148,7 @@ def run():
             ev_cache = next((x for x in usage_after['events'] if x['actor'] == '198.51.100.99' and x['provider'] == 'cache'), None)
             assert ev_cache and ev_cache['cost_usd'] == 0.0 and ev_cache['saved_usd'] == 0.0186, ev_cache
             # Sticky Gemini key order stays pinned to primary until cooled down on 429, preserving per-project implicit cache.
-            import imgapi
+            import imgapi, inspire_fast
             with patch.object(imgapi, 'gemini_keys', return_value=[('primary', 'k1'), ('key2', 'k2')]):
                 imgapi._gemini_cool.clear()
                 assert [l for l, _ in imgapi.sticky_gemini_keys()] == ['primary', 'key2']
@@ -156,11 +156,69 @@ def run():
                 imgapi.cool_gemini_key('primary', 60)
                 assert [l for l, _ in imgapi.sticky_gemini_keys()] == ['key2', 'primary']
                 imgapi._gemini_cool.clear()
+
+            # Cancelled 6-way race branches record partial SSE usageMetadata (or input estimate) as inspire_hedge without inflating inspires count.
+            import io, time as _t
+            n_idx = [0]
+            n_lock = threading.Lock()
+            class _FakeResp:
+                def __init__(self, lines, delay=0.0):
+                    self._lines, self._delay, self._closed = list(lines), delay, False
+                def __enter__(self): return self
+                def __exit__(self, *a): self.close()
+                def close(self): self._closed = True
+                def read(self): return b''.join(self._lines)
+                def __iter__(self):
+                    for l in self._lines:
+                        if self._closed: return
+                        if self._delay: _t.sleep(self._delay)
+                        if self._closed: return
+                        yield l
+            def _race_open(req, timeout=30):
+                if 'gemini-3.8-flash' in req.full_url:
+                    ev = {'candidates': [{'finishReason': 'STOP', 'content': {'parts': [{'text': json.dumps(
+                        {'topic_title': '赛马测试', 'diagnosis': '诊断', 'style_anchor': '9:16', 'image_prompt': '图', 'video_prompt': '片'}, ensure_ascii=False)}]}}],
+                        'usageMetadata': {'promptTokenCount': 100, 'candidatesTokenCount': 50}}
+                    return _FakeResp([json.dumps(ev).encode()])
+                with n_lock:
+                    idx = n_idx[0]; n_idx[0] += 1
+                if idx < 3:
+                    raw = json.dumps({'tag': f'角{idx}', 'title': f'胜{idx}', 'slug': f'win-{idx}', 'why_unexpected': '反差',
+                                      'visual_metaphor': f'画面{idx}', 'hook_line': '金句', 'recommended_seconds': 15}, ensure_ascii=False)
+                    ev = {'candidates': [{'finishReason': 'STOP', 'content': {'parts': [{'text': raw}]}}],
+                          'usageMetadata': {'promptTokenCount': 700, 'candidatesTokenCount': 250, 'thoughtsTokenCount': 1000}}
+                    return _FakeResp([b'data: ' + json.dumps(ev, ensure_ascii=False).encode() + b'\n\n'], delay=0.06)
+                # Losers: idx=3,4 emit partial thought chunk with real usageMetadata before being cancelled; idx=5 stalls pre-chunk.
+                if idx < 5:
+                    ev_t = {'candidates': [{'content': {'parts': [{'text': '思考中', 'thought': True}]}}],
+                            'usageMetadata': {'promptTokenCount': 700, 'thoughtsTokenCount': 1200}}
+                    line = b'data: ' + json.dumps(ev_t, ensure_ascii=False).encode() + b'\n\n'
+                    return _FakeResp([line] + [line] * 20, delay=0.025)
+                return _FakeResp([b'data: {"candidates":[{"content":{"parts":[{"text":"late","thought":true}]}}]}\n\n'] * 20, delay=0.25)
+            class _H:
+                def __init__(self): self.wfile = io.BytesIO(); self.close_connection = False
+                def send_response(self, c): pass
+                def send_header(self, k, v): pass
+                def end_headers(self): pass
+            with patch.object(imgapi, 'sticky_gemini_keys', return_value=[('primary', 'k1'), ('key2', 'k2'), ('key3', 'k3'), ('key4', 'k4')]), \
+                 patch('urllib.request.urlopen', side_effect=_race_open):
+                inspire_fast.stream_inspire(_H(), {'brief': '赛马计费核验', 'aspect': 'portrait', 'lang': 'zh'},
+                                            server.KEYS, server.DATA, server.db, server.fail, server.pack, server.Problem,
+                                            lambda *a: None, None, '198.51.100.77', _t.monotonic())
+            _t.sleep(0.35)
+            with server.db() as c:
+                h_rows = c.execute("SELECT input_tokens, output_tokens, cost_usd FROM usage_events WHERE client_ip='198.51.100.77' AND action='inspire_hedge'").fetchall()
+                w_rows = c.execute("SELECT cost_usd FROM usage_events WHERE client_ip='198.51.100.77' AND action='inspire'").fetchall()
+                s_rec = next(x for x in ul.summary(c, days=7)['by_actor'] if x['actor'] == '198.51.100.77')
+            assert len(w_rows) == 3 and len(h_rows) == 3, (len(w_rows), len(h_rows))
+            assert sum(1 for r in h_rows if r['output_tokens'] == 1200 and r['input_tokens'] == 700) >= 2, [dict(r) for r in h_rows]
+            assert all(r['input_tokens'] > 0 and r['cost_usd'] > 0 for r in h_rows), [dict(r) for r in h_rows]
+            assert s_rec['inspires'] == 3 and s_rec['cost_usd'] > sum(r['cost_usd'] for r in w_rows) + 0.035, s_rec
         finally:
             http.shutdown()
             http.server_close()
 
-    print('PASS usage ledger, USD pricing, PBKDF2 admin auth, guest isolation, CSV export, inspire metering & visitor->user claim')
+    print('PASS usage ledger, USD pricing, PBKDF2 admin auth, guest isolation, CSV export, inspire & hedge metering, visitor->user claim')
 
 
 if __name__ == '__main__':

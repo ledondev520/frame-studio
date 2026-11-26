@@ -14,6 +14,7 @@ const ACTION_LABELS = {
   render_video: '生成视频',
   render_image: '生成图片',
   inspire: '创意发散',
+  inspire_hedge: '赛马取消(估)',
   inspire_fast: '快速诊断',
   inspire_prompts: '补全提示词',
   plan_video: '视频分镜',

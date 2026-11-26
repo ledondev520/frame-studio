@@ -436,9 +436,11 @@ def _stream_single_direction(slot_idx, arch_zh, arch_en, arch_desc, d, keys, ima
     if existing:
         ctx['避免重复的已有方向标题'] = existing
 
+    ctx_json = json.dumps(ctx, ensure_ascii=False)
+    est_in_tok = max(1, (len(sys_prompt) + len(ctx_json)) // 2 + len(image_parts) * 258)
     body = {
         'systemInstruction': {'parts': [{'text': sys_prompt}]},
-        'contents': [{'role': 'user', 'parts': [*image_parts, {'text': json.dumps(ctx, ensure_ascii=False)}]}],
+        'contents': [{'role': 'user', 'parts': [*image_parts, {'text': ctx_json}]}],
         'generationConfig': {
             'maxOutputTokens': 8192,
             'temperature': 0.85,
@@ -486,6 +488,21 @@ def _stream_single_direction(slot_idx, arch_zh, arch_en, arch_desc, d, keys, ima
     payload = json.dumps(body).encode()
     raw = ''
     usage_rec = None
+    sent_label = None
+    last_meta = {}
+
+    def _make_usage(lbl, m, fallback_in=False):
+        m = m if isinstance(m, dict) else {}
+        in_tok = int(m.get('promptTokenCount') or 0) or (est_in_tok if fallback_in else 0)
+        cached_tok = min(in_tok, max(0, int(m.get('cachedContentTokenCount') or 0)))
+        out_tok = int(m.get('candidatesTokenCount') or 0) + int(m.get('thoughtsTokenCount') or 0)
+        el_ms = max(1, int((time.monotonic() - t0) * 1000))
+        tf_ms = first_thought_ms if first_thought_ms is not None else (first_partial_ms or (0 if fallback_in else el_ms))
+        return {
+            'provider': 'gemini', 'model': director.INSPIRE_MODEL, 'key_label': lbl,
+            'input_tokens': in_tok, 'cached_input_tokens': cached_tok, 'output_tokens': out_tok,
+            'elapsed_ms': el_ms, 'ttft_ms': tf_ms,
+        }
 
     for label, gkey in key_order:
         if cancel_ev.is_set():
@@ -493,34 +510,39 @@ def _stream_single_direction(slot_idx, arch_zh, arch_en, arch_desc, d, keys, ima
         url = f'{imgapi.GEMINI_BASE}/models/{director.INSPIRE_MODEL}:streamGenerateContent?alt=sse'
         req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json', 'x-goog-api-key': gkey})
         meta = {}
+        sent_label = label
+        last_meta = meta
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 if not register_resp(r):
-                    return None, None
+                    return None, _make_usage(label, meta, fallback_in=True)
                 raw = director._stream_sse(r, _on_raw, _on_thought, usage_out=meta, cancel_ev=cancel_ev)
             if cancel_ev.is_set():
-                return None, None
+                return None, _make_usage(label, meta, fallback_in=True)
             usage_rec = ('gemini', director.INSPIRE_MODEL, label, meta)
             break
         except urllib.error.HTTPError as e:
             if cancel_ev.is_set():
-                return None, None
+                return None, _make_usage(label, meta, fallback_in=True)
+            sent_label = None
             if e.code in (401, 403, 429, 500, 502, 503, 504):
                 imgapi.cool_gemini_key(label, 300 if e.code in (401, 403) else (60 if e.code == 429 else 20))
                 continue
             break
         except (director.StreamTransientError, TimeoutError, urllib.error.URLError, OSError, ValueError):
             if cancel_ev.is_set():
-                return None, None
+                return None, _make_usage(label, meta, fallback_in=True)
+            sent_label = None
             imgapi.cool_gemini_key(label, 20)
             continue
         except Exception:
             if cancel_ev.is_set():
-                return None, None
+                return None, _make_usage(label, meta, fallback_in=True)
+            sent_label = None
             continue
 
     if not raw or cancel_ev.is_set():
-        return None, None
+        return (None, _make_usage(sent_label, last_meta, fallback_in=True)) if (cancel_ev.is_set() and sent_label) else (None, None)
     try:
         obj = json.loads(raw)
     except ValueError:
@@ -541,22 +563,9 @@ def _stream_single_direction(slot_idx, arch_zh, arch_en, arch_desc, d, keys, ima
         'image_prompt': '',
         'video_prompt': '',
     }
-    el_ms = max(1, int((time.monotonic() - t0) * 1000))
-    tf_ms = first_thought_ms if first_thought_ms is not None else (first_partial_ms or el_ms)
-    u_dict = None
-    if usage_rec:
-        prov, mod, lbl, m = usage_rec
-        m = m if isinstance(m, dict) else {}
-        in_tok = int(m.get('promptTokenCount') or 0)
-        cached_tok = min(in_tok, max(0, int(m.get('cachedContentTokenCount') or 0)))
-        out_tok = int(m.get('candidatesTokenCount') or 0) + int(m.get('thoughtsTokenCount') or 0)
-        u_dict = {
-            'provider': prov, 'model': mod, 'key_label': lbl,
-            'input_tokens': in_tok, 'cached_input_tokens': cached_tok, 'output_tokens': out_tok,
-            'elapsed_ms': el_ms, 'ttft_ms': tf_ms,
-        }
-    on_partial(slot_idx, item, True, u_dict)
-    return item, u_dict
+    u_dict = _make_usage(usage_rec[2], usage_rec[3]) if usage_rec else None
+    accepted = on_partial(slot_idx, item, True, u_dict)
+    return (item, None) if accepted else (None, u_dict)
 
 
 def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, vis_log, req_ip, t_insp, cache_key=None, cache_ttl=1200):
@@ -760,7 +769,7 @@ def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, 
                 if is_winner_3:
                     cancel_losers()
                     done_3_ev.set()
-                    return
+                    return True
 
                 if should_emit_partial and snap_payload:
                     event({'type': 'partial', 'data': snap_payload})
@@ -774,18 +783,23 @@ def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, 
                                 else f'已完成 {done_cnt}/{TARGET_WINNERS} 个破局方向，其余高速收尾中…'
                             ),
                         })
+                return should_prefetch
 
             key_rot = _next_rot(n_keys)
             def keys_for(i):
                 start_k = (key_rot + i) % n_keys
                 return gkeys[start_k:] + gkeys[:start_k]
 
+            # shortcut: Flash 2-way hedge losers (~$0.006/round) not metered here; add if Flash cost grows.
             def _worker(i, arch_zh, arch_en, arch_desc):
                 try:
-                    _stream_single_direction(
+                    _, hedge_u = _stream_single_direction(
                         i, arch_zh, arch_en, arch_desc, d, keys, image_parts, keys_for(i),
                         cancel_ev, register_resp, on_worker_thought, on_worker_partial,
                     )
+                    if hedge_u:
+                        with db() as c:
+                            usage_ledger.record(c, action='inspire_hedge', visitor=vis_log, client_ip=req_ip, **hedge_u)
                 except Exception:
                     pass
                 finally:
