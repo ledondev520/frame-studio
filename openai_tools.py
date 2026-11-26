@@ -18,6 +18,8 @@ TRANSCRIBE_FALLBACK_MODEL = os.environ.get('H3_OPENAI_TRANSCRIBE_FALLBACK', 'gpt
 REALTIME_MODEL = os.environ.get('H3_OPENAI_REALTIME_MODEL', 'gpt-realtime-2.1')
 REALTIME_TRANSCRIBE_MODEL = os.environ.get('H3_OPENAI_REALTIME_TRANSCRIBE_MODEL', 'gpt-transcribe')
 REALTIME_TRANSLATE_MODEL = os.environ.get('H3_OPENAI_REALTIME_TRANSLATE_MODEL', 'gpt-realtime-translate')
+INTERVIEW_BRAIN_MODEL = os.environ.get('H3_OPENAI_INTERVIEW_MODEL', 'gpt-6.2-astra')
+INTERVIEW_BRAIN_FALLBACK = os.environ.get('H3_OPENAI_INTERVIEW_FALLBACK', 'gpt-5.6-terra')
 
 TTS_VOICES = ('nova', 'alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'onyx', 'sage', 'shimmer', 'verse', 'marin', 'cedar')
 REALTIME_VOICES = ('marin', 'cedar', 'alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse')
@@ -26,6 +28,8 @@ TTS_STYLES = {
     'cinematic': '请用克制、低沉、有电影感与画面呼吸感的叙事旁白朗读，停顿自然，情绪内敛高级。',
     'casual': '请用自然、松弛、像朋友面对面聊天的标准中文普通话口语朗读，不要有外国口音。',
     'english': 'Speak in natural, polished commercial voiceover English with warm studio presence and crisp pacing.',
+    'interviewer_zh': '请用标准、自然、干练的中国大陆普通话朗读，北京/上海一线互联网高管日常面试口语，严禁台湾腔和播音腔，停顿自然。',
+    'interviewer_en': 'Speak as a sharp, senior global tech hiring manager in crisp, natural conversational English.',
 }
 MAX_AUDIO_BYTES = 15 * 1024 * 1024
 
@@ -80,7 +84,7 @@ def _request_raw(url, data, ctype='application/json', timeout=60):
     raise imgapi.Failed('；'.join(notes) or 'OpenAI 请求失败')
 
 
-def tts(text, style='commercial', voice='nova'):
+def tts(text, style='commercial', voice='nova', speed=None):
     clean = str(text or '').strip()[:1500]
     if not clean:
         raise ValueError('请输入需要合成的旁白文字')
@@ -93,6 +97,11 @@ def tts(text, style='commercial', voice='nova'):
         'response_format': 'mp3',
         'instructions': TTS_STYLES[st],
     }
+    if speed is not None:
+        try:
+            payload['speed'] = round(max(0.85, min(1.35, float(speed))), 2)
+        except (TypeError, ValueError):
+            pass
     raw, _, label = _request_raw(
         imgapi.OPENAI_BASE + '/audio/speech',
         json.dumps(payload, ensure_ascii=False).encode('utf-8'),
@@ -101,15 +110,22 @@ def tts(text, style='commercial', voice='nova'):
     return raw, {'provider': 'openai', 'model': TTS_MODEL, 'key_label': label, 'chars': len(clean)}
 
 
-def _build_transcribe_multipart(audio_bytes, filename, model_name, diarize):
+def _build_transcribe_multipart(audio_bytes, filename, model_name, diarize, language='', prompt=''):
     boundary = f'----H3Audio{uuid.uuid4().hex}'
     safe_name = re.sub(r'[^A-Za-z0-9._-]+', '_', os.path.basename(filename or 'audio.mp3'))[:80] or 'audio.mp3'
-    mime = mimetypes.guess_type(safe_name)[0] or 'audio/mpeg'
+    ext = os.path.splitext(safe_name)[1].lower()
+    mime = {'.m4a': 'audio/mp4', '.mp4': 'audio/mp4', '.webm': 'audio/webm', '.ogg': 'audio/ogg', '.wav': 'audio/wav'}.get(ext) or mimetypes.guess_type(safe_name)[0] or 'audio/mpeg'
     fields = [('model', model_name)]
     if diarize:
         fields.extend([('response_format', 'diarized_json'), ('chunking_strategy', 'auto')])
     else:
         fields.append(('response_format', 'json'))
+    lang_clean = str(language or '').strip().lower()
+    if lang_clean in ('zh', 'en'):
+        fields.append(('language', lang_clean))
+    pr_clean = str(prompt or '').strip()[:400]
+    if pr_clean and not diarize:
+        fields.append(('prompt', pr_clean))
     parts = [
         f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode('utf-8')
         for k, v in fields
@@ -145,7 +161,7 @@ def _format_diarized_segments(segments):
     return '\n'.join(f'[发言人 {spk}] {txt}' for spk, txt in lines), len(speaker_map)
 
 
-def transcribe(audio_bytes, filename='audio.mp3', diarize=True):
+def transcribe(audio_bytes, filename='audio.mp3', diarize=True, language='', prompt=''):
     if not audio_bytes:
         raise ValueError('音频文件为空')
     if len(audio_bytes) > MAX_AUDIO_BYTES:
@@ -153,7 +169,7 @@ def transcribe(audio_bytes, filename='audio.mp3', diarize=True):
     attempts = [(DIARIZE_MODEL, True), (TRANSCRIBE_FALLBACK_MODEL, False)] if diarize else [(TRANSCRIBE_FALLBACK_MODEL, False)]
     last_err = None
     for model_name, use_diarize in attempts:
-        body, ctype = _build_transcribe_multipart(audio_bytes, filename, model_name, use_diarize)
+        body, ctype = _build_transcribe_multipart(audio_bytes, filename, model_name, use_diarize, language=language, prompt=prompt)
         try:
             raw, _, label = _request_raw(imgapi.OPENAI_BASE + '/audio/transcriptions', body, ctype=ctype, timeout=120)
             obj = json.loads(raw.decode('utf-8', 'ignore'))
@@ -287,6 +303,70 @@ def realtime_client_secret(mode='interview', voice='marin', context='', directio
     }
 
 
+
+def interview_turn(instructions='', messages=None, critique=False, brain=''):
+    """High-reasoning text turn for walkie-talkie mock interview (gpt-6.2-astra -> gpt-5.6-terra fallback)."""
+    sys_ins = str(instructions or '').strip()[:8000]
+    if not sys_ins:
+        sys_ins = '你是一位资深一线互联网 L4 面试官，只用标准中国大陆普通话、干练口语回复，一次只问一个尖锐问题。'
+    chat_msgs = [{'role': 'system', 'content': sys_ins}]
+    for item in (messages or [])[-24:]:
+        if not isinstance(item, dict):
+            continue
+        role = item.get('role')
+        txt = str(item.get('content') or '').strip()[:3000]
+        if role in ('user', 'assistant') and txt:
+            chat_msgs.append({'role': role, 'content': txt})
+    if critique:
+        chat_msgs.append({
+            'role': 'user',
+            'content': '请先暂停追问，切换为 L4 面试教练，用简洁口语给我刚才的回答打分（1-10），指出 1-2 个最致命的扣分点或数字/红线隐患，并直接示范一段 30 秒内更强的 L4 改写说法（不要用 Markdown 符号或星号，方便直接朗读）。',
+        })
+    elif len(chat_msgs) == 1:
+        chat_msgs.append({
+            'role': 'user',
+            'content': '请用标准中国大陆普通话直接开始这场模拟面试，一句简短问好后抛出第一个核心问题（纯口语，不要用 Markdown 符号，控制在 80 字以内）。',
+        })
+    primary = str(brain or '').strip()
+    if primary not in (INTERVIEW_BRAIN_MODEL, INTERVIEW_BRAIN_FALLBACK, 'gpt-6.2-sol', 'gpt-5.4'):
+        primary = INTERVIEW_BRAIN_MODEL
+    models = [primary] + ([INTERVIEW_BRAIN_FALLBACK] if primary != INTERVIEW_BRAIN_FALLBACK else [])
+    last_err = None
+    for model_name in models:
+        payload = {
+            'model': model_name,
+            'messages': chat_msgs,
+            'reasoning_effort': 'low',
+            'max_completion_tokens': 1400,
+        }
+        try:
+            raw, _, label = _request_raw(
+                imgapi.OPENAI_BASE + '/chat/completions',
+                json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+                timeout=45,
+            )
+            obj = json.loads(raw.decode('utf-8', 'ignore'))
+            msg = ((obj.get('choices') or [{}])[0].get('message') or {})
+            reply = str(msg.get('content') or '').strip()
+            if not reply:
+                last_err = imgapi.Failed(f'{model_name} 返回空内容')
+                continue
+            u = obj.get('usage') or {}
+            return {
+                'ok': True,
+                'reply': reply,
+                'model': model_name,
+                'key_label': label,
+                'usage': {
+                    'input_tokens': int(u.get('prompt_tokens') or 0),
+                    'output_tokens': int(u.get('completion_tokens') or 0),
+                },
+            }
+        except Exception as e:
+            last_err = e
+            continue
+    raise last_err or imgapi.Failed('面试大脑回复失败')
+
 def pool_status(now_dt=None):
     """Masked OpenAI dual-key order & remaining days until reset (never exposes secrets)."""
     dt = now_dt or datetime.now(timezone(timedelta(hours=8)))
@@ -336,6 +416,8 @@ def _extract_uploaded_audio(handler, fail_fn):
             fail_fn(400, '缺少 multipart boundary')
         bnd = ('--' + m.group(1).strip('"')).encode('ascii', 'ignore')
         file_bytes = None
+        lang = ''
+        prompt = ''
         for part in raw.split(bnd)[1:]:
             if part.startswith(b'--') or b'\r\n\r\n' not in part:
                 continue
@@ -354,12 +436,17 @@ def _extract_uploaded_audio(handler, fail_fn):
                 file_bytes = body_b
             elif field == 'diarize':
                 diarize = body_b.decode('utf-8', 'ignore').strip().lower() not in ('0', 'false', 'no')
+            elif field == 'language':
+                lang = body_b.decode('utf-8', 'ignore').strip().lower()
+            elif field == 'prompt':
+                prompt = body_b.decode('utf-8', 'ignore').strip()[:400]
         if not file_bytes:
             fail_fn(400, '未上传音频文件')
-        return file_bytes, fname, diarize
+        return file_bytes, fname, diarize, lang, prompt
     fname = handler.headers.get('X-Filename') or 'audio.mp3'
     diarize = (handler.headers.get('X-Diarize') or '1').strip().lower() not in ('0', 'false', 'no')
-    return raw, fname, diarize
+    lang = (handler.headers.get('X-Language') or '').strip().lower()
+    return raw, fname, diarize, lang, ''
 
 
 def handle_transcribe_http(handler, db_fn, fail_fn, throttle_fn, valid_origin_fn, max_uploads, usage_mod):
@@ -368,10 +455,10 @@ def handle_transcribe_http(handler, db_fn, fail_fn, throttle_fn, valid_origin_fn
     req_ip = handler.headers.get('X-Real-IP') or handler.client_address[0]
     with db_fn() as c:
         handler.session(c)
-    audio_bytes, fname, diarize = _extract_uploaded_audio(handler, fail_fn)
+    audio_bytes, fname, diarize, lang, prompt = _extract_uploaded_audio(handler, fail_fn)
     t0 = time.monotonic()
     try:
-        res = transcribe(audio_bytes, fname, diarize=diarize)
+        res = transcribe(audio_bytes, fname, diarize=diarize, language=lang, prompt=prompt)
     except (ValueError, imgapi.Unavailable) as e:
         fail_fn(400 if isinstance(e, ValueError) else 503, str(e))
     except imgapi.Failed as e:
@@ -404,7 +491,7 @@ def handle_json_http(handler, path, d, db_fn, fail_fn, throttle_fn, valid_origin
             handler.session(c)
         t0 = time.monotonic()
         try:
-            mp3, u = tts(d.get('text', ''), style=d.get('style', 'commercial'), voice=d.get('voice', 'nova'))
+            mp3, u = tts(d.get('text', ''), style=d.get('style', 'commercial'), voice=d.get('voice', 'nova'), speed=d.get('speed'))
         except (ValueError, imgapi.Unavailable) as e:
             fail_fn(400 if isinstance(e, ValueError) else 503, str(e))
         except imgapi.Failed as e:
@@ -462,6 +549,40 @@ def handle_json_http(handler, path, d, db_fn, fail_fn, throttle_fn, valid_origin
                     model=out.get('model') or REALTIME_MODEL,
                     key_label=out.get('key_label') or 'primary',
                     client_ip=req_ip,
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                )
+        except Exception:
+            pass
+        return handler.send(200, out)
+    if path == '/api/interview/turn' and handler.command == 'POST':
+        if not valid_origin_fn(handler.headers.get('Origin')):
+            fail_fn(403, '来源不匹配')
+        with db_fn() as c:
+            handler.session(c)
+        t0 = time.monotonic()
+        try:
+            out = interview_turn(
+                instructions=d.get('instructions', ''),
+                messages=d.get('messages') if isinstance(d.get('messages'), list) else [],
+                critique=bool(d.get('critique')),
+                brain=d.get('brain', ''),
+            )
+        except imgapi.Unavailable as e:
+            fail_fn(503, str(e))
+        except imgapi.Failed as e:
+            fail_fn(502, f'面试大脑回复失败：{e}')
+        u = out.pop('usage', None) or {}
+        try:
+            with db_fn() as c:
+                usage_mod.record(
+                    c,
+                    action='interview',
+                    provider='openai',
+                    model=out.get('model') or INTERVIEW_BRAIN_MODEL,
+                    key_label=out.get('key_label') or 'primary',
+                    client_ip=req_ip,
+                    input_tokens=u.get('input_tokens') or 0,
+                    output_tokens=u.get('output_tokens') or 0,
                     elapsed_ms=int((time.monotonic() - t0) * 1000),
                 )
         except Exception:

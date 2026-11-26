@@ -56,6 +56,11 @@ def test_unit_tools():
                     ],
                     'usage': {'input_tokens': 20, 'output_tokens': 30},
                 })
+            if req.full_url.endswith('/chat/completions'):
+                return _Resp({
+                    'choices': [{'message': {'content': '你的 98.5% 正确率是用独立盲抽标定的，还是跟原人审算一致率？'}}],
+                    'usage': {'prompt_tokens': 120, 'completion_tokens': 40},
+                })
             if req.full_url.endswith('/realtime/client_secrets'):
                 body = json.loads(req.data.decode('utf-8'))
                 return _Resp({
@@ -97,6 +102,10 @@ def test_unit_tools():
         last_body2 = json.loads(seen[-1][2].decode('utf-8'))
         assert last_body2['session']['audio']['input']['turn_detection']['type'] == 'semantic_vad'
 
+        iv = openai_tools.interview_turn(instructions='L4_PROMPT', messages=[{'role': 'user', 'content': '我做了 ARK 65%'}])
+        assert iv['ok'] and iv['model'] == openai_tools.INTERVIEW_BRAIN_MODEL and '98.5%' in iv['reply']
+        mp3_fast, _ = openai_tools.tts('测试朗读', style='interviewer_zh', voice='marin', speed=1.15)
+        assert mp3_fast == b'ID3FAKE_MP3_BYTES'
         st = openai_tools.pool_status()
         assert st['count'] == 2 and 'sk-backup-ok-1234567890' not in json.dumps(st)
     finally:
@@ -127,6 +136,7 @@ def test_http_owner_gating():
                 assert r.status == 200 and '实时语音' in r.read().decode('utf-8')
             for ep, payload, ctype in (
                 ('/api/realtime/token', b'{"mode":"interview"}', 'application/json'),
+                ('/api/interview/turn', b'{"messages":[]}', 'application/json'),
                 ('/api/tts', b'{"text":"hi"}', 'application/json'),
                 ('/api/transcribe', b'FAKEWAV', 'audio/wav'),
             ):
