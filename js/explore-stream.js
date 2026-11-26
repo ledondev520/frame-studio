@@ -501,13 +501,15 @@ async function batchGenerateImages() {
 function syncDirectionPromptInputs(dir) {
   const card = document.querySelector(`.angleCard[data-dir-id="${dir.id}"]`);
   if (!card) return;
-  const imgTa = card.querySelector('textarea[data-prompt-field="image"]');
-  const vidTa = card.querySelector('textarea[data-prompt-field="video"]');
-  if (imgTa && !imgTa.value.trim() && dir.image_prompt && document.activeElement !== imgTa) {
-    imgTa.value = dir.image_prompt;
+  const imgEl = card.querySelector('[data-prompt-field="image"]');
+  const vidEl = card.querySelector('[data-prompt-field="video"]');
+  if (imgEl && dir.image_prompt) {
+    imgEl.textContent = dir.image_prompt;
+    imgEl.classList.remove('isPending');
   }
-  if (vidTa && !vidTa.value.trim() && dir.video_prompt && document.activeElement !== vidTa) {
-    vidTa.value = dir.video_prompt;
+  if (vidEl && dir.video_prompt) {
+    vidEl.textContent = dir.video_prompt;
+    vidEl.classList.remove('isPending');
   }
 }
 

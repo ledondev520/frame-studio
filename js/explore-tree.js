@@ -321,33 +321,29 @@ function buildAngleCard(dir, childCount) {
   };
   fold.append(tx('summary', L('提示词与台词', 'Prompts & Line')));
   const foldBody = tx('div', '', 'anglePromptBody');
-  const hookLbl = tx('label', L('开场旁白 / 台词', 'Opening Voiceover / Line'));
-  const hookInp = document.createElement('input');
-  hookInp.type = 'text';
-  hookInp.maxLength = 400;
-  hookInp.placeholder = L('将作为开场原声旁白带入样片', 'Spoken naturally in the opening of the reel');
-  hookInp.value = dir.hook_line || '';
-  hookInp.oninput = () => {
-    dir.hook_line = hookInp.value.trim();
-    hookQuote.textContent = dir.hook_line ? L(`“${dir.hook_line}”`, `"${dir.hook_line}"`) : '';
-    hookQuote.hidden = !dir.hook_line;
-    changed();
+  const addPromptRow = (labelText, text, field, pendingText) => {
+    const item = tx('div', '', 'anglePromptItem');
+    item.append(tx('span', labelText, 'anglePromptLabel'));
+    const body = tx('p', text || pendingText || '', 'anglePromptText' + (text ? '' : ' isPending'));
+    if (field) body.dataset.promptField = field;
+    item.append(body);
+    foldBody.append(item);
   };
-  const imgLbl = tx('label', L('生图提示词', 'Image Prompt'));
-  const imgTa = document.createElement('textarea');
-  imgTa.rows = 2;
-  imgTa.dataset.promptField = 'image';
-  imgTa.placeholder = L('正在后台自动补全专业生图提示词…', 'Auto-generating production image prompt…');
-  imgTa.value = dir.image_prompt || '';
-  imgTa.oninput = () => { dir.image_prompt = imgTa.value; changed(); };
-  const vidLbl = tx('label', L('样片提示词', 'Video Prompt'));
-  const vidTa = document.createElement('textarea');
-  vidTa.rows = 2;
-  vidTa.dataset.promptField = 'video';
-  vidTa.placeholder = L('正在后台自动补全专业样片提示词…', 'Auto-generating production video prompt…');
-  vidTa.value = dir.video_prompt || '';
-  vidTa.oninput = () => { dir.video_prompt = vidTa.value; changed(); };
-  foldBody.append(hookLbl, hookInp, imgLbl, imgTa, vidLbl, vidTa);
+  if (dir.hook_line) {
+    addPromptRow(L('开场旁白 / 台词', 'Opening Voiceover / Line'), dir.hook_line);
+  }
+  addPromptRow(
+    L('生图提示词', 'Image Prompt'),
+    dir.image_prompt || '',
+    'image',
+    L('正在后台自动补全专业生图提示词…', 'Auto-generating production image prompt…')
+  );
+  addPromptRow(
+    L('样片提示词', 'Video Prompt'),
+    dir.video_prompt || '',
+    'video',
+    L('正在后台自动补全专业样片提示词…', 'Auto-generating production video prompt…')
+  );
   fold.append(foldBody);
   card.append(fold);
 

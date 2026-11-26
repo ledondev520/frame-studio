@@ -134,25 +134,31 @@
 }
 .anglePromptBody {
   display: grid;
-  gap: 6px;
+  gap: 8px;
   margin-top: 8px;
 }
-.anglePromptBody label { font-size: 11px; color: #8c9e87; }
-.anglePromptBody input,
-.anglePromptBody textarea {
-  width: 100%;
-  padding: 7px 9px;
-  border-radius: 7px;
-  border: 1px solid #2e3a2d;
-  background: #0e130e;
-  color: var(--ink);
-  font-size: 12.5px;
-  line-height: 1.5;
-  resize: vertical;
+.anglePromptItem {
+  display: grid;
+  gap: 2px;
 }
-.anglePromptBody input { resize: none; }
-.anglePromptBody input:focus,
-.anglePromptBody textarea:focus { border-color: var(--accent); outline: none; }
+.anglePromptLabel {
+  font-size: 11px;
+  color: var(--muted);
+}
+.anglePromptText {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.anglePromptText.isPending {
+  color: var(--muted);
+  font-style: italic;
+}
 .cardMedia { display: grid; grid-template-columns: repeat(auto-fill, minmax(144px, 1fr)); }
 .mediaTile {
   overflow: hidden;
@@ -421,13 +427,6 @@ html[data-theme="light"] .angleTitle { color: #162015; }
 html[data-theme="light"] .angleWhy { color: #485746; }
 html[data-theme="light"] .angleVisual { color: #232d22; }
 html[data-theme="light"] .anglePromptFold { border-top-color: #dce3d6; }
-html[data-theme="light"] .anglePromptBody label { color: #586b54; }
-html[data-theme="light"] .anglePromptBody input,
-html[data-theme="light"] .anglePromptBody textarea {
-  background: #ffffff;
-  border-color: #cad4c3;
-  color: var(--ink);
-}
 html[data-theme="light"] .mediaThumbBtn,
 html[data-theme="light"] .mediaVideoPoster {
   background: #e5eae0;
@@ -517,15 +516,11 @@ html[data-theme="light"] .starBtn:active:not(:disabled) { box-shadow: inset 0 1p
 .exploreStage,
 .angleCard { scroll-margin-top: 72px; }
 .styleAnchorRow input,
-.steerBox input,
-.anglePromptBody input,
-.anglePromptBody textarea {
+.steerBox input {
   box-shadow: inset 0 1px 3px rgba(0, 0, 0, .28);
 }
 html[data-theme="light"] .styleAnchorRow input,
-html[data-theme="light"] .steerBox input,
-html[data-theme="light"] .anglePromptBody input,
-html[data-theme="light"] .anglePromptBody textarea {
+html[data-theme="light"] .steerBox input {
   background: #ffffff;
   box-shadow: inset 0 1px 2px rgba(24, 38, 20, .06);
 }
@@ -741,15 +736,11 @@ html[data-theme="light"] .mediaPending {
   .mediaThumbBtn:hover img { transform: scale(1.04); }
 }
 .styleAnchorRow input:focus,
-.steerBox input:focus,
-.anglePromptBody input:focus,
-.anglePromptBody textarea:focus {
+.steerBox input:focus {
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, .2), 0 0 0 3px rgba(223, 244, 156, .13);
 }
 html[data-theme="light"] .styleAnchorRow input:focus,
-html[data-theme="light"] .steerBox input:focus,
-html[data-theme="light"] .anglePromptBody input:focus,
-html[data-theme="light"] .anglePromptBody textarea:focus {
+html[data-theme="light"] .steerBox input:focus {
   box-shadow: inset 0 1px 2px rgba(24, 38, 20, .05), 0 0 0 3px rgba(69, 115, 38, .14);
 }
 @media (max-width: 760px) {

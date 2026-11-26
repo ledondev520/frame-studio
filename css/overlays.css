@@ -176,7 +176,6 @@ html[data-theme="light"] .floatToast { border-color: #355029; color: #f6fbec; }
 @media (max-width: 760px), (hover: none) and (pointer: coarse) {
   .steerBox input,
   .styleAnchorRow input,
-  .anglePromptBody textarea,
   .stageBox textarea,
   input[type="text"],
   input[type="search"],
