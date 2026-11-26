@@ -458,18 +458,20 @@ function renderShotRows(container, list, isImage = false, writing = false) {
       ? L('画面描述', 'Prompt')
       : L('分镜 ' + (i + 1) + (shot.seconds ? ' · ' + shot.seconds + ' 秒' : ''), 'Shot ' + (i + 1) + (shot.seconds ? ' · ' + shot.seconds + 's' : ''));
     const head = tx('div', '', 'shotHead');
+    const promptP = tx('p', shot.prompt);
     head.append(tx('label', shotLabel));
-    if (shot.prompt) head.append(makeCopyIconBtn(() => shot.prompt, shotLabel, 13));
-    box.append(head, tx('p', shot.prompt));
+    if (shot.prompt) head.append(makeCopyIconBtn(() => shot.prompt, shotLabel, 13, promptP));
+    box.append(head, promptP);
     if (isImage && shot.h3_prompt) {
       const details = document.createElement('details');
       details.open = writing;
       const sum = tx('summary', '');
       const sumLbl = tx('span', '', 'shotSumLabel');
+      const fullP = tx('p', shot.h3_prompt);
       const fullLabel = writing ? L('正在完善', 'Refining') : L('完整描述', 'Full Prompt');
       sumLbl.append(svgIcon('chevronDown', 12, 'foldChevron'), document.createTextNode(fullLabel));
-      sum.append(sumLbl, makeCopyIconBtn(() => shot.h3_prompt, L('完整描述', 'Full Prompt'), 13));
-      details.append(sum, tx('p', shot.h3_prompt));
+      sum.append(sumLbl, makeCopyIconBtn(() => shot.h3_prompt, L('完整描述', 'Full Prompt'), 13, fullP));
+      details.append(sum, fullP);
       box.append(details);
     }
     n.append(tx('span', String(i + 1).padStart(2, '0')), box);

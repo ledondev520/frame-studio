@@ -333,13 +333,13 @@ function buildAngleCard(dir, childCount) {
   const addPromptRow = (labelText, getText, text, field, pendingText) => {
     const item = tx('div', '', 'anglePromptItem');
     const headRow = tx('div', '', 'anglePromptHead');
+    const body = tx('p', text || pendingText || '', 'anglePromptText' + (text ? '' : ' isPending'));
+    if (field) body.dataset.promptField = field;
     headRow.append(tx('span', labelText, 'anglePromptLabel'));
-    const cp = makeCopyIconBtn(getText, labelText, 13);
+    const cp = makeCopyIconBtn(getText, labelText, 13, body);
     if (field) cp.dataset.copyField = field;
     cp.hidden = !text;
     headRow.append(cp);
-    const body = tx('p', text || pendingText || '', 'anglePromptText' + (text ? '' : ' isPending'));
-    if (field) body.dataset.promptField = field;
     item.append(headRow, body);
     foldBody.append(item);
   };

@@ -638,15 +638,14 @@ function buildJobCard(j) {
     lk.type = 'button';
     lk.onclick = async () => {
       const url = location.origin + location.pathname + '#job=' + j.id + '.' + tok;
-      try {
-        await navigator.clipboard.writeText(url);
+      if (await copyPlainText(url)) {
         copiedJobId = j.id;
         setIconLabel(lk, 'check', L('已复制', 'Copied'), 13);
         setTimeout(() => {
           if (copiedJobId === j.id) copiedJobId = '';
           lk.textContent = L('分享', 'Share');
         }, 1600);
-      } catch {
+      } else {
         showJobsMsg(L('分享链接：', 'Share link: ') + url, 8000);
       }
     };
