@@ -134,7 +134,7 @@ def _svc_json(keys, method, path, payload=None, timeout=35):
     base = service_url(keys)
     tok = service_token(keys)
     if not base or not tok:
-        raise RuntimeError('packager not configured')
+        raise RuntimeError('云端精包装服务暂未启用')
     data = json.dumps(payload, ensure_ascii=False).encode('utf-8') if payload is not None else None
     hdrs = {'Authorization': f'Bearer {tok}'}
     if data is not None:
@@ -149,7 +149,7 @@ def _svc_json(keys, method, path, payload=None, timeout=35):
             raw = e.read().decode('utf-8', errors='replace')
             obj = json.loads(raw)
         except Exception:
-            obj = {'error': raw[:240] or f'HTTP {e.code}'}
+            obj = {'error': _human_error(raw or f'HTTP {e.code}')}
         return e.code, obj
 
 
@@ -177,6 +177,33 @@ def _resolve_media_url(r, data, keys, watch_token_fn, origin, prefix):
 
 def _clean_text(v, limit):
     return v.strip()[:limit] if isinstance(v, str) else ''
+
+
+def _human_error(raw):
+    s = str(raw or '').strip()
+    if not s:
+        return ''
+    if re.search(r'Render queue wait timeout', s, re.I):
+        return '云端渲染排队超时，请稍后重试'
+    if re.search(r'timeout|timed?\s*out|deadline|超时', s, re.I):
+        return '云端渲染超时，请重试'
+    if re.search(r'\b429\b|rate exceeded|too many|quota|resource_exhausted|繁忙', s, re.I):
+        return '云端渲染通道繁忙，请稍后重试'
+    if re.search(r'exceeds\s+\d+\s*MB|413|too large|体积过大|上限', s, re.I):
+        return '素材体积超过上限，请压缩后重试'
+    if re.search(r'\b404\b|not found|nosuchkey|不存在|已过期', s, re.I):
+        return '源素材不存在或已过期，请重新选择'
+    if re.search(r'\b401\b|\b403\b|unauthoriz|forbidden|permission_denied|鉴权', s, re.I):
+        return '云端通道鉴权异常，请稍后重试'
+    if re.search(r'worker launch failed|启动失败', s, re.I):
+        return '云端渲染任务启动失败，请稍后重试'
+    if re.search(r'HyperFrames|workflow|HTTP\s*\d{3}|[{}\[\]<>]|Traceback|Error:|Exception', s, re.I):
+        return '云端精包装未完成，请重试'
+    cjk = len(re.findall(r'[\u4e00-\u9fff]', s))
+    eng = len(re.findall(r'\b[A-Za-z]{3,}\b', s))
+    if cjk >= 4 and eng <= 1 and len(s) <= 80:
+        return s
+    return '云端精包装未完成，请重试'
 
 
 def _col(r, name, default=None):
@@ -221,7 +248,7 @@ def _row_out(r, is_admin=False):
         'duration': r['duration'],
         'size_bytes': r['size_bytes'],
         'drive_link': (r['drive_link'] or '') if is_admin else '',
-        'error': r['error'] or '',
+        'error': _human_error(r['error']) if r['error'] else '',
         'created': r['created'],
         'updated': r['updated'],
         'media_url': f'api/packager/media/{r["id"]}' if r['state'] == 'done' else '',
@@ -244,7 +271,7 @@ def _apply_remote_update(c, local_id, save_to_drive, remote):
     dur = remote.get('duration')
     sz = remote.get('size_bytes')
     dlink = str(remote.get('drive_link') or '')[:400] if save_to_drive else ''
-    err = str(remote.get('error') or '')[:400]
+    err = _human_error(remote.get('error'))[:200] if remote.get('error') else ''
     t = int(time.time())
     c.execute(
         """UPDATE pack_jobs SET
@@ -396,11 +423,12 @@ def _dispatch_job_async(local_id, db, data, keys, watch_token_fn, origin, prefix
             )
         SYNC_WAKE.set()
     except Exception as exc:
+        print(f'packager dispatch failed id={local_id}: {type(exc).__name__}: {str(exc)[:240]}', flush=True)
         t = int(time.time())
         with db() as c:
             c.execute(
                 "UPDATE pack_jobs SET state='failed', stage='failed', stage_label='提交云端失败', error=?, updated=? WHERE id=?",
-                (str(exc)[:300], t, local_id),
+                (_human_error(exc) or '云端精包装启动失败，请稍后重试', t, local_id),
             )
 
 
@@ -531,7 +559,7 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
             if not row or (visitor is not None and row['visitor'] != visitor):
                 fail(404, '未找到该精包装成片')
             rkey = _remote_key(row)
-        if not rkey:
+        if row['state'] != 'done' or not rkey:
             fail(404, '成片尚未就绪')
         return _proxy_video(h, rkey, pack_id, keys, qs.get('download') == ['1'], fail)
 

@@ -54,7 +54,7 @@ function canShareMediaFile(isImage) {
 
 async function fetchBlobWithProgress(url, onPct) {
   const res = await fetch(url, { credentials: 'same-origin' });
-  if (!res.ok) throw new Error(L(`原片拉取失败（HTTP ${res.status}）`, `Failed to fetch media (HTTP ${res.status})`));
+  if (!res.ok) throw new Error(L('原片拉取失败，请稍后重试', 'Failed to fetch media. Please retry.'));
   const total = Number(res.headers.get('Content-Length') || 0);
   if (!total || !res.body || typeof res.body.getReader !== 'function') return await res.blob();
   const reader = res.body.getReader();

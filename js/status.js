@@ -62,7 +62,7 @@ const ACTION_ERROR_RULES = [
 
 const FALLBACK_ERROR_RULES = [
   [/多次中断[，,]?\s*已停止/, '任务多次中断，已自动停止以避免重复扣费。', 'Task interrupted repeatedly and stopped to avoid duplicate charges.', '任务多次中断已停止', 'Task interrupted repeatedly'],
-  [/登录已失效|未登录|HTTP\s*(?:401|403)|\b(?:401|403)\b|unauthoriz|forbidden|permission[_ -]?denied|invalid[_ -]?api[_ -]?key|authentication/i, '云端生成通道鉴权异常，服务端正在恢复，请稍后重试。', 'Cloud engine authorization is refreshing. Please try again shortly.', '原通道鉴权暂不可用', 'Primary engine authorization unavailable'],
+  [/登录已失效|未登录|HTTP\s*(?:401|403)|\b(?:401|403)\b|unauthoriz|forbidden|permission[_ -]?denied|invalid[_ -]?(?:api|ephemeral)[_ -]?key|session\s*expired|authentication/i, '云端生成通道鉴权异常，服务端正在恢复，请稍后重试。', 'Cloud engine authorization is refreshing. Please try again shortly.', '原通道鉴权暂不可用', 'Primary engine authorization unavailable'],
   [/未配置/, '该生成通道暂未启用，请稍后重试。', 'This generation channel is currently unavailable. Please try again later.', '原通道暂未启用', 'Primary engine unavailable'],
   [/HTTP\s*504|\b504\b|timeout|timed?\s*out|deadline[_ -]?exceeded|暂时未响应|检查超时|超时/i, '服务响应超时，请稍后重试。', 'Request timed out. Please try again.', '原通道响应超时', 'Primary engine timed out'],
   [/输出流中断|输出中断/, '生成过程中断，请重试。', 'Generation stream interrupted. Please retry.', '生成过程中断', 'Generation interrupted'],
@@ -73,9 +73,15 @@ const FALLBACK_ERROR_RULES = [
   [/failed to fetch|load failed|network\s*error|networkerror|err_network|err_connection|econnreset|connection\s*(?:reset|refused|closed|aborted)|socket|ssl|urlerror|oserror|abort(?:ed)?|the operation was aborted/i, '网络连接波动，请求未完成，请重试。', 'Network connection interrupted. Please try again.', '网络连接波动', 'Network interrupted'],
   [/quotaexceeded|storage\s*quota/i, '浏览器本地存储空间不足，请清理部分旧项目后重试。', 'Browser local storage is full. Please remove older projects and retry.', null, null],
   [/notsupportederror|securityerror/i, '当前浏览器暂不支持此操作。', 'This action is not supported in your current browser.', null, null],
+  [/video\s*not\s*ready|未找到该精包装|成片尚未生成|成片尚未就绪|源素材不存在|HTTP\s*404|\b404\b|not found|nosuchkey/i, '请求的资源不存在或已过期。', 'Requested item was not found or has expired.', null, null],
+  [/cannot read|is not a function|is not defined|unexpected token|json\s+at\s+position/i, '页面处理响应时遇到异常，请刷新重试。', 'Unexpected response error. Please refresh and retry.', null, null],
+  [/云端渲染排队超时|Render queue wait timeout/i, '云端渲染排队超时，请稍后重试。', 'Cloud render queue timed out. Please try again shortly.', null, null],
+  [/worker launch failed|云端渲染任务启动失败|云端精包装启动失败|提交云端失败/i, '云端任务启动失败，请稍后重试。', 'Cloud task failed to start. Please try again shortly.', null, null],
+  [/HyperFrames/i, '云端视频渲染未完成，请重试。', 'Cloud video render did not complete. Please retry.', null, null],
+  [/HTTP\s*(?:405|408)\b/i, '请求方式异常或超时，请刷新后重试。', 'Request timed out or was rejected. Please refresh and retry.', null, null],
   [/HTTP\s*(?:500|502|503)|\b(?:500|502|503)\b|service[_ -]?unavailable|internal(?:_error)?|backend[_ -]?error|overloaded|bad gateway|不可用|未在线|暂时不可用|Hydrogen\s*请求未成功|AI\s*创意发散请求未成功/i, '云端生成服务暂时异常，请稍后重试。', 'Generation service is temporarily unavailable. Please try again shortly.', '原通道暂不可用', 'Primary engine temporarily unavailable'],
   [/未受理请求|HTTP\s*400|\b400\b|invalid[_ -]?argument|invalid[_ -]?request|bad request/i, '请求未被受理，请调整画面描述后重试。', 'Request was not accepted. Please adjust your prompt and retry.', '原通道未受理该请求', 'Request not accepted by primary engine'],
-  [/^(?:Flow\s*)?(?:视频|图片)?(?:渲染|生成)?失败|未能生成这个镜头|未能生成视频|渲染出错/i, '本次生成未完成，请重试。', 'Generation could not be completed. Please retry.', '原通道生成未完成', 'Primary engine could not finish'],
+  [/^(?:Flow\s*)?(?:视频|图片)?(?:渲染|生成)?失败|未能生成这个镜头|未能生成视频|渲染出错|云端精包装未完成|配音合成失败|字幕对齐失败|源素材拉取失败/i, '本次生成未完成，请重试。', 'Generation could not be completed. Please retry.', '原通道生成未完成', 'Primary engine could not finish'],
 ];
 
 function matchSimpleRules(s, rules) {
@@ -168,38 +174,41 @@ function cleanUserStatus(raw, opts = {}) {
   }
 
   const httpCode = /\bHTTP\s*(\d{3})\b/i.exec(s)?.[1] || '';
+  const hasTechNoise = /[{}\[\]<>]|status=\w+|Traceback|Exception\b|Error:/i.test(s);
   s = s
+    .replace(/\{[\s\S]*\}/g, '')
     .replace(/\[([^\]]+)\]\(https?:\/\/[^)\s]*\)?/gi, '$1')
     .replace(/https?:\/\/\S+/gi, '')
-    .replace(/(?:Google\s+)?(?:Vertex\s*AI|Gemini\s*(?:视频\s*)?API|OpenAI(?:\s+API)?|Hydrogen|gflow(?:-cli)?)\s*[·•:：]?\s*/gi, '')
+    .replace(/(?:Google\s+)?(?:Vertex\s*AI|Gemini\s*(?:视频\s*)?API|OpenAI(?:\s+API)?|Hydrogen|HyperFrames|Cloud\s*Run|Lyria(?:-\d+)?|Chirp(?:\s*3\s*HD)?|FFmpeg|SQLite|gflow(?:-cli)?)\s*[·•:：]?\s*/gi, '')
     .replace(/\bGPT Image 2\.6 Sunburst\b/gi, 'GPT Image 2.6')
     .replace(/\b(?:Google\s+)?Flow\s*/gi, '')
     .replace(/\b图像\s*API\s*/gi, '')
     .replace(/\bHTTP\s*\d{3}\b/gi, '')
-    .replace(/\b(?:TypeError|ReferenceError|SyntaxError|RangeError|RuntimeError|ValueError|KeyError|OSError|URLError|HTTPError|TimeoutError)\b:?\s*/gi, '')
+    .replace(/\b(?:TypeError|ReferenceError|SyntaxError|RangeError|RuntimeError|ValueError|KeyError|OSError|URLError|HTTPError|TimeoutError|AbortError)\b:?\s*/gi, '')
     .replace(/[（(]\s*[）)]/g, '')
     .replace(/^[：:，,；;\s]+|[：:，,；;\s]+$/g, '')
     .trim();
 
   const cjkCount = (s.match(/[\u4e00-\u9fff]/g) || []).length;
   const engWords = (s.match(/\b[A-Za-z]{3,}\b/g) || []).length;
+  const hasEngPhrase = /\b[A-Za-z]{3,}\s+[A-Za-z]{3,}\b/.test(s);
   if (lang !== 'en') {
-    if (!s || (engWords >= 3 && cjkCount < 4) || (engWords >= 2 && cjkCount === 0)) {
+    if (!s || hasTechNoise || hasEngPhrase || (engWords >= 3 && cjkCount < 4) || (engWords >= 2 && cjkCount === 0)) {
       return withSuffix(
-        httpCode ? `服务返回异常（状态码 ${httpCode}），请稍后重试。` : '请求暂时失败，请稍后重试。',
-        httpCode ? `Service error (status ${httpCode}). Please retry.` : 'Request failed. Please retry.',
-        httpCode ? `原通道返回异常（状态码 ${httpCode}）` : '原通道暂未受理',
+        '服务暂时异常，请稍后重试。',
+        httpCode ? `Service error (${httpCode}). Please retry.` : 'Request failed. Please retry.',
+        '原通道暂未受理',
         httpCode ? `Primary engine error (${httpCode})` : 'Primary engine unavailable'
       );
     }
     return suffixZh ? s.replace(/[。！？]+$/, '') + suffixZh : s;
   }
-  if (!s || cjkCount > 0) {
+  if (!s || hasTechNoise || cjkCount > 0) {
     return withSuffix(
-      httpCode ? `服务返回异常（状态码 ${httpCode}），请稍后重试。` : '请求暂时失败，请稍后重试。',
-      httpCode ? `Service returned an error (status ${httpCode}). Please try again.` : 'Request could not be completed. Please try again.',
+      '服务暂时异常，请稍后重试。',
+      'Service is temporarily unavailable. Please try again.',
       '原通道暂未受理',
-      httpCode ? `Primary engine error (${httpCode})` : 'Primary engine unavailable'
+      'Primary engine unavailable'
     );
   }
   return suffixEn ? s.replace(/[.!?]+$/, '') + suffixEn : s;

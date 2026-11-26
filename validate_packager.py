@@ -271,7 +271,27 @@ def run():
             )
             assert code == 429
 
-            print('PASS validate_packager v2: instant async submit, bg syncer, AI auto-plan, multi-clip, public isolation, Range 206, rate limit')
+            # 8) Backend error sanitization (including historical raw SQLite rows) + non-done media guard
+            assert packager._human_error('HyperFrames workflow poll timeout') == '云端渲染超时，请重试'
+            assert packager._human_error("HyperFrames workflow FAILED: {'payload': '429 Rate exceeded'}") == '云端渲染通道繁忙，请稍后重试'
+            assert packager._human_error('source media exceeds 512 MB limit') == '素材体积超过上限，请压缩后重试'
+            with server.db() as c:
+                c.execute(
+                    """INSERT INTO pack_jobs(id,visitor,source_job_id,title,voice,four_k,save_to_drive,state,stage,stage_label,progress,error,created,updated,remote_id)
+                       VALUES('pk-1111111111111111',?,?, 'test','auto',0,0,'failed','failed','失败',58,'HyperFrames workflow poll timeout',?,?, 'pk-1111111111111111')""",
+                    (vis_a_dig, job_id, now, now),
+                )
+                c.execute(
+                    """INSERT INTO pack_jobs(id,visitor,source_job_id,title,voice,four_k,save_to_drive,state,stage,stage_label,progress,error,created,updated,remote_id)
+                       VALUES('pk-2222222222222222',?,?, 'run','auto',0,0,'running','render','渲染中',60,'',?,?, 'pk-2222222222222222')""",
+                    (vis_a_dig, job_id, now, now),
+                )
+            code, _, raw = req(port, 'GET', '/api/packager/job/pk-1111111111111111', headers={'Cookie': f'h3_vid={vis_a_tok}'})
+            assert code == 200 and json.loads(raw)['job']['error'] == '云端渲染超时，请重试', raw
+            code, _, raw = req(port, 'GET', '/api/packager/media/pk-2222222222222222', headers={'Cookie': f'h3_vid={vis_a_tok}', 'X-H3-Accel-GCS': '1'})
+            assert code == 404 and '成片尚未就绪' in raw.decode('utf-8'), (code, raw)
+
+            print('PASS validate_packager v2: instant async submit, bg syncer, AI auto-plan, multi-clip, public isolation, Range 206, rate limit, error hygiene')
         finally:
             app_srv.shutdown()
             mock_srv.shutdown()

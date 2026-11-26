@@ -11,6 +11,26 @@ let currentAssistantEl = null;
 let currentAssistantBuf = '';
 let ttsBlobUrl = '';
 
+function cleanVoiceError(err, fallback = '操作未完成，请稍后重试') {
+  const name = typeof err === 'object' && err ? String(err.name || '') : '';
+  const raw = typeof err === 'string' ? err : String(err?.message || '');
+  const s = `${name} ${raw}`.trim();
+  if (!s) return fallback;
+  if (/NotAllowedError|PermissionDeniedError|permission\s*denied/i.test(s)) return '未获得麦克风权限，请在浏览器设置中允许访问麦克风。';
+  if (/NotFoundError|DevicesNotFoundError|no\s+audio\s+device/i.test(s)) return '未检测到可用的麦克风设备。';
+  if (/NotReadableError|TrackStartError/i.test(s)) return '麦克风正被其他应用占用，请关闭后重试。';
+  if (/failed to fetch|load failed|network|abort/i.test(s)) return '网络连接波动，请稍后重试。';
+  if (/413|too large|体积/i.test(s)) return '音频文件超过 15 MB 上限，请压缩或分段后重试。';
+  if (/401|403|unauthoriz|forbidden|过期/i.test(s)) return '登录状态已过期，请重新登录。';
+  if (/429|quota|billing|rate|繁忙/i.test(s)) return '当前语音服务繁忙或额度受限，请稍后再试。';
+  if (/timeout|timed?\s*out|504/i.test(s)) return '语音服务响应超时，请稍后重试。';
+  if (/HTTP\s*\d{3}|[{}\[\]<>]|SDP|Unexpected|SyntaxError|TypeError/i.test(raw)) return fallback;
+  const cjk = (raw.match(/[\u4e00-\u9fff]/g) || []).length;
+  const eng = (raw.match(/\b[A-Za-z]{3,}\b/g) || []).length;
+  if (cjk >= 2 && eng <= 2 && raw.length <= 80) return raw;
+  return fallback;
+}
+
 async function reqJson(path, body) {
   const res = await fetch(BASE + 'api/' + path, {
     credentials: 'same-origin',
@@ -23,7 +43,12 @@ async function reqJson(path, body) {
   let data = null;
   try { data = text ? JSON.parse(text) : {}; } catch {}
   if (!res.ok) {
-    const err = new Error(data?.error || `请求失败（HTTP ${res.status}）`);
+    const fb = res.status === 401 || res.status === 403
+      ? '登录状态已过期，请重新登录。'
+      : res.status === 429
+        ? '操作过于频繁，请稍后再试。'
+        : '服务暂时异常，请稍后重试。';
+    const err = new Error(cleanVoiceError(data?.error, fb));
     err.status = res.status;
     throw err;
   }
@@ -58,7 +83,7 @@ async function boot() {
     showStudio();
   } catch (e) {
     if (e.status === 401 || e.status === 403) showLogin('');
-    else showLogin(e.message || '无法加载状态');
+    else showLogin(cleanVoiceError(e, '无法加载状态，请稍后重试。'));
   }
 }
 
@@ -74,7 +99,7 @@ $('loginForm').onsubmit = async e => {
     $('loginPass').value = '';
     await boot();
   } catch (err) {
-    $('loginErr').textContent = err.message || '登录失败';
+    $('loginErr').textContent = cleanVoiceError(err, '登录失败，请检查账号密码后重试。');
   } finally {
     $('loginBtn').disabled = false;
   }
@@ -150,7 +175,7 @@ function handleRealtimeEvent(ev) {
     currentAssistantEl = null;
     currentAssistantBuf = '';
   } else if (t === 'error') {
-    $('rtMsg').textContent = 'Realtime 错误：' + (ev.error?.message || '连接异常');
+    $('rtMsg').textContent = cleanVoiceError(ev.error?.message || '', '实时语音连接异常，请重新发起通话。');
   }
 }
 
@@ -159,7 +184,7 @@ async function negotiateSdp(offerSdp, secret, model) {
     'https://api.openai.com/v1/realtime/calls',
     `https://api.openai.com/v1/realtime?model=${encodeURIComponent(model)}`
   ];
-  let lastErr = 'SDP 协商失败';
+  let lastErr = '语音通道连接失败，请稍后重试。';
   for (const url of urls) {
     const res = await fetch(url, {
       method: 'POST',
@@ -170,7 +195,11 @@ async function negotiateSdp(offerSdp, secret, model) {
       body: offerSdp
     });
     if (res.ok) return await res.text();
-    lastErr = `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}`;
+    lastErr = res.status === 429
+      ? '当前语音服务繁忙或额度受限，请稍后再试。'
+      : res.status === 401 || res.status === 403
+        ? '语音通话临时凭证已失效，请重新发起通话。'
+        : '语音通道连接失败，请稍后重试。';
     if (res.status !== 404) break;
   }
   throw new Error(lastErr);
@@ -232,7 +261,7 @@ $('rtStartBtn').onclick = async () => {
     $('rtStopBtn').hidden = false;
     $('rtMuteBtn').hidden = false;
   } catch (err) {
-    $('rtMsg').textContent = err.message || '启动失败';
+    $('rtMsg').textContent = cleanVoiceError(err, '通话启动失败，请稍后重试。');
     stopRealtime();
   }
 };
@@ -281,9 +310,9 @@ $('ttsRunBtn').onclick = async () => {
       body: JSON.stringify({ text, style: $('ttsStyle').value, voice: $('ttsVoice').value })
     });
     if (!res.ok) {
-      let msg = `HTTP ${res.status}`;
-      try { msg = (await res.json()).error || msg; } catch {}
-      throw new Error(msg);
+      let msg = '';
+      try { msg = (await res.json()).error || ''; } catch {}
+      throw new Error(cleanVoiceError(msg, res.status === 429 ? '当前语音服务繁忙，请稍后再试。' : '旁白合成失败，请稍后重试。'));
     }
     const blob = await res.blob();
     if (ttsBlobUrl) URL.revokeObjectURL(ttsBlobUrl);
@@ -296,7 +325,7 @@ $('ttsRunBtn').onclick = async () => {
     p.play().catch(() => {});
     $('ttsMsg').textContent = '合成完成，可直接播放或下载 MP3。';
   } catch (err) {
-    $('ttsMsg').textContent = err.message || '合成失败';
+    $('ttsMsg').textContent = cleanVoiceError(err, '旁白合成失败，请稍后重试。');
   } finally {
     $('ttsRunBtn').disabled = false;
   }
@@ -318,14 +347,24 @@ $('diarizeFile').onchange = async e => {
     fd.append('file', file, file.name);
     fd.append('diarize', $('diarizeToggle').checked ? '1' : '0');
     const res = await fetch(BASE + 'api/transcribe', { method: 'POST', credentials: 'same-origin', body: fd });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+    const rawText = await res.text();
+    let data = null;
+    try { data = rawText ? JSON.parse(rawText) : {}; } catch {}
+    if (!res.ok) {
+      const fb = res.status === 413
+        ? '音频文件超过 15 MB 上限，请压缩或分段后重试。'
+        : res.status === 401 || res.status === 403
+          ? '登录状态已过期，请重新登录。'
+          : '音频转写失败，请稍后重试。';
+      throw new Error(cleanVoiceError(data?.error, fb));
+    }
+    if (!data) throw new Error('转写服务返回异常，请稍后重试。');
     $('diarizeOut').value = data.diarized_text || data.text || '';
     $('diarizeCopyBtn').hidden = !$('diarizeOut').value;
     const spk = data.speakers ? `，识别到 ${data.speakers} 位发言人` : '';
-    $('diarizeMsg').textContent = `转写完成（${data.model}${spk}）。`;
+    $('diarizeMsg').textContent = `转写完成${spk}。`;
   } catch (err) {
-    $('diarizeMsg').textContent = err.message || '转写失败';
+    $('diarizeMsg').textContent = cleanVoiceError(err, '音频转写失败，请稍后重试。');
   }
 };
 

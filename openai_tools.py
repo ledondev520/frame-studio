@@ -43,10 +43,27 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+def _friendly_error(exc, prefix):
+    print(f'[openai_tools] {prefix}: {type(exc).__name__}: {str(exc)[:240]}', flush=True)
+    code = getattr(exc, 'code', None)
+    s = str(exc or '')
+    if code in (401, 403) or re.search(r'\b(?:401|403)\b|unauthoriz|forbidden|invalid_api_key', s, re.I):
+        return f'{prefix}：云端通道鉴权异常，请稍后重试'
+    if code == 429 or re.search(r'\b429\b|quota|billing|rate|insufficient', s, re.I):
+        return f'{prefix}：当前服务繁忙或额度受限，请稍后再试'
+    if code == 413 or re.search(r'\b413\b|too large|exceed', s, re.I):
+        return f'{prefix}：上传文件体积超出限制，请压缩后重试'
+    if code == 504 or re.search(r'\b504\b|timeout|timed?\s*out', s, re.I):
+        return f'{prefix}：服务响应超时，请稍后重试'
+    if code == 400 or re.search(r'\b400\b|invalid', s, re.I):
+        return f'{prefix}：请求内容暂未被受理，请调整后重试'
+    return f'{prefix}，请稍后重试'
+
+
 def _request_raw(url, data, ctype='application/json', timeout=60):
     keys = imgapi.openai_keys()
     if not keys:
-        raise imgapi.Unavailable('未配置 OpenAI API Key')
+        raise imgapi.Unavailable('语音服务暂未启用，请稍后再试')
     notes = []
     for n, (label, key) in enumerate(keys):
         req = urllib.request.Request(
@@ -350,7 +367,7 @@ def interview_turn(instructions='', messages=None, critique=False, brain=''):
             msg = ((obj.get('choices') or [{}])[0].get('message') or {})
             reply = str(msg.get('content') or '').strip()
             if not reply:
-                last_err = imgapi.Failed(f'{model_name} 返回空内容')
+                last_err = imgapi.Failed('模型未返回有效回复，请重试')
                 continue
             u = obj.get('usage') or {}
             return {
@@ -414,7 +431,7 @@ def _extract_uploaded_audio(handler, fail_fn):
     if ctype.lower().startswith('multipart/form-data'):
         m = re.search(r'boundary=([^;\s]+)', ctype, re.I)
         if not m:
-            fail_fn(400, '缺少 multipart boundary')
+            fail_fn(400, '上传格式有误，请重新选择音频文件')
         bnd = ('--' + m.group(1).strip('"')).encode('ascii', 'ignore')
         file_bytes = None
         lang = ''
@@ -463,7 +480,7 @@ def handle_transcribe_http(handler, db_fn, fail_fn, throttle_fn, valid_origin_fn
     except (ValueError, imgapi.Unavailable) as e:
         fail_fn(400 if isinstance(e, ValueError) else 503, str(e))
     except imgapi.Failed as e:
-        fail_fn(502, f'音频转写失败：{e}')
+        fail_fn(502, _friendly_error(e, '音频转写失败'))
     u = res.pop('usage', None) or {}
     try:
         with db_fn() as c:
@@ -496,7 +513,7 @@ def handle_json_http(handler, path, d, db_fn, fail_fn, throttle_fn, valid_origin
         except (ValueError, imgapi.Unavailable) as e:
             fail_fn(400 if isinstance(e, ValueError) else 503, str(e))
         except imgapi.Failed as e:
-            fail_fn(502, f'旁白合成失败：{e}')
+            fail_fn(502, _friendly_error(e, '旁白合成失败'))
         try:
             with db_fn() as c:
                 usage_mod.record(
@@ -540,7 +557,7 @@ def handle_json_http(handler, path, d, db_fn, fail_fn, throttle_fn, valid_origin
         except imgapi.Unavailable as e:
             fail_fn(503, str(e))
         except imgapi.Failed as e:
-            fail_fn(502, f'Realtime 令牌签发失败：{e}')
+            fail_fn(502, _friendly_error(e, '实时语音连接初始化失败'))
         try:
             with db_fn() as c:
                 usage_mod.record(
@@ -571,7 +588,7 @@ def handle_json_http(handler, path, d, db_fn, fail_fn, throttle_fn, valid_origin
         except imgapi.Unavailable as e:
             fail_fn(503, str(e))
         except imgapi.Failed as e:
-            fail_fn(502, f'面试大脑回复失败：{e}')
+            fail_fn(502, _friendly_error(e, '智能回复生成失败'))
         u = out.pop('usage', None) or {}
         try:
             with db_fn() as c:

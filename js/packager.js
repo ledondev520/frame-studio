@@ -326,10 +326,16 @@ function _shortJobTitle(j) {
 function _cleanPackError(raw) {
   const s = String(raw || '').trim();
   if (!s) return L('生成未完成，请重试。', 'Generation failed. Please retry.');
-  if (/timeout|timed?\s*out/i.test(s)) return L('云端渲染超时，请重试。', 'Cloud render timed out. Please retry.');
-  if (/429|rate exceeded|quota|busy/i.test(s)) return L('云端渲染繁忙，请重试。', 'Cloud renderer is busy. Please retry.');
-  if (/404|not found|不存在|过期/i.test(s)) return L('素材不存在或已过期。', 'Source media not found or expired.');
-  if (/[\u4e00-\u9fff]/.test(s) && s.length <= 60) return s;
+  if (/Render queue wait timeout|排队超时/i.test(s)) return L('云端渲染排队超时，请稍后重试。', 'Cloud render queue timed out. Please try again.');
+  if (/timeout|timed?\s*out|超时/i.test(s)) return L('云端渲染超时，请重试。', 'Cloud render timed out. Please retry.');
+  if (/429|rate exceeded|quota|busy|繁忙/i.test(s)) return L('云端渲染繁忙，请重试。', 'Cloud renderer is busy. Please retry.');
+  if (/exceeds\s+\d+\s*MB|413|too large|体积超过|上限/i.test(s)) return L('素材体积超过上限，请压缩后重试。', 'Source media exceeds size limit. Please compress and retry.');
+  if (/404|not found|nosuchkey|不存在|过期/i.test(s)) return L('素材不存在或已过期。', 'Source media not found or expired.');
+  if (/启动失败|worker launch/i.test(s)) return L('云端任务启动失败，请稍后重试。', 'Cloud task failed to start. Please retry.');
+  if (typeof cleanUserStatus === 'function') {
+    const cleaned = cleanUserStatus(s);
+    if (cleaned) return cleaned;
+  }
   return L('生成未完成，请重试。', 'Generation failed. Please retry.');
 }
 
@@ -398,15 +404,19 @@ function renderPackagerModal(sourceJob) {
   $('packModalHeading').textContent = L('精包装', 'Package');
   $('closePackager').setAttribute('aria-label', L('关闭', 'Close'));
   const body = $('packBody');
-  const activeJobObj = packagerActiveId ? packJobsForSource(j.id).find(x => x.id === packagerActiveId) : null;
-  if (!activeJobObj && body.querySelector('.packForm') && body.dataset.renderedFor === `form:${j.id}:${lang}:${packagerStatus.is_admin ? 1 : 0}`) {
+  const related = packJobsForSource(j.id);
+  const activeJobObj = packagerActiveId ? related.find(x => x.id === packagerActiveId) : null;
+  const histSig = related.slice(0, 6).map(x => `${x.id}:${x.status}:${x.progress || 0}`).join(',');
+  const renderKey = activeJobObj
+    ? `job:${activeJobObj.id}:${activeJobObj.status}:${activeJobObj.stage}:${activeJobObj.progress || 0}:${activeJobObj.error || ''}:${activeJobObj.drive_link ? 1 : 0}:${histSig}:${lang}`
+    : `form:${j.id}:${histSig}:${lang}:${packagerStatus.is_admin ? 1 : 0}`;
+  if (body.dataset.renderedFor === renderKey) {
     return;
   }
-  body.dataset.renderedFor = activeJobObj ? `job:${activeJobObj.id}` : `form:${j.id}:${lang}:${packagerStatus.is_admin ? 1 : 0}`;
+  body.dataset.renderedFor = renderKey;
   body.replaceChildren();
 
   const isImgSource = jobKind(j) === 'image';
-  const related = packJobsForSource(j.id);
 
   const srcBar = tx('div', '', 'packSourceBar');
   srcBar.append(
@@ -518,7 +528,14 @@ function renderPackagerJobView(body, sourceJob, item) {
     vid.preload = 'metadata';
     if (sourceJob && typeof thumbUrl === 'function') vid.poster = thumbUrl(sourceJob, 'sm');
     vid.src = item.media_url;
-    box.append(vid);
+    const vidErr = tx('p', '', 'packErr');
+    vidErr.hidden = true;
+    vid.onerror = () => {
+      vidErr.textContent = L('视频加载中断，可重新加载或直接下载 MP4。', 'Video load interrupted. Reload or download MP4 below.');
+      vidErr.hidden = false;
+    };
+    vid.onloadeddata = () => { vidErr.hidden = true; };
+    box.append(vid, vidErr);
 
     const metaBits = [
       item.title || '',

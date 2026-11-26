@@ -679,10 +679,16 @@ async function readJson(res, fallback) {
   let data = null;
   try { data = text ? JSON.parse(text) : {}; } catch {}
   if (!res.ok) {
-    if (res.status === 413) throw new Error(data?.error || L('文件或内容体积过大，参考图需小于 32 MB', 'Payload too large. Reference images must be under 32 MB.'));
-    throw new Error(data?.error || L(`${fallback}（HTTP ${res.status}）`, `${fallback} (HTTP ${res.status})`));
+    if (data?.error) throw new Error(data.error);
+    if (res.status === 413) throw new Error(L('文件或内容体积过大，参考图需小于 32 MB', 'Payload too large. Reference images must be under 32 MB.'));
+    if (res.status === 429) throw new Error(L('操作过于频繁，请稍后再试', 'Too many requests. Please try again shortly.'));
+    if (res.status === 401 || res.status === 403) throw new Error(L('连接状态已过期，请刷新页面后重试', 'Session expired. Please refresh and try again.'));
+    if (res.status === 404) throw new Error(L('请求的资源不存在或已过期', 'Requested item was not found.'));
+    if (res.status === 504) throw new Error(L('服务响应超时，请稍后重试', 'Request timed out. Please try again.'));
+    if (res.status >= 500) throw new Error(L('服务暂时繁忙，请稍后重试', 'Service is temporarily busy. Please try again.'));
+    throw new Error(L(`${fallback}，请稍后重试`, `${fallback}. Please try again.`));
   }
-  if (data === null) throw new Error(L(`${fallback}（服务返回异常，请稍后重试）`, `${fallback} (unexpected server response, please retry)`));
+  if (data === null) throw new Error(L(`${fallback}，请稍后重试`, `${fallback}. Please try again.`));
   return data;
 }
 

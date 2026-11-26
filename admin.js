@@ -22,7 +22,9 @@ const ACTION_LABELS = {
   slug: '英文命名',
   tts: '旁白配音',
   transcribe: '音频转写',
-  realtime: '实时语音'
+  realtime: '实时语音',
+  interview: '模拟面试',
+  packager: '精包装'
 };
 
 let currentDays = 7;
@@ -77,6 +79,20 @@ function fmtLatency(e) {
   return fmtDur(el || tf);
 }
 
+function cleanAdminError(err, fallback = '操作失败，请稍后重试') {
+  const raw = typeof err === 'string' ? err : (err?.message || '');
+  const s = String(raw || '').trim();
+  if (!s) return fallback;
+  if (/failed to fetch|load failed|network|abort/i.test(s)) return '网络连接波动，请稍后重试';
+  if (/timeout|timed?\s*out|504/i.test(s)) return '服务响应超时，请稍后重试';
+  if (/429|频繁|rate/i.test(s)) return '操作过于频繁，请稍后再试';
+  if (/HTTP\s*\d{3}|[{}\[\]<>]|Unexpected|SyntaxError|TypeError/i.test(s)) return fallback;
+  const cjk = (s.match(/[\u4e00-\u9fff]/g) || []).length;
+  const eng = (s.match(/\b[A-Za-z]{3,}\b/g) || []).length;
+  if (cjk >= 2 && eng <= 2 && s.length <= 80) return s;
+  return fallback;
+}
+
 async function reqJson(path, body) {
   const res = await fetch(BASE + 'api/' + path, {
     credentials: 'same-origin',
@@ -89,7 +105,14 @@ async function reqJson(path, body) {
   let data = null;
   try { data = text ? JSON.parse(text) : {}; } catch {}
   if (!res.ok) {
-    const err = new Error(data?.error || `请求失败（HTTP ${res.status}）`);
+    const fallback = res.status === 401 || res.status === 403
+      ? '登录状态已过期，请重新登录'
+      : res.status === 429
+        ? '操作过于频繁，请稍后再试'
+        : res.status >= 500
+          ? '服务暂时异常，请稍后重试'
+          : '请求未能完成，请重试';
+    const err = new Error(cleanAdminError(data?.error, fallback));
     err.status = res.status;
     throw err;
   }
@@ -402,7 +425,7 @@ async function loadUsage() {
       showLogin('登录状态已过期，请重新登录。');
       return;
     }
-    $('dashMsg').textContent = e.message || '加载失败';
+    $('dashMsg').textContent = cleanAdminError(e, '加载失败，请稍后重试');
   }
 }
 
@@ -424,7 +447,7 @@ $('loginForm').onsubmit = async e => {
     syncFilterUI();
     await loadUsage();
   } catch (err) {
-    $('loginErr').textContent = err.message || '登录失败';
+    $('loginErr').textContent = cleanAdminError(err, '登录失败，请检查账号密码后重试');
   } finally {
     btn.disabled = false;
   }
