@@ -250,6 +250,9 @@ function patchExploreMediaOnly() {
   if (typeof renderContactSheet === 'function' && exploreView === 'sheet') {
     renderContactSheet(true);
   }
+  if (typeof renderCinemaMonitor === 'function' && exploreView !== 'sheet') {
+    renderCinemaMonitor(true);
+  }
 }
 
 function removeDirectionWithDescendants(topic, id) {
@@ -529,6 +532,17 @@ function renderExploreStage(fromPoll = false) {
   const topic = currentTopic();
   const stage = $('exploreStage');
   const tree = $('branchTree');
+  const hasDirs = (topic.directions || []).length > 0;
+  if (typeof renderLeftOutline === 'function') renderLeftOutline(topic);
+  if ($('desk')) $('desk').dataset.emptyStage = (hasDirs || streamTasks.size > 0) ? '0' : '1';
+
+  const showPitchCtrls = studioMode === 'pitch' && hasDirs;
+  if ($('exportPitchBtn')) $('exportPitchBtn').hidden = !showPitchCtrls;
+  if ($('exportPitchBtn2')) $('exportPitchBtn2').hidden = !showPitchCtrls;
+  if ($('batchImagesBtn')) $('batchImagesBtn').hidden = !showPitchCtrls;
+  if ($('exploreMoreBtn')) $('exploreMoreBtn').hidden = !showPitchCtrls;
+  if ($('exploreViewSwitch')) $('exploreViewSwitch').hidden = !showPitchCtrls;
+
   if (studioMode !== 'pitch') {
     stage.hidden = true;
     return;
@@ -537,19 +551,15 @@ function renderExploreStage(fromPoll = false) {
     patchExploreMediaOnly();
     return;
   }
-  const hasDirs = (topic.directions || []).length > 0;
   const showStage = hasDirs || Boolean(topic.diagnosis) || streamTasks.size > 0;
 
   stage.hidden = !showStage;
   updateStreamBar();
-  if ($('exportPitchBtn')) $('exportPitchBtn').hidden = true;
-  if ($('exportPitchBtn2')) $('exportPitchBtn2').hidden = !hasDirs;
-  if ($('batchImagesBtn')) $('batchImagesBtn').hidden = !hasDirs;
-  if ($('exploreViewSwitch')) $('exploreViewSwitch').hidden = !hasDirs;
 
   if (!showStage) {
     lastExploreStructKey = '';
     tree.replaceChildren();
+    if ($('monitorStage')) $('monitorStage').hidden = true;
     if ($('contactSheetStage')) $('contactSheetStage').hidden = true;
     return;
   }
@@ -567,10 +577,20 @@ function renderExploreStage(fromPoll = false) {
   const starredN = topic.directions.filter(d => d.starred).length;
   paintExportPitchBtns(starredN);
 
-  if (typeof exploreView !== 'undefined' && exploreView === 'sheet' && hasDirs && !streamTasks.size && typeof renderContactSheet === 'function') {
-    renderContactSheet(fromPoll);
-    return;
+  if (hasDirs && !streamTasks.size) {
+    if (typeof exploreView !== 'undefined' && exploreView === 'sheet' && typeof renderContactSheet === 'function') {
+      if ($('monitorStage')) $('monitorStage').hidden = true;
+      renderContactSheet(fromPoll);
+      return;
+    }
+    if (typeof renderCinemaMonitor === 'function') {
+      if ($('contactSheetStage')) $('contactSheetStage').hidden = true;
+      tree.hidden = true;
+      renderCinemaMonitor(fromPoll);
+      return;
+    }
   }
+  if ($('monitorStage')) $('monitorStage').hidden = true;
   if ($('contactSheetStage')) $('contactSheetStage').hidden = true;
   tree.hidden = false;
 

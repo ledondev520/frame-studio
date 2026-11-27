@@ -57,7 +57,7 @@ a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 
 .top,
-main {
+main:not(.drCenter) {
   max-width: 1200px;
   padding: 0 clamp(16px, 4vw, 48px);
   margin: 0 auto;

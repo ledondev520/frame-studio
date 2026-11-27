@@ -443,11 +443,44 @@ function buildJobCard(j) {
   const card = tx('div', '', 'job' + (expanded ? ' isExpanded' : '') + (failed ? ' isFailed' : ''));
   card.dataset.jobId = j.id;
 
+  const fullTitle = j.brief || j.prompt || L('未命名创意', 'Untitled Brief');
+  const watchTop = tx('div', '', 'drWatchTop');
+  const thumbBtn = tx('button', '', 'drWatchThumb');
+  thumbBtn.type = 'button';
+  thumbBtn.setAttribute('aria-label', isImage ? L('查看图片', 'View image') : L('播放视频', 'Play video'));
+  if (j.state === 'done' && j.media_ready) {
+    const im = document.createElement('img');
+    im.src = thumbUrl(j, 'sm');
+    im.loading = 'lazy';
+    im.decoding = 'async';
+    im.alt = '';
+    im.onerror = () => {
+      if (im.dataset.fb) return;
+      im.dataset.fb = '1';
+      if (isImage) im.src = mediaUrl(j);
+      else im.remove();
+    };
+    thumbBtn.append(im);
+    thumbBtn.onclick = () => openPreview(j);
+    if (!isImage) bindHoverWarm(thumbBtn, j);
+  } else {
+    thumbBtn.append(svgIcon(isImage ? 'image' : 'film', 18));
+    thumbBtn.disabled = true;
+  }
+
+  const info = tx('div', '', 'drWatchInfo');
+  const promptEl = tx('p', fullTitle, 'jobPrompt' + (openPromptJobs.has(j.id) ? ' isOpen' : ''));
+  promptEl.title = L('点击展开或收起完整提示词', 'Click to expand or collapse full prompt');
+  promptEl.onclick = () => {
+    if (openPromptJobs.has(j.id)) openPromptJobs.delete(j.id);
+    else openPromptJobs.add(j.id);
+    promptEl.classList.toggle('isOpen');
+  };
+
   const head = tx('div', '', 'jobHead');
   const pill = tx('span', j.recovering ? L('自动恢复', 'Recovering') : stateLabel(j.state), 'pill');
   pill.dataset.state = j.recovering ? 'queued' : j.state;
   head.append(pill, tx('span', detailDate(j.created), 'jobTime'));
-  card.append(head);
 
   const metaRow = tx('div', '', 'jobMetaRow');
   if (!isImage && j.parent) metaRow.append(tx('span', L('续拍', 'Sequel'), 'seqBadge'));
@@ -469,17 +502,10 @@ function buildJobCard(j) {
   const modelChip = modelBadgeEl(modelRaw, 'spec');
   if (modelChip) specs.append(modelChip);
   metaRow.append(specs);
-  card.append(metaRow);
 
-  const fullTitle = j.brief || j.prompt || L('未命名创意', 'Untitled Brief');
-  const promptEl = tx('p', fullTitle, 'jobPrompt' + (openPromptJobs.has(j.id) ? ' isOpen' : ''));
-  promptEl.title = L('点击展开或收起完整提示词', 'Click to expand or collapse full prompt');
-  promptEl.onclick = () => {
-    if (openPromptJobs.has(j.id)) openPromptJobs.delete(j.id);
-    else openPromptJobs.add(j.id);
-    promptEl.classList.toggle('isOpen');
-  };
-  card.append(promptEl);
+  info.append(promptEl, head);
+  watchTop.append(thumbBtn, info);
+  card.append(watchTop, metaRow);
 
   const segs = (j.shots || []).map(x => x.seconds).filter(n => n > 0);
   if (j.renderer === 'flow' && flowInfo?.online && !/^(?:Gemini|Vertex)\s*AI?/.test(j.gpu || '') && !isImage && j.credits > 0 && (j.state === 'queued' || j.state === 'running')) {

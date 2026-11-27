@@ -49,6 +49,12 @@ if ($('closeTray')) {
     renderTopicTray();
   };
 }
+if ($('railBackdrop')) {
+  $('railBackdrop').onclick = () => {
+    trayOpen = false;
+    renderTopicTray();
+  };
+}
 document.addEventListener('click', e => {
   if (!trayOpen) return;
   if (e.target.closest('#topicTray') || e.target.closest('#historyToggle')) return;
@@ -86,8 +92,14 @@ document.addEventListener('keydown', e => {
 
 if ($('studioModeSwitch')) {
   $('studioModeSwitch').onclick = e => {
+    const watchBtn = e.target.closest('[data-mobile-watch]');
+    if (watchBtn && typeof setMobileTab === 'function') {
+      setMobileTab('watch');
+      return;
+    }
     const b = e.target.closest('[data-studio-mode]');
     if (!b) return;
+    if (typeof setMobileTab === 'function') setMobileTab('stage');
     setStudioMode(b.dataset.studioMode, true);
   };
 }
@@ -358,6 +370,8 @@ async function boot() {
   }
   setStudioMode(studioMode, false);
   if (typeof setExploreView === 'function') setExploreView(exploreView, false);
+  if (typeof setMobileTab === 'function') setMobileTab('stage');
+  renderTopicTray();
   renderJobs();
   const hash = new URLSearchParams(location.hash.slice(1));
   const token = hash.get('activate');

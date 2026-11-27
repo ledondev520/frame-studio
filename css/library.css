@@ -403,7 +403,8 @@ html[data-theme="light"] .jobPager { background: var(--surface); border-color: t
 }
 html[data-theme="light"] .pageBtn { background: #ffffff; border: 1px solid var(--line); }
 .pageBtn:hover:not(:disabled):not(.isCurrent) { background: var(--panel2); color: var(--ink); }
-.pageBtn.isCurrent {
+.pageBtn.isCurrent,
+html[data-theme="light"] .pageBtn.isCurrent {
   background: var(--accent);
   color: var(--accent-ink);
   border-color: transparent;

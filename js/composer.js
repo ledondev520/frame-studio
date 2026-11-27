@@ -62,10 +62,13 @@ function renderTopicTray() {
   if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(trayOpen));
   const tray = $('topicTray');
   if (!tray) return;
-  tray.hidden = !trayOpen;
-  if (!trayOpen) return;
+  tray.hidden = false;
+  tray.classList.toggle('isDrawerOpen', Boolean(trayOpen));
+  const backdrop = $('railBackdrop');
+  if (backdrop) backdrop.classList.toggle('isOpen', Boolean(trayOpen && isMobileViewport()));
 
   const box = $('topicCards');
+  if (!box) return;
   const cur = currentTopic();
   box.replaceChildren(...topics.map(t => {
     const card = tx('div', '', 'topicCard' + (t.id === cur.id ? ' isCurrent' : ''));
@@ -74,6 +77,7 @@ function renderTopicTray() {
     card.onclick = e => {
       if (e.target.closest('.topicDel')) return;
       loadTopicIntoDom(t);
+      if (typeof setMobileTab === 'function') setMobileTab('stage');
       trayOpen = false;
       renderTopicTray();
       save('local');
@@ -216,7 +220,7 @@ function paintMode() {
   $('refUse').hidden = isPitch || image || !topicRefs.length || Boolean(parentId);
   if ($('exploreBtn')) $('exploreBtn').hidden = !isPitch;
   if ($('submit')) $('submit').hidden = isPitch;
-  if ($('workLibrary')) $('workLibrary').hidden = isPitch;
+  if ($('workLibrary')) $('workLibrary').hidden = false;
 
   const promptEl = $('prompt');
   if (promptEl) {

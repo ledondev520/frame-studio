@@ -417,6 +417,12 @@ async function exploreDirections(parentDir = null, steerText = '') {
     }));
     if (!created.length) throw new Error(L('未能产出新的创意方向，请再试一次。', 'No new angles returned. Please try again.'));
     topic.directions.push(...created);
+    if (typeof selectedMonitorDirId !== 'undefined' && created[0]) {
+      selectedMonitorDirId = created[0].id;
+      monitorMediaIdx = 0;
+      lastMonitorSig = '';
+      lastOutlineSig = '';
+    }
     if (parentDir) {
       openSteerDirs.delete(parentDir.id);
       steerDrafts.delete(parentDir.id);
@@ -518,6 +524,10 @@ function syncDirectionPromptInputs(dir) {
   if (typeof renderContactSheet === 'function' && typeof exploreView !== 'undefined' && exploreView === 'sheet') {
     lastSheetSig = '';
     renderContactSheet(true);
+  }
+  if (typeof renderCinemaMonitor === 'function' && typeof exploreView !== 'undefined' && exploreView !== 'sheet') {
+    lastMonitorSig = '';
+    renderCinemaMonitor(true);
   }
 }
 
