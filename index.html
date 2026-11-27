@@ -3,36 +3,42 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#f4f5ef" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#101310" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0e0e10" media="(prefers-color-scheme: dark)">
   <meta name="description" content="飞幕 · 商业创意发散与影像生成工作台">
   <title>飞幕</title>
-  <link rel="icon" type="image/png" href="logo.png?v=clean52">
-  <link rel="apple-touch-icon" href="logo.png?v=clean52">
-  <script src="theme.js?v=clean52"></script>
-  <link rel="stylesheet" href="css/base.css?v=clean52">
-  <link rel="stylesheet" href="css/controls.css?v=clean52">
-  <link rel="stylesheet" href="css/composer.css?v=clean52">
-  <link rel="stylesheet" href="css/explore.css?v=clean52">
-  <link rel="stylesheet" href="css/library.css?v=clean52">
-  <link rel="stylesheet" href="css/overlays.css?v=clean52">
-  <link rel="stylesheet" href="css/packager.css?v=clean52">
-  <script src="js/core.js?v=clean52" defer></script>
-  <script src="js/status.js?v=clean52" defer></script>
-  <script src="js/composer.js?v=clean52" defer></script>
-  <script src="js/explore-stream.js?v=clean52" defer></script>
-  <script src="js/explore-tree.js?v=clean52" defer></script>
-  <script src="js/export.js?v=clean52" defer></script>
-  <script src="js/packager.js?v=clean52" defer></script>
-  <script src="js/library.js?v=clean52" defer></script>
-  <script src="js/preview.js?v=clean52" defer></script>
-  <script src="app.js?v=clean52" defer></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="icon" type="image/png" href="logo.png?v=clean53">
+  <link rel="apple-touch-icon" href="logo.png?v=clean53">
+  <script src="theme.js?v=clean53"></script>
+  <link rel="stylesheet" href="css/base.css?v=clean53">
+  <link rel="stylesheet" href="css/controls.css?v=clean53">
+  <link rel="stylesheet" href="css/composer.css?v=clean53">
+  <link rel="stylesheet" href="css/explore.css?v=clean53">
+  <link rel="stylesheet" href="css/library.css?v=clean53">
+  <link rel="stylesheet" href="css/overlays.css?v=clean53">
+  <link rel="stylesheet" href="css/packager.css?v=clean53">
+  <link rel="stylesheet" href="css/sheet.css?v=clean53">
+  <script src="js/core.js?v=clean53" defer></script>
+  <script src="js/ui-chrome.js?v=clean53" defer></script>
+  <script src="js/status.js?v=clean53" defer></script>
+  <script src="js/composer.js?v=clean53" defer></script>
+  <script src="js/explore-stream.js?v=clean53" defer></script>
+  <script src="js/explore-tree.js?v=clean53" defer></script>
+  <script src="js/explore-sheet.js?v=clean53" defer></script>
+  <script src="js/export.js?v=clean53" defer></script>
+  <script src="js/packager.js?v=clean53" defer></script>
+  <script src="js/library.js?v=clean53" defer></script>
+  <script src="js/preview.js?v=clean53" defer></script>
+  <script src="app.js?v=clean53" defer></script>
 </head>
 <body>
   <header class="top">
     <div class="brand">
       <span class="brandLogoWrap" aria-hidden="true">
-        <img class="brandLogo brandLogoNight" src="logo.png?v=clean52" width="34" height="34" alt="">
+        <img class="brandLogo brandLogoNight" src="logo.png?v=clean53" width="30" height="30" alt="">
         <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="34" height="34" fill="none">
           <defs>
             <radialGradient id="sproutSunGlow" cx="50%" cy="50%" r="50%">
@@ -114,65 +120,6 @@
     </section>
 
     <section class="hero">
-      <svg class="heroArt" viewBox="0 0 1240 380" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
-        <defs>
-          <linearGradient id="heroBgDark" x2="1" y2=".3">
-            <stop stop-color="#111315"/><stop offset=".49" stop-color="#1a2220"/><stop offset=".78" stop-color="#354336"/><stop offset="1" stop-color="#161c1b"/>
-          </linearGradient>
-          <linearGradient id="heroBgLight" x2="1" y2=".3">
-            <stop stop-color="#f7f9f2"/><stop offset=".48" stop-color="#edf3e4"/><stop offset=".78" stop-color="#dce9cc"/><stop offset="1" stop-color="#edf4e4"/>
-          </linearGradient>
-          <radialGradient id="heroGlowDark">
-            <stop stop-color="#fffce2"/><stop offset=".14" stop-color="#f6df9b"/><stop offset=".38" stop-color="#b8c779" stop-opacity=".75"/><stop offset=".8" stop-color="#7a9e65" stop-opacity=".08"/><stop offset="1" stop-color="#5f846e" stop-opacity="0"/>
-          </radialGradient>
-          <radialGradient id="heroGlowLight">
-            <stop stop-color="#ffffff"/><stop offset=".24" stop-color="#fef5c8"/><stop offset=".54" stop-color="#d7ecac" stop-opacity=".86"/><stop offset=".82" stop-color="#9cc677" stop-opacity=".35"/><stop offset="1" stop-color="#7aa85e" stop-opacity="0"/>
-          </radialGradient>
-          <linearGradient id="heroBladeDark" x2=".2" y2="1">
-            <stop stop-color="#172420"/><stop offset=".75" stop-color="#3d4d3b"/><stop offset="1" stop-color="#adba83"/>
-          </linearGradient>
-          <linearGradient id="heroBladeLight" x2=".2" y2="1">
-            <stop stop-color="#e5eed9"/><stop offset=".68" stop-color="#cbdcb9"/><stop offset="1" stop-color="#9cb980"/>
-          </linearGradient>
-          <linearGradient id="heroEdgeDark" x2="1" y2=".8">
-            <stop stop-color="#ebefb2"/><stop offset=".36" stop-color="#9daa75"/><stop offset=".7" stop-color="#3b685a"/><stop offset="1" stop-color="#181f1b"/>
-          </linearGradient>
-          <linearGradient id="heroEdgeLight" x2="1" y2=".8">
-            <stop stop-color="#5d7e47"/><stop offset=".48" stop-color="#8ca676"/><stop offset="1" stop-color="#c4d3b4"/>
-          </linearGradient>
-          <clipPath id="heroLensClip"><circle r="159"/></clipPath>
-        </defs>
-        <rect class="heroBgRect heroBgDarkRect" width="1240" height="380" fill="url(#heroBgDark)"/>
-        <rect class="heroBgRect heroBgLightRect" width="1240" height="380" fill="url(#heroBgLight)"/>
-        <path class="heroBeam" d="M967 188L460 380H160L845 55Z"/>
-        <g transform="translate(967 188) rotate(-19) scale(1.55)">
-          <circle class="heroGlow heroGlowDarkCircle" r="148" fill="url(#heroGlowDark)"/>
-          <circle class="heroGlow heroGlowLightCircle" r="158" fill="url(#heroGlowLight)"/>
-          <!-- Optical glass coating rings visible when aperture opens in day mode -->
-          <g class="heroLensGlass">
-            <circle r="102" fill="none" stroke="#ffffff" stroke-opacity=".62" stroke-width="1.2"/>
-            <circle r="76" fill="none" stroke="#f5d56a" stroke-opacity=".42" stroke-width="2.2"/>
-            <circle r="44" fill="#fffdf2" fill-opacity=".55"/>
-            <circle cx="-28" cy="-26" r="14" fill="#ffffff" fill-opacity=".68"/>
-            <circle cx="38" cy="30" r="7" fill="#fde68a" fill-opacity=".55"/>
-          </g>
-          <!-- 6 camera aperture blades: closed in dark mode, wide open in light mode -->
-          <g clip-path="url(#heroLensClip)">
-            <g transform="rotate(0)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
-            <g transform="rotate(60)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
-            <g transform="rotate(120)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
-            <g transform="rotate(180)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
-            <g transform="rotate(240)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
-            <g transform="rotate(300)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
-          </g>
-          <!-- Outer precision lens barrel rings -->
-          <circle class="heroRingInner" r="160" fill="none" stroke-width=".8"/>
-          <circle class="heroRingTrack" r="172" fill="none" stroke-width="8"/>
-          <circle class="heroRingRim" r="173" fill="none" stroke-width=".6"/>
-          <circle class="heroRingOuter" r="184" fill="none" stroke-width="3"/>
-          <circle class="heroRingTicks" r="192" fill="none" stroke-width=".8" stroke-dasharray="1 3"/>
-        </g>
-      </svg>
       <div class="heroText">
         <h1 id="heroTitle">入夜起念，静候成片<span>。</span></h1>
         <p id="heroSub">暗房收光，打磨创意与每一帧。</p>
@@ -298,6 +245,10 @@
             </div>
           </div>
           <div class="diagActions">
+            <div id="exploreViewSwitch" class="segGroup miniSeg exploreViewSeg" role="tablist" aria-label="提案视图" hidden>
+              <button id="viewCardsTab" type="button" role="tab" data-explore-view="cards" aria-selected="true">卡片流</button>
+              <button id="viewSheetTab" type="button" role="tab" data-explore-view="sheet" aria-selected="false">选片墙</button>
+            </div>
             <button id="batchImagesBtn" type="button" class="ghostBtn">批量出图</button>
             <button id="exploreMoreBtn" type="button" class="ghostBtn iconOnlyBtn" aria-label="换一批" title="换一批"></button>
             <button id="exportPitchBtn2" type="button" class="primary compactBtn iconBadgeBtn" aria-label="导出提案" title="导出提案"></button>
@@ -305,6 +256,18 @@
         </div>
 
         <div id="branchTree" class="branchTree"></div>
+
+        <div id="contactSheetStage" class="contactSheetStage" hidden aria-label="选片墙">
+          <div class="csToolbar">
+            <div id="csFilters" class="csFilters" role="group" aria-label="选片筛选"></div>
+            <span id="csMetaCount" class="csMetaCount"></span>
+          </div>
+          <div id="csInspBackdrop" class="csInspBackdrop"></div>
+          <div id="csLayout" class="csLayout">
+            <div id="csGrid" class="csGrid"></div>
+            <aside id="csInspector" class="csInspector" aria-label="单帧精修面板"></aside>
+          </div>
+        </div>
       </section>
 
       <section id="workLibrary" class="workLibrary" data-kind="video" data-paged="0" aria-label="作品列表">

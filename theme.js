@@ -2,7 +2,7 @@ try {
   var rawT = localStorage.getItem('frame-room:theme');
   var t = rawT ? JSON.parse(rawT) : (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
   var isLight = t === 'light';
-  var bg = isLight ? '#f4f5ef' : '#101310';
+  var bg = isLight ? '#ffffff' : '#0e0e10';
   if (isLight) document.documentElement.dataset.theme = 'light';
   else delete document.documentElement.dataset.theme;
   document.documentElement.style.backgroundColor = bg;

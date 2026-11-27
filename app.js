@@ -58,6 +58,16 @@ document.addEventListener('click', e => {
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
   if (isFullscreenActive()) return;
+  if (typeof isActionSheetOpen === 'function' && isActionSheetOpen()) {
+    e.preventDefault();
+    closeActionSheet();
+    return;
+  }
+  if (typeof isContactInspectorOpen === 'function' && isContactInspectorOpen()) {
+    e.preventDefault();
+    closeContactInspector();
+    return;
+  }
   if (isPreviewOpen()) {
     e.preventDefault();
     closePreview();
@@ -249,6 +259,18 @@ if ($('exploreMoreBtn')) {
 }
 if ($('exportPitchBtn')) $('exportPitchBtn').onclick = () => exportPitchHtml();
 if ($('exportPitchBtn2')) $('exportPitchBtn2').onclick = () => exportPitchHtml();
+if ($('exploreViewSwitch')) {
+  $('exploreViewSwitch').onclick = e => {
+    const b = e.target.closest('[data-explore-view]');
+    if (!b || typeof setExploreView !== 'function') return;
+    setExploreView(b.dataset.exploreView, true);
+  };
+}
+if ($('csInspBackdrop')) {
+  $('csInspBackdrop').onclick = () => {
+    if (typeof closeContactInspector === 'function') closeContactInspector();
+  };
+}
 
 $('submit').onclick = async () => {
   const b = $('submit');
@@ -335,6 +357,7 @@ async function boot() {
     loadTopicIntoDom(currentTopic(), true);
   }
   setStudioMode(studioMode, false);
+  if (typeof setExploreView === 'function') setExploreView(exploreView, false);
   renderJobs();
   const hash = new URLSearchParams(location.hash.slice(1));
   const token = hash.get('activate');
@@ -404,8 +427,8 @@ setInterval(() => {
 
 /* Tactile spring sliding pill thumbs for segmented controls (CSS-var driven, zero DOM mutation) */
 (() => {
-  const TRACKS = ['#studioModeSwitch', '#kindSeg', '#refUse', '#imageCanvas', '#durationStops', '#workSwitch', '#tabs'];
-  const WRAPPERS = ['#desk', '#imageCanvasWrap', '#videoDuration', '#workLibrary'];
+  const TRACKS = ['#studioModeSwitch', '#kindSeg', '#refUse', '#imageCanvas', '#durationStops', '#workSwitch', '#tabs', '#exploreViewSwitch'];
+  const WRAPPERS = ['#desk', '#imageCanvasWrap', '#videoDuration', '#workLibrary', '#exploreStage'];
   const getActive = el =>
     el.querySelector('[aria-selected="true"], [aria-pressed="true"]') ||
     el.querySelector('label:has(:checked)');

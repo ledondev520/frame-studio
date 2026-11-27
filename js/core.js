@@ -8,23 +8,31 @@ const tx = (tag, text, cls) => {
   return n;
 };
 
-// Solar Icons (480 Design, CC BY 4.0): Linear 为常态，Bold 用于选中态
+// Uniform 1.5px stroke icon set (24x24 viewBox)
 const ICON_PATHS = {
-  x: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M19.0068 5L5.00684 19"/><path d="M19 19L5 5"/></g>',
-  plus: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M4 12L20 12"/><path d="M12.0204 4L12.0205 20.0003"/></g>',
-  play: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5" d="M3 5.0329L3 18.9671C3 21.2763 5.53435 22.736 7.59662 21.6145L20.4086 14.6474C22.5305 13.4935 22.5305 10.5065 20.4086 9.35258L7.59661 2.38548C5.53435 1.26402 3 2.72368 3 5.0329Z"/>',
-  sparkles: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M6.37599 6.96137L3.65785 8.03339C2.78072 8.37932 2.78072 9.62067 3.65784 9.96661L6.37599 11.0386C6.64378 11.1442 6.85575 11.3562 6.96137 11.624L8.03339 14.3422C8.37932 15.2193 9.62067 15.2193 9.96661 14.3422L11.0386 11.624C11.1442 11.3562 11.3562 11.1442 11.624 11.0386L14.3422 9.96661C15.2193 9.62068 15.2193 8.37932 14.3422 8.03339L11.624 6.96137C11.3562 6.85576 11.1442 6.64378 11.0386 6.37599L9.96661 3.65785C9.62068 2.78072 8.37932 2.78072 8.03339 3.65784L6.96137 6.37599C6.85576 6.64378 6.64378 6.85575 6.37599 6.96137Z"/><path d="M15.3781 15.6879L13.3481 16.4885C12.884 16.6715 12.884 17.3285 13.3481 17.5115L15.3781 18.3121C15.5198 18.368 15.632 18.4802 15.6879 18.6219L16.4885 20.6519C16.6715 21.116 17.3285 21.116 17.5115 20.6519L18.3121 18.6219C18.368 18.4802 18.4802 18.368 18.6219 18.3121L20.6519 17.5115C21.116 17.3285 21.116 16.6715 20.6519 16.4885L18.6219 15.6879C18.4802 15.632 18.368 15.5198 18.3121 15.3781L17.5115 13.3481C17.3285 12.884 16.6715 12.884 16.4885 13.3481L15.6879 15.3781C15.632 15.5198 15.5198 15.632 15.3781 15.6879Z"/></g>',
-  star: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5" d="M6.67589 7.62805L6.03954 7.77203C3.57986 8.32856 2.35002 8.60682 2.05742 9.54773C1.76482 10.4886 2.60325 11.4691 4.2801 13.4299L4.71392 13.9372C5.19043 14.4944 5.42868 14.773 5.53586 15.1177C5.64305 15.4624 5.60703 15.8341 5.53498 16.5776L5.4694 17.2544C5.21588 19.8706 5.08912 21.1787 5.85515 21.7602C6.62118 22.3417 7.77268 21.8115 10.0757 20.7512L10.6715 20.4768C11.3259 20.1755 11.6531 20.0248 12 20.0248C12.3469 20.0248 12.6741 20.1755 13.3285 20.4768L13.9243 20.7512C16.2273 21.8115 17.3788 22.3417 18.1449 21.7602C18.9109 21.1787 18.7841 19.8706 18.5306 17.2544L18.465 16.5776C18.393 15.8341 18.357 15.4624 18.4641 15.1177C18.5713 14.773 18.8096 14.4944 19.2861 13.9372L19.7199 13.4299C21.3968 11.4691 22.2352 10.4886 21.9426 9.54773C21.65 8.60682 20.4201 8.32856 17.9605 7.77203L17.3241 7.62805C16.6251 7.4699 16.2757 7.39083 15.9951 7.17781C15.7144 6.96479 15.5345 6.64193 15.1745 5.99623L14.8468 5.40837C13.5802 3.13612 12.9469 2 12 2C11.0531 2 10.4198 3.13613 9.15316 5.40838L8.82547 5.99623C8.46553 6.64194 8.28555 6.96479 8.00494 7.17781C7.72433 7.39083 7.37485 7.4699 6.67589 7.62805Z"/>',
-  starFilled: '<path fill="currentColor" d="M9.15316 5.40838C10.4198 3.13613 11.0531 2 12 2C12.9469 2 13.5802 3.13612 14.8468 5.40837L15.1745 5.99623C15.5345 6.64193 15.7144 6.96479 15.9951 7.17781C16.2757 7.39083 16.6251 7.4699 17.3241 7.62805L17.9605 7.77203C20.4201 8.32856 21.65 8.60682 21.9426 9.54773C22.2352 10.4886 21.3968 11.4691 19.7199 13.4299L19.2861 13.9372C18.8096 14.4944 18.5713 14.773 18.4641 15.1177C18.357 15.4624 18.393 15.8341 18.465 16.5776L18.5306 17.2544C18.7841 19.8706 18.9109 21.1787 18.1449 21.7602C17.3788 22.3417 16.2273 21.8115 13.9243 20.7512L13.3285 20.4768C12.6741 20.1755 12.3469 20.0248 12 20.0248C11.6531 20.0248 11.3259 20.1755 10.6715 20.4768L10.0757 20.7512C7.77268 21.8115 6.62118 22.3417 5.85515 21.7602C5.08912 21.1787 5.21588 19.8706 5.4694 17.2544L5.53498 16.5776C5.60703 15.8341 5.64305 15.4624 5.53586 15.1177C5.42868 14.773 5.19043 14.4944 4.71392 13.9372L4.2801 13.4299C2.60325 11.4691 1.76482 10.4886 2.05742 9.54773C2.35002 8.60682 3.57986 8.32856 6.03954 7.77203L6.67589 7.62805C7.37485 7.4699 7.72433 7.39083 8.00494 7.17781C8.28555 6.96479 8.46553 6.64194 8.82547 5.99623L9.15316 5.40838Z"/>',
-  check: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M5 13L9 17L19 7"/>',
-  chevronDown: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M19 9L12 15L5 9"/>',
-  chevronUp: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M5 15L12 9L19 15"/>',
-  cornerDownRight: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 6L18 18M9 18L18 18L18 9"/>',
-  folder: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M3 7a2 2 0 0 1 2-2h4.2l2 2.2H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>',
-  refresh: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65" d="M20 11a8 8 0 0 0-14.5-4.5L3 9m0-5v5h5M4 13a8 8 0 0 0 14.5 4.5L21 15m0 5v-5h-5"/>',
-  download: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65" d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>',
-  sliders: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M4 6h9m4 0h3M13 6a2 2 0 1 0 4 0 2 2 0 0 0-4 0ZM4 12h3m4 0h9M7 12a2 2 0 1 0 4 0 2 2 0 0 0-4 0ZM4 18h10m4 0h2M14 18a2 2 0 1 0 4 0 2 2 0 0 0-4 0Z"/>',
-  copy: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></g>'
+  x: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M18 6L6 18"/><path d="M6 6L18 18"/></g>',
+  plus: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M5 12H19"/><path d="M12 5V19"/></g>',
+  play: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 5.5V18.5C6 19.8 7.4 20.6 8.5 19.9L19.1 13.4C20.2 12.8 20.2 11.2 19.1 10.6L8.5 4.1C7.4 3.4 6 4.2 6 5.5Z"/>',
+  sparkles: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M9.5 3.5L11 8L15.5 9.5L11 11L9.5 15.5L8 11L3.5 9.5L8 8L9.5 3.5Z"/><path d="M17.5 13.5L18.4 16.1L21 17L18.4 17.9L17.5 20.5L16.6 17.9L14 17L16.6 16.1L17.5 13.5Z"/></g>',
+  star: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 3.2L14.7 8.7L20.8 9.6L16.4 13.9L17.4 20L12 17.1L6.6 20L7.6 13.9L3.2 9.6L9.3 8.7L12 3.2Z"/>',
+  starFilled: '<path fill="currentColor" d="M12 3.2L14.7 8.7L20.8 9.6L16.4 13.9L17.4 20L12 17.1L6.6 20L7.6 13.9L3.2 9.6L9.3 8.7L12 3.2Z"/>',
+  check: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M5 13L9.5 17.5L19 7.5"/>',
+  chevronDown: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 9L12 15L18 9"/>',
+  chevronUp: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 15L12 9L18 15"/>',
+  cornerDownRight: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M5 6V12C5 13.7 6.3 15 8 15H19M15 11L19 15L15 19"/>',
+  folder: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M3.5 7A2 2 0 0 1 5.5 5H9.5L11.5 7.2H18.5A2 2 0 0 1 20.5 9.2V17A2 2 0 0 1 18.5 19H5.5A2 2 0 0 1 3.5 17V7Z"/>',
+  refresh: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19.5 11A7.5 7.5 0 0 0 6 6.5L3.5 9M3.5 4.5V9H8M4.5 13A7.5 7.5 0 0 0 18 17.5L20.5 15M20.5 19.5V15H16"/>',
+  download: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 4V15M12 15L8 11M12 15L16 11M4.5 17V18.5A1.5 1.5 0 0 0 6 20H18A1.5 1.5 0 0 0 19.5 18.5V17"/>',
+  sliders: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M4 6H12M16 6H20M12 6A2 2 0 1 0 16 6A2 2 0 0 0 12 6ZM4 12H7M11 12H20M7 12A2 2 0 1 0 11 12A2 2 0 0 0 7 12ZM4 18H14M18 18H20M14 18A2 2 0 1 0 18 18A2 2 0 0 0 14 18Z"/>',
+  copy: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4A2 2 0 0 1 2 13V4A2 2 0 0 1 4 2H13A2 2 0 0 1 15 4V5"/></g>',
+  more: '<g fill="currentColor"><circle cx="6" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="18" cy="12" r="1.5"/></g>',
+  grid: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></g>',
+  list: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M4 7H20"/><path d="M4 12H20"/><path d="M4 17H14"/></g>',
+  trash: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M4 7H20"/><path d="M9 7V5A1 1 0 0 1 10 4H14A1 1 0 0 1 15 5V7"/><path d="M6 7L7 19A1.5 1.5 0 0 0 8.5 20H15.5A1.5 1.5 0 0 0 17 19L18 7"/></g>',
+  share: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M12 4V14"/><path d="M8.5 7.5L12 4L15.5 7.5"/><path d="M5 13V18A2 2 0 0 0 7 20H17A2 2 0 0 0 19 18V13"/></g>',
+  edit: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M4 20H8L18.5 9.5A2 2 0 0 0 15.7 6.7L5.2 17.2L4 20Z"/>',
+  image: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="M20 16L15 11L7 19"/></g>',
+  film: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M7.5 5V19M16.5 5V19M3.5 9.5H7.5M3.5 14.5H7.5M16.5 9.5H20.5M16.5 14.5H20.5"/></g>'
 };
 
 const MODEL_ICON_SVGS = {
@@ -359,7 +367,7 @@ function applyTheme(next, persist = true) {
   const prev = theme;
   theme = next === 'light' ? 'light' : 'dark';
   const isLight = theme === 'light';
-  const bg = isLight ? '#f4f5ef' : '#101310';
+  const bg = isLight ? '#ffffff' : '#0e0e10';
   if (isLight) document.documentElement.dataset.theme = 'light';
   else delete document.documentElement.dataset.theme;
   // Explicitly sync root surface, color-scheme, and replace meta[name="theme-color"] so iOS Safari repaints the top status bar immediately.
@@ -433,6 +441,9 @@ function applyStaticI18n() {
   if ($('exploreBtn') && !$('exploreBtn').dataset.busy) setIconLabel($('exploreBtn'), 'sparkles', L('发散方向', 'Explore'), 14);
 
   setAttr('exploreStage', 'aria-label', '创意提案', 'Creative pitch');
+  setAttr('exploreViewSwitch', 'aria-label', '提案视图', 'Pitch view');
+  setIconLabel($('viewCardsTab'), 'list', L('卡片流', 'Cards'), 14);
+  setIconLabel($('viewSheetTab'), 'grid', L('选片墙', 'Sheet'), 14);
   setSelText('.styleAnchorRow label', '基调', 'Tone');
   setAttr('styleAnchorInput', 'placeholder', '画面与声音基调', 'Visual & audio tone');
   if ($('batchImagesBtn') && !$('batchImagesBtn').disabled) setText('batchImagesBtn', '批量出图', 'Batch Images');

@@ -515,6 +515,10 @@ function syncDirectionPromptInputs(dir) {
     vidEl.classList.remove('isPending');
     if (vidCp) vidCp.hidden = false;
   }
+  if (typeof renderContactSheet === 'function' && typeof exploreView !== 'undefined' && exploreView === 'sheet') {
+    lastSheetSig = '';
+    renderContactSheet(true);
+  }
 }
 
 function ensureDirectionPrompts(dir, topic = currentTopic()) {

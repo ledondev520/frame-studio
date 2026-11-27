@@ -1,0 +1,464 @@
+'use strict';
+
+// ---------- Phase 3: Contact Sheet View + Desktop Inspector / Mobile Bottom Sheet ----------
+let exploreView = localRead('explore-view', 'cards') === 'sheet' ? 'sheet' : 'cards';
+let sheetFilter = 'all';
+let sheetSelectedDirId = '';
+let sheetInspMediaIdx = 0;
+let sheetInspectorOpen = !window.matchMedia('(max-width: 1080px)').matches;
+let lastSheetSig = '';
+
+function isSheetNarrow() {
+  return window.matchMedia('(max-width: 1080px)').matches;
+}
+
+function isContactInspectorOpen() {
+  return exploreView === 'sheet' && sheetInspectorOpen && isSheetNarrow();
+}
+
+function syncContactInspectorShell() {
+  const layout = $('csLayout');
+  const insp = $('csInspector');
+  const backdrop = $('csInspBackdrop');
+  if (!layout || !insp) return;
+  const narrow = isSheetNarrow();
+  const hasSelection = Boolean(sheetSelectedDirId);
+  const open = sheetInspectorOpen && hasSelection;
+  layout.classList.toggle('isInspectorClosed', !narrow && !open);
+  insp.hidden = !narrow && !open;
+  insp.classList.toggle('isSheetOpen', narrow && open);
+  if (backdrop) backdrop.classList.toggle('isOpen', narrow && open);
+}
+
+function closeContactInspector() {
+  sheetInspectorOpen = false;
+  syncContactInspectorShell();
+}
+
+function setExploreView(next, persist = true) {
+  const normalized = next === 'sheet' ? 'sheet' : 'cards';
+  exploreView = normalized;
+  if (persist) localWrite('explore-view', exploreView);
+  const sw = $('exploreViewSwitch');
+  if (sw) {
+    for (const b of sw.querySelectorAll('[data-explore-view]')) {
+      b.setAttribute('aria-selected', String(b.dataset.exploreView === exploreView));
+    }
+  }
+  if (exploreView === 'sheet') {
+    sheetInspectorOpen = !isSheetNarrow();
+  }
+  lastSheetSig = '';
+  renderExploreStage(false);
+}
+
+function collectDirMedia(dir) {
+  const ready = [];
+  let activeJob = null;
+  let failedJob = null;
+  for (const ref of dir.videoJobs || []) {
+    const j = findJobById(ref.id);
+    if (!j) continue;
+    if (j.state === 'done' && j.media_ready) ready.push({ kind: 'video', job: j });
+    else if (isActiveState(j.state) && !activeJob) activeJob = j;
+    else if (j.state === 'failed' && !failedJob) failedJob = j;
+  }
+  for (const ref of dir.imageJobs || []) {
+    const j = findJobById(ref.id);
+    if (!j) continue;
+    if (j.state === 'done' && j.media_ready) ready.push({ kind: 'image', job: j });
+    else if (isActiveState(j.state) && !activeJob) activeJob = j;
+    else if (j.state === 'failed' && !failedJob) failedJob = j;
+  }
+  return {
+    ready,
+    hero: ready[0] || null,
+    hasVideo: ready.some(x => x.kind === 'video'),
+    readyImg: ready.find(x => x.kind === 'image')?.job || null,
+    activeJob,
+    failedJob,
+    totalRefs: (dir.imageJobs?.length || 0) + (dir.videoJobs?.length || 0)
+  };
+}
+
+function contactSheetSig(topic) {
+  const dirs = topic.directions || [];
+  return [
+    lang,
+    topic.id,
+    exploreView,
+    sheetFilter,
+    sheetSelectedDirId,
+    sheetInspectorOpen ? 1 : 0,
+    sheetInspMediaIdx,
+    isSheetNarrow() ? 1 : 0,
+    streamTasks.size,
+    ...dirs.map(d => {
+      const m = collectDirMedia(d);
+      const st = m.activeJob ? `${m.activeJob.state}:${m.activeJob.progress || 0}` : (m.failedJob ? 'fail' : 'ok');
+      const pk = m.hero && typeof packSigForSource === 'function' ? packSigForSource(m.hero.job.id) : '';
+      return `${d.id}:${d.starred ? 1 : 0}:${m.ready.length}:${st}:${pk}:${d.image_prompt ? 1 : 0}${d.video_prompt ? 1 : 0}:${busyDirActions.has('img:' + d.id) ? 1 : 0}:${busyDirActions.has('vid:' + d.id) ? 1 : 0}`;
+    })
+  ].join('|');
+}
+
+function renderContactInspector(topic, dir, idxNum) {
+  const insp = $('csInspector');
+  if (!insp) return;
+  if (!dir) {
+    insp.replaceChildren();
+    syncContactInspectorShell();
+    return;
+  }
+  const m = collectDirMedia(dir);
+  const activeIdx = Math.min(sheetInspMediaIdx, Math.max(0, m.ready.length - 1));
+  const shown = m.ready[activeIdx] || null;
+  const numStr = String(idxNum).padStart(2, '0');
+
+  insp.replaceChildren();
+  insp.append(tx('div', '', 'csInspHandle'));
+
+  const head = tx('div', '', 'csInspHead');
+  head.append(tx('span', `${numStr} · ${dir.tag || L('方向', 'Angle')} · ${dir.recommended_seconds || 15}s`, 'csInspTag'));
+  const headBtns = tx('div', '', 'csInspHeadBtns');
+
+  const starBtn = tx('button', '', 'starBtn');
+  starBtn.type = 'button';
+  starBtn.setAttribute('aria-pressed', String(Boolean(dir.starred)));
+  starBtn.title = dir.starred ? L('已入选提案（点击取消）', 'Picked (click to remove)') : L('加入提案', 'Pick for pitch');
+  starBtn.setAttribute('aria-label', starBtn.title);
+  starBtn.append(svgIcon(dir.starred ? 'starFilled' : 'star', 14));
+  starBtn.onclick = () => {
+    dir.starred = !dir.starred;
+    changed();
+    renderExploreStage(false);
+  };
+
+  const closeBtn = tx('button', '', 'iconCloseBtn');
+  closeBtn.type = 'button';
+  closeBtn.setAttribute('aria-label', L('收起精修栏', 'Close inspector'));
+  closeBtn.append(svgIcon('x', 15));
+  closeBtn.onclick = () => closeContactInspector();
+
+  headBtns.append(starBtn, closeBtn);
+  head.append(headBtns);
+  insp.append(head);
+
+  insp.append(tx('h3', dir.title, 'csInspTitle'));
+
+  const mediaBox = tx('div', '', 'csInspMedia');
+  if (shown) {
+    const im = document.createElement('img');
+    im.src = thumbUrl(shown.job, 'lg');
+    im.alt = dir.title;
+    im.onerror = () => {
+      if (im.dataset.fb) return;
+      im.dataset.fb = '1';
+      im.src = shown.kind === 'video' ? thumbUrl(shown.job, 'sm') : mediaUrl(shown.job);
+    };
+    mediaBox.append(im);
+    if (shown.kind === 'video') {
+      const badge = tx('span', '', 'csInspPlayBadge');
+      badge.append(svgIcon('play', 14), document.createTextNode(`${shown.job.seconds || dir.recommended_seconds}s`));
+      mediaBox.append(badge);
+    }
+    mediaBox.onclick = () => openPreview(shown.job);
+  } else {
+    const empty = tx('div', '', 'csPlateEmpty');
+    const txt = m.activeJob
+      ? L(`正在生成中${m.activeJob.progress ? ' ' + m.activeJob.progress + '%' : '…'}`, `Rendering${m.activeJob.progress ? ' ' + m.activeJob.progress + '%' : '…'}`)
+      : (dir.visual_metaphor || L('尚未生成视觉帧，点击下方「概念图」立即出图。', 'No visual frames yet. Click Concept Frame below.'));
+    empty.append(tx('p', txt, 'csPlateEmptyText'));
+    mediaBox.append(empty);
+  }
+  insp.append(mediaBox);
+
+  if (m.ready.length > 1) {
+    const strip = tx('div', '', 'csInspThumbs');
+    m.ready.forEach((item, i) => {
+      const tb = tx('button', '', 'csInspThumb' + (i === activeIdx ? ' isActive' : ''));
+      tb.type = 'button';
+      tb.setAttribute('aria-label', `${item.kind === 'video' ? L('样片', 'Video') : L('概念图', 'Image')} ${i + 1}`);
+      const tim = document.createElement('img');
+      tim.src = thumbUrl(item.job, 'sm');
+      tim.alt = '';
+      tb.append(tim);
+      tb.onclick = () => {
+        sheetInspMediaIdx = i;
+        renderContactInspector(topic, dir, idxNum);
+      };
+      strip.append(tb);
+    });
+    insp.append(strip);
+  }
+
+  if (dir.why_unexpected) insp.append(tx('p', dir.why_unexpected, 'csInspCopy'));
+  if (dir.visual_metaphor) insp.append(tx('p', dir.visual_metaphor, 'csInspCopy'));
+  if (dir.hook_line) insp.append(tx('blockquote', L(`“${dir.hook_line}”`, `"${dir.hook_line}"`), 'csInspHook'));
+
+  const fold = document.createElement('details');
+  fold.className = 'anglePromptFold';
+  fold.open = openPromptDirs.has(dir.id);
+  fold.ontoggle = () => {
+    if (fold.open) {
+      openPromptDirs.add(dir.id);
+      if (!dir.image_prompt || !dir.video_prompt) ensureDirectionPrompts(dir, topic);
+    } else {
+      openPromptDirs.delete(dir.id);
+    }
+  };
+  fold.append(tx('summary', L('提示词与台词', 'Prompts & Line')));
+  const foldBody = tx('div', '', 'anglePromptBody');
+  const addRow = (lbl, txt) => {
+    const item = tx('div', '', 'anglePromptItem');
+    const row = tx('div', '', 'anglePromptHead');
+    const p = tx('p', txt || L('展开后自动补全提示词…', 'Auto-generating prompt…'), 'anglePromptText' + (txt ? '' : ' isPending'));
+    row.append(tx('span', lbl, 'anglePromptLabel'));
+    if (txt) row.append(makeCopyIconBtn(() => txt, lbl, 14, p));
+    item.append(row, p);
+    foldBody.append(item);
+  };
+  addRow(L('生图提示词', 'Image Prompt'), dir.image_prompt || '');
+  addRow(L('样片提示词', 'Video Prompt'), dir.video_prompt || '');
+  fold.append(foldBody);
+  insp.append(fold);
+
+  const steer = tx('div', '', 'csInspSteer');
+  const inp = document.createElement('input');
+  inp.id = 'csInspSteerInput';
+  inp.type = 'text';
+  inp.placeholder = L('沿此方向输入细分角度…', 'Steer sub-angles…');
+  inp.value = steerDrafts.get(dir.id) || '';
+  inp.oninput = () => steerDrafts.set(dir.id, inp.value);
+  const goBtn = tx('button', streamTasks.has(dir.id) ? L('延展中…', 'Branching…') : L('往下拓', 'Branch'), 'ghostBtn');
+  goBtn.type = 'button';
+  goBtn.disabled = streamTasks.has(dir.id);
+  goBtn.onclick = () => {
+    exploreDirections(dir, inp.value);
+    if (isSheetNarrow()) closeContactInspector();
+  };
+  inp.onkeydown = e => {
+    if (e.key === 'Enter' && !goBtn.disabled) {
+      e.preventDefault();
+      goBtn.click();
+    }
+  };
+  steer.append(inp, goBtn);
+  insp.append(steer);
+
+  const acts = tx('div', '', 'csInspActions');
+  const imgBusy = busyDirActions.has('img:' + dir.id);
+  const imgBtn = tx('button', imgBusy ? L('提交中…', 'Sending…') : (dir.imageJobs.length ? L('再出概念图', 'New Frame') : L('概念图', 'Concept Frame')), 'actBtn actPrimary');
+  imgBtn.type = 'button';
+  imgBtn.disabled = imgBusy;
+  imgBtn.onclick = () => generateDirectionImage(dir);
+
+  const vidBusy = busyDirActions.has('vid:' + dir.id);
+  const vidBtn = tx('button', vidBusy ? L('提交中…', 'Sending…') : (m.readyImg ? L('图生样片', 'Animate Frame') : L('动态样片', 'Video Reel')), 'actBtn');
+  vidBtn.type = 'button';
+  vidBtn.disabled = vidBusy;
+  vidBtn.onclick = () => generateDirectionVideo(dir, m.readyImg || null);
+  acts.append(imgBtn, vidBtn);
+  insp.append(acts);
+
+  const foot = tx('div', '', 'csInspFoot');
+  const packTarget = shown?.job || m.ready[0]?.job || null;
+  if (typeof openPackagerModal === 'function' && packagerStatus?.enabled && packTarget) {
+    const packBtn = iconBtn('sparkles', L('AI 精包装', 'AI Package'), 'ghostBtn', 14);
+    packBtn.onclick = () => {
+      if (isSheetNarrow()) closeContactInspector();
+      openPackagerModal(packTarget, dir);
+    };
+    foot.append(packBtn);
+  } else {
+    foot.append(tx('span', ''));
+  }
+  const delBtn = tx('button', L('移除此方向', 'Remove Angle'), 'textBtn');
+  delBtn.type = 'button';
+  delBtn.onclick = () => {
+    removeDirectionWithDescendants(topic, dir.id);
+    if (sheetSelectedDirId === dir.id) sheetSelectedDirId = '';
+    changed();
+    renderExploreStage(false);
+    renderTopicTray();
+  };
+  foot.append(delBtn);
+  insp.append(foot);
+
+  syncContactInspectorShell();
+}
+
+function renderContactSheet(fromPoll = false) {
+  const stageEl = $('contactSheetStage');
+  const treeEl = $('branchTree');
+  if (!stageEl || !treeEl) return;
+
+  const isSheet = studioMode === 'pitch' && exploreView === 'sheet';
+  stageEl.hidden = !isSheet;
+  treeEl.hidden = isSheet;
+  if (!isSheet) return;
+
+  const topic = currentTopic();
+  const dirs = topic.directions || [];
+  const sig = contactSheetSig(topic);
+  const typing = Boolean(document.activeElement && stageEl.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName));
+  if (fromPoll && (sig === lastSheetSig || typing)) return;
+  lastSheetSig = sig;
+
+  if (dirs.length && !dirs.some(d => d.id === sheetSelectedDirId)) {
+    sheetSelectedDirId = dirs[0].id;
+    sheetInspMediaIdx = 0;
+  } else if (!dirs.length) {
+    sheetSelectedDirId = '';
+  }
+
+  const starredN = dirs.filter(d => d.starred).length;
+  const mediaN = dirs.filter(d => collectDirMedia(d).ready.length > 0).length;
+  const filtersEl = $('csFilters');
+  if (filtersEl) {
+    const defs = [
+      ['all', L(`全部 ${dirs.length}`, `All ${dirs.length}`)],
+      ['starred', L(`已入选 ${starredN}`, `Picked ${starredN}`)],
+      ['media', L(`含视觉 ${mediaN}`, `With Media ${mediaN}`)]
+    ];
+    filtersEl.replaceChildren(...defs.map(([key, label]) => {
+      const b = tx('button', label, 'csFilterBtn');
+      b.type = 'button';
+      b.setAttribute('aria-pressed', String(sheetFilter === key));
+      b.onclick = () => {
+        sheetFilter = key;
+        lastSheetSig = '';
+        renderContactSheet(false);
+      };
+      return b;
+    }));
+  }
+
+  const countEl = $('csMetaCount');
+  if (countEl) {
+    countEl.textContent = L(`${dirs.length} 组方向 · ${starredN} 项入选`, `${dirs.length} angles · ${starredN} picked`);
+  }
+
+  const visible = dirs.filter(d => {
+    if (sheetFilter === 'starred') return d.starred;
+    if (sheetFilter === 'media') return collectDirMedia(d).ready.length > 0;
+    return true;
+  });
+
+  const grid = $('csGrid');
+  if (!grid) return;
+  if (!visible.length) {
+    grid.replaceChildren(tx('div', dirs.length ? L('当前筛选下暂无方向，点击「全部」查看。', 'No angles match this filter.') : L('点击上方「发散方向」生成创意选片板。', 'Click Explore above to generate visual angles.'), 'empty'));
+  } else {
+    grid.replaceChildren(...visible.map(d => {
+      const globalIdx = dirs.findIndex(x => x.id === d.id) + 1;
+      const numStr = String(globalIdx).padStart(2, '0');
+      const m = collectDirMedia(d);
+      const plate = tx('article', '', 'csPlate' + (d.id === sheetSelectedDirId ? ' isSelected' : '') + (d.starred ? ' isStarred' : ''));
+      plate.dataset.dirId = d.id;
+
+      const frame = tx('div', '', 'csPlateFrame');
+      if (m.hero) {
+        const im = document.createElement('img');
+        im.src = thumbUrl(m.hero.job, 'sm');
+        im.loading = 'lazy';
+        im.decoding = 'async';
+        im.alt = d.title;
+        im.onerror = () => {
+          if (im.dataset.fb) return;
+          im.dataset.fb = '1';
+          im.src = mediaUrl(m.hero.job);
+        };
+        frame.append(im);
+      } else {
+        const empty = tx('div', '', 'csPlateEmpty');
+        const desc = d.visual_metaphor || d.why_unexpected || d.title;
+        empty.append(tx('p', desc, 'csPlateEmptyText'));
+        const ef = tx('div', '', 'csPlateEmptyFoot');
+        if (!m.activeJob) {
+          ef.append(tx('span', d.tag || L('方向', 'Angle'), 'micro'));
+          const genBtn = tx('button', busyDirActions.has('img:' + d.id) ? L('提交中…', 'Sending…') : L('出概念图', 'Render Frame'), 'ghostBtn');
+          genBtn.type = 'button';
+          genBtn.disabled = busyDirActions.has('img:' + d.id);
+          genBtn.onclick = e => {
+            e.stopPropagation();
+            generateDirectionImage(d);
+          };
+          ef.append(genBtn);
+          empty.append(ef);
+        }
+        frame.append(empty);
+      }
+
+      const topRight = tx('div', '', 'csPlateTopRight');
+      const starBtn = tx('button', '', 'csPlateStar');
+      starBtn.type = 'button';
+      starBtn.setAttribute('aria-label', d.starred ? L('取消入选', 'Unpick') : L('入选提案', 'Pick'));
+      starBtn.append(svgIcon(d.starred ? 'starFilled' : 'star', 15));
+      starBtn.onclick = e => {
+        e.stopPropagation();
+        d.starred = !d.starred;
+        changed();
+        renderExploreStage(false);
+      };
+      topRight.append(starBtn);
+      frame.append(topRight);
+
+      if (m.hero || m.activeJob) {
+        const bottom = tx('div', '', 'csPlateBottom');
+        if (m.activeJob) {
+          bottom.append(tx('span', L(`渲染中 ${m.activeJob.progress || 10}%`, `Rendering ${m.activeJob.progress || 10}%`), 'csPlateBadge isLive'));
+        } else if (m.hero) {
+          const bLabel = m.hasVideo
+            ? `${m.hero.job.seconds || d.recommended_seconds}s ${L('样片', 'Reel')}`
+            : (displayModelName(m.hero.job.gpu) || L('概念帧', 'Frame'));
+          bottom.append(tx('span', bLabel, 'csPlateBadge'));
+          const quick = tx('div', '', 'csPlateQuick');
+          const zoomBtn = tx('button', L('放大', 'Inspect'), 'csPlateQuickBtn');
+          zoomBtn.type = 'button';
+          zoomBtn.onclick = e => {
+            e.stopPropagation();
+            openPreview(m.hero.job);
+          };
+          quick.append(zoomBtn);
+          if (typeof openPackagerModal === 'function' && packagerStatus?.enabled) {
+            const pkBtn = tx('button', L('精包装', 'Package'), 'csPlateQuickBtn');
+            pkBtn.type = 'button';
+            pkBtn.onclick = e => {
+              e.stopPropagation();
+              openPackagerModal(m.hero.job, d);
+            };
+            quick.append(pkBtn);
+          }
+          bottom.append(quick);
+        }
+        frame.append(bottom);
+      }
+
+      const meta = tx('div', '', 'csPlateMeta');
+      meta.append(
+        tx('h4', d.title, 'csPlateTitle'),
+        tx('span', `${numStr} · ${m.ready.length ? L(`${m.ready.length} 帧`, `${m.ready.length} media`) : `${d.recommended_seconds || 15}s`}`, 'csPlateCode')
+      );
+      const note = tx('p', d.hook_line || d.why_unexpected || '', 'csPlateNote');
+
+      plate.append(frame, meta, note);
+      plate.onclick = () => {
+        sheetSelectedDirId = d.id;
+        sheetInspMediaIdx = 0;
+        sheetInspectorOpen = true;
+        lastSheetSig = '';
+        renderContactSheet(false);
+      };
+      return plate;
+    }));
+  }
+
+  const selIdx = dirs.findIndex(d => d.id === sheetSelectedDirId);
+  const selDir = selIdx >= 0 ? dirs[selIdx] : null;
+  renderContactInspector(topic, selDir, selIdx + 1);
+}
+
+window.addEventListener('resize', () => {
+  if (exploreView === 'sheet') syncContactInspectorShell();
+}, { passive: true });

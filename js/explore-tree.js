@@ -247,6 +247,9 @@ function patchExploreMediaOnly() {
       vidBtn.textContent = (hasReadyImg && videoEngine !== 'h3') ? L('图生样片', 'Animate Frame') : L('动态样片', 'Video Reel');
     }
   }
+  if (typeof renderContactSheet === 'function' && exploreView === 'sheet') {
+    renderContactSheet(true);
+  }
 }
 
 function removeDirectionWithDescendants(topic, id) {
@@ -403,10 +406,10 @@ function buildAngleCard(dir, childCount) {
   vidBtn.onclick = () => generateDirectionVideo(dir, readyImg || null);
 
   const branchBusy = busyDirActions.has('branch:' + dir.id);
-  const branchBtn = tx('button', branchBusy ? L('延展中…', 'Branching…') : (openSteerDirs.has(dir.id) ? L('收起', 'Close') : L('往下拓', 'Branch')), 'actBtn');
+  const branchBtn = tx('button', branchBusy ? L('延展中…', 'Branching…') : (openSteerDirs.has(dir.id) ? L('收起', 'Close') : L('往下拓', 'Branch')), 'actBtn angleBranchBtn');
   branchBtn.type = 'button';
   branchBtn.disabled = branchBusy;
-  branchBtn.onclick = () => {
+  const toggleSteer = () => {
     if (openSteerDirs.has(dir.id)) openSteerDirs.delete(dir.id);
     else openSteerDirs.add(dir.id);
     renderExploreStage();
@@ -415,8 +418,74 @@ function buildAngleCard(dir, childCount) {
       if (inp) inp.focus({ preventScroll: true });
     }
   };
+  branchBtn.onclick = toggleSteer;
 
   acts.append(imgBtn, vidBtn, branchBtn);
+  if (typeof openActionSheet === 'function') {
+    const moreBtn = tx('button', '', 'actBtn iconOnlyBtn angleMoreBtn');
+    moreBtn.type = 'button';
+    moreBtn.title = L('更多操作', 'More actions');
+    moreBtn.setAttribute('aria-label', moreBtn.title);
+    moreBtn.append(svgIcon('more', 16));
+    moreBtn.onclick = () => {
+      const items = [
+        {
+          label: dir.starred ? L('取消入选提案', 'Remove from Pitch') : L('加入提案入选', 'Pick for Pitch'),
+          icon: dir.starred ? 'starFilled' : 'star',
+          tone: dir.starred ? '' : 'primary',
+          onSelect: () => {
+            dir.starred = !dir.starred;
+            changed();
+            renderExploreStage();
+          }
+        },
+        {
+          label: openSteerDirs.has(dir.id) ? L('收起细分方向输入', 'Close Sub-Angle Input') : L('沿此方向往下拓', 'Branch Sub-Angles'),
+          icon: 'cornerDownRight',
+          disabled: branchBusy,
+          onSelect: toggleSteer
+        },
+        {
+          label: L('在选片墙精修此方向', 'Inspect in Contact Sheet'),
+          icon: 'grid',
+          onSelect: () => {
+            if (typeof setExploreView === 'function') {
+              sheetSelectedDirId = dir.id;
+              sheetInspMediaIdx = 0;
+              setExploreView('sheet', true);
+              sheetInspectorOpen = true;
+              lastSheetSig = '';
+              renderContactSheet(false);
+            }
+          }
+        },
+        {
+          label: L('复制样片提示词', 'Copy Video Prompt'),
+          icon: 'copy',
+          onSelect: async () => {
+            if (!dir.video_prompt) await ensureDirectionPrompts(dir, topic);
+            const ok = await copyPlainText(dir.video_prompt || dir.visual_metaphor || dir.title);
+            if (typeof showFloatToast === 'function') {
+              showFloatToast(ok ? L('已复制样片提示词', 'Copied video prompt') : L('请展开提示词手动拷贝', 'Expand prompt to copy'), 2200);
+            }
+          }
+        },
+        {
+          label: L('移除此方向', 'Remove Angle'),
+          icon: 'trash',
+          tone: 'danger',
+          onSelect: () => {
+            removeDirectionWithDescendants(topic, dir.id);
+            changed();
+            renderExploreStage();
+            renderTopicTray();
+          }
+        }
+      ];
+      openActionSheet({ title: dir.title, subtitle: `${dir.tag || L('方向', 'Angle')} · ${dir.recommended_seconds || 15}s`, items });
+    };
+    acts.append(moreBtn);
+  }
   card.append(acts);
   return card;
 }
@@ -476,10 +545,12 @@ function renderExploreStage(fromPoll = false) {
   if ($('exportPitchBtn')) $('exportPitchBtn').hidden = true;
   if ($('exportPitchBtn2')) $('exportPitchBtn2').hidden = !hasDirs;
   if ($('batchImagesBtn')) $('batchImagesBtn').hidden = !hasDirs;
+  if ($('exploreViewSwitch')) $('exploreViewSwitch').hidden = !hasDirs;
 
   if (!showStage) {
     lastExploreStructKey = '';
     tree.replaceChildren();
+    if ($('contactSheetStage')) $('contactSheetStage').hidden = true;
     return;
   }
 
@@ -495,6 +566,13 @@ function renderExploreStage(fromPoll = false) {
 
   const starredN = topic.directions.filter(d => d.starred).length;
   paintExportPitchBtns(starredN);
+
+  if (typeof exploreView !== 'undefined' && exploreView === 'sheet' && hasDirs && !streamTasks.size && typeof renderContactSheet === 'function') {
+    renderContactSheet(fromPoll);
+    return;
+  }
+  if ($('contactSheetStage')) $('contactSheetStage').hidden = true;
+  tree.hidden = false;
 
   const sKey = exploreStructKey(topic);
   if (fromPoll && (sKey === lastExploreStructKey || tree.contains(document.activeElement))) {

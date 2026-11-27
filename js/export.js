@@ -226,8 +226,8 @@ async function exportPitchHtml() {
     const today = new Intl.DateTimeFormat(lang === 'en' ? 'en-US' : 'zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
     const lightExport = theme === 'light';
     const exportVars = lightExport
-      ? `:root{--bg:#f4f5ef;--panel:#fcfcf9;--box:#f3f6ee;--line:#d6ddd0;--hdr-bg:linear-gradient(135deg,#f6f9f1,#edf2e6);--hdr-line:#cad6c0;--ink:#182018;--why:#3a4938;--dim:#4c5a4b;--accent:#2e4e1d;--accent-ink:#f7fcee;--pill-bg:#e5f1d3;--pill-line:#b6d196;--quote:#2b4a1b;--media-bg:#e8ede2;}`
-      : `:root{--bg:#101310;--panel:#171c18;--box:#121712;--line:#2e382d;--hdr-bg:linear-gradient(135deg,#1a2319,#121712);--hdr-line:#3c4a38;--ink:#eff1e8;--why:#d1dcc9;--dim:#9ca899;--accent:#dff49c;--accent-ink:#1f2d11;--pill-bg:#222e1d;--pill-line:#3e5533;--quote:#ebf7cc;--media-bg:#0b0e0b;}`;
+      ? `:root{--bg:#ffffff;--panel:#ffffff;--box:#f5f5f7;--line:#e4e4e7;--hdr-bg:#f5f5f7;--hdr-line:#e4e4e7;--ink:#18181b;--why:#52525b;--dim:#71717a;--accent:#234517;--accent-ink:#ffffff;--pill-bg:rgba(35,69,23,0.08);--pill-line:rgba(35,69,23,0.2);--quote:#18181b;--media-bg:#f5f5f7;}`
+      : `:root{--bg:#0e0e10;--panel:#18181b;--box:#141417;--line:#27272a;--hdr-bg:#18181b;--hdr-line:#27272a;--ink:#f4f4f5;--why:#a1a1aa;--dim:#71717a;--accent:#b8e986;--accent-ink:#0e0e10;--pill-bg:rgba(184,233,134,0.12);--pill-line:rgba(184,233,134,0.28);--quote:#f4f4f5;--media-bg:#09090b;}`;
     const html = `<!doctype html>
 <html lang="${lang === 'en' ? 'en' : 'zh-CN'}">
 <head>

@@ -2,23 +2,23 @@
 
 .packActBtn.isPacked,
 .mediaPackBtn.isPacked {
-  border-color: rgba(223, 244, 156, .36);
+  border-color: var(--accent);
   color: var(--accent);
 }
 .packActBtn.isPacking,
 .mediaPackBtn.isPacking,
 .previewPackBtn.isPacking {
-  border-color: rgba(223, 244, 156, .48);
-  background: rgba(223, 244, 156, .14);
+  border-color: var(--accent);
+  background: var(--accent-soft);
   color: var(--accent);
 }
 html[data-theme="light"] .packActBtn.isPacked,
 html[data-theme="light"] .packActBtn.isPacking,
 html[data-theme="light"] .mediaPackBtn.isPacked,
 html[data-theme="light"] .mediaPackBtn.isPacking {
-  border-color: #6d9251;
-  background: #eaf3de;
-  color: #254615;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .previewPackBtn {
@@ -28,11 +28,11 @@ html[data-theme="light"] .mediaPackBtn.isPacking {
   white-space: nowrap;
 }
 .packFloatToast {
-  background: rgba(20, 26, 20, .94);
+  background: #27272a;
   box-shadow: 0 12px 32px rgba(0, 0, 0, .42);
 }
 html[data-theme="light"] .packFloatToast {
-  background: rgba(34, 54, 24, .95);
+  background: #18181b;
 }
 
 .packModal {
@@ -44,13 +44,13 @@ html[data-theme="light"] .packFloatToast {
   max-height: 88dvh;
   overflow-x: hidden;
   overflow-y: auto;
-  padding: 16px;
+  padding: 20px;
   box-sizing: border-box;
 }
 html[data-theme="light"] .packCard {
-  background: #f9fbf6;
-  border-color: var(--line-strong);
-  box-shadow: 0 24px 64px rgba(24, 38, 20, .18);
+  background: #ffffff;
+  border-color: var(--line);
+  box-shadow: 0 24px 64px rgba(24, 24, 27, .16);
 }
 
 .packHead {

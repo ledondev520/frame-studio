@@ -515,12 +515,13 @@ function buildJobCard(j) {
   }
 
   const actions = tx('div', '', 'jobActions');
+  const secSheetItems = [];
 
   if (j.state === 'done') {
     if (j.media_ready) {
       const pb = isImage
         ? tx('button', L('查看', 'View'), 'actBtn actPrimary')
-        : iconBtn('play', L('播放', 'Play'), 'actBtn actPrimary', 12);
+        : iconBtn('play', L('播放', 'Play'), 'actBtn actPrimary', 14);
       pb.type = 'button';
       pb.onclick = () => openPreview(j);
       if (!isImage) bindHoverWarm(pb, j);
@@ -533,35 +534,36 @@ function buildJobCard(j) {
     }
 
     const busy = rerunningJobs.has(j.id);
-    const rb = tx('button', '', 'actBtn iconOnlyBtn' + (busy ? ' isSpin' : ''));
+    const rb = tx('button', '', 'actBtn iconOnlyBtn jobSecAct' + (busy ? ' isSpin' : ''));
     rb.type = 'button';
     rb.disabled = busy;
     rb.title = L('重新生成（新提示词）', 'Rerun with a fresh prompt');
     rb.setAttribute('aria-label', L('重试', 'Retry'));
-    rb.append(svgIcon('refresh', 13));
+    rb.append(svgIcon('refresh', 14));
     rb.onclick = () => rerunJob(j);
     actions.append(rb);
+    secSheetItems.push({ label: L('重新生成（新提示词）', 'Rerun with Fresh Prompt'), icon: 'refresh', disabled: busy, onSelect: () => rerunJob(j) });
 
     if (isImage && j.media_ready) {
-      const useRef = tx('button', L('设为参考', 'Use as Ref'), 'actBtn');
+      const useRef = tx('button', L('设为参考', 'Use as Ref'), 'actBtn jobSecAct');
       useRef.type = 'button';
       useRef.title = L('加入当前主题素材图，用于发散创意、图生图或图生视频', 'Add to current project references');
       useRef.onclick = () => addRefFromJob(j);
       actions.append(useRef);
+      secSheetItems.push({ label: L('设为当前主题参考图', 'Use as Project Reference'), icon: 'image', onSelect: () => addRefFromJob(j) });
 
       if ((currentTopic().directions || []).length) {
-        const pinBtn = tx('button', L('挂入方向', 'Attach'), 'actBtn');
+        const pinBtn = tx('button', L('挂入方向', 'Attach'), 'actBtn jobSecAct');
         pinBtn.type = 'button';
         pinBtn.title = L('把这张图挂进当前创意方向卡里', 'Attach this frame to the active creative angle');
         pinBtn.onclick = () => attachImageJobToDirection(j);
         actions.append(pinBtn);
+        secSheetItems.push({ label: L('挂入当前创意方向', 'Attach to Active Angle'), icon: 'plus', onSelect: () => attachImageJobToDirection(j) });
       }
     }
 
     if (!isImage && j.media_ready) {
-      const seq = tx('button', L('续拍', 'Extend'), 'actBtn');
-      seq.type = 'button';
-      seq.onclick = () => {
+      const runSequel = () => {
         setStudioMode('direct');
         if ($('prompt').value.trim() && $('prompt').value !== j.brief && !confirm(L('当前输入框已有内容，要清空并从这条成片结尾续拍吗？', 'Clear current input and continue from the end of this video?'))) return;
         creationKind = 'video';
@@ -575,7 +577,11 @@ function buildJobCard(j) {
         $('prompt').scrollIntoView({ behavior: 'smooth', block: 'center' });
         $('prompt').focus();
       };
+      const seq = tx('button', L('续拍', 'Extend'), 'actBtn jobSecAct');
+      seq.type = 'button';
+      seq.onclick = runSequel;
       actions.append(seq);
+      secSheetItems.push({ label: L('从结尾续拍下一段', 'Extend Video Sequel'), icon: 'film', onSelect: runSequel });
     }
   }
 
@@ -586,33 +592,41 @@ function buildJobCard(j) {
     rb.disabled = busy;
     rb.title = L('重试', 'Retry');
     rb.setAttribute('aria-label', L('重试', 'Retry'));
-    rb.append(svgIcon('refresh', 13));
+    rb.append(svgIcon('refresh', 14));
     rb.onclick = () => rerunJob(j);
     actions.append(rb);
 
-    const retry = tx('button', L('修改创意', 'Edit Brief'), 'actBtn');
+    const retry = tx('button', L('修改创意', 'Edit Brief'), 'actBtn jobSecAct');
     retry.type = 'button';
     retry.onclick = () => fillComposerFromJob(j);
     actions.append(retry);
+    secSheetItems.push({ label: L('修改创意后重新生成', 'Edit Brief & Retry'), icon: 'edit', onSelect: () => fillComposerFromJob(j) });
   }
 
   if (j.shots?.length) {
-    const btnText = isImage
-      ? (expanded ? L('收起', 'Hide') : L('描述', 'Prompt'))
-      : (expanded ? L('收起', 'Hide') : L(`分镜(${j.shots.length})`, `Shots (${j.shots.length})`));
-    const sb = tx('button', btnText, 'actBtn');
-    sb.type = 'button';
-    sb.onclick = () => {
+    const toggleShots = () => {
       if (openShotJobs.has(j.id)) openShotJobs.delete(j.id);
       else openShotJobs.add(j.id);
       renderJobs();
     };
+    const btnText = isImage
+      ? (expanded ? L('收起', 'Hide') : L('描述', 'Prompt'))
+      : (expanded ? L('收起', 'Hide') : L(`分镜(${j.shots.length})`, `Shots (${j.shots.length})`));
+    const sb = tx('button', btnText, 'actBtn jobSecAct');
+    sb.type = 'button';
+    sb.onclick = toggleShots;
     actions.append(sb);
+    secSheetItems.push({
+      label: expanded ? L('收起分镜 / 描述', 'Hide Shots / Prompt') : (isImage ? L('查看画面描述', 'View Prompt') : L(`查看分镜表 (${j.shots.length})`, `View Storyboard (${j.shots.length})`)),
+      icon: 'list',
+      onSelect: toggleShots
+    });
 
-    const toTopic = tx('button', L('发散', 'Pitch'), 'actBtn');
+    const toTopic = tx('button', L('发散', 'Pitch'), 'actBtn jobSecAct');
     toTopic.type = 'button';
     toTopic.onclick = () => startTopicFromJob(j);
     actions.append(toTopic);
+    secSheetItems.push({ label: L('以此新建发散提案', 'Start New Pitch from This'), icon: 'sparkles', onSelect: () => startTopicFromJob(j) });
   }
 
   if (j.state === 'queued') {
@@ -632,24 +646,44 @@ function buildJobCard(j) {
 
   const tok = j.watch_token || jobToken(j.id);
   if (tok) {
-    const lk = copiedJobId === j.id
-      ? iconBtn('check', L('已复制', 'Copied'), 'actBtn actSubtle', 13)
-      : tx('button', L('分享', 'Share'), 'actBtn actSubtle');
-    lk.type = 'button';
-    lk.onclick = async () => {
+    const copyShare = async lkBtn => {
       const url = location.origin + location.pathname + '#job=' + j.id + '.' + tok;
       if (await copyPlainText(url)) {
         copiedJobId = j.id;
-        setIconLabel(lk, 'check', L('已复制', 'Copied'), 13);
-        setTimeout(() => {
-          if (copiedJobId === j.id) copiedJobId = '';
-          lk.textContent = L('分享', 'Share');
-        }, 1600);
+        if (lkBtn) {
+          setIconLabel(lkBtn, 'check', L('已复制', 'Copied'), 14);
+          setTimeout(() => {
+            if (copiedJobId === j.id) copiedJobId = '';
+            lkBtn.textContent = L('分享', 'Share');
+          }, 1600);
+        } else if (typeof showFloatToast === 'function') {
+          showFloatToast(L('已复制分享链接', 'Share link copied'), 2000);
+        }
       } else {
         showJobsMsg(L('分享链接：', 'Share link: ') + url, 8000);
       }
     };
+    const lk = copiedJobId === j.id
+      ? iconBtn('check', L('已复制', 'Copied'), 'actBtn actSubtle jobSecAct', 14)
+      : tx('button', L('分享', 'Share'), 'actBtn actSubtle jobSecAct');
+    lk.type = 'button';
+    lk.onclick = () => copyShare(lk);
     actions.append(lk);
+    secSheetItems.push({ label: L('复制分享链接', 'Copy Share Link'), icon: 'share', onSelect: () => copyShare(null) });
+  }
+
+  if (secSheetItems.length && typeof openActionSheet === 'function') {
+    const moreBtn = tx('button', '', 'actBtn iconOnlyBtn jobMoreBtn');
+    moreBtn.type = 'button';
+    moreBtn.title = L('更多操作', 'More actions');
+    moreBtn.setAttribute('aria-label', moreBtn.title);
+    moreBtn.append(svgIcon('more', 16));
+    moreBtn.onclick = () => openActionSheet({
+      title: fullTitle.slice(0, 32),
+      subtitle: `${stateLabel(j.state)} · ${detailDate(j.created)}`,
+      items: secSheetItems
+    });
+    actions.append(moreBtn);
   }
 
   if (actions.childElementCount) card.append(actions);
