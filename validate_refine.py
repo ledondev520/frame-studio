@@ -330,7 +330,8 @@ def run():
             resp_acc = conn_acc.getresponse()
             body_acc = resp_acc.read()
             conn_acc.close()
-            assert resp_acc.status == 200 and resp_acc.getheader("X-Accel-Redirect") == "/_h3_local/media/clipA.mp4" and body_acc == b"", (resp_acc.status, resp_acc.getheader("X-Accel-Redirect"), len(body_acc))
+            want_accel = "/_h3_local/media/" + media.path(root, "clipA", False).name
+            assert resp_acc.status == 200 and resp_acc.getheader("X-Accel-Redirect") == want_accel and body_acc == b"", (resp_acc.status, resp_acc.getheader("X-Accel-Redirect"), want_accel, len(body_acc))
         finally:
             srv.shutdown()
             srv.server_close()
