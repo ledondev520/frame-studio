@@ -555,20 +555,26 @@ async function batchGenerateImages() {
 
 function syncDirectionPromptInputs(dir) {
   const card = document.querySelector(`.angleCard[data-dir-id="${dir.id}"]`);
-  if (!card) return;
-  const imgEl = card.querySelector('[data-prompt-field="image"]');
-  const vidEl = card.querySelector('[data-prompt-field="video"]');
-  const imgCp = card.querySelector('[data-copy-field="image"]');
-  const vidCp = card.querySelector('[data-copy-field="video"]');
-  if (imgEl && dir.image_prompt) {
-    imgEl.textContent = dir.image_prompt;
-    imgEl.classList.remove('isPending');
-    if (imgCp) imgCp.hidden = false;
-  }
-  if (vidEl && dir.video_prompt) {
-    vidEl.textContent = dir.video_prompt;
-    vidEl.classList.remove('isPending');
-    if (vidCp) vidCp.hidden = false;
+  if (card) {
+    const imgEl = card.querySelector('[data-prompt-field="image"]');
+    const vidEl = card.querySelector('[data-prompt-field="video"]');
+    const imgCp = card.querySelector('[data-copy-field="image"]');
+    const vidCp = card.querySelector('[data-copy-field="video"]');
+    const hookEl = card.querySelector('.angleHook');
+    if (imgEl && dir.image_prompt) {
+      imgEl.textContent = dir.image_prompt;
+      imgEl.classList.remove('isPending');
+      if (imgCp) imgCp.hidden = false;
+    }
+    if (vidEl && dir.video_prompt) {
+      vidEl.textContent = dir.video_prompt;
+      vidEl.classList.remove('isPending');
+      if (vidCp) vidCp.hidden = false;
+    }
+    if (hookEl && dir.hook_line) {
+      hookEl.textContent = L(`“${dir.hook_line}”`, `"${dir.hook_line}"`);
+      hookEl.hidden = false;
+    }
   }
   if (typeof renderContactSheet === 'function' && typeof exploreView !== 'undefined' && exploreView === 'sheet') {
     lastSheetSig = '';
@@ -612,10 +618,26 @@ function ensureDirectionPrompts(dir, topic = currentTopic()) {
   return p;
 }
 
-async function generateDirectionImage(dir) {
+function latestSafetyFailedJob(dir, kind) {
+  if (!dir || typeof classifySafetyBlock !== 'function') return null;
+  const list = kind === 'image' ? (dir.imageJobs || []) : (dir.videoJobs || []);
+  for (let i = list.length - 1; i >= 0; i--) {
+    const j = findJobById(list[i].id);
+    if (!j) continue;
+    return (j.state === 'failed' && classifySafetyBlock(j.message)) ? j : null;
+  }
+  return null;
+}
+
+async function generateDirectionImage(dir, opts = {}) {
   const key = 'img:' + dir.id;
-  if (busyDirActions.has(key)) return;
+  if (busyDirActions.has(key)) return null;
+  if (!opts.fromSafeRewrite) {
+    const sf = latestSafetyFailedJob(dir, 'image');
+    if (sf) return safeRewriteAndRetry(dir, sf);
+  }
   const topic = currentTopic();
+  const skipRefs = Boolean(opts && opts.skipRefs);
   busyDirActions.add(key);
   patchExploreMediaOnly();
   renderExploreStage(true);
@@ -624,9 +646,9 @@ async function generateDirectionImage(dir) {
     const basePrompt = (dir.image_prompt || dir.visual_metaphor || dir.title || '').trim();
     if (!basePrompt) {
       showFormMsg(L('这个方向缺少画面描述。', 'This angle is missing an image prompt.'), 3500);
-      return;
+      return null;
     }
-    const refIds = (topic.refs || []).map(r => r.id).slice(0, 4);
+    const refIds = skipRefs ? [] : (topic.refs || []).map(r => r.id).slice(0, 4);
     const idLock = refIds.length
       ? L(
           '参考图人物与主体高度一致锁定：严格保持参考图中人物的真实五官、脸型、年龄、发型与核心服饰细节，绝不换脸、改龄或替换主体。',
@@ -670,6 +692,7 @@ async function generateDirectionImage(dir) {
     }
     rememberJobs([r.job]);
     dir.imageJobs.push({ id: r.job.id, token: r.job.watch_token || '' });
+    if (opts.fromSafeRewrite && dir.lastSafetyNote?.kind === 'image') dir.lastSafetyNote.jobId = r.job.id;
     changed();
     setWorkKind('image', true);
     showFormMsg(
@@ -680,8 +703,10 @@ async function generateDirectionImage(dir) {
     );
     watchJob(r.job);
     await refresh();
+    return r.job;
   } catch (e) {
     showFormMsg(formatUserError(e, '概念图提交失败，请重试。', 'Could not start image generation. Please retry.'), 5500);
+    return null;
   } finally {
     busyDirActions.delete(key);
     renderExploreStage(true);
@@ -703,7 +728,11 @@ function attachHookLine(promptText, hookLine) {
 
 async function generateDirectionVideo(dir, specificImgJob = null, opts = {}) {
   const key = 'vid:' + dir.id;
-  if (busyDirActions.has(key)) return;
+  if (busyDirActions.has(key)) return null;
+  if (!opts.fromSafeRewrite) {
+    const sf = latestSafetyFailedJob(dir, 'video');
+    if (sf) return safeRewriteAndRetry(dir, sf);
+  }
   const topic = currentTopic();
   const skipFrame = Boolean(opts && opts.skipFrame);
   busyDirActions.add(key);
@@ -796,6 +825,7 @@ async function generateDirectionVideo(dir, specificImgJob = null, opts = {}) {
     }
     rememberJobs([r.job]);
     dir.videoJobs.push({ id: r.job.id, token: r.job.watch_token || '' });
+    if (opts.fromSafeRewrite && dir.lastSafetyNote?.kind === 'video') dir.lastSafetyNote.jobId = r.job.id;
     changed();
     setWorkKind('video', true);
     showFormMsg(
@@ -814,8 +844,10 @@ async function generateDirectionVideo(dir, specificImgJob = null, opts = {}) {
     );
     watchJob(r.job);
     await refresh();
+    return r.job;
   } catch (e) {
     showFormMsg(formatUserError(e, '动态样片提交失败，请重试。', 'Could not start video generation. Please retry.'), 5500);
+    return null;
   } finally {
     busyDirActions.delete(key);
     renderExploreStage(true);
@@ -827,18 +859,29 @@ async function safeRewriteAndRetry(dir, failedJob) {
   const key = 'safe:' + dir.id;
   if (busyDirActions.has(key)) return;
   const isImg = jobKind(failedJob) === 'image';
+  const kind = isImg ? 'image' : 'video';
+  const topic = currentTopic();
   const blockKind = typeof classifySafetyBlock === 'function' ? classifySafetyBlock(failedJob.message) : 'output';
-  const hadFrame = Boolean(failedJob.frame || failedJob.shots?.some(sh => sh && (sh.frame || (sh.refs && sh.refs.length))));
+  const hadFrame = Boolean(failedJob.frame || failedJob.shots?.some(sh => sh && sh.frame));
+  const hadRefs = Boolean(failedJob.refs || failedJob.shots?.some(sh => sh && sh.refs && sh.refs.length) || (topic.refs || []).length);
+  const curPrompt = isImg ? (dir.image_prompt || dir.visual_metaphor || dir.title) : (dir.video_prompt || dir.visual_metaphor || dir.title);
+  const prevAttempts = (dir.safetyHistory || []).filter(h => h.kind === kind).slice(-4);
+  const attempt = prevAttempts.length + 1;
   busyDirActions.add(key);
   renderExploreStage(true);
-  showFloatToast(L('正在安全改写敏感词与镜头描述…', 'Rewriting prompt for content safety…'), 4000);
+  showFloatToast(L(`第 ${attempt} 次安全反思：正在分析触发原因并改写提示词…`, `Safety reflection #${attempt}: analyzing cause and rewriting prompt…`), 4200);
   try {
     const res = await api('inspire/safe-rewrite', {
-      kind: isImg ? 'image' : 'video',
+      kind,
       title: dir.title || '',
-      prompt: isImg ? (dir.image_prompt || dir.visual_metaphor || dir.title) : (dir.video_prompt || dir.visual_metaphor || dir.title),
+      prompt: curPrompt,
       hook_line: dir.hook_line || '',
       reason: failedJob.message || '',
+      block_kind: blockKind,
+      attempt,
+      previous_attempts: prevAttempts,
+      has_frame: hadFrame,
+      has_refs: hadRefs,
       lang,
       recommended_seconds: dir.recommended_seconds === 10 ? 10 : 15
     });
@@ -849,21 +892,30 @@ async function safeRewriteAndRetry(dir, failedJob) {
     if (typeof res?.hook_line === 'string' && dir.hook_line) {
       dir.hook_line = res.hook_line.trim().slice(0, 400);
     }
+    const diagnosis = String(res?.diagnosis || '').trim();
+    const summary = String(res?.summary || '').trim();
+    const dropMedia = Boolean(
+      res?.drop_media ||
+      (!isImg && blockKind === 'output' && (hadFrame || attempt >= 2)) ||
+      (isImg && blockKind === 'output' && attempt >= 2 && hadRefs)
+    );
+    dir.safetyHistory = [...(dir.safetyHistory || []), { kind, prompt: curPrompt, reason: failedJob.message || '', diagnosis, summary, drop_media: dropMedia }].slice(-6);
+    dir.lastSafetyNote = { kind, attempt, diagnosis, summary, dropMedia, jobId: '' };
     if (isImg) dir.imageJobs = (dir.imageJobs || []).filter(x => x.id !== failedJob.id);
     else dir.videoJobs = (dir.videoJobs || []).filter(x => x.id !== failedJob.id);
     syncDirectionPromptInputs(dir);
     changed();
-    const dropFrame = !isImg && blockKind === 'output' && hadFrame;
-    const sum = res?.summary ? `（${res.summary}）` : '';
+    const reflectText = [diagnosis ? L(`反思：${diagnosis}`, `Cause: ${diagnosis}`) : '', summary ? L(`改写：${summary}`, `Fix: ${summary}`) : ''].filter(Boolean).join(' → ');
+    const mediaTag = dropMedia ? L('（避开触发风控的参考帧）', ' (omitting flagged frame)') : '';
     showFloatToast(
-      dropFrame
-        ? L(`已安全改写${sum}，并避开触发风控的首帧图重拍`, `Safely rewritten${sum}; retrying without flagged frame`)
-        : L(`已安全改写${sum}，正在重新提交`, `Safely rewritten${sum}; resubmitting`),
-      4800
+      reflectText
+        ? `${reflectText}${mediaTag}`
+        : (dropMedia ? L('已改写提示词并避开触发风控的首帧图重拍', 'Prompt rewritten; retrying without flagged frame') : L('已改写提示词，正在重新提交', 'Prompt rewritten; resubmitting')),
+      6200
     );
     busyDirActions.delete(key);
-    if (isImg) await generateDirectionImage(dir);
-    else await generateDirectionVideo(dir, null, { skipFrame: dropFrame });
+    if (isImg) await generateDirectionImage(dir, { fromSafeRewrite: true, skipRefs: dropMedia });
+    else await generateDirectionVideo(dir, null, { fromSafeRewrite: true, skipFrame: dropMedia });
   } catch (e) {
     showFloatToast(formatUserError(e, '安全改写失败，请展开提示词手动修改后重试。', 'Safe rewrite failed. Edit prompts manually and retry.'), 5000);
   } finally {

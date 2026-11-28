@@ -187,9 +187,15 @@ def safety_and_recovery():
   assert any(isinstance(p,dict) and p.get('inlineData',{}).get('mimeType')=='image/png' for p in parts_sent),parts_sent
   assert '参考图人物与主体绝对锁定' in json.dumps(parts_sent,ensure_ascii=False)
   assert res_ref['shots'][0]['refs']==[rid]
-  with patch('inspire_fast._call_fast_json',return_value=({'prompt':'阳光客厅里父女微笑看水平尺','hook_line':'这把尺子说，爸爸的心全偏向你。','summary':'移除敏感词并改用明亮客厅'},{'provider':'gemini','model':'gemini-3.8-flash'})):
-   rw,rw_u=inspire_fast.safe_rewrite({'kind':'video','title':'测偏心','prompt':'床垫光脚炸弹','hook_line':'甜度炸弹','reason':'HTTP 400 safety'},root,server.fail)
-  assert '水平尺' in rw['prompt'] and rw['summary'] and rw_u['provider']=='gemini',rw
+  seen_rw=[]
+  def fake_rw(keys,body,**kw):
+   seen_rw.append(body)
+   return ({'diagnosis':'上次仍保留床垫与幼童近景触发输出风控','prompt':'阳光客厅餐桌上父女双手共扶水平尺气泡归中','hook_line':'这把尺子说，爸爸的心全偏向你。','summary':'改用明亮客厅器物与手部特写','drop_media':True},{'provider':'gemini','model':'gemini-3.8-flash'})
+  with patch('inspire_fast._call_fast_json',side_effect=fake_rw):
+   rw,rw_u=inspire_fast.safe_rewrite({'kind':'video','title':'测偏心','prompt':'床垫光脚炸弹','hook_line':'甜度炸弹','reason':'HTTP 400 safety','block_kind':'output','attempt':2,'has_frame':True,'previous_attempts':[{'prompt':'旧床垫光脚','reason':'safety'}]},root,server.fail)
+   rw_nomedia,_=inspire_fast.safe_rewrite({'kind':'video','title':'测偏心','prompt':'炸弹','reason':'content_blocked','block_kind':'prompt'},root,server.fail)
+  assert '水平尺' in rw['prompt'] and rw['diagnosis'] and rw['summary'] and rw['drop_media'] is True and rw_nomedia['drop_media'] is False and rw_u['provider']=='gemini',rw
+  assert '历史已失败尝试' in seen_rw[0]['contents'][0]['parts'][0]['text'] and seen_rw[0]['generationConfig']['temperature']>0.45,seen_rw[0]
  print('PASS Argon/Hydrogen safety fast-fail (422, 0 retries), stream retry, MAX_TOKENS expansion, tolerant unpack, duration reconciliation, multimodal ref locking & safe rewrite')
 
 if __name__=='__main__':streaming();independent(False);independent(True);safety_and_recovery()

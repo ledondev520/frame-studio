@@ -21,10 +21,12 @@ function buildDirectionMedia(dir, prevMedia = null) {
   }
   const sigParts = [];
 
+  const noteKey = dir.lastSafetyNote ? `${dir.lastSafetyNote.jobId || ''}:${dir.lastSafetyNote.attempt || 0}` : '';
+
   for (let idx = 0; idx < imgList.length; idx++) {
     const ref = imgList[idx];
     const j = findJobById(ref.id);
-    const tKey = makeTileKey('img', ref.id, j, `${videoEngine === 'h3' ? 'h3' : 'v'}:${busyDirActions.has('vid:' + dir.id) ? 1 : 0}:${busyDirActions.has('safe:' + dir.id) ? 1 : 0}:${idx}`);
+    const tKey = makeTileKey('img', ref.id, j, `${videoEngine === 'h3' ? 'h3' : 'v'}:${busyDirActions.has('vid:' + dir.id) ? 1 : 0}:${busyDirActions.has('safe:' + dir.id) ? 1 : 0}:${noteKey}:${idx}`);
     sigParts.push(tKey);
     if (reusable.has(tKey)) {
       wrap.append(reusable.get(tKey));
@@ -93,6 +95,9 @@ function buildDirectionMedia(dir, prevMedia = null) {
           ? L(`生成概念图中${j.progress ? ' ' + j.progress + '%' : '…'}`, `Rendering image${j.progress ? ' ' + j.progress + '%' : '…'}`)
           : (cleanUserStatus(j?.message) || L(`概念图 · ${st}`, `Image · ${st}`));
       pend.append(tx('span', detail));
+      if (j && isActiveState(j.state) && dir.lastSafetyNote?.jobId === j.id && dir.lastSafetyNote.summary) {
+        pend.append(tx('span', L(`已反思改写：${dir.lastSafetyNote.summary}`, `Rewritten: ${dir.lastSafetyNote.summary}`), 'micro'));
+      }
       const foot = tx('div', '', 'mediaTileFoot');
       foot.append(modelBadgeEl(j?.gpu, 'micro', L('概念帧', 'Concept')));
       const acts = tx('span', '');
@@ -103,7 +108,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
         const isSafety = typeof classifySafetyBlock === 'function' && Boolean(classifySafetyBlock(j.message));
         if (isSafety && typeof safeRewriteAndRetry === 'function') {
           const safeBusy = busyDirActions.has('safe:' + dir.id);
-          const rwBtn = tx('button', safeBusy ? L('改写中…', 'Rewriting…') : L('安全改写重试', 'Safe Retry'), 'mediaTileBtn');
+          const rwBtn = tx('button', safeBusy ? L('反思中…', 'Rewriting…') : L('反思改写重试', 'Reflect & Retry'), 'mediaTileBtn');
           rwBtn.type = 'button';
           rwBtn.disabled = safeBusy;
           rwBtn.onclick = () => safeRewriteAndRetry(dir, j);
@@ -137,7 +142,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
   for (let idx = 0; idx < vidList.length; idx++) {
     const ref = vidList[idx];
     const j = findJobById(ref.id);
-    const tKey = makeTileKey('vid', ref.id, j, `${busyDirActions.has('safe:' + dir.id) ? 1 : 0}:${idx}`);
+    const tKey = makeTileKey('vid', ref.id, j, `${busyDirActions.has('safe:' + dir.id) ? 1 : 0}:${noteKey}:${idx}`);
     sigParts.push(tKey);
     if (reusable.has(tKey)) {
       wrap.append(reusable.get(tKey));
@@ -186,6 +191,9 @@ function buildDirectionMedia(dir, prevMedia = null) {
           ? L(`生成样片中${j.progress ? ' ' + j.progress + '%' : '…'}`, `Rendering video${j.progress ? ' ' + j.progress + '%' : '…'}`)
           : (cleanUserStatus(j?.message) || L(`动态样片 · ${st}`, `Reel · ${st}`));
       pend.append(tx('span', detail));
+      if (j && isActiveState(j.state) && dir.lastSafetyNote?.jobId === j.id && dir.lastSafetyNote.summary) {
+        pend.append(tx('span', L(`已反思改写：${dir.lastSafetyNote.summary}`, `Rewritten: ${dir.lastSafetyNote.summary}`), 'micro'));
+      }
       const foot = tx('div', '', 'mediaTileFoot');
       foot.append(tx('span', L(`${dir.recommended_seconds}秒样片`, `${dir.recommended_seconds}s Reel`), 'micro'));
       const acts = tx('span', '');
@@ -196,7 +204,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
         const isSafety = typeof classifySafetyBlock === 'function' && Boolean(classifySafetyBlock(j.message));
         if (isSafety && typeof safeRewriteAndRetry === 'function') {
           const safeBusy = busyDirActions.has('safe:' + dir.id);
-          const rwBtn = tx('button', safeBusy ? L('改写中…', 'Rewriting…') : L('安全改写重试', 'Safe Retry'), 'mediaTileBtn');
+          const rwBtn = tx('button', safeBusy ? L('反思中…', 'Rewriting…') : L('反思改写重试', 'Reflect & Retry'), 'mediaTileBtn');
           rwBtn.type = 'button';
           rwBtn.disabled = safeBusy;
           rwBtn.onclick = () => safeRewriteAndRetry(dir, j);
@@ -234,11 +242,12 @@ function buildDirectionMedia(dir, prevMedia = null) {
 function dirMediaSig(dir) {
   const parts = [];
   const safeBusy = busyDirActions.has('safe:' + dir.id) ? 1 : 0;
+  const noteKey = dir.lastSafetyNote ? `${dir.lastSafetyNote.jobId || ''}:${dir.lastSafetyNote.attempt || 0}` : '';
   (dir.imageJobs || []).forEach((ref, idx) => {
-    parts.push(makeTileKey('img', ref.id, findJobById(ref.id), `${videoEngine === 'h3' ? 'h3' : 'v'}:${busyDirActions.has('vid:' + dir.id) ? 1 : 0}:${safeBusy}:${idx}`));
+    parts.push(makeTileKey('img', ref.id, findJobById(ref.id), `${videoEngine === 'h3' ? 'h3' : 'v'}:${busyDirActions.has('vid:' + dir.id) ? 1 : 0}:${safeBusy}:${noteKey}:${idx}`));
   });
   (dir.videoJobs || []).forEach((ref, idx) => {
-    parts.push(makeTileKey('vid', ref.id, findJobById(ref.id), `${safeBusy}:${idx}`));
+    parts.push(makeTileKey('vid', ref.id, findJobById(ref.id), `${safeBusy}:${noteKey}:${idx}`));
   });
   return parts.join('|');
 }

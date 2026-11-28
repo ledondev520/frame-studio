@@ -96,8 +96,8 @@ function matchSimpleRules(s, rules) {
 function classifySafetyBlock(raw) {
   const s = String(raw || '');
   if (!s) return '';
-  if (/content[_ -]?blocked|sensitive\s+words|input\s+blocked|prompt.*violat/i.test(s)) return 'prompt';
-  if (/safety|prohibited|content[_ -]?policy|moderation|policy\s*violation|violated.*policy|filtered\s+out|blocked\s+by|unsafe|harmful|nsfw|recitation|responsible\s+ai|拒绝了这段内容|安全策略|安全审核/i.test(s)) return 'output';
+  if (/content[_ -]?blocked|sensitive\s+words|input\s+blocked|prompt.*violat|创意触发了模型安全策略|模型安全策略限制|敏感词|违禁词/i.test(s)) return 'prompt';
+  if (/safety|prohibited|content[_ -]?policy|moderation|policy\s*violation|violated.*policy|filtered\s+out|blocked\s+by|unsafe|harmful|nsfw|recitation|responsible\s+ai|拒绝了这段内容|安全策略|安全审核|安全拦截|内容安全/i.test(s)) return 'output';
   return '';
 }
 
@@ -152,16 +152,16 @@ function cleanUserStatus(raw, opts = {}) {
   const safetyKind = classifySafetyBlock(s);
   if (safetyKind === 'prompt') {
     return withSuffix(
-      '提示词含敏感隐喻或禁用词，被内容安全拦截，建议一键安全改写后重试。',
-      'Prompt blocked by content safety (sensitive wording). Use Safe Rewrite & Retry.',
+      '提示词含敏感隐喻或禁用词，被内容安全拦截；点重试将自动反思原因并改写提示词。',
+      'Prompt blocked by content safety. Retry will analyze and rewrite it.',
       '提示词未通过安全审核',
       'Prompt blocked by safety policy'
     );
   }
   if (safetyKind === 'output') {
     return withSuffix(
-      '画面触发内容安全策略（常见于儿童近景、床铺或敏感场景），建议一键安全改写后重试。',
-      'Output filtered by content safety policy (e.g., minors or sensitive scenes). Use Safe Rewrite & Retry.',
+      '画面触发内容安全策略（常见于儿童近景、床铺或敏感场景）；点重试将自动反思并改写提示词。',
+      'Output filtered by content safety policy. Retry will analyze and adjust the scene.',
       '画面未通过安全审核',
       'Output blocked by safety policy'
     );

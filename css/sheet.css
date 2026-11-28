@@ -738,6 +738,19 @@ html[data-theme="light"] .csInspMedia::after {
   color: var(--ink);
   font-weight: 550;
 }
+.csInspAlert.isLive.hasReflect {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+.csInspReflect {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 450;
+  line-height: 1.5;
+  color: var(--dim);
+}
+.csInspAlert.isErr .csInspReflect { color: inherit; opacity: 0.88; }
 .csInspAlert.isErr {
   border-color: rgba(248, 113, 113, 0.45);
   background: rgba(239, 68, 68, 0.09);

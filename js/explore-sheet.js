@@ -99,7 +99,8 @@ function contactSheetSig(topic) {
         ? `${m.activeJob.state}:${m.activeJob.progress || 0}`
         : (m.failedJob ? `fail:${m.failedJob.id}:${(m.failedJob.message || '').slice(0, 40)}` : 'ok');
       const pk = m.hero && typeof packSigForSource === 'function' ? packSigForSource(m.hero.job.id) : '';
-      return `${d.id}:${d.starred ? 1 : 0}:${m.ready.length}:${st}:${pk}:${d.image_prompt ? 1 : 0}${d.video_prompt ? 1 : 0}:${busyDirActions.has('img:' + d.id) ? 1 : 0}:${busyDirActions.has('vid:' + d.id) ? 1 : 0}:${busyDirActions.has('safe:' + d.id) ? 1 : 0}`;
+      const sn = d.lastSafetyNote ? `${d.lastSafetyNote.attempt || 0}:${d.lastSafetyNote.jobId || ''}` : '';
+      return `${d.id}:${d.starred ? 1 : 0}:${m.ready.length}:${st}:${pk}:${sn}:${d.image_prompt ? 1 : 0}${d.video_prompt ? 1 : 0}:${busyDirActions.has('img:' + d.id) ? 1 : 0}:${busyDirActions.has('vid:' + d.id) ? 1 : 0}:${busyDirActions.has('safe:' + d.id) ? 1 : 0}`;
     })
   ].join('|');
 }
@@ -217,18 +218,26 @@ function renderContactInspector(topic, dir, idxNum) {
     insp.append(strip);
   }
 
-  if (m.activeJob && shown) {
-    const liveAlert = tx('div', '', 'csInspAlert isLive');
+  const liveNote = m.activeJob && dir.lastSafetyNote && dir.lastSafetyNote.jobId === m.activeJob.id ? dir.lastSafetyNote : null;
+  if (m.activeJob && (shown || liveNote)) {
+    const liveAlert = tx('div', '', 'csInspAlert isLive' + (liveNote ? ' hasReflect' : ''));
+    const topRow = tx('div', '', 'csInspAlertHead');
     const dot = tx('span', '', 'streamDot');
     dot.setAttribute('aria-hidden', 'true');
     const kindLbl = jobKind(m.activeJob) === 'image' ? L('概念图', 'Concept Frame') : L('动态样片', 'Video Reel');
-    liveAlert.append(dot, tx('span', `${kindLbl} · ${activeJobStatusLabel(m.activeJob)}`));
+    topRow.append(dot, tx('span', `${kindLbl} · ${activeJobStatusLabel(m.activeJob)}`));
+    liveAlert.append(topRow);
+    if (liveNote && (liveNote.diagnosis || liveNote.summary)) {
+      const rTxt = [liveNote.diagnosis ? L(`反思：${liveNote.diagnosis}`, `Cause: ${liveNote.diagnosis}`) : '', liveNote.summary ? L(`已改：${liveNote.summary}`, `Fix: ${liveNote.summary}`) : ''].filter(Boolean).join(' · ');
+      liveAlert.append(tx('p', rTxt, 'csInspReflect'));
+    }
     insp.append(liveAlert);
   }
 
   if (m.failedJob) {
     const fj = m.failedJob;
     const isImgFail = jobKind(fj) === 'image';
+    const failKind = isImgFail ? 'image' : 'video';
     const isSafety = typeof classifySafetyBlock === 'function' && Boolean(classifySafetyBlock(fj.message));
     const safeBusy = busyDirActions.has('safe:' + dir.id);
     const errBox = tx('div', '', 'csInspAlert isErr');
@@ -236,9 +245,13 @@ function renderContactInspector(topic, dir, idxNum) {
     const headRow = tx('div', '', 'csInspAlertHead');
     const kindPrefix = isImgFail ? L('概念图未完成：', 'Image failed: ') : L('样片未完成：', 'Video failed: ');
     headRow.append(svgIcon('alert', 15), tx('span', kindPrefix + (cleanUserStatus(fj.message) || L('生成失败，请重试。', 'Generation failed, please retry.'))));
+    errBox.append(headRow);
+    if (isSafety && dir.lastSafetyNote?.kind === failKind && dir.lastSafetyNote.summary) {
+      errBox.append(tx('p', L(`第 ${dir.lastSafetyNote.attempt} 次已改：${dir.lastSafetyNote.summary}；再次重试将升级规避方案`, `Attempt #${dir.lastSafetyNote.attempt} fix: ${dir.lastSafetyNote.summary}; next retry escalates`), 'csInspReflect'));
+    }
     const actRow = tx('div', '', 'csInspAlertActs');
     if (isSafety && typeof safeRewriteAndRetry === 'function') {
-      const rwBtn = tx('button', safeBusy ? L('改写中…', 'Rewriting…') : L('安全改写重试', 'Safe Rewrite & Retry'), 'actBtn actPrimary');
+      const rwBtn = tx('button', safeBusy ? L('反思改写中…', 'Rewriting…') : L('反思改写重试', 'Reflect & Retry'), 'actBtn actPrimary');
       rwBtn.type = 'button';
       rwBtn.disabled = safeBusy;
       rwBtn.onclick = () => safeRewriteAndRetry(dir, fj);
@@ -265,7 +278,7 @@ function renderContactInspector(topic, dir, idxNum) {
       renderExploreStage(false);
     };
     actRow.append(dismissBtn);
-    errBox.append(headRow, actRow);
+    errBox.append(actRow);
     insp.append(errBox);
   }
 

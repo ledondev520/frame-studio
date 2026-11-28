@@ -373,42 +373,66 @@ function emptyLibraryText(isImage, curFilter) {
   return isImage ? L('暂无图片', 'No images yet') : L('暂无视频', 'No videos yet');
 }
 
+const safetyRetryMemo = new Map();
+const safetyJobNote = new Map();
+
 async function rerunJob(j) {
   if (rerunningJobs.has(j.id)) return;
-  const k = jobKind(j);
-  const isImage = k === 'image';
-  const brief = (j.brief || j.prompt || '').trim();
+  const k = jobKind(j), isImage = k === 'image', brief = (j.brief || j.prompt || '').trim();
   if (!brief) return;
+  const blockKind = (isFailedState(j.state) && typeof classifySafetyBlock === 'function') ? classifySafetyBlock(j.message) : '';
   rerunningJobs.add(j.id);
   renderJobs();
   try {
-    const jobAsp = inferAspectFromJob(j);
-    const r = await api('create', {
-      prompt: brief,
-      kind: isImage ? 'image' : 'video',
-      engine: 'auto',
+    let submitPrompt = brief, rw = null, dropMedia = false;
+    const prevAttempts = blockKind ? (safetyRetryMemo.get(j.id) || []) : [];
+    const attempt = prevAttempts.length + 1;
+    const shotRefs = (j.shots || []).flatMap(sh => Array.isArray(sh?.refs) ? sh.refs : []).filter(Boolean).slice(0, 6);
+    if (blockKind) {
+      const hasFrame = Boolean(j.frame || j.shots?.some(sh => sh?.frame));
+      const hasRefs = Boolean(j.refs || shotRefs.length);
+      if (typeof showFloatToast === 'function') showFloatToast(L(`第 ${attempt} 次安全反思：正在分析触发原因并改写提示词…`, `Safety reflection #${attempt}: analyzing and rewriting prompt…`), 4200);
+      rw = await api('inspire/safe-rewrite', {
+        kind: isImage ? 'image' : 'video', prompt: brief, reason: j.message || '', block_kind: blockKind,
+        attempt, previous_attempts: prevAttempts, has_frame: hasFrame, has_refs: hasRefs, lang,
+        recommended_seconds: isImage ? 15 : (snapDuration(j.seconds) === 10 ? 10 : 15)
+      });
+      if (rw?.prompt) submitPrompt = String(rw.prompt).trim().slice(0, 3000);
+      dropMedia = Boolean(rw?.drop_media || (blockKind === 'output' && (hasFrame || attempt >= 2)));
+    }
+    const jobAsp = inferAspectFromJob(j), keepRefs = Boolean(blockKind === 'prompt' && !dropMedia && shotRefs.length);
+    const makeBody = withRefs => ({
+      prompt: submitPrompt, kind: isImage ? 'image' : 'video', engine: 'auto', precision: modelMode,
       aspect: isImage ? jobAsp : (jobAsp === 'square' ? 'auto' : jobAsp),
-      precision: modelMode,
       ...(isImage ? {} : { quality: ['hd_fast', 'hd', 'fast'].includes(j.quality) ? j.quality : videoQuality }),
-      seconds: isImage ? 0 : snapDuration(j.seconds),
-      parent: isImage ? '' : (j.parent || ''),
-      request_id: crypto.randomUUID()
+      ...(withRefs ? { refs: shotRefs } : {}),
+      seconds: isImage ? 0 : snapDuration(j.seconds), parent: isImage ? '' : (j.parent || ''), request_id: crypto.randomUUID()
     });
-    rememberJobs([r.job]);
-    setWorkKind(k, true);
+    let r;
+    try { r = await api('create', makeBody(keepRefs)); } catch (err) {
+      if (keepRefs && String(err?.message || '').includes('参考图无效或已过期')) r = await api('create', makeBody(false));
+      else throw err;
+    }
+    if (blockKind) {
+      const diagnosis = String(rw?.diagnosis || '').trim(), summary = String(rw?.summary || '').trim();
+      safetyRetryMemo.set(r.job.id, [...prevAttempts, { prompt: brief, reason: j.message || '', diagnosis, summary }].slice(-4));
+      if (diagnosis || summary) safetyJobNote.set(r.job.id, { attempt, diagnosis, summary, dropMedia });
+      const msg = [diagnosis ? L(`反思：${diagnosis}`, `Cause: ${diagnosis}`) : '', summary ? L(`改写：${summary}`, `Fix: ${summary}`) : ''].filter(Boolean).join(' → ') || L('已按安全策略改写提示词并重新提交。', 'Prompt safely rewritten and resubmitted.');
+      if (typeof showFloatToast === 'function') showFloatToast(msg, 6200);
+      showJobsMsg(msg, 6500);
+    } else {
+      showJobsMsg(L('已用相同创意重新发起任务，正在生成全新提示词…', 'Rerunning with the same brief and a fresh prompt…'), 5000);
+    }
+    rememberJobs([r.job]); setWorkKind(k, true);
     if (filters[k] === 'done') filters[k] = 'all';
-    pages[k] = 1;
-    boardManual = null;
-    showJobsMsg(L('已用相同创意重新发起任务，正在生成全新提示词…', 'Rerunning with the same brief and a fresh prompt…'), 5000);
+    pages[k] = 1; boardManual = null;
     watchJob(r.job, true);
     await refresh();
-    const newEl = document.querySelector(`[data-job-id="${r.job.id}"]`);
-    if (newEl) newEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    document.querySelector(`[data-job-id="${r.job.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   } catch (e) {
     showJobsMsg(formatUserError(e, '重新生成失败，请重试。', 'Retry failed. Please try again.'), 5500);
   } finally {
-    rerunningJobs.delete(j.id);
-    renderJobs();
+    rerunningJobs.delete(j.id); renderJobs();
   }
 }
 
@@ -520,6 +544,11 @@ function buildJobCard(j) {
       ? L(`图生图 · ${j.refs} 张参考图`, `Image-to-Image · ${j.refs} refs`)
       : (j.frame ? L('图生视频 · 首帧图', 'Image-to-Video · First frame') : L(`参考图生视频 · ${j.refs} 张参考图`, `Ref-to-Video · ${j.refs} refs`)), 'statusLine'));
   }
+  const sNote = safetyJobNote.get(j.id);
+  if (sNote && (sNote.diagnosis || sNote.summary)) {
+    const sLine = [sNote.diagnosis ? L(`第 ${sNote.attempt} 次反思：${sNote.diagnosis}`, `Reflection #${sNote.attempt}: ${sNote.diagnosis}`) : '', sNote.summary ? L(`已改：${sNote.summary}`, `Fix: ${sNote.summary}`) : ''].filter(Boolean).join(' · ');
+    card.append(tx('p', sLine, 'statusLine'));
+  }
   for (const rawLine of String(j.note || '').split('\n').filter(Boolean)) {
     if (j.state !== 'failed' && (/^Flow\s*(?:正忙|不可用|未登录|未启用|未响应)/i.test(rawLine) || /并行走.*API/i.test(rawLine))) continue;
     const line = cleanUserStatus(rawLine, { forNote: true });
@@ -613,12 +642,19 @@ function buildJobCard(j) {
 
   if (failed) {
     const busy = rerunningJobs.has(j.id);
-    const rb = tx('button', '', 'actBtn iconOnlyBtn' + (busy ? ' isSpin' : ''));
+    const isSafetyFail = typeof classifySafetyBlock === 'function' && Boolean(classifySafetyBlock(j.message));
+    const rb = isSafetyFail
+      ? iconBtn('refresh', busy ? L('改写中…', 'Rewriting…') : L('反思改写重试', 'Reflect & Retry'), 'actBtn actPrimary' + (busy ? ' isSpin' : ''), 14)
+      : tx('button', '', 'actBtn iconOnlyBtn' + (busy ? ' isSpin' : ''));
     rb.type = 'button';
     rb.disabled = busy;
-    rb.title = L('重试', 'Retry');
-    rb.setAttribute('aria-label', L('重试', 'Retry'));
-    rb.append(svgIcon('refresh', 14));
+    if (!isSafetyFail) {
+      rb.title = L('重试', 'Retry');
+      rb.setAttribute('aria-label', L('重试', 'Retry'));
+      rb.append(svgIcon('refresh', 14));
+    } else {
+      rb.title = L('反思安全拦截原因、改写提示词并重试', 'Reflect on safety block, rewrite prompt, and retry');
+    }
     rb.onclick = () => rerunJob(j);
     actions.append(rb);
 
@@ -832,10 +868,12 @@ function notifyNewlyFailedJobs(nextJobs, silent = false) {
     }
     seenJobStates.set(j.id, j.state);
   }
-  if (latestFail && typeof showFloatToast === 'function') {
-    const label = jobKind(latestFail) === 'image' ? L('概念图', 'Image') : L('动态样片', 'Video');
-    const detail = cleanUserStatus(latestFail.message) || L('生成未完成，请重试。', 'Generation failed.');
-    showFloatToast(`${label}：${detail}`, 6500);
+  if (latestFail) {
+    openFailedSections.add(jobKind(latestFail));
+    if (typeof showFloatToast === 'function') {
+      const label = jobKind(latestFail) === 'image' ? L('概念图', 'Image') : L('动态样片', 'Video');
+      showFloatToast(`${label}：${cleanUserStatus(latestFail.message) || L('生成未完成，请重试。', 'Generation failed.')}`, 6500);
+    }
   }
 }
 

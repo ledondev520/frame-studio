@@ -378,7 +378,7 @@ def expand_prompts(d, keys, fail, data=None):
 
 
 def safe_rewrite(d, keys, fail):
-    """Rewrite a safety-blocked prompt into a platform-safe equivalent while preserving the creative insight."""
+    """Reflect on why a prompt triggered content safety (including prior failed attempts) and rewrite it cleanly."""
     kind = 'image' if str(d.get('kind') or '').strip().lower() == 'image' else 'video'
     prompt = str(d.get('prompt') or '').strip()[:3000]
     hook = str(d.get('hook_line') or '').strip()[:400]
@@ -388,25 +388,32 @@ def safe_rewrite(d, keys, fail):
         fail(400, '缺少待改写的画面描述。')
     lang = 'en' if str(d.get('lang') or '').strip().lower().startswith('en') else 'zh'
     sec = 10 if d.get('recommended_seconds') == 10 else 15
+    block_kind = 'prompt' if str(d.get('block_kind') or '').strip().lower() == 'prompt' else ('output' if str(d.get('block_kind') or '').strip().lower() == 'output' else '')
+    has_frame, has_refs = bool(d.get('has_frame')), bool(d.get('has_refs'))
+    raw_prev = d.get('previous_attempts') if isinstance(d.get('previous_attempts'), list) else []
+    prev = [{'prompt': str(x.get('prompt') or '')[:450], 'reason': str(x.get('reason') or '')[:160], 'diagnosis': str(x.get('diagnosis') or '')[:120]} for x in raw_prev[-4:] if isinstance(x, dict)]
+    attempt = max(1, min(6, int(d.get('attempt') or (len(prev) + 1))))
     sys_prompt = (
-        '你是商业广告合规制片与分镜导演。原脚本触发了视频/图像生成平台的内容安全拦截，请保留原创意洞察与情感反差，改写为 100% 温和合规、可直接通过 Google Veo/Omni 安全审核的镜头描述，输出严格 JSON 对象：\n'
-        '1. prompt（140-240字完整镜头描述）：彻底移除所有易误触安全拦截的比喻或危险词（如炸弹、引爆、巴掌、打击、暗箱、袭击等）；若原片涉及儿童/幼童且触发画面风控，改为明亮日光客厅/餐桌/公园场景、或聚焦象征器物与家人手部互动/成年家庭成员温馨互动，严禁出现床铺/床垫、光脚、衣着单薄、密闭黑暗容器或幼童脸部特写。\n'
-        '2. hook_line（12-26字温和口语开场旁白，去掉任何敏感词；原无旁白可返回空串）。\n'
-        '3. summary（18字内中文说明本次改写了哪些风险点）。\n'
-        + (f'Target duration: {sec}s {kind}. Write prompt/hook_line/summary in concise English.' if lang == 'en' else f'目标：{sec}秒{("概念图" if kind == "image" else "概念样片")}，全部使用简体中文。')
+        '你是商业广告合规制片与分镜导演。请先深度「反思」原提示词为何触发内容安全拦截，再输出必然改写后的 100% 合规镜头方案，严禁照抄原句或重复历史已失败措辞，输出严格 JSON 对象：\n'
+        '1. diagnosis（14-38字反思结论）：精准点出本次触发风控的具体词句、意象或画面风险（如敏感隐喻词、幼童/未成年人+床铺光脚近景、密闭容器、暴力/医疗暗示，或所附首帧/参考图本身触碰画面审核）；若历史尝试已失败，必须反思上次为何仍被拦截并升级规避策略。\n'
+        '2. prompt（140-240字全新合规镜头描述）：保留核心情绪洞察，彻底换掉所有风险词与敏感场景；若涉及儿童或已连续触发画面风控（attempt>=2），必须升级为明亮日光客厅/餐桌/户外，改以象征器物、成年人手部互动或远景温馨家庭剪影表达，严禁床铺/床垫、光脚、衣着单薄或幼童脸部特写。\n'
+        '3. hook_line（12-26字温和口语开场旁白，去掉任何敏感词；原无旁白返回空串）。\n'
+        '4. summary（18字内改动摘要，说明删改了什么、换成了什么）。\n'
+        '5. drop_media（布尔值）：仅当附带了首帧/参考图且判定画面风控可能来自原图本身（如输出侧拦截涉及幼童/床铺，或第2次及以上输出拦截）时为 true；若仅为纯文本词表拦截（block_kind=prompt）须为 false 以保留人物一致性。\n'
+        + (f'Target: {sec}s {kind}. Write diagnosis/prompt/hook_line/summary in concise English.' if lang == 'en' else f'目标：{sec}秒{("概念图" if kind == "image" else "概念样片")}，全部使用简体中文。')
     )
-    ctx = {'标题': title, '原提示词': prompt, '原旁白': hook, '平台拦截原因': reason or '内容安全策略拦截'}
+    ctx = {'重试轮次': attempt, '拦截阶段': block_kind or 'unknown', '附带首帧图': has_frame, '附带参考图': has_refs, '标题': title, '原提示词': prompt, '原旁白': hook, '平台拦截原因': reason or '内容安全策略拦截', **({'历史已失败尝试（严禁重复）': prev} if prev else {})}
     body = {
         'systemInstruction': {'parts': [{'text': sys_prompt}]},
         'contents': [{'role': 'user', 'parts': [{'text': json.dumps(ctx, ensure_ascii=False)}]}],
         'generationConfig': {
             'maxOutputTokens': 1024,
-            'temperature': 0.45,
+            'temperature': 0.55 if attempt > 1 else 0.45,
             'responseMimeType': 'application/json',
             'responseSchema': {
                 'type': 'OBJECT',
-                'properties': {'prompt': {'type': 'STRING'}, 'hook_line': {'type': 'STRING'}, 'summary': {'type': 'STRING'}},
-                'required': ['prompt', 'hook_line', 'summary'],
+                'properties': {'diagnosis': {'type': 'STRING'}, 'prompt': {'type': 'STRING'}, 'hook_line': {'type': 'STRING'}, 'summary': {'type': 'STRING'}, 'drop_media': {'type': 'BOOLEAN'}},
+                'required': ['diagnosis', 'prompt', 'hook_line', 'summary', 'drop_media'],
             },
         },
     }
@@ -414,9 +421,11 @@ def safe_rewrite(d, keys, fail):
     if not obj or not str(obj.get('prompt') or '').strip():
         fail(503, '安全改写服务暂时繁忙，请稍后重试。')
     return {
+        'diagnosis': str(obj.get('diagnosis') or '').strip()[:160],
         'prompt': str(obj.get('prompt') or '').strip()[:3000],
         'hook_line': str(obj.get('hook_line') or '').strip()[:400],
         'summary': str(obj.get('summary') or '').strip()[:120],
+        'drop_media': bool(obj.get('drop_media')) and (has_frame or has_refs),
     }, usage
 
 
