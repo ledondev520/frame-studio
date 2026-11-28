@@ -795,6 +795,10 @@ function modelBadgeSpec(raw) {
     const isFlash = /flash/i.test(full);
     return { icon: isFlash ? 'flash' : 'omni', label: ver || (isFlash ? 'Flash' : 'Omni'), full };
   }
+  if (/无损精修|gpu\s*[24]k/i.test(full)) {
+    const resTag = /\b(4K|2K)\b/i.exec(full)?.[1]?.toUpperCase() || '2K';
+    return { icon: 'omni', label: `${resTag} 无损`, full };
+  }
   if (/^h3\b/i.test(full)) {
     return { icon: 'h3', label: full, full };
   }

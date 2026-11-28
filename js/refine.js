@@ -106,7 +106,6 @@ function openRefineModal(sourceJob, dirCtx = null) {
 function renderRefineModal(j) {
   if (!j || !isRefineOpen()) return;
   const isImg = jobKind(j) === 'image';
-  const canUp = isImg || Boolean(j.can_upscale);
   $('refineModalHeading').textContent = isImg ? L('图片精修', 'Refine Image') : L('视频精修', 'Refine Video');
   $('closeRefine').setAttribute('aria-label', L('关闭', 'Close'));
 
@@ -132,41 +131,66 @@ function renderRefineModal(j) {
 
   const form = document.createElement('form');
   form.className = 'refineForm';
-  let chosenMode = canUp ? 'upscale' : 'remaster';
+  let chosenMode = 'upscale';
+  let chosenRes = '2k';
 
   const optGrid = tx('div', '', 'refineOptGrid');
-  const makeOpt = (val, title, sub, disabled = false) => {
+  const makeOpt = (val, title, sub) => {
     const btn = tx('button', '', 'refineOpt' + (chosenMode === val ? ' isSelected' : ''));
     btn.type = 'button';
     btn.dataset.mode = val;
-    btn.disabled = disabled;
     btn.append(tx('span', title, 'refineOptTitle'), tx('span', sub, 'refineOptSub'));
     btn.onclick = () => {
-      if (disabled) return;
       chosenMode = val;
       for (const el of optGrid.querySelectorAll('.refineOpt')) {
         el.classList.toggle('isSelected', el.dataset.mode === chosenMode);
       }
+      resRow.hidden = chosenMode !== 'upscale';
       noteWrap.hidden = chosenMode !== 'remaster';
     };
     return btn;
   };
 
   const upSub = isImg
-    ? (String(j.gpu || '').startsWith('Flow') ? L('Flow 原生 4K · 保原构图', 'Flow Native 4K · Exact frame') : L('Pro 2K 超分 · 保原构图', 'Pro 2K Upscale · Exact frame'))
-    : (canUp ? L('Flow 原生 1080p · 保原声动作', 'Flow Native 1080p · Keep audio') : L('仅支持 Flow 原片', 'Flow originals only'));
+    ? L('保 100% 原构图 · 2K / 4K', '100% exact frame · 2K / 4K')
+    : L('保原构图、动作与原声 · 2K / 4K', 'Exact frame & audio · 2K / 4K');
   const reSub = isImg
-    ? L('Neon 调优 + Nano Banana Pro 4K/2K', 'Neon critique + Pro 4K/2K')
-    : L('Neon 导演精调 + Flow 1080p 重拍', 'Neon critique + Flow 1080p');
+    ? L('Neon 调优 + Pro 重绘', 'Neon critique + Pro render')
+    : L('Neon 调优 + 高阶重拍', 'Neon critique + Pro reshoot');
 
   optGrid.append(
-    makeOpt('upscale', L('无损画质精修', 'Lossless Upscale'), upSub, !canUp),
-    makeOpt('remaster', L('高阶模型重拍', 'Pro Remaster'), reSub, false)
+    makeOpt('upscale', L('无损画质精修', 'Lossless Upscale'), upSub),
+    makeOpt('remaster', L('高阶模型重拍', 'Pro Remaster'), reSub)
   );
   form.append(optGrid);
 
+  const resRow = tx('div', '', 'refineResRow');
+  resRow.setAttribute('role', 'radiogroup');
+  resRow.setAttribute('aria-label', L('清晰度档位', 'Output Resolution'));
+  const makeResBtn = (val, label, tag) => {
+    const b = tx('button', '', 'refineResBtn' + (chosenRes === val ? ' isSelected' : ''));
+    b.type = 'button';
+    b.dataset.res = val;
+    b.setAttribute('aria-pressed', chosenRes === val ? 'true' : 'false');
+    b.append(tx('strong', label), tx('span', tag));
+    b.onclick = () => {
+      chosenRes = val;
+      for (const el of resRow.querySelectorAll('.refineResBtn')) {
+        const on = el.dataset.res === chosenRes;
+        el.classList.toggle('isSelected', on);
+        el.setAttribute('aria-pressed', on ? 'true' : 'false');
+      }
+    };
+    return b;
+  };
+  resRow.append(
+    makeResBtn('2k', '2K', L('高清推荐', 'Fast HD')),
+    makeResBtn('4k', '4K', L('母版超清', 'Master UHD'))
+  );
+  form.append(resRow);
+
   const noteWrap = tx('div', '', 'refineNoteWrap');
-  noteWrap.hidden = chosenMode !== 'remaster';
+  noteWrap.hidden = true;
   const noteInput = document.createElement('textarea');
   noteInput.rows = 2;
   noteInput.maxLength = 600;
@@ -199,6 +223,7 @@ function renderRefineModal(j) {
         source_job_id: j.id,
         source_watch_token: j.watch_token || jobToken(j.id) || '',
         mode: chosenMode,
+        target_res: chosenRes,
         note: chosenMode === 'remaster' ? noteInput.value.trim() : ''
       });
       if (res?.job) {

@@ -1,28 +1,40 @@
-"""Unit & HTTP tests for true Refinement (Route B: Flow native 1080p/4K upscale; Route A: Neon + Pro remaster)."""
+"""Unit & HTTP tests for universal GPU 2K/4K lossless refinement (Route B) and Neon+Pro remaster (Route A)."""
+import base64
+import hashlib
 import http.client
 import json
 import sqlite3
+import struct
 import tempfile
 import threading
-import time
+import zlib
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-import flow_worker
 import imgapi
 import media
 import refine
+import refine_gpu_remote
+import refine_gpu_service
 import server
 
 
+def make_valid_png(w=64, h=64):
+    raw = b"".join(b"\x00" + b"\x80\x90\xa0" * w for _ in range(h))
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
 def req(port, method, path, body=None, headers=None):
-    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     hdrs = dict(headers or {})
     raw = None
     if body is not None:
-        raw = json.dumps(body).encode('utf-8')
-        hdrs['Content-Type'] = 'application/json'
+        raw = json.dumps(body).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
     conn.request(method, path, body=raw, headers=hdrs)
     r = conn.getresponse()
     data = r.read()
@@ -31,11 +43,19 @@ def req(port, method, path, body=None, headers=None):
 
 
 def run():
-    # 1. find_flow_assets maps historical Flow scratch paths to exact media_id/project_id/profile across multiple accounts.
-    with tempfile.TemporaryDirectory(prefix='feimu-ref-cat-') as td:
-        h1 = Path(td) / 'acct1'
+    # 1. Exact aspect-preserving 2K / 4K target dimensions for video & image (always even, <= 32MP)
+    assert refine_gpu_remote.target_dims(720, 1280, "2k", False) == (1440, 2560)
+    assert refine_gpu_remote.target_dims(720, 1280, "4k", False) == (2160, 3840)
+    assert refine_gpu_remote.target_dims(1280, 720, "2k", False) == (2560, 1440)
+    assert refine_gpu_remote.target_dims(1280, 720, "4k", False) == (3840, 2160)
+    assert refine_gpu_remote.target_dims(1024, 1536, "2k", True) == (1706, 2560)
+    assert refine_gpu_remote.target_dims(1024, 1536, "4k", True) == (2730, 4096)
+
+    # 2. find_flow_assets maps historical Flow scratch paths accurately across multiple accounts.
+    with tempfile.TemporaryDirectory(prefix="feimu-ref-cat-") as td:
+        h1 = Path(td) / "acct1"
         h1.mkdir()
-        c = sqlite3.connect(h1 / 'gflow.db')
+        c = sqlite3.connect(h1 / "gflow.db")
         c.executescript("""
             CREATE TABLE assets(id INTEGER PRIMARY KEY, profile_name TEXT, flow_project_id TEXT, flow_media_id TEXT, kind TEXT, model TEXT);
             CREATE TABLE local_files(id INTEGER PRIMARY KEY, asset_id INTEGER, path TEXT);
@@ -45,97 +65,133 @@ def run():
             INSERT INTO local_files VALUES(2,2,'/var/lib/h3-studio/flow-scratch/abc123/1.mp4');
         """)
         c.close()
-        found = refine.find_flow_assets('abc123', [('studio-server', str(h1))])
-        assert len(found) == 2 and found[0]['shot_ix'] == 0 and found[1]['media_id'].startswith('22222222'), found
+        found = refine.find_flow_assets("abc123", [("studio-server", str(h1))])
+        assert len(found) == 2 and found[0]["shot_ix"] == 0 and found[1]["media_id"].startswith("22222222"), found
 
-    # 2. imgapi.render_pro calls gemini-3-pro-image with imageSize=2K and falls back to OpenAI quality=high.
-    with tempfile.TemporaryDirectory(prefix='feimu-ref-pro-') as td:
-        out_png = Path(td) / 'out.png'
+    # 3. imgapi.render_pro calls gemini-3-pro-image with imageSize=2K and falls back to OpenAI quality=high.
+    with tempfile.TemporaryDirectory(prefix="feimu-ref-pro-") as td:
+        out_png = Path(td) / "out.png"
         seen = []
-        png_bytes = b'\x89PNG\r\n\x1a\n' + b'\x00' * 32
-        import base64
+        png_bytes = make_valid_png(16, 16)
+
         def fake_post(url, headers, body, **kw):
             seen.append((url, json.loads(body)))
-            if 'gemini-3-pro-image' in url:
-                return {'candidates': [{'content': {'parts': [{'inlineData': {'mimeType': 'image/png', 'data': base64.b64encode(png_bytes).decode()}}]}}]}
-            raise imgapi.Failed('err', code=500)
-        with patch.object(imgapi, 'rotated_gemini_keys', return_value=[('primary', 'k1')]), patch.object(imgapi, 'post', side_effect=fake_post):
-            disp, _ = imgapi.render_pro('精修画面', '3:4', [], out_png)
-        assert 'Nano Banana Pro' in disp and seen[0][1]['generationConfig']['imageConfig']['imageSize'] == '2K', (disp, seen)
+            if "gemini-3-pro-image" in url:
+                return {"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": base64.b64encode(png_bytes).decode()}}]}}]}
+            raise imgapi.Failed("err", code=500)
+
+        with patch.object(imgapi, "rotated_gemini_keys", return_value=[("primary", "k1")]), patch.object(imgapi, "post", side_effect=fake_post):
+            disp, _ = imgapi.render_pro("精修画面", "3:4", [], out_png)
+        assert "Nano Banana Pro" in disp and seen[0][1]["generationConfig"]["imageConfig"]["imageSize"] == "2K", (disp, seen)
 
         seen_oai = []
+
         def fake_oai(url, headers, body, **kw):
             seen_oai.append((url, json.loads(body)))
-            return {'data': [{'b64_json': base64.b64encode(png_bytes).decode()}]}
-        with patch.object(imgapi, 'rotated_gemini_keys', return_value=[]), patch.object(imgapi, 'has_vertex_image', return_value=False), \
-             patch.object(imgapi, 'vertex_project', return_value=''), patch.object(imgapi, 'openai_keys', return_value=[('primary', 'ok1')]), \
-             patch.object(imgapi, 'post', side_effect=fake_oai):
-            disp2, _ = imgapi.render_pro('精修画面', '3:4', [], out_png)
-        assert 'High' in disp2 and seen_oai[0][1].get('quality') == 'high', (disp2, seen_oai)
+            return {"data": [{"b64_json": base64.b64encode(png_bytes).decode()}]}
 
-    # 3. HTTP POST /api/refine: Route B (upscale) + Route A (remaster) + non-Flow rejection + visitor isolation.
-    with tempfile.TemporaryDirectory(prefix='feimu-ref-http-') as td:
+        with patch.object(imgapi, "rotated_gemini_keys", return_value=[]), patch.object(imgapi, "has_vertex_image", return_value=False), \
+             patch.object(imgapi, "vertex_project", return_value=""), patch.object(imgapi, "openai_keys", return_value=[("primary", "ok1")]), \
+             patch.object(imgapi, "post", side_effect=fake_oai):
+            disp2, _ = imgapi.render_pro("精修画面", "3:4", [], out_png)
+        assert "High" in disp2 and seen_oai[0][1].get("quality") == "high", (disp2, seen_oai)
+
+    # 4. HTTP POST /api/refine: universal 2K/4K GPU upscale for Flow + Vertex/API video + OpenAI image + Route A + GPU daemon lifecycle.
+    with tempfile.TemporaryDirectory(prefix="feimu-ref-http-") as td:
         root = Path(td)
         server.DATA = server.KEYS = root
-        server.ORIGIN = 'http://127.0.0.1'
-        server.PUBLIC_ORIGIN = 'http://127.0.0.1'
+        server.ORIGIN = "http://127.0.0.1"
+        server.PUBLIC_ORIGIN = "http://127.0.0.1"
         server.setup()
-        sample_mp4 = b'\x00\x00\x00\x18ftypmp42' + b'\x00' * 128
-        sample_png = b'\x89PNG\r\n\x1a\n' + b'\x00' * 128
-        import hashlib
+        refine_gpu_service.DATA = refine_gpu_service.KEYS = root
+        refine_gpu_service.DB = root / "studio.sqlite"
+
+        sample_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128
+        sample_png = make_valid_png(32, 48)
         mp4_sha = hashlib.sha256(sample_mp4).hexdigest()
         png_sha = hashlib.sha256(sample_png).hexdigest()
         t = server.now()
-        vis_a = server.digest('a' * 64)
-        vis_b = server.digest('b' * 64)
+        vis_a = server.digest("a" * 64)
+        vis_b = server.digest("b" * 64)
         with server.db() as c:
-            c.execute("INSERT INTO flow_status(id,seen,auth,model,image_model,cap,video_api,image_gemini,image_openai) VALUES(1,?,1,'Flow Omni 1.2 Flash','Flow Nano Banana 2.1',100,1,1,1)", (t,))
+            c.execute("INSERT INTO flow_status(id,seen,auth,model,image_model,cap,video_api,image_gemini,image_openai) VALUES(1,?,0,'Flow Omni 1.2 Flash','Flow Nano Banana 2.1',100,1,1,1)", (t,))
             c.execute("INSERT INTO jobs(id,visitor,brief,prompt,seconds,total_seconds,state,progress,shots,aspect,renderer,engine,gpu,quality,precision,media_sha,created,updated) VALUES('vflow1',?,'台岛之恋','台岛之恋',15,15,'done',100,?,'portrait','flow','auto','Flow Omni 1.2 Flash','hd_fast','quantized',?,?,?)",
-                      (vis_a, json.dumps([{'prompt': '台北夜市重逢', 'seconds': 15}]), mp4_sha, t, t))
+                      (vis_a, json.dumps([{"prompt": "台北夜市重逢", "seconds": 15}]), mp4_sha, t, t))
             c.execute("INSERT INTO jobs(id,visitor,brief,prompt,seconds,total_seconds,state,progress,shots,aspect,renderer,engine,gpu,quality,precision,media_sha,created,updated) VALUES('vapi1',?,'海风','海风',15,15,'done',100,?,'portrait','flow','api','Vertex AI · Omni 1.2 Flash','hd_fast','quantized',?,?,?)",
-                      (vis_a, json.dumps([{'prompt': '海边夕阳', 'seconds': 15}]), mp4_sha, t, t))
+                      (vis_a, json.dumps([{"prompt": "海边夕阳", "seconds": 15}]), mp4_sha, t, t))
             c.execute("INSERT INTO jobs(id,visitor,brief,prompt,seconds,total_seconds,state,progress,shots,aspect,renderer,engine,gpu,quality,precision,media_sha,created,updated) VALUES('img1',?,'冷萃咖啡瓶','冷萃咖啡瓶',0,0,'done',100,?,'portrait','flow','auto','OpenAI GPT Image 2.6 Sunburst','standard','image-bf16',?,?,?)",
-                      (vis_a, json.dumps([{'prompt': '粗陶冷萃咖啡瓶', 'seconds': 0}]), png_sha, t, t))
-        media.path(root, 'vflow1', False).write_bytes(sample_mp4)
-        media.path(root, 'vapi1', False).write_bytes(sample_mp4)
-        media.path(root, 'img1', True).write_bytes(sample_png)
+                      (vis_a, json.dumps([{"prompt": "粗陶冷萃咖啡瓶", "seconds": 0}]), png_sha, t, t))
+        media.path(root, "vflow1", False).write_bytes(sample_mp4)
+        media.path(root, "vapi1", False).write_bytes(sample_mp4)
+        media.path(root, "img1", True).write_bytes(sample_png)
 
-        srv = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         port = srv.server_address[1]
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()
         try:
-            hdr_a = {'Origin': 'http://127.0.0.1', 'Cookie': 'h3_vid=' + 'a' * 64}
-            hdr_b = {'Origin': 'http://127.0.0.1', 'Cookie': 'h3_vid=' + 'b' * 64}
+            hdr_a = {"Origin": "http://127.0.0.1", "Cookie": "h3_vid=" + "a" * 64}
+            hdr_b = {"Origin": "http://127.0.0.1", "Cookie": "h3_vid=" + "b" * 64}
+
             # Visitor B cannot refine Visitor A's work
-            code, _ = req(port, 'POST', '/api/refine', {'source_job_id': 'vflow1', 'mode': 'upscale'}, hdr_b)
+            code, _ = req(port, "POST", "/api/refine", {"source_job_id": "vflow1", "mode": "upscale", "target_res": "2k"}, hdr_b)
             assert code == 404, code
-            # Non-Flow video rejects lossless upscale cleanly (never fake FFmpeg)
-            code, raw = req(port, 'POST', '/api/refine', {'source_job_id': 'vapi1', 'mode': 'upscale'}, hdr_a)
-            assert code == 400 and '高阶模型重拍' in raw.decode('utf-8'), (code, raw)
-            # Flow video upscale queues refine_upscale on flow engine
-            code, raw = req(port, 'POST', '/api/refine', {'source_job_id': 'vflow1', 'mode': 'upscale'}, hdr_a)
+
+            # Non-Flow Vertex/Gemini API video MUST succeed on universal lossless 2K GPU upscale even with Flow offline!
+            code, raw = req(port, "POST", "/api/refine", {"source_job_id": "vapi1", "mode": "upscale", "target_res": "2k"}, hdr_a)
             assert code == 200, (code, raw)
-            j_up = json.loads(raw)['job']
-            assert j_up['refine_mode'] == 'upscale' and j_up['engine'] == 'flow' and j_up['shots'][0]['refine_source'] == 'vflow1', j_up
-            # Image upscale queues refine_upscale with source PNG copied to refs
-            code, raw = req(port, 'POST', '/api/refine', {'source_job_id': 'img1', 'mode': 'upscale'}, hdr_a)
+            j_api = json.loads(raw)["job"]
+            assert j_api["renderer"] == "refine_gpu" and j_api["quality"] == "refine_2k" and j_api["refine_mode"] == "upscale" and j_api["refine_res"] == "2k", j_api
+            assert j_api["precision"] == "refine-gpu" and j_api["shots"][0]["refine_source"] == "vapi1", j_api
+
+            # Flow video 4K lossless GPU upscale queues refine_4k on refine_gpu
+            code, raw = req(port, "POST", "/api/refine", {"source_job_id": "vflow1", "mode": "upscale", "target_res": "4k"}, hdr_a)
             assert code == 200, (code, raw)
-            j_iup = json.loads(raw)['job']
-            assert j_iup['refine_mode'] == 'upscale' and j_iup['refs'] >= 1, j_iup
-            # Route A remaster invokes Gemini 4 Neon multimodal critique
+            j_4k = json.loads(raw)["job"]
+            assert j_4k["renderer"] == "refine_gpu" and j_4k["quality"] == "refine_4k" and j_4k["refine_res"] == "4k", j_4k
+
+            # OpenAI API image 4K lossless GPU upscale queues refine_4k on refine_gpu with precision='image-bf16'
+            code, raw = req(port, "POST", "/api/refine", {"source_job_id": "img1", "mode": "upscale", "target_res": "4k"}, hdr_a)
+            assert code == 200, (code, raw)
+            j_img = json.loads(raw)["job"]
+            assert j_img["renderer"] == "refine_gpu" and j_img["kind"] == "image" and j_img["quality"] == "refine_4k", j_img
+
+            # Verify refine_gpu_service claim -> progress -> requeue -> claim -> finish lifecycle on image 4K
+            claimed1 = refine_gpu_service.claim_next_job()
+            assert claimed1["id"] == j_api["id"], claimed1
+            assert refine_gpu_service.update_job_progress(claimed1["id"], claimed1["lease"], 42, "GPU 2K 无损精修中 42%")
+            refine_gpu_service.fail_or_requeue(claimed1["id"], claimed1["lease"], "transient gpu error", retryable=True)
+            with server.db() as c:
+                r_re = c.execute("SELECT state, tries FROM jobs WHERE id=?", (claimed1["id"],)).fetchone()
+                assert r_re["state"] == "queued" and r_re["tries"] == 1, dict(r_re)
+            # Claim remaining jobs until we finish j_img with a real valid PNG and verify media serving!
+            with server.db() as c:
+                c.execute("UPDATE jobs SET state='failed' WHERE id IN (?,?)", (j_api["id"], j_4k["id"]))
+            claimed_img = refine_gpu_service.claim_next_job()
+            assert claimed_img["id"] == j_img["id"], claimed_img
+            tmp_png = root / "media" / "test_out.part"
+            tmp_png.write_bytes(make_valid_png(64, 96))
+            ok_fin = refine_gpu_service.finish_job(
+                claimed_img["id"], claimed_img["lease"], True, tmp_png, "", "4k",
+                {"width": 2730, "height": 4096, "gpu": "Tesla T4", "engine": "NomosUni SPAN"}, 2400,
+            )
+            assert ok_fin and media.path(root, claimed_img["id"], True).is_file()
+            code_m, raw_m = req(port, "GET", f"/api/media/{claimed_img['id']}", headers=hdr_a)
+            assert code_m == 200 and raw_m.startswith(b"\x89PNG"), (code_m, len(raw_m))
+
+            # Route A remaster stays independent & invokes Gemini 4 Neon multimodal critique
             import inspire_fast
-            with patch.object(inspire_fast, '_call_fast_json', return_value=({'prompts': ['高阶胶片质感台北夜市重逢'], 'summary': '强化暗部光学与人物细节'}, {'provider': 'gemini', 'model': 'gemini-4-neon'})):
-                code, raw = req(port, 'POST', '/api/refine', {'source_job_id': 'vflow1', 'mode': 'remaster', 'note': '暗部更有胶片感'}, hdr_a)
+            with patch.object(inspire_fast, "_call_fast_json", return_value=({"prompts": ["高阶胶片质感台北夜市重逢"], "summary": "强化暗部光学与人物细节"}, {"provider": "gemini", "model": "gemini-4-neon"})):
+                code, raw = req(port, "POST", "/api/refine", {"source_job_id": "vflow1", "mode": "remaster", "note": "暗部更有胶片感"}, hdr_a)
             assert code == 200, (code, raw)
-            j_re = json.loads(raw)['job']
-            assert j_re['refine_mode'] == 'remaster' and '胶片质感' in j_re['shots'][0]['prompt'], j_re
+            j_re = json.loads(raw)["job"]
+            assert j_re["refine_mode"] == "remaster" and j_re["renderer"] == "flow" and "胶片质感" in j_re["shots"][0]["prompt"], j_re
         finally:
             srv.shutdown()
             srv.server_close()
 
-    print('PASS validate_refine: Flow catalog lookup, Pro 2K/High image chain, Route A Neon remaster, Route B lossless upscale, isolation')
+    print("PASS validate_refine: universal 2K/4K GPU upscale (Flow+API+Image), daemon lifecycle, Route A remaster, isolation")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     run()

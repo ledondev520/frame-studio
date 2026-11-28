@@ -191,11 +191,12 @@ def jobrow(r,internal=False,c=None):
  x['preview_status']=media.preview_status(DATA,r,KEYS) if x['media_ready'] else None
  x['total_seconds']=(r['total_seconds'] if 'total_seconds' in r.keys() else None) or r['seconds']
  x['append_source']=bool(x['parent'] and x['total_seconds']>x['seconds'])
- x['route']=r['route'];x['model']=r['director_model'];x['renderer']='flow' if r['renderer']=='flow' or x['kind']=='image' else 'h3'
+ x['route']=r['route'];x['model']=r['director_model'];x['renderer']=r['renderer'] if r['renderer'] in ('flow','refine_gpu') else ('flow' if x['kind']=='image' else 'h3')
  x['engine']=(r['engine'] if 'engine' in r.keys() else None) or 'auto'
  x['note']=r['note'] or '';x['frame']=bool(r['frame']);x['refs']=len(json.loads(r['refs'] or '[]'))
- x['can_upscale']=refine.source_has_flow_upscale(r)
- x['refine_mode']='upscale' if x['quality']=='refine_upscale' else ('remaster' if x['quality']=='refine_pro' else '')
+ x['can_upscale']=refine.source_can_upscale(r)
+ x['refine_mode']='upscale' if x['quality'] in ('refine_upscale','refine_2k','refine_4k') else ('remaster' if x['quality']=='refine_pro' else '')
+ x['refine_res']='4k' if x['quality']=='refine_4k' else ('2k' if x['quality']=='refine_2k' else '')
  if not internal and x['kind']=='image' and x['state']=='done' and x['gpu']:
   # The card already credits the final renderer. Keep fallback diagnostics in the job record.
   x['note']=re.split(r'(?m)^Flow 不可用（',x['note'],maxsplit=1)[0].rstrip()

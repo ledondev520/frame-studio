@@ -96,6 +96,42 @@
   line-height: 1.4;
   color: var(--muted);
 }
+.refineResRow {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.refineResRow[hidden] {
+  display: none;
+}
+.refineResBtn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1.5px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  transition: border-color .15s ease, background-color .15s ease;
+}
+.refineResBtn:hover {
+  border-color: var(--line-strong);
+}
+.refineResBtn.isSelected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.refineResBtn strong {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.refineResBtn span {
+  font-size: 11.5px;
+  color: var(--muted);
+}
 .refineNoteWrap textarea {
   width: 100%;
   resize: none;

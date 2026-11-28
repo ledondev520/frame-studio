@@ -1,0 +1,30 @@
+[Unit]
+Description=Feimu on-demand Colab GPU 2K/4K lossless refinement worker
+After=network-online.target h3-studio.service
+
+[Service]
+Type=simple
+User=h3-studio
+Group=h3-studio
+WorkingDirectory=/opt/h3-studio/current
+StateDirectory=h3-refine-gpu
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/h3-refine-gpu
+Environment=H3_REFINE_STATE=/var/lib/h3-refine-gpu
+Environment=H3_COLAB_TOKEN=/var/lib/h3-autowake/.config/colab-cli/token.json
+Environment=H3_COLAB_CLI=/opt/h3-studio/autowake-venv/bin/colab
+Environment=STUDIO_DATA=/var/lib/h3-studio
+Environment=STUDIO_KEYS=/etc/h3-studio
+ExecStart=/opt/h3-studio/autowake-venv/bin/python -B /opt/h3-studio/current/refine_gpu_service.py
+Restart=always
+RestartSec=8
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/h3-studio /var/lib/h3-refine-gpu
+ReadOnlyPaths=/var/lib/h3-autowake
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

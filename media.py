@@ -162,7 +162,7 @@ def driveid(r):
  return m.group(1) if m and r['state']=='done' else None
 def gcs_uri(r):
  return gcs_store.parse_uri(r['result']) if r and r['state']=='done' else None
-def local(r):return ('renderer' in r.keys() and r['renderer']=='flow' and r['state']=='done') or bool(gcs_uri(r))
+def local(r):return ('renderer' in r.keys() and r['renderer'] in ('flow','refine_gpu') and r['state']=='done') or bool(gcs_uri(r))
 def image_job(r):return 'precision' in r.keys() and r['precision']=='image-bf16'
 def path(data,id,image=False):return data/'media'/(hashlib.sha256(id.encode()).hexdigest()+('.png' if image else '.mp4'))
 def media_object(jid,image=False):return 'media/'+hashlib.sha256(jid.encode()).hexdigest()+('.png' if image else '.mp4')
@@ -344,7 +344,7 @@ def png_file(f,n):
    if count==1:
     if kind!=b'IHDR' or size!=13:return False
     w,h=int.from_bytes(body[:4],'big'),int.from_bytes(body[4:8],'big')
-    if not 0<w<=8192 or not 0<h<=8192 or w*h>16_777_216:return False
+    if not 0<w<=8192 or not 0<h<=8192 or w*h>33_554_432:return False
    if kind==b'IDAT' and size:seen=True
    if kind==b'IEND':return size==0 and pos==n and seen
  except (OSError,ValueError):pass

@@ -106,6 +106,7 @@ echo "[h3-deploy] Running pre-deploy validation checks..."
   python3 validate_gcs.py >/dev/null
   python3 validate_usage.py >/dev/null
   python3 validate_packager.py >/dev/null
+  python3 validate_refine.py >/dev/null
   python3 validate_filesize.py >/dev/null
   if command -v node >/dev/null 2>&1; then
     for js_file in app.js admin.js voice.js theme.js js/*.js; do

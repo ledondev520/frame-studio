@@ -67,14 +67,14 @@ def find_flow_assets(job_id, homes):
     return [by_shot[k] for k in sorted(by_shot)]
 
 
+def source_can_upscale(row):
+    """Any completed platform video or image (Flow / Vertex / Gemini / OpenAI / H3) supports universal GPU 2K/4K lossless refinement."""
+    return bool(row and row['state'] == 'done')
+
+
 def source_has_flow_upscale(row):
-    """Whether a completed job can run zero-credit lossless upscale (all images via Flow 4K / Pro 2K; Flow videos via 1080p)."""
-    if not row or row['state'] != 'done':
-        return False
-    if (row['precision'] or '') == 'image-bf16':
-        return True
-    gpu = str(row['gpu'] or '')
-    return gpu.startswith('Flow') and '1080p' not in gpu
+    """Backwards-compatible alias for universal lossless refinement eligibility."""
+    return source_can_upscale(row)
 
 
 def _extract_source_frame_part(source_job, data):
