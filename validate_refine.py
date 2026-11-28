@@ -133,6 +133,15 @@ def run():
             hdr_a = {"Origin": "http://127.0.0.1", "Cookie": "h3_vid=" + "a" * 64}
             hdr_b = {"Origin": "http://127.0.0.1", "Cookie": "h3_vid=" + "b" * 64}
 
+            # Modal-open prewarm endpoint writes atomic refine-prewarm.json and requires valid visitor/origin
+            code_pw0, _ = req(port, "POST", "/api/refine/prewarm", {}, {"Origin": "http://127.0.0.1"})
+            assert code_pw0 == 401, code_pw0
+            code_pw, raw_pw = req(port, "POST", "/api/refine/prewarm", {}, hdr_a)
+            assert code_pw == 200 and json.loads(raw_pw).get("ok") is True, (code_pw, raw_pw)
+            assert refine_gpu_service.prewarm_until() > server.now()
+            refine_gpu_service.clear_prewarm_signal()
+            assert refine_gpu_service.prewarm_until() == 0
+
             # Visitor B cannot refine Visitor A's work
             code, _ = req(port, "POST", "/api/refine", {"source_job_id": "vflow1", "mode": "upscale", "target_res": "2k"}, hdr_b)
             assert code == 404, code

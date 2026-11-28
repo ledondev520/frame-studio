@@ -43,6 +43,8 @@ REMOTE_SCRIPT = ROOT / "refine_gpu_remote.py"
 RELEASE_LINK = Path(os.environ.get("H3_RELEASE_LINK", "/opt/h3-studio/current"))
 
 IDLE_TTL = int(os.environ.get("H3_REFINE_IDLE_TTL", "600"))
+PREWARM_IDLE_TTL = int(os.environ.get("H3_REFINE_PREWARM_IDLE_TTL", "300"))
+PREWARM_SIGNAL = DATA / "refine-prewarm.json"
 LEASE_TTL = int(os.environ.get("H3_REFINE_LEASE_TTL", "600"))
 MAX_JOB_SEC = int(os.environ.get("H3_REFINE_MAX_JOB_SEC", "1800"))
 SKU_COOLDOWN_SEC = int(os.environ.get("H3_REFINE_SKU_COOLDOWN", "180"))
@@ -75,6 +77,23 @@ def save_json(path, obj):
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, p)
+
+
+def prewarm_until():
+    p = DATA / "refine-prewarm.json"
+    if not p.is_file():
+        return 0
+    try:
+        return int(json.loads(p.read_text(encoding="utf-8")).get("until") or 0)
+    except Exception:
+        return 0
+
+
+def clear_prewarm_signal():
+    try:
+        (DATA / "refine-prewarm.json").unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def short_gpu(name):
@@ -226,6 +245,7 @@ class ColabRefinePool:
         self.cache.pop("endpoint", None)
         self.cache.pop("accelerator", None)
         self.cache.pop("last_use", None)
+        self.cache.pop("prewarm_only", None)
         self.script_sha_uploaded = ""
         self._persist()
 
@@ -244,8 +264,26 @@ class ColabRefinePool:
     def maybe_release_idle(self):
         ep = self.cache.get("endpoint")
         last = float(self.cache.get("last_use") or 0)
-        if ep and last and (time.time() - last >= IDLE_TTL):
-            self.release("idle")
+        ttl = PREWARM_IDLE_TTL if self.cache.get("prewarm_only") else IDLE_TTL
+        if ep and last and (time.time() - last >= ttl):
+            self.release("prewarm-idle" if self.cache.get("prewarm_only") else "idle")
+
+    def prewarm(self):
+        """Allocate and warm deps + primary weights asynchronously when a user opens #refineModal."""
+        had_ep = bool(self.cache.get("endpoint"))
+        clear_prewarm_signal()
+        print("[refine-gpu] prewarm requested by modal open", flush=True)
+        machine, st, colab_rest = self.ensure_runtime(lambda _p, _m: True)
+        if not had_ep or self.cache.get("endpoint") != machine.endpoint or not self.script_sha_uploaded:
+            if not had_ep:
+                self.cache["prewarm_only"] = True
+                self._persist()
+            rf = colab_rest.RuntimeFiles(st)
+            self._upload_remote_script(rf)
+            self._launch_remote(None, "refine_prewarm.log", prewarm=True)
+            print(f"[refine-gpu] prewarm launched on {machine.endpoint} ({machine.accelerator.value})", flush=True)
+        else:
+            print(f"[refine-gpu] runtime already warm: {machine.endpoint} ({machine.accelerator.value})", flush=True)
 
     def sweep_orphans(self):
         try:
@@ -322,11 +360,12 @@ class ColabRefinePool:
             rf.upload(str(REMOTE_SCRIPT), "feimu_refine_remote.py")
             self.script_sha_uploaded = sha
 
-    def _launch_remote(self, job_json_name, log_name):
+    def _launch_remote(self, job_json_name, log_name, prewarm=False):
+        arg = "'--prewarm'" if prewarm else f"'/content/{job_json_name}'"
         launcher = (
             "import subprocess, sys\n"
             f"log = open('/content/{log_name}', 'wb')\n"
-            f"subprocess.Popen([sys.executable, '-u', '/content/feimu_refine_remote.py', '/content/{job_json_name}'], "
+            f"subprocess.Popen([sys.executable, '-u', '/content/feimu_refine_remote.py', {arg}], "
             "stdout=log, stderr=subprocess.STDOUT, start_new_session=True, cwd='/content', stdin=subprocess.DEVNULL)\n"
             "log.close()\n"
             "print('REFINE_LAUNCHED')\n"
@@ -376,6 +415,8 @@ class ColabRefinePool:
 
         try:
             machine, st, colab_rest = self.ensure_runtime(beat)
+            self.cache["prewarm_only"] = False
+            self._persist()
             rf = colab_rest.RuntimeFiles(st)
             self._upload_remote_script(rf)
 
@@ -544,6 +585,13 @@ def main():
             job = claim_next_job()
             if job:
                 pool.run_job(job)
+                continue
+            if prewarm_until() > time.time():
+                try:
+                    pool.prewarm()
+                except Exception as pexc:
+                    print(f"[refine-gpu] prewarm skipped: {type(pexc).__name__} {str(pexc)[:140]}", flush=True)
+                    clear_prewarm_signal()
                 continue
             pool.maybe_release_idle()
             if time.monotonic() - last_sweep >= 180:

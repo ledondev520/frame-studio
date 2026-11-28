@@ -564,3 +564,21 @@ def handle_refine(h, d, cookie_attr, srv):
         row = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
         out = {'job': srv.jobrow(row, c=c), 'summary': summary}
     return h.send(200, out, hdr=extra_hdr)
+
+
+def handle_refine_prewarm(h, d, srv):
+    """Silently signal h3-refine-gpu.service to pre-allocate and warm a GPU when the user opens #refineModal."""
+    req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
+    with srv.db() as c:
+        visitor = h.visitor(c)
+        if visitor is not None:
+            srv._throttle(c, 'refine_prewarm', req_ip, 30, '预热请求过于频繁，请稍后再试。')
+    t = srv.now()
+    sig_path = srv.DATA / 'refine-prewarm.json'
+    tmp = sig_path.with_suffix('.tmp')
+    try:
+        tmp.write_text(srv.pack({'ts': t, 'until': t + 240}), encoding='utf-8')
+        os.replace(tmp, sig_path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+    return h.send(200, {'ok': True, 'until': t + 240})

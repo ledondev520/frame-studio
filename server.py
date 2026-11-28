@@ -565,6 +565,8 @@ class Handler(BaseHTTPRequestHandler):
      return self.send(200,{'role':'guest','jobs':[],'topics':[],'draft':None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c,public=True),'now':now()},hdr={'Set-Cookie':f'h3_vid={tok}; Max-Age=15552000'+cookie_attr})
   if p=='/api/refine' and self.command=='POST':
    return studio_routes.handle_refine(self,d,cookie_attr,sys.modules[__name__])
+  if p=='/api/refine/prewarm' and self.command=='POST':
+   return studio_routes.handle_refine_prewarm(self,d,sys.modules[__name__])
   if studio_routes.handle_auth_admin(self,p,qs,d,cookie_attr,sys.modules[__name__]):
    return
   if p in ('/api/tts','/api/realtime/token','/api/voice/status','/api/interview/turn','/api/cockpit/notes'):

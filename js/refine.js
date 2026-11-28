@@ -4,6 +4,20 @@
 let refineSourceId = '';
 let refineDirCtx = null;
 let refineSubmitting = false;
+let lastRefinePrewarmAt = 0;
+
+function triggerRefinePrewarm() {
+  const now = Date.now();
+  if (now - lastRefinePrewarmAt < 60_000) return;
+  lastRefinePrewarmAt = now;
+  fetch('api/refine/prewarm', {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  }).catch(() => {});
+}
 
 function findDirForRefineJob(jobId) {
   if (!jobId || !Array.isArray(topics)) return null;
@@ -101,6 +115,7 @@ function openRefineModal(sourceJob, dirCtx = null) {
   modal.hidden = false;
   renderRefineModal(sourceJob);
   modal.focus();
+  triggerRefinePrewarm();
 }
 
 function renderRefineModal(j) {

@@ -6,6 +6,7 @@ Uploaded once per warm Colab runtime to /content/feimu_refine_remote.py and invo
 
 Zero silent fallback: preserves 100% original framing, motion, face identity, and lossless audio (-c:a copy).
 """
+import fcntl
 import json
 import math
 import os
@@ -58,24 +59,44 @@ def ensure_deps(status_path, base_meta):
     marker = MODEL_DIR / ".deps_v1"
     if marker.is_file():
         return
-    write_status(status_path, state="running", pct=6, msg="云端 GPU 正在准备无损超分运行环境", **base_meta)
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q", "spandrel", "spandrel_extra_arches", "opencv-python-headless"],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
-    marker.write_text("ok\n", encoding="utf-8")
+    with open(MODEL_DIR / ".setup.lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if marker.is_file():
+            return
+        if status_path:
+            write_status(status_path, state="running", pct=6, msg="云端 GPU 正在准备无损超分运行环境", **base_meta)
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "spandrel", "spandrel_extra_arches", "opencv-python-headless"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        marker.write_text("ok\n", encoding="utf-8")
 
 
 def ensure_model(key, status_path, base_meta):
     spec = MODEL_CATALOG.get(key) or MODEL_CATALOG["span_2x"]
     dst = MODEL_DIR / spec["filename"]
-    if not dst.is_file() or dst.stat().st_size < 100_000:
-        write_status(status_path, state="running", pct=10, msg=f"正在载入超分权重（{spec['label']}）", **base_meta)
-        tmp = dst.with_suffix(".part")
-        urllib.request.urlretrieve(spec["url"], str(tmp))
-        os.replace(tmp, dst)
+    if dst.is_file() and dst.stat().st_size >= 100_000:
+        return dst, spec["label"]
+    with open(MODEL_DIR / ".setup.lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if not dst.is_file() or dst.stat().st_size < 100_000:
+            if status_path:
+                write_status(status_path, state="running", pct=10, msg=f"正在载入超分权重（{spec['label']}）", **base_meta)
+            tmp = dst.with_suffix(".part")
+            urllib.request.urlretrieve(spec["url"], str(tmp))
+            os.replace(tmp, dst)
     return dst, spec["label"]
+
+
+def run_prewarm():
+    ensure_deps(None, {})
+    for key in ("span_2x", "nomos8k_sc"):
+        try:
+            ensure_model(key, None, {})
+        except Exception as exc:
+            print(f"[prewarm] skip {key}: {exc}", flush=True)
+    print("REFINE_PREWARMED", flush=True)
 
 
 def download_url(url, dest):
@@ -153,7 +174,10 @@ def probe_video(path):
 
 def main():
     if len(sys.argv) < 2:
-        sys.exit("Usage: feimu_refine_remote.py <job.json>")
+        sys.exit("Usage: feimu_refine_remote.py <job.json|--prewarm>")
+    if sys.argv[1] == "--prewarm":
+        run_prewarm()
+        return
     job = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     jid = job["job_id"]
     is_img = bool(job.get("is_img"))
