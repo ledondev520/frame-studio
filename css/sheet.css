@@ -795,6 +795,8 @@ html[data-theme="light"] .csInspMedia::after {
 }
 
 @media (max-width: 760px) {
+  .navDrawer .iconCloseBtn { width: 36px; height: 36px; }
+  .navDrawer .topicDel { width: 32px; height: 32px; }
   .csGrid,
   .csLayout.isInspectorClosed .csGrid { grid-template-columns: 1fr; gap: 20px; }
   .csPlateQuick { display: none; }

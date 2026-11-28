@@ -235,7 +235,15 @@ html[data-theme="light"] .pulse[data-online="1"] { background: #2d7a36; }
   padding: 0;
   justify-content: center;
 }
-.themeIcon { display: block; flex-shrink: 0; }
+.themeIcon { display: block; flex-shrink: 0; pointer-events: none; }
+html.isThemeSwitching *,
+html.isThemeSwitching *::before,
+html.isThemeSwitching *::after { transition: none !important; }
+html.isThemeSwitching .heroBlade,
+html.isThemeSwitching .heroLensGlass,
+html.isThemeSwitching .heroBeam {
+  transition: transform .55s var(--ease-craft), opacity .4s ease, fill .35s ease, stroke .35s ease !important;
+}
 html:not([data-theme="light"]) .iconMoon { display: none; }
 html[data-theme="light"] .iconSun { display: none; }
 .langToggleBtn {
@@ -379,18 +387,18 @@ footer {
 }
 
 @media (max-width: 760px) {
-  header.top { height: 52px; margin-bottom: 10px; }
+  header.top { height: 54px; margin-bottom: 10px; }
   .topLeft { gap: 8px; }
-  .navMenuBtn { width: 32px; height: 32px; border-radius: 9px; }
+  .navMenuBtn { width: 36px; height: 36px; border-radius: 10px; }
   .brandLogoWrap,
   .brandLogo { width: 28px; height: 28px; }
   .brandName { font-size: 18px; letter-spacing: 0.04em; }
   .topRight { gap: 6px; }
   .topPillBtn,
-  .topend { height: 30px; min-height: 30px; padding: 0 9px; font-size: 12px; }
+  .topend { height: 34px; min-height: 34px; padding: 0 10px; font-size: 12px; }
   .topend:has(#gpu:empty),
-  .themeToggleBtn { width: 30px; height: 30px; padding: 0; }
-  .langToggleBtn { min-width: 30px; padding: 0 7px; }
+  .themeToggleBtn { width: 34px; height: 34px; padding: 0; }
+  .langToggleBtn { min-width: 34px; padding: 0 8px; }
   .hero { min-height: 78px; margin-bottom: 12px; border-radius: 14px; }
   .heroText { padding: 14px 18px; }
   .hero h1 { font-size: 21px; margin-bottom: 2px; }

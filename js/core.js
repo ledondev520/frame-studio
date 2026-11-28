@@ -369,6 +369,8 @@ function applyTheme(next, persist = true) {
   theme = next === 'light' ? 'light' : 'dark';
   const isLight = theme === 'light';
   const bg = isLight ? '#f4f5ef' : '#111311';
+  const snapSwitch = prev !== theme && persist;
+  if (snapSwitch) document.documentElement.classList.add('isThemeSwitching');
   if (isLight) document.documentElement.dataset.theme = 'light';
   else delete document.documentElement.dataset.theme;
   // Explicitly sync root surface, color-scheme, and replace meta[name="theme-color"] so iOS Safari repaints the top status bar immediately.
@@ -379,9 +381,13 @@ function applyTheme(next, persist = true) {
   freshMeta.name = 'theme-color';
   freshMeta.content = bg;
   document.head.appendChild(freshMeta);
+  if (snapSwitch) {
+    void document.documentElement.offsetHeight;
+    requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove('isThemeSwitching')));
+  }
   if (persist) localWrite('theme', theme);
   updateThemeButton();
-  updateHeroCopy(prev !== theme && persist);
+  updateHeroCopy(snapSwitch);
 }
 
 function applyStaticI18n() {

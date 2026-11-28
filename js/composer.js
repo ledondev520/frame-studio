@@ -692,7 +692,10 @@ function save(doneLabel = 'saved') {
           api('draft', draftData).then(() => { lastSyncedDraftSig = draftSig; }).catch(() => {});
         }
       }
-      if (v === version) setDraftStatus(doneLabel ? (synced && doneLabel === 'saved' ? 'synced' : doneLabel) : '');
+      if (v === version) {
+        const showLabel = (doneLabel === 'saved' || doneLabel === 'local') && !topicHasContent(cur) ? '' : doneLabel;
+        setDraftStatus(showLabel ? (synced && showLabel === 'saved' ? 'synced' : showLabel) : '');
+      }
     } catch {
       if (v === version) setDraftStatus('limited');
     }
@@ -705,7 +708,7 @@ function changed() {
   version++;
   syncComposerMeta();
   syncActiveTopicFromDom();
-  setDraftStatus('saving');
+  setDraftStatus(topicHasContent(currentTopic()) ? 'saving' : '');
   clearTimeout(timer);
   timer = setTimeout(() => save('saved'), 400);
 }

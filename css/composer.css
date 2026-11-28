@@ -288,7 +288,7 @@ html[data-theme="light"] .stageBox {
   min-height: 116px;
   max-height: min(440px, 52dvh);
   width: 100%;
-  resize: vertical;
+  resize: none;
   overflow-y: auto;
   scroll-padding-bottom: 12px;
   border: 1px solid var(--line);

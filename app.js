@@ -181,6 +181,16 @@ $('prompt').oninput = () => {
   changed();
 };
 
+$('prompt').addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  if (studioMode === 'pitch') {
+    if ($('exploreBtn') && !$('exploreBtn').disabled) $('exploreBtn').click();
+  } else if ($('submit') && !$('submit').disabled) {
+    $('submit').click();
+  }
+});
+
 if ($('styleAnchorInput')) {
   $('styleAnchorInput').oninput = () => changed();
 }
