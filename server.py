@@ -54,6 +54,16 @@ def db():
   c.execute("BEGIN IMMEDIATE");yield c;c.commit()
  except: c.rollback();raise
  finally:c.close()
+@contextlib.contextmanager
+def ro_db():
+ c=sqlite3.connect(DATA/"studio.sqlite",timeout=25,isolation_level=None);c.row_factory=sqlite3.Row
+ c.execute("PRAGMA busy_timeout=25000")
+ c.execute("PRAGMA query_only=ON")
+ try:
+  c.execute("BEGIN");yield c
+ finally:
+  if c.in_transaction:c.rollback()
+  c.close()
 def setup():
  DATA.mkdir(parents=True,exist_ok=True);media.initialize(DATA);_watch_secret()
  with sqlite3.connect(DATA/"studio.sqlite") as c:
@@ -89,6 +99,11 @@ def setup():
   if 'queue_at' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN queue_at INTEGER')
   for k in ('visitor','parent','brief','media_sha','quality','route','director_model','audio_mode','precision','aspect','renderer','engine','note','frame','refs','slug'):
    if k not in cols:c.execute('ALTER TABLE jobs ADD COLUMN '+k+' TEXT')
+  c.execute('CREATE INDEX IF NOT EXISTS jobs_visitor_prec_created ON jobs(visitor,precision,created DESC)')
+  c.execute('CREATE INDEX IF NOT EXISTS jobs_visitor_created ON jobs(visitor,created DESC)')
+  c.execute('CREATE INDEX IF NOT EXISTS jobs_prec_created ON jobs(precision,created DESC)')
+  c.execute('CREATE INDEX IF NOT EXISTS jobs_renderer_state_created ON jobs(renderer,state,created)')
+  c.execute('CREATE INDEX IF NOT EXISTS jobs_created_desc ON jobs(created DESC)')
   # The GPU image path is gone: unfinished image jobs from it are rendered by Flow now.
   c.execute("UPDATE jobs SET renderer='flow' WHERE precision='image-bf16' AND renderer IS NULL AND state IN ('planning','queued','running')")
   c.row_factory=sqlite3.Row
@@ -181,11 +196,30 @@ def pick_renderer(c,kind,visitor,parent,engine='auto'):
   if not fs['video_api']:fail(503,'Gemini 视频 API 当前不可用，可改选「自动」、Flow 或 H3 GPU。')
   return 'flow'
  return 'flow' if (fs['online'] or fs['video_api']) else 'h3'
-def jobrow(r,internal=False,c=None):
+_SLIM_SHOT_KEYS=('seconds','width','height','cut','frame','refs','refine_source','target_res','source_job')
+def _public_shots(raw_shots,is_image,slim=False):
+ out=[];was_slim=False
+ for sh in raw_shots:
+  if not isinstance(sh,dict):out.append(sh);continue
+  if slim:
+   if sh.get('prompt') or sh.get('h3_prompt'):was_slim=True
+   out.append({k:sh[k] for k in _SLIM_SHOT_KEYS if k in sh})
+  else:
+   d={k:v for k,v in sh.items() if k!='prompt_guides' and (is_image or k!='h3_prompt')}
+   out.append(d)
+ return out,was_slim
+def jobrow(r,internal=False,c=None,slim=False):
  x={k:r[k] for k in ('id','prompt','seconds','state','progress','message','created','updated','gpu')}
  x['precision']=r['precision'] or 'quantized'
  x['kind']='image' if x['precision']=='image-bf16' else 'video';x['aspect']=r['aspect'] or 'landscape'
- x['audio_mode']=r['audio_mode'] or 'original';x['quality']=r['quality'] or 'standard';x['shots']=json.loads(r['shots']);x['result_url']=r['result'] or '';x['parent']=r['parent'] or '';x['brief']=r['brief'] or r['prompt']
+ raw_shots=json.loads(r['shots'])
+ x['audio_mode']=r['audio_mode'] or 'original';x['quality']=r['quality'] or 'standard';x['result_url']=r['result'] or '';x['parent']=r['parent'] or '';x['brief']=r['brief'] or r['prompt']
+ if internal:
+  x['shots']=raw_shots
+ else:
+  x['shots'],was_slim=_public_shots(raw_shots,x['kind']=='image',slim=slim)
+  if was_slim:x['shots_slim']=True
+  if slim and x['prompt']==x['brief']:x.pop('prompt',None)
  x['media_ready']=media.ready(DATA,r,KEYS) if r['state']=='done' else False
  x['media_ver']=(r['media_sha'] or '')[:12] if x['media_ready'] else ''
  x['preview_status']=media.preview_status(DATA,r,KEYS) if x['media_ready'] else None
@@ -201,7 +235,7 @@ def jobrow(r,internal=False,c=None):
   # The card already credits the final renderer. Keep fallback diagnostics in the job record.
   x['note']=re.split(r'(?m)^Flow 不可用（',x['note'],maxsplit=1)[0].rstrip()
  # Estimated Flow credits for the whole video, known as soon as the director has split it (before it runs).
- x['credits']=sum(director.flow_credits(sh.get('seconds') or 0) for sh in x['shots'] if isinstance(sh,dict)) if x['renderer']=='flow' and x['kind']=='video' and x['engine']!='api' else 0
+ x['credits']=sum(director.flow_credits(sh.get('seconds') or 0) for sh in raw_shots if isinstance(sh,dict)) if x['renderer']=='flow' and x['kind']=='video' and x['engine']!='api' else 0
  if not internal:
   x['watch_token']=watch_token(r['id'])
   x['download_name']=media.download_name(r)
@@ -272,6 +306,18 @@ def purge_expired(c):
  c.execute('DELETE FROM ref_owners WHERE created<?',(now()-refs.RETENTION_DAYS*86400,))
  checkpoints.purge(c,DATA,days=3)
  c.execute('DELETE FROM prompt_cache WHERE expires_at<=?',(now(),))
+def _needs_cleanup(c):
+ t=now()
+ if t-_purged[0]>600:return True
+ if c.execute("SELECT 1 FROM jobs WHERE state='running' AND deadline<? LIMIT 1",(t,)).fetchone():return True
+ if c.execute("SELECT 1 FROM jobs WHERE state='queued' AND renderer='flow' AND COALESCE(engine,'auto')='auto' AND COALESCE(precision,'quantized')!='image-bf16' AND frame IS NULL AND refs IS NULL AND updated<? LIMIT 1",(t-FLOW_WAIT,)).fetchone():
+  if flow_reason(c) and not video_api_online(c):return True
+ return False
+def _maybe_cleanup_ro():
+ with ro_db() as c:
+  need=_needs_cleanup(c)
+ if need:
+  with db() as wc:cleanup(wc)
 def cleanup(c):
  fleet.requeue_expired(c,now());flow_fallback(c)
  if now()-_purged[0]>600:
@@ -294,7 +340,7 @@ _slug_lock=threading.Lock()
 _slug_tried=set()
 def run_slugger_once():
  if not director.has_text_key(KEYS):return False
- with db() as c:
+ with ro_db() as c:
   rows=c.execute("SELECT id,brief,prompt,shots,precision,slug,state FROM jobs WHERE (slug IS NULL OR slug='') AND state IN ('queued','running','done') ORDER BY CASE WHEN state IN ('queued','running') THEN 0 ELSE 1 END, created DESC, rowid DESC LIMIT 35").fetchall()
  target=None
  with _slug_lock:
@@ -472,7 +518,7 @@ class Handler(BaseHTTPRequestHandler):
   legacy=hmac.compare_digest(auth.encode(),('Bearer '+key('worker-key')).encode())
   if not legacy:
    if not auth.startswith('Bearer ') or not 16<=len(auth)<=300:fail(403,'工作端凭据错误')
-   with db() as authdb:
+   with ro_db() as authdb:
     proof=authdb.execute('SELECT device FROM pairs WHERE approved=1 AND verifier=?',(digest(auth[7:]),)).fetchone()
    if not proof or proof['device']!=d.get('worker_id'):fail(403,'请配对此工作端')
   return worker_fields(d)
@@ -485,15 +531,15 @@ class Handler(BaseHTTPRequestHandler):
   if p=='/api/bundle' and self.command in ('GET','HEAD'):
    raw_ids=(qs.get('ids') or [''])[0]
    raw_toks=(qs.get('tokens') or [''])[0]
-   return media.serve_bundle(self,raw_ids.split(',') if raw_ids else [],raw_toks.split(',') if raw_toks else [],DATA,db,fail,valid_watch,keys=KEYS)
+   return media.serve_bundle(self,raw_ids.split(',') if raw_ids else [],raw_toks.split(',') if raw_toks else [],DATA,ro_db,fail,valid_watch,keys=KEYS)
   m=re.fullmatch(r'/api/media/([A-Za-z0-9_-]{1,120})',p)
-  if m and self.command in ('GET','HEAD'):return media.serve(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),download=qs.get('download')==['1'],keys=KEYS)
+  if m and self.command in ('GET','HEAD'):return media.serve(self,m[1],DATA,ro_db,fail,watch_ok=valid_watch(m[1],qtoken),download=qs.get('download')==['1'],keys=KEYS)
   m=re.fullmatch(r'/api/preview/([A-Za-z0-9_-]{1,120})',p)
-  if m and self.command in ('GET','HEAD'):return media.serve(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),preview=True,ver=qver,keys=KEYS)
+  if m and self.command in ('GET','HEAD'):return media.serve(self,m[1],DATA,ro_db,fail,watch_ok=valid_watch(m[1],qtoken),preview=True,ver=qver,keys=KEYS)
   m=re.fullmatch(r'/api/thumb/([A-Za-z0-9_-]{1,120})',p)
-  if m and self.command in ('GET','HEAD'):return media.serve_thumb(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),size=(qs.get('size') or ['sm'])[0],ver=qver,keys=KEYS)
+  if m and self.command in ('GET','HEAD'):return media.serve_thumb(self,m[1],DATA,ro_db,fail,watch_ok=valid_watch(m[1],qtoken),size=(qs.get('size') or ['sm'])[0],ver=qver,keys=KEYS)
   m=re.fullmatch(r'/api/strip/([A-Za-z0-9_-]{1,120})',p)
-  if m and self.command in ('GET','HEAD'):return media.serve_strip(self,m[1],DATA,db,fail,watch_ok=valid_watch(m[1],qtoken),ver=qver,keys=KEYS)
+  if m and self.command in ('GET','HEAD'):return media.serve_strip(self,m[1],DATA,ro_db,fail,watch_ok=valid_watch(m[1],qtoken),ver=qver,keys=KEYS)
   checkpoint=re.fullmatch(r'/api/worker/media/checkpoint/([A-Za-z0-9_-]{1,120})/([0-9]{1,2})',p)
   if checkpoint and self.command in ('PUT','GET','HEAD'):return checkpoints.serve(self,checkpoint[1],int(checkpoint[2]),DATA,db,fail)
   relay=re.fullmatch(r'/api/worker/media/shot/([0-9a-f]{32})',p)
@@ -558,11 +604,42 @@ class Handler(BaseHTTPRequestHandler):
   cookie_path='/' if at_root else f'{PREFIX}/'
   cookie_attr=f'; Path={cookie_path}; HttpOnly; SameSite=Strict'+('; Secure' if ORIGIN.startswith('https:') else '')
   if p=='/api/state' and self.command=='GET':
-   with db() as c:
-    try: self.visitor(c)
+   _maybe_cleanup_ro()
+   with ro_db() as c:
+    try: visitor=self.visitor(c)
     except Problem:
      tok=secrets.token_hex(32);wr=c.execute('SELECT gpu,seen FROM workers ORDER BY seen DESC LIMIT 1').fetchone()
      return self.send(200,{'role':'guest','jobs':[],'topics':[],'draft':None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c,public=True),'now':now()},hdr={'Set-Cookie':f'h3_vid={tok}; Max-Age=15552000'+cookie_attr})
+    dr=c.execute('SELECT data FROM drafts WHERE id=1').fetchone();wr=c.execute('SELECT gpu,seen FROM workers ORDER BY seen DESC LIMIT 1').fetchone()
+    if visitor is None:
+     img_cnt=c.execute("SELECT COUNT(*) FROM jobs WHERE precision='image-bf16'").fetchone()[0]
+     all_cnt=c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+     totals={'video':all_cnt-img_cnt,'image':img_cnt}
+     vrows=c.execute("SELECT rowid,* FROM jobs WHERE precision IS NULL OR precision!='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200").fetchall()
+     irows=c.execute("SELECT rowid,* FROM jobs WHERE precision='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200").fetchall()
+    else:
+     tot_row=c.execute("SELECT COUNT(*),COALESCE(SUM(CASE WHEN precision='image-bf16' THEN 1 ELSE 0 END),0) FROM jobs WHERE visitor=?",(visitor,)).fetchone()
+     totals={'video':tot_row[0]-tot_row[1],'image':tot_row[1]}
+     vrows=c.execute("SELECT rowid,* FROM jobs WHERE visitor=? AND (precision IS NULL OR precision!='image-bf16') ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,)).fetchall()
+     irows=c.execute("SELECT rowid,* FROM jobs WHERE visitor=? AND precision='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,)).fetchall()
+    full_ids={r['id'] for r in (*vrows[:1],*irows[:1])}
+    rows=sorted([*vrows,*irows],key=lambda r:(r['created'] or 0,r['rowid']),reverse=True)
+    jlist=[jobrow(r,c=c,slim=not (r['id'] in full_ids or r['state'] in ('planning','queued','running'))) for r in rows]
+    out={'role':'guest' if visitor else 'owner','jobs':jlist,'job_totals':totals,'topics':load_topics(c,visitor),'draft':json.loads(dr['data']) if dr and not visitor else None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c,public=bool(visitor)),'now':now()}
+   etag=hashlib.sha256(pack({k:v for k,v in out.items() if k!='now'}).encode()).hexdigest()[:20]
+   req_etag=s(qs.get('etag',[''])[0],40)
+   out={'unchanged':True,'etag':etag,'now':out['now']} if (req_etag and req_etag==etag) else {**out,'etag':etag}
+   return self.send(200,out)
+  mc=re.fullmatch(r'/api/creation/([a-f0-9]{32})',p)
+  if mc and self.command=='GET':
+   _maybe_cleanup_ro()
+   watch_creation=valid_watch(mc[1],qtoken)
+   with ro_db() as c:
+    visitor=None if watch_creation else self.visitor(c)
+    r=c.execute('SELECT * FROM jobs WHERE id=?',(mc[1],)).fetchone()
+    if not r or (not watch_creation and visitor and r['visitor']!=visitor):fail(404,'没有此任务')
+    out={'job':jobrow(r,c=c)}
+   return self.send(200,out)
   if p=='/api/refine' and self.command=='POST':
    return studio_routes.handle_refine(self,d,cookie_attr,sys.modules[__name__])
   if p=='/api/refine/prewarm' and self.command=='POST':
@@ -578,11 +655,9 @@ class Handler(BaseHTTPRequestHandler):
    if handled is not None:return handled
   extra_hdr=None
   with db() as c:
-   mc=re.fullmatch(r'/api/creation/([a-f0-9]{32})',p)
-   watch_creation=bool(mc and self.command=='GET' and valid_watch(mc[1],qtoken))
    watch_cancel=bool(p=='/api/cancel' and self.command=='POST' and valid_watch(s(d.get('id'),100),s(d.get('watch_token'),64) or qtoken))
    watch_ref=bool(p=='/api/refs/from-job' and self.command=='POST' and valid_watch(s(d.get('job_id'),100),s(d.get('watch_token'),64) or qtoken))
-   if watch_creation or watch_cancel or watch_ref:
+   if watch_cancel or watch_ref:
     visitor=None
    else:
     try:visitor=self.visitor(c)
@@ -590,22 +665,10 @@ class Handler(BaseHTTPRequestHandler):
      if p in ('/api/create','/api/jobs','/api/refs/from-job','/api/topics/save','/api/topics/delete') and self.command=='POST':
       new_tok=secrets.token_hex(32);visitor=digest(new_tok);extra_hdr={'Set-Cookie':f'h3_vid={new_tok}; Max-Age=15552000'+cookie_attr}
      else:raise
-   public=p in ('/api/state','/api/create','/api/cancel','/api/jobs','/api/refs/from-job','/api/topics/save','/api/topics/delete') or bool(mc)
+   public=p in ('/api/create','/api/cancel','/api/jobs','/api/refs/from-job','/api/topics/save','/api/topics/delete')
    if visitor and not public:fail(403,'无权执行此操作')
    cleanup(c)
-   if p=='/api/state' and self.command=='GET':
-    dr=c.execute('SELECT data FROM drafts WHERE id=1').fetchone();wr=c.execute('SELECT gpu,seen FROM workers ORDER BY seen DESC LIMIT 1').fetchone()
-    totals={'video':0,'image':0}
-    for is_img,cnt in c.execute("SELECT COALESCE(precision,'quantized')='image-bf16',COUNT(*) FROM jobs WHERE ? IS NULL OR visitor=? GROUP BY 1",(visitor,visitor)):
-     totals['image' if is_img else 'video']=cnt
-    vrows=c.execute("SELECT rowid,* FROM jobs WHERE (? IS NULL OR visitor=?) AND COALESCE(precision,'quantized')!='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,visitor)).fetchall()
-    irows=c.execute("SELECT rowid,* FROM jobs WHERE (? IS NULL OR visitor=?) AND precision='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,visitor)).fetchall()
-    rows=sorted([*vrows,*irows],key=lambda r:(r['created'] or 0,r['rowid']),reverse=True)
-    out={'role':'guest' if visitor else 'owner','jobs':[jobrow(r,c=c) for r in rows],'job_totals':totals,'topics':load_topics(c,visitor),'draft':json.loads(dr['data']) if dr and not visitor else None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c,public=bool(visitor)),'now':now()}
-    etag=hashlib.sha256(pack({k:v for k,v in out.items() if k!='now'}).encode()).hexdigest()[:20]
-    req_etag=s(qs.get('etag',[''])[0],40)
-    out={'unchanged':True,'etag':etag,'now':out['now']} if (req_etag and req_etag==etag) else {**out,'etag':etag}
-   elif p=='/api/topics/save' and self.command=='POST':
+   if p=='/api/topics/save' and self.command=='POST':
     if visitor is not None:
      _throttle(c,'topics',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_TOPICS,'保存主题过于频繁，请稍后再试。')
     topic=d.get('topic')
@@ -644,10 +707,6 @@ class Handler(BaseHTTPRequestHandler):
     eng_v=d.get('engine') if d.get('engine') in (*VIDEO_ENGINES,*IMAGE_ENGINES) else 'auto'
     draft={'kind':'image' if d.get('kind')=='image' else 'video','engine':eng_v,'aspect':d.get('aspect') if d.get('aspect') in ('auto',*image_director.SIZES) else 'auto','precision':'quantized','audio_mode':d.get('audio_mode') if d.get('audio_mode') in ('auto','original','continuous') else 'auto','quality':d.get('quality') if d.get('quality') in ('fast','hd','hd_fast','standard') else 'hd_fast','parent':s(d.get('parent'),100),'route':d.get('route') if d.get('route') in ('continuous','story','dialogue','mood') else 'story','prompt':s(d.get('prompt'),8000),'seconds':d.get('seconds') if type(d.get('seconds')) is int and d['seconds'] in director.ALLOWED_SECONDS else 15,'shots':[{'prompt':s(i.get('prompt'),40000),'seconds':i.get('seconds') if i.get('seconds') in (5,10,15) else 15} for i in d.get('shots',[])[:12] if isinstance(i,dict)]}
     c.execute('INSERT INTO drafts VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated=excluded.updated',(pack(draft),now()));out={'ok':True}
-   elif mc and self.command=='GET':
-    r=c.execute('SELECT * FROM jobs WHERE id=?',(mc[1],)).fetchone()
-    if not r or (not watch_creation and visitor and r['visitor']!=visitor):fail(404,'没有此任务')
-    out={'job':jobrow(r,c=c)}
    elif p=='/api/create' and self.command=='POST':
     kind=d.get('kind','video');aspect=d.get('aspect','landscape')
     if kind not in ('video','image') or aspect not in ('auto',*image_director.SIZES):fail(400,'无效的创作类型或画幅')

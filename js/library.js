@@ -466,6 +466,7 @@ function buildJobCard(j) {
   const expanded = openShotJobs.has(j.id);
   const card = tx('div', '', 'job' + (expanded ? ' isExpanded' : '') + (failed ? ' isFailed' : ''));
   card.dataset.jobId = j.id;
+  if (typeof jobCardStructSig === 'function') card.dataset.structSig = jobCardStructSig(j);
 
   const fullTitle = j.brief || j.prompt || L('未命名创意', 'Untitled Brief');
   const watchTop = tx('div', '', 'drWatchTop');
@@ -565,7 +566,8 @@ function buildJobCard(j) {
 
   if (expanded && j.shots?.length) {
     const shotBox = tx('div', '', 'jobShots');
-    renderShotRows(shotBox, j.shots, isImage, j.state === 'planning');
+    if (j.shots_slim) { shotBox.append(tx('p', L('正在加载分镜详情…', 'Loading shot details…'), 'statusLine')); if (typeof hydrateJobShots === 'function') hydrateJobShots(j); }
+    else renderShotRows(shotBox, j.shots, isImage, j.state === 'planning');
     card.append(shotBox);
   }
 
@@ -760,9 +762,10 @@ function buildJobCard(j) {
 function renderFailedDrawer(failedList) {
   const wrap = $('failedWrap');
   if (!wrap) return;
-  wrap.replaceChildren();
   const curFilter = filters[workKind] || 'all';
-  if (curFilter !== 'all' || !failedList.length) return;
+  if (curFilter !== 'all' || !failedList.length) { wrap.dataset.failSig = ''; wrap.replaceChildren(); return; }
+  if (typeof shouldSkipFailedDrawer === 'function' && shouldSkipFailedDrawer(wrap, failedList)) return;
+  wrap.replaceChildren();
 
   const details = document.createElement('details');
   details.className = 'failedFold';
@@ -797,7 +800,6 @@ function renderFailedDrawer(failedList) {
 
 function renderJobs() {
   const c = $('jobs');
-  c.replaceChildren();
 
   const videoJobs = jobs.filter(j => jobKind(j) === 'video');
   const imageJobs = jobs.filter(j => jobKind(j) === 'image');
@@ -819,6 +821,7 @@ function renderJobs() {
   renderFailedDrawer(failedList);
 
   if (!seen.length) {
+    c.replaceChildren();
     renderPager(0, 1, 1, 0, 0);
     c.append(tx('div', emptyLibraryText(isImageView, curFilter), 'empty'));
     return;
@@ -830,7 +833,10 @@ function renderJobs() {
   const startIdx = (page - 1) * PAGE_SIZE;
   const pageItems = seen.slice(startIdx, startIdx + PAGE_SIZE);
 
-  for (const j of pageItems) c.append(buildJobCard(j));
+  if (typeof patchJobsInPlace !== 'function' || !patchJobsInPlace(c, pageItems)) {
+    c.replaceChildren();
+    for (const j of pageItems) c.append(buildJobCard(j));
+  }
   renderPager(seen.length, page, totalPages, startIdx, pageItems.length);
 }
 
@@ -896,6 +902,7 @@ async function refresh(first = false) {
     jobTotals = d.job_totals || null;
     rememberJobs(d.jobs || []);
     jobs = owner ? (d.jobs || []) : await recoverGuestJobs(d.jobs || []);
+    if (typeof applyHydratedShots === 'function') applyHydratedShots(jobs);
     rememberJobs(jobs);
     notifyNewlyFailedJobs(jobs, first);
 

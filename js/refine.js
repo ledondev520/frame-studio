@@ -576,3 +576,114 @@ function renderStitchModal() {
   foot.append(cancelBtn, goBtn);
   body.append(foot);
 }
+
+// ---------- Lazy Shot Hydration & In-Place Progress Patching (clean71) ----------
+const hydratedShotsMap = new Map();
+const hydratingShotIds = new Set();
+
+function applyHydratedShots(list) {
+  for (const j of list || []) {
+    if (!j?.id || !j.shots_slim) continue;
+    const cached = hydratedShotsMap.get(j.id);
+    if (cached) {
+      j.shots = cached;
+      j.shots_slim = false;
+    }
+  }
+}
+
+async function hydrateJobShots(j) {
+  if (!j?.id || !j.shots_slim) return;
+  if (hydratedShotsMap.has(j.id)) {
+    j.shots = hydratedShotsMap.get(j.id);
+    j.shots_slim = false;
+    return;
+  }
+  if (hydratingShotIds.has(j.id)) return;
+  hydratingShotIds.add(j.id);
+  try {
+    const tok = j.watch_token || jobToken(j.id);
+    const qs = tok ? ('?token=' + encodeURIComponent(tok)) : '';
+    const r = await api('creation/' + encodeURIComponent(j.id) + qs);
+    if (r?.job?.shots) {
+      hydratedShotsMap.set(j.id, r.job.shots);
+      const live = jobs.find(x => x.id === j.id);
+      if (live) {
+        live.shots = r.job.shots;
+        live.shots_slim = false;
+      }
+      j.shots = r.job.shots;
+      j.shots_slim = false;
+    }
+  } catch {
+    // Keep silent fallback; user can collapse/reopen to retry
+  } finally {
+    hydratingShotIds.delete(j.id);
+    if (typeof renderJobs === 'function') renderJobs();
+  }
+}
+
+function jobCardStructSig(j) {
+  const isImage = jobKind(j) === 'image';
+  const hasPrep = Boolean(j.preparation?.length && !j.sampling?.length && j.state !== 'planning');
+  const sNote = typeof safetyJobNote !== 'undefined' ? safetyJobNote.get(j.id) : null;
+  const hasDirs = isImage && (currentTopic()?.directions || []).length > 0 ? 1 : 0;
+  return [
+    j.id,
+    j.state,
+    j.recovering ? 1 : 0,
+    j.media_ready ? 1 : 0,
+    j.media_ver || '',
+    j.gpu || '',
+    j.brief || j.prompt || '',
+    j.note || '',
+    j.shots?.length || 0,
+    j.shots_slim ? 1 : 0,
+    hydratingShotIds.has(j.id) ? 1 : 0,
+    j.credits || 0,
+    j.frame ? 1 : 0,
+    j.refs || 0,
+    j.parent || '',
+    j.can_upscale ? 1 : 0,
+    openShotJobs.has(j.id) ? 1 : 0,
+    rerunningJobs.has(j.id) ? 1 : 0,
+    lang,
+    hasPrep ? 1 : 0,
+    hasDirs,
+    sNote ? `${sNote.attempt || ''}:${sNote.diagnosis || ''}:${sNote.summary || ''}` : ''
+  ].join('\x1f');
+}
+
+function shouldSkipFailedDrawer(wrap, failedList) {
+  const fSig = [workKind, lang, ...failedList.map(jobCardStructSig)].join('\x1e');
+  if (wrap.dataset.failSig === fSig && wrap.firstElementChild) return true;
+  wrap.dataset.failSig = fSig;
+  return false;
+}
+
+function patchJobsInPlace(container, pageItems) {
+  if (!container || container.children.length !== pageItems.length) return false;
+  const sigs = pageItems.map(jobCardStructSig);
+  for (let i = 0; i < pageItems.length; i++) {
+    const el = container.children[i];
+    if (!el || el.dataset.jobId !== pageItems[i].id || el.dataset.structSig !== sigs[i]) return false;
+  }
+  for (let i = 0; i < pageItems.length; i++) {
+    const j = pageItems[i];
+    if (!isActiveState(j.state) && !(j.state === 'done' && !j.media_ready)) continue;
+    const card = container.children[i];
+    const oldLives = [...card.querySelectorAll(':scope > .jobLive')];
+    const anchor = oldLives[0] || card.querySelector(':scope > .jobShots, :scope > .jobActions') || null;
+    const frag = document.createDocumentFragment();
+    if (j.preparation?.length && !j.sampling?.length && j.state !== 'planning') {
+      preparationDetail(j.preparation, frag);
+    } else {
+      const live = buildLiveBox(j);
+      if (live) frag.append(live);
+    }
+    if (anchor && anchor.parentNode === card) card.insertBefore(frag, anchor);
+    else card.append(frag);
+    for (const old of oldLives) old.remove();
+  }
+  return true;
+}

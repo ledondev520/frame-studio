@@ -244,11 +244,68 @@ def run():
             # Visitor B cannot stitch Visitor A's videos
             code_stb, _ = req(port, "POST", "/api/stitch", {"job_ids": ["clipA", "clipB"]}, hdr_b)
             assert code_stb == 404, code_stb
+
+            # 6. Performance guarantees (clean71): ro_db enforces read-only, composite indexes exist,
+            #    /api/state slims older jobs & strips video h3_prompt while preserving image h3_prompt and /api/creation full shots,
+            #    and zero-lock precheck still triggers cleanup() when a running lease expires.
+            with server.ro_db() as roc:
+                idx_names = {r[0] for r in roc.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+                for want_idx in ("jobs_visitor_prec_created", "jobs_visitor_created", "jobs_prec_created", "jobs_renderer_state_created", "jobs_created_desc"):
+                    assert want_idx in idx_names, (want_idx, idx_names)
+                write_blocked = False
+                try:
+                    roc.execute("DELETE FROM jobs WHERE id='nonexistent'")
+                except sqlite3.OperationalError:
+                    write_blocked = True
+                assert write_blocked, "ro_db() must enforce PRAGMA query_only=ON"
+
+            old_t = t - 100
+            with server.db() as c:
+                c.execute(
+                    "INSERT INTO jobs(id,visitor,brief,prompt,seconds,total_seconds,state,progress,shots,aspect,renderer,engine,gpu,quality,precision,media_sha,created,updated) VALUES('oldvid1',?,'老视频创意','老视频创意',15,15,'done',100,?,'portrait','flow','auto','Flow','hd_fast','quantized',?,?,?)",
+                    (vis_a, json.dumps([{"prompt": "中文分镜描述", "h3_prompt": "HUGE_ENGLISH_VIDEO_PROMPT", "prompt_guides": {"x": 1}, "seconds": 15}]), mp4_sha, old_t, old_t),
+                )
+                c.execute(
+                    "INSERT INTO jobs(id,visitor,brief,prompt,seconds,total_seconds,state,progress,shots,aspect,renderer,engine,gpu,quality,precision,media_sha,created,updated) VALUES('newvid1',?,'新视频创意','新视频创意',15,15,'done',100,?,'portrait','flow','auto','Flow','hd_fast','quantized',?,?,?)",
+                    (vis_a, json.dumps([{"prompt": "新视频分镜", "h3_prompt": "SECRET_VIDEO_H3", "seconds": 15}]), mp4_sha, t + 50, t + 50),
+                )
+                c.execute(
+                    "INSERT INTO jobs(id,visitor,brief,prompt,seconds,total_seconds,state,progress,shots,aspect,renderer,engine,gpu,quality,precision,media_sha,created,updated) VALUES('newimg1',?,'新图片创意','新图片创意',0,0,'done',100,?,'portrait','flow','auto','OpenAI','standard','image-bf16',?,?,?)",
+                    (vis_a, json.dumps([{"prompt": "中文图描述", "h3_prompt": "KEEP_IMAGE_FULL_PROMPT", "seconds": 0}]), png_sha, t + 50, t + 50),
+                )
+                c.execute(
+                    "INSERT INTO jobs(id,visitor,brief,prompt,seconds,total_seconds,state,progress,shots,aspect,renderer,engine,gpu,quality,precision,deadline,created,updated) VALUES('expjob1',?,'过期任务','过期任务',15,15,'running',10,?,'portrait','h3','h3','A100','hd_fast','quantized',?,?,?)",
+                    (vis_a, json.dumps([{"prompt": "过期分镜", "h3_prompt": "EXP_H3", "seconds": 15}]), t - 5, t + 60, t),
+                )
+            code_st, raw_st = req(port, "GET", "/api/state", headers=hdr_a)
+            assert code_st == 200, (code_st, raw_st)
+            st_jobs = {j["id"]: j for j in json.loads(raw_st)["jobs"]}
+            # Expired running lease was requeued via zero-lock precheck -> cleanup()
+            assert st_jobs["expjob1"]["state"] == "queued", st_jobs["expjob1"]
+            # Older done video is slimmed: no duplicate prompt, shots_slim=True, no h3_prompt or shot text
+            assert st_jobs["oldvid1"].get("shots_slim") is True and "prompt" not in st_jobs["oldvid1"], st_jobs["oldvid1"]
+            assert "prompt" not in st_jobs["oldvid1"]["shots"][0] and "h3_prompt" not in st_jobs["oldvid1"]["shots"][0] and st_jobs["oldvid1"]["shots"][0]["seconds"] == 15, st_jobs["oldvid1"]["shots"]
+            # Newest image preserves image h3_prompt; newest video strips video h3_prompt
+            assert st_jobs["newimg1"]["shots"][0].get("h3_prompt") == "KEEP_IMAGE_FULL_PROMPT", st_jobs["newimg1"]["shots"]
+            assert st_jobs["newvid1"]["shots"][0].get("prompt") == "新视频分镜" and "h3_prompt" not in st_jobs["newvid1"]["shots"][0], st_jobs["newvid1"]["shots"]
+            # GET /api/creation/<id> hydrates full shots for oldvid1 (without video h3_prompt/prompt_guides)
+            old_id_hex = "a1b2c3d4" * 4
+            with server.db() as c:
+                c.execute("UPDATE jobs SET id=? WHERE id='oldvid1'", (old_id_hex,))
+            code_cr, raw_cr = req(port, "GET", f"/api/creation/{old_id_hex}", headers=hdr_a)
+            assert code_cr == 200, (code_cr, raw_cr)
+            cr_job = json.loads(raw_cr)["job"]
+            assert not cr_job.get("shots_slim") and cr_job["shots"][0]["prompt"] == "中文分镜描述" and "h3_prompt" not in cr_job["shots"][0] and "prompt_guides" not in cr_job["shots"][0], cr_job
+            # Internal worker jobrow() still maps video h3_prompt into shot.prompt
+            with server.ro_db() as roc:
+                r_int = roc.execute("SELECT * FROM jobs WHERE id=?", (old_id_hex,)).fetchone()
+                j_int = server.jobrow(r_int, internal=True)
+                assert j_int["shots"][0]["prompt"] == "HUGE_ENGLISH_VIDEO_PROMPT", j_int["shots"]
         finally:
             srv.shutdown()
             srv.server_close()
 
-    print("PASS validate_refine: universal 2K/4K GPU upscale, prewarm, last-frame grab, lossless stitch, Route A remaster, isolation")
+    print("PASS validate_refine: universal 2K/4K GPU upscale, prewarm, last-frame grab, lossless stitch, Route A remaster, isolation, clean71 perf")
 
 
 if __name__ == "__main__":
