@@ -170,7 +170,7 @@ function renderRefineModal(j) {
   const noteInput = document.createElement('textarea');
   noteInput.rows = 2;
   noteInput.maxLength = 600;
-  noteInput.placeholder = L('可选：写一句精修要求（如五官更贴近参考图、胶片暗部质感、动作更舒缓）', 'Optional: refinement note (e.g., tighter likeness, richer film contrast)');
+  noteInput.placeholder = L('可选：精修要求（如五官更贴近参考图、胶片暗部质感）', 'Optional: refinement note (likeness, film contrast)');
   noteWrap.append(noteInput);
   form.append(noteWrap);
 
