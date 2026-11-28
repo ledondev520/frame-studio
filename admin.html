@@ -3,20 +3,27 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#e8f3e3">
+  <meta name="theme-color" content="#f4f5ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#111311" media="(prefers-color-scheme: dark)">
   <title>飞幕 · 管理员后台</title>
-  <link rel="stylesheet" href="admin.css?v=6">
-  <script src="admin.js?v=11" defer></script>
+  <link rel="icon" type="image/png" href="logo.png?v=clean60">
+  <script src="theme.js?v=clean60"></script>
+  <link rel="stylesheet" href="admin.css?v=clean60">
+  <script src="admin.js?v=clean60" defer></script>
 </head>
 <body>
   <section id="loginView" class="loginWrap" hidden>
     <form id="loginForm" class="loginCard" autocomplete="on">
       <div class="loginHead">
         <span class="brandDot" aria-hidden="true"></span>
-        <div>
+        <div class="loginHeadMain">
           <h1>飞幕 · 运营与费用后台</h1>
           <p>管理员登录后可查看每日各 IP / 用户的调用统计与美元费用明细</p>
         </div>
+        <button id="loginThemeBtn" type="button" class="iconBtn adminThemeBtn" aria-label="切换明暗主题" title="切换明暗主题">
+          <svg class="themeIcon iconSun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.1"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>
+          <svg class="themeIcon iconMoon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 9.8A5.4 5.4 0 0 1 6.2 2.8a5.4 5.4 0 1 0 7 7Z"/></svg>
+        </button>
       </div>
       <label class="field">
         <span>管理员账号</span>
@@ -48,6 +55,7 @@
         <a class="iconBtn" href="voice" title="实时语音" aria-label="实时语音"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3.5M9 21.5h6"/></svg></a>
         <button id="exportCsvBtn" type="button" class="iconBtn" title="导出 CSV" aria-label="导出 CSV"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></button>
         <button id="refreshBtn" type="button" class="iconBtn" title="刷新" aria-label="刷新"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.5-4.5L3 9m0-5v5h5"/><path d="M4 13a8 8 0 0 0 14.5 4.5L21 15m0 5v-5h-5"/></svg></button>
+        <button id="adminThemeBtn" type="button" class="iconBtn adminThemeBtn" title="切换明暗主题" aria-label="切换明暗主题"><svg class="themeIcon iconSun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.1"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg><svg class="themeIcon iconMoon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 9.8A5.4 5.4 0 0 1 6.2 2.8a5.4 5.4 0 1 0 7 7Z"/></svg></button>
         <button id="logoutBtn" type="button" class="iconBtn dangerGhost" title="退出登录" aria-label="退出登录"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5M21 12H9"/></svg></button>
       </div>
     </header>

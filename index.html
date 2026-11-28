@@ -7,29 +7,29 @@
   <meta name="theme-color" content="#111311" media="(prefers-color-scheme: dark)">
   <meta name="description" content="飞幕 · 商业创意发散与影像生成工作台">
   <title>飞幕</title>
-  <link rel="icon" type="image/png" href="logo.png?v=clean59">
-  <link rel="apple-touch-icon" href="logo.png?v=clean59">
-  <script src="theme.js?v=clean59"></script>
-  <link rel="stylesheet" href="css/base.css?v=clean59">
-  <link rel="stylesheet" href="css/controls.css?v=clean59">
-  <link rel="stylesheet" href="css/composer.css?v=clean59">
-  <link rel="stylesheet" href="css/explore.css?v=clean59">
-  <link rel="stylesheet" href="css/library.css?v=clean59">
-  <link rel="stylesheet" href="css/overlays.css?v=clean59">
-  <link rel="stylesheet" href="css/packager.css?v=clean59">
-  <link rel="stylesheet" href="css/sheet.css?v=clean59">
-  <script src="js/core.js?v=clean59" defer></script>
-  <script src="js/ui-chrome.js?v=clean59" defer></script>
-  <script src="js/status.js?v=clean59" defer></script>
-  <script src="js/composer.js?v=clean59" defer></script>
-  <script src="js/explore-stream.js?v=clean59" defer></script>
-  <script src="js/explore-tree.js?v=clean59" defer></script>
-  <script src="js/explore-sheet.js?v=clean59" defer></script>
-  <script src="js/export.js?v=clean59" defer></script>
-  <script src="js/packager.js?v=clean59" defer></script>
-  <script src="js/library.js?v=clean59" defer></script>
-  <script src="js/preview.js?v=clean59" defer></script>
-  <script src="app.js?v=clean59" defer></script>
+  <link rel="icon" type="image/png" href="logo.png?v=clean60">
+  <link rel="apple-touch-icon" href="logo.png?v=clean60">
+  <script src="theme.js?v=clean60"></script>
+  <link rel="stylesheet" href="css/base.css?v=clean60">
+  <link rel="stylesheet" href="css/controls.css?v=clean60">
+  <link rel="stylesheet" href="css/composer.css?v=clean60">
+  <link rel="stylesheet" href="css/explore.css?v=clean60">
+  <link rel="stylesheet" href="css/library.css?v=clean60">
+  <link rel="stylesheet" href="css/overlays.css?v=clean60">
+  <link rel="stylesheet" href="css/packager.css?v=clean60">
+  <link rel="stylesheet" href="css/sheet.css?v=clean60">
+  <script src="js/core.js?v=clean60" defer></script>
+  <script src="js/ui-chrome.js?v=clean60" defer></script>
+  <script src="js/status.js?v=clean60" defer></script>
+  <script src="js/composer.js?v=clean60" defer></script>
+  <script src="js/explore-stream.js?v=clean60" defer></script>
+  <script src="js/explore-tree.js?v=clean60" defer></script>
+  <script src="js/explore-sheet.js?v=clean60" defer></script>
+  <script src="js/export.js?v=clean60" defer></script>
+  <script src="js/packager.js?v=clean60" defer></script>
+  <script src="js/library.js?v=clean60" defer></script>
+  <script src="js/preview.js?v=clean60" defer></script>
+  <script src="app.js?v=clean60" defer></script>
 </head>
 <body>
   <header class="top">
@@ -39,7 +39,7 @@
       </button>
       <div class="brand">
         <span class="brandLogoWrap" aria-hidden="true">
-          <img class="brandLogo brandLogoNight" src="logo.png?v=clean59" width="30" height="30" alt="">
+          <img class="brandLogo brandLogoNight" src="logo.png?v=clean60" width="30" height="30" alt="">
           <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="30" height="30" fill="none">
             <defs>
               <radialGradient id="sproutSunGlow" cx="50%" cy="50%" r="50%">
@@ -103,7 +103,7 @@
     <div class="navDrawerHead">
       <div class="brand">
         <span class="drawerLogoWrap" aria-hidden="true">
-          <img class="brandLogo brandLogoNight" src="logo.png?v=clean59" width="26" height="26" alt="">
+          <img class="brandLogo brandLogoNight" src="logo.png?v=clean60" width="26" height="26" alt="">
           <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="26" height="26" fill="none">
             <defs>
               <radialGradient id="drawerSunGlow" cx="50%" cy="50%" r="50%">
@@ -326,6 +326,7 @@
             <span id="streamText" class="streamText">正在分析需求并构思破局切口…</span>
             <button id="streamThoughtToggle" type="button" class="streamThoughtToggle" hidden aria-expanded="true" aria-label="收起思考" title="收起思考"></button>
             <span id="streamElapsed" class="streamElapsed">0s</span>
+            <button id="streamStopBtn" type="button" class="streamStopBtn" hidden>停止</button>
           </div>
           <div id="streamThoughtBox" class="streamThoughtBox" hidden>
             <pre id="streamThoughtText" class="streamThoughtText"></pre>
@@ -418,8 +419,15 @@
     <div class="previewBackdrop" aria-hidden="true"></div>
     <div class="previewCard">
       <div class="playerHead">
-        <strong id="previewHeading">视频</strong>
-        <button id="closePreview" type="button" class="iconCloseBtn" aria-label="关闭"><svg class="uiIcon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M18 6L6 18"/><path d="M6 6L18 18"/></g></svg></button>
+        <div class="playerHeadLeft">
+          <strong id="previewHeading">视频</strong>
+          <span id="previewIndex" class="previewIndex" hidden></span>
+        </div>
+        <div class="playerHeadBtns">
+          <button id="prevPreview" type="button" class="iconCloseBtn" aria-label="上一个" title="上一个 (←)" hidden><svg class="uiIcon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M15 6L9 12L15 18"/></svg></button>
+          <button id="nextPreview" type="button" class="iconCloseBtn" aria-label="下一个" title="下一个 (→)" hidden><svg class="uiIcon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9 6L15 12L9 18"/></svg></button>
+          <button id="closePreview" type="button" class="iconCloseBtn" aria-label="关闭"><svg class="uiIcon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M18 6L6 18"/><path d="M6 6L18 18"/></g></svg></button>
+        </div>
       </div>
       <div id="frame"></div>
       <div class="playerFoot">

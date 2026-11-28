@@ -488,6 +488,39 @@ $('logoutBtn').onclick = async () => {
   showLogin('');
 };
 
+function syncAdminThemeBtns() {
+  const isLight = document.documentElement.dataset.theme === 'light';
+  const tip = isLight ? '切换至暗夜模式' : '切换至白天模式';
+  for (const id of ['adminThemeBtn', 'loginThemeBtn']) {
+    const b = $(id);
+    if (!b) continue;
+    b.title = tip;
+    b.setAttribute('aria-label', tip);
+  }
+}
+
+function toggleAdminTheme() {
+  const root = document.documentElement;
+  const next = root.dataset.theme === 'light' ? 'dark' : 'light';
+  const isLight = next === 'light';
+  const bg = isLight ? '#f4f5ef' : '#111311';
+  root.classList.add('isThemeSwitching');
+  if (isLight) root.dataset.theme = 'light';
+  else delete root.dataset.theme;
+  root.style.backgroundColor = bg;
+  root.style.colorScheme = next;
+  try { localStorage.setItem('frame-room:theme', JSON.stringify(next)); } catch {}
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = bg;
+  syncAdminThemeBtns();
+  requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('isThemeSwitching')));
+}
+
+for (const id of ['adminThemeBtn', 'loginThemeBtn']) {
+  if ($(id)) $(id).onclick = toggleAdminTheme;
+}
+syncAdminThemeBtns();
+
 (async () => {
   try {
     await reqJson('admin/me');

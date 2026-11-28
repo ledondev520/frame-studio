@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily online SQLite backup for Yingshi H3 Studio
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+RandomizedDelaySec=15m
+Persistent=true
+Unit=h3-studio-backup.service
+
+[Install]
+WantedBy=timers.target

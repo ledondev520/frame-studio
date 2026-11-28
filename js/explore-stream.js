@@ -34,11 +34,13 @@ function updateStreamBar() {
   if (!bar) return;
   const active = [...streamTasks.values()];
   const toggleBtn = $('streamThoughtToggle');
+  const stopBtn = $('streamStopBtn');
   const thoughtBox = $('streamThoughtBox');
   const thoughtText = $('streamThoughtText');
   if (!active.length) {
     bar.hidden = true;
     if (toggleBtn) toggleBtn.hidden = true;
+    if (stopBtn) stopBtn.hidden = true;
     if (thoughtBox) thoughtBox.hidden = true;
     if (thoughtText) {
       thoughtText.textContent = '';
@@ -48,6 +50,10 @@ function updateStreamBar() {
     return;
   }
   bar.hidden = false;
+  if (stopBtn) {
+    stopBtn.hidden = false;
+    stopBtn.textContent = L('停止', 'Stop');
+  }
   const earliest = Math.min(...active.map(s => s.startedAt));
   const elapsed = Math.max(0, Math.floor((Date.now() - earliest) / 1000));
   const msg = active.length > 1
@@ -216,58 +222,96 @@ function renderStreamingPreview() {
   }
 }
 
-async function consumeInspireStream(payload, onEvent) {
-  const res = await fetch('api/inspire', {
-    method: 'POST',
-    credentials: 'same-origin',
-    cache: 'no-store',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept': 'application/x-ndjson'
-    },
-    body: JSON.stringify(payload)
-  });
-  const ctype = (res.headers.get('Content-Type') || '').toLowerCase();
-  if (!res.ok) {
-    let errMsg = L('创意发散请求未成功，请稍后重试。', 'Creative exploration request failed. Please retry.');
-    try {
-      const data = await res.json();
-      if (data?.error) errMsg = data.error;
-    } catch {}
-    throw new Error(errMsg);
+const INSPIRE_STALL_MS = 45000;
+
+async function consumeInspireStream(payload, onEvent, outerSignal = null) {
+  const ctrl = new AbortController();
+  let timedOut = false;
+  let stallTimer = null;
+  const resetStall = () => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, INSPIRE_STALL_MS);
+  };
+  const onOuterAbort = () => ctrl.abort();
+  if (outerSignal) {
+    if (outerSignal.aborted) ctrl.abort();
+    else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
   }
-  if (!ctype.includes('ndjson') || !res.body) {
-    return await res.json();
-  }
-  const reader = res.body.getReader();
-  const dec = new TextDecoder();
-  let buf = '';
-  let finalData = null;
-  while (true) {
-    const { value, done } = await reader.read();
-    if (value) buf += dec.decode(value, { stream: !done });
-    let nl;
-    while ((nl = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (!line) continue;
-      let ev;
-      try { ev = JSON.parse(line); } catch { continue; }
-      if (ev.type === 'error') throw new Error(ev.error || L('创意发散中断，请重试。', 'Creative stream interrupted. Please retry.'));
-      if (ev.type === 'done') finalData = ev.data || ev;
-      else if (onEvent) onEvent(ev);
+  resetStall();
+  try {
+    const res = await fetch('api/inspire', {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: ctrl.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/x-ndjson'
+      },
+      body: JSON.stringify(payload)
+    });
+    resetStall();
+    const ctype = (res.headers.get('Content-Type') || '').toLowerCase();
+    if (!res.ok) {
+      let errMsg = L('创意发散请求未成功，请稍后重试。', 'Creative exploration request failed. Please retry.');
+      try {
+        const data = await res.json();
+        if (data?.error) errMsg = data.error;
+      } catch {}
+      throw new Error(errMsg);
     }
-    if (done) break;
+    if (!ctype.includes('ndjson') || !res.body) {
+      return await res.json();
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    let finalData = null;
+    while (true) {
+      const { value, done } = await reader.read();
+      resetStall();
+      if (value) buf += dec.decode(value, { stream: !done });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let ev;
+        try { ev = JSON.parse(line); } catch { continue; }
+        if (ev.type === 'error') throw new Error(ev.error || L('创意发散中断，请重试。', 'Creative stream interrupted. Please retry.'));
+        if (ev.type === 'done') finalData = ev.data || ev;
+        else if (onEvent) onEvent(ev);
+      }
+      if (done) break;
+    }
+    if (buf.trim()) {
+      try {
+        const ev = JSON.parse(buf.trim());
+        if (ev.type === 'error') throw new Error(ev.error || L('创意发散中断，请重试。', 'Creative stream interrupted. Please retry.'));
+        if (ev.type === 'done') finalData = ev.data || ev;
+      } catch {}
+    }
+    if (!finalData) throw new Error(L('创意流式输出未完整结束，请重试。', 'Creative stream ended unexpectedly. Please retry.'));
+    return finalData;
+  } catch (e) {
+    if (timedOut) {
+      throw new Error(L('流式响应超时，已自动中断，请重试。', 'Stream timed out. Please retry.'));
+    }
+    throw e;
+  } finally {
+    clearTimeout(stallTimer);
+    if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
   }
-  if (buf.trim()) {
-    try {
-      const ev = JSON.parse(buf.trim());
-      if (ev.type === 'error') throw new Error(ev.error || L('创意发散中断，请重试。', 'Creative stream interrupted. Please retry.'));
-      if (ev.type === 'done') finalData = ev.data || ev;
-    } catch {}
+}
+
+function stopAllStreams() {
+  for (const task of streamTasks.values()) {
+    task.stoppedByUser = true;
+    try { task.ctrl?.abort(); } catch {}
   }
-  if (!finalData) throw new Error(L('创意流式输出未完整结束，请重试。', 'Creative stream ended unexpectedly. Please retry.'));
-  return finalData;
 }
 
 async function exploreDirections(parentDir = null, steerText = '') {
@@ -306,7 +350,9 @@ async function exploreDirections(parentDir = null, steerText = '') {
     thoughtShownLen: 0,
     thoughtOpen: true,
     thoughtManual: false,
-    scrolled: false
+    scrolled: false,
+    ctrl: new AbortController(),
+    stoppedByUser: false
   };
   streamTasks.set(taskKey, task);
   if (!streamTickTimer) streamTickTimer = setInterval(updateStreamBar, 1000);
@@ -401,7 +447,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
         }
         renderStreamingPreview();
       }
-    });
+    }, task.ctrl.signal);
     if (!parentDir) {
       if (res.topic_title && !topic.title) topic.title = res.topic_title;
       else if (res.topic_title && !topic.directions.length) topic.title = res.topic_title;
@@ -447,7 +493,16 @@ async function exploreDirections(parentDir = null, steerText = '') {
       topic.pitchDraft = typedBrief;
       syncComposerMeta();
     }
-    showFormMsg(formatUserError(e, '创意发散失败，请重试。', 'Exploration failed. Please retry.'), 6000);
+    if (task.stoppedByUser || e?.name === 'AbortError') {
+      showFormMsg(
+        clearedTyped
+          ? L('已停止发散，原需求已保留在输入框。', 'Exploration stopped. Your brief is preserved.')
+          : L('已停止发散。', 'Exploration stopped.'),
+        3500
+      );
+    } else {
+      showFormMsg(formatUserError(e, '创意发散失败，请重试。', 'Exploration failed. Please retry.'), 6000);
+    }
   } finally {
     streamTasks.delete(taskKey);
     busyDirActions.delete(busyKey);

@@ -48,7 +48,28 @@ html[data-theme="light"] .previewCard {
   gap: 12px;
   margin-bottom: 12px;
 }
+.playerHeadLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
 .playerHead strong { font-size: 15px; font-weight: 650; }
+.previewIndex {
+  font: 12px var(--mono);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.playerHeadBtns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
 #frame video,
 #frame img {
   display: block;

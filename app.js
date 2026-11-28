@@ -62,6 +62,14 @@ document.addEventListener('click', e => {
   renderTopicTray();
 });
 document.addEventListener('keydown', e => {
+  if (isPreviewOpen() && !isFullscreenActive() && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    const tag = e.target?.tagName || '';
+    if (!/^(INPUT|TEXTAREA|SELECT|VIDEO)$/.test(tag)) {
+      e.preventDefault();
+      stepPreview(e.key === 'ArrowLeft' ? -1 : 1);
+      return;
+    }
+  }
   if (e.key !== 'Escape') return;
   if (isFullscreenActive()) return;
   if (typeof isActionSheetOpen === 'function' && isActionSheetOpen()) {
@@ -263,6 +271,15 @@ if ($('streamThoughtToggle')) {
     }
     updateStreamBar();
   };
+}
+if ($('streamStopBtn')) {
+  $('streamStopBtn').onclick = () => stopAllStreams();
+}
+if ($('prevPreview')) {
+  $('prevPreview').onclick = () => stepPreview(-1);
+}
+if ($('nextPreview')) {
+  $('nextPreview').onclick = () => stepPreview(1);
 }
 if ($('batchImagesBtn')) {
   $('batchImagesBtn').onclick = () => batchGenerateImages();

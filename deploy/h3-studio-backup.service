@@ -1,0 +1,18 @@
+[Unit]
+Description=Yingshi H3 Studio online SQLite backup (WAL-safe, keeps 14 daily snapshots)
+After=h3-studio.service
+
+[Service]
+Type=oneshot
+User=h3-studio
+Group=h3-studio
+UMask=0077
+Environment=STUDIO_DATA=/var/lib/h3-studio
+Environment=STUDIO_KEYS=/etc/h3-studio
+Environment=H3_BACKUP_KEEP=14
+ExecStart=/usr/bin/python3 /opt/h3-studio/current/deploy/h3-studio-backup.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/h3-studio

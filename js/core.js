@@ -19,6 +19,8 @@ const ICON_PATHS = {
   check: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M5 13L9.5 17.5L19 7.5"/>',
   chevronDown: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 9L12 15L18 9"/>',
   chevronUp: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 15L12 9L18 15"/>',
+  chevronLeft: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M15 6L9 12L15 18"/>',
+  chevronRight: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9 6L15 12L9 18"/>',
   cornerDownRight: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M5 6V12C5 13.7 6.3 15 8 15H19M15 11L19 15L15 19"/>',
   folder: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M3.5 7A2 2 0 0 1 5.5 5H9.5L11.5 7.2H18.5A2 2 0 0 1 20.5 9.2V17A2 2 0 0 1 18.5 19H5.5A2 2 0 0 1 3.5 17V7Z"/>',
   refresh: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19.5 11A7.5 7.5 0 0 0 6 6.5L3.5 9M3.5 4.5V9H8M4.5 13A7.5 7.5 0 0 0 18 17.5L20.5 15M20.5 19.5V15H16"/>',

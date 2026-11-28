@@ -260,6 +260,7 @@ function syncPreviewChrome(j) {
     rt.replaceChildren(svgIcon('refresh', 15));
   }
   if (typeof syncPreviewPackBtn === 'function') syncPreviewPackBtn(j);
+  syncPreviewNav();
 }
 
 function renderPreview(j, forceReload = false) {
@@ -503,6 +504,76 @@ function syncPreviewFullscreen() {
   if (dlg) dlg.classList.toggle('isFullscreen', isFullscreenActive());
 }
 
+let previewList = [];
+let previewIdx = -1;
+
+function collectPreviewList(targetJob) {
+  const seen = new Set();
+  const list = [];
+  const pushJob = item => {
+    if (!item || !item.id || !item.media_ready || item.state !== 'done' || seen.has(item.id)) return;
+    seen.add(item.id);
+    list.push(item);
+  };
+  if (studioMode === 'pitch' && typeof currentTopic === 'function') {
+    const dirs = currentTopic().directions || [];
+    const useFilter = typeof exploreView !== 'undefined' && exploreView === 'sheet' && typeof sheetFilter !== 'undefined';
+    const visibleDirs = useFilter
+      ? dirs.filter(d => (sheetFilter === 'starred' ? d.starred : true))
+      : dirs;
+    for (const d of visibleDirs) {
+      for (const ref of [...(d.videoJobs || []), ...(d.imageJobs || [])]) {
+        pushJob(findJobById(ref.id));
+      }
+    }
+  } else if (typeof jobs !== 'undefined' && Array.isArray(jobs)) {
+    const curKind = typeof workKind !== 'undefined' ? workKind : jobKind(targetJob);
+    for (const item of jobs) {
+      if (jobKind(item) === curKind) pushJob(item);
+    }
+  }
+  if (targetJob && targetJob.id && !seen.has(targetJob.id)) list.unshift(targetJob);
+  return list;
+}
+
+function syncPreviewNav() {
+  const idxEl = $('previewIndex');
+  const prevBtn = $('prevPreview');
+  const nextBtn = $('nextPreview');
+  const multi = previewList.length > 1 && previewIdx >= 0;
+  if (idxEl) {
+    idxEl.hidden = !multi;
+    if (multi) idxEl.textContent = `${previewIdx + 1} / ${previewList.length}`;
+  }
+  if (prevBtn) {
+    prevBtn.hidden = !multi;
+    prevBtn.disabled = !multi || previewIdx <= 0;
+    const tip = L('上一个 (←)', 'Previous (←)');
+    prevBtn.title = tip;
+    prevBtn.setAttribute('aria-label', tip);
+  }
+  if (nextBtn) {
+    nextBtn.hidden = !multi;
+    nextBtn.disabled = !multi || previewIdx >= previewList.length - 1;
+    const tip = L('下一个 (→)', 'Next (→)');
+    nextBtn.title = tip;
+    nextBtn.setAttribute('aria-label', tip);
+  }
+}
+
+function stepPreview(delta) {
+  if (!isPreviewOpen() || previewList.length <= 1) return;
+  const nextIdx = previewIdx + delta;
+  if (nextIdx < 0 || nextIdx >= previewList.length) return;
+  const nextJob = previewList[nextIdx];
+  if (!nextJob) return;
+  previewIdx = nextIdx;
+  previewJob = nextJob.id;
+  delete $('frame').dataset.preview;
+  syncPreviewNav();
+  renderPreview(nextJob);
+}
+
 function closePreview() {
   const dlg = $('preview');
   if (!dlg || dlg.hidden) return;
@@ -514,17 +585,29 @@ function closePreview() {
   dlg.hidden = true;
   dlg.classList.remove('isFullscreen');
   previewJob = '';
+  previewList = [];
+  previewIdx = -1;
+  syncPreviewNav();
   clearPreview();
   delete $('frame').dataset.preview;
 }
 
-function openPreview(j) {
+function openPreview(j, explicitList = null) {
   if (!j.media_ready || !j.id) return;
+  previewList = Array.isArray(explicitList) && explicitList.length
+    ? explicitList.filter(x => x && x.id && x.media_ready)
+    : collectPreviewList(j);
+  previewIdx = previewList.findIndex(x => x.id === j.id);
+  if (previewIdx < 0) {
+    previewList = [j];
+    previewIdx = 0;
+  }
   previewJob = j.id;
   delete $('frame').dataset.preview;
   const dlg = $('preview');
   dlg.hidden = false;
   syncPreviewFullscreen();
+  syncPreviewNav();
   if (document.activeElement === $('closePreview')) $('closePreview').blur();
   dlg.focus({ preventScroll: true });
   renderPreview(j);

@@ -1,20 +1,53 @@
 :root {
-  color-scheme: light;
-  --bg: #e8f3e3;
-  --panel: #f6fbf2;
-  --panel-2: #deedd5;
-  --surface: #edf5e7;
-  --line: #c7dcb9;
-  --line-strong: #9fc08d;
-  --ink: #162b19;
-  --muted: #4f6b53;
-  --accent: #276734;
-  --accent-soft: #d3e9c5;
-  --accent-ink: #ffffff;
-  --warn: #b4690e;
-  --danger: #c0392b;
+  color-scheme: dark;
+  --bg: #111311;
+  --panel: #181c18;
+  --panel-2: #212621;
+  --surface: #141814;
+  --input-bg: #121612;
+  --line: #2a3229;
+  --line-strong: #3e4a3c;
+  --ink: #f0f2ea;
+  --muted: #8a9787;
+  --accent: #d4f08c;
+  --accent-hover: #e4f8ae;
+  --accent-soft: rgba(212, 240, 140, 0.14);
+  --accent-ink: #16210c;
+  --bar-grad: linear-gradient(180deg, #d4f08c, #7eb25b);
+  --meter-bg: #262e25;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --danger-bg: rgba(248, 113, 113, 0.14);
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
+html[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f5ef;
+  --panel: #fcfcf9;
+  --panel-2: #e9ece0;
+  --surface: #edf0e5;
+  --input-bg: #ffffff;
+  --line: #d6ddd0;
+  --line-strong: #bac5b2;
+  --ink: #182018;
+  --muted: #5a6959;
+  --accent: #2a4a1a;
+  --accent-hover: #1f3912;
+  --accent-soft: rgba(42, 74, 26, 0.1);
+  --accent-ink: #f7fcee;
+  --bar-grad: linear-gradient(180deg, #2a4a1a, #6c9a55);
+  --meter-bg: #dde5d7;
+  --warn: #b4690e;
+  --danger: #c0392b;
+  --danger-bg: #fdecea;
+}
+html.isThemeSwitching *,
+html.isThemeSwitching *::before,
+html.isThemeSwitching *::after { transition: none !important; }
+.adminThemeBtn .themeIcon { width: 15px; height: 15px; pointer-events: none; }
+html:not([data-theme="light"]) .adminThemeBtn .iconMoon { display: none; }
+html[data-theme="light"] .adminThemeBtn .iconSun { display: none; }
+.loginHeadMain { flex: 1 1 auto; min-width: 0; }
 
 * { box-sizing: border-box; }
 html, body {
@@ -74,7 +107,7 @@ a { color: inherit; text-decoration: none; }
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--line);
-  background: #ffffff;
+  background: var(--input-bg);
   color: var(--ink);
   font-size: 16px;
 }
@@ -93,7 +126,7 @@ a { color: inherit; text-decoration: none; }
   font-size: 14px;
   cursor: pointer;
 }
-.primaryBtn:hover { background: #1f562a; }
+.primaryBtn:hover { background: var(--accent-hover); }
 .primaryBtn:disabled { opacity: .6; cursor: default; }
 .errMsg { margin: 0; min-height: 18px; font-size: 12.5px; color: var(--danger); }
 .loginFoot { text-align: center; font-size: 12.5px; color: var(--muted); }
@@ -144,7 +177,7 @@ a { color: inherit; text-decoration: none; }
   stroke-linejoin: round;
 }
 .iconBtn:hover { border-color: var(--line-strong); background: var(--panel-2); }
-.dangerGhost:hover { border-color: rgba(192, 57, 43, .45); color: var(--danger); background: #fdecea; }
+.dangerGhost:hover { border-color: rgba(248, 113, 113, .45); color: var(--danger); background: var(--danger-bg); }
 
 .filterBar {
   display: flex;
@@ -293,7 +326,7 @@ a { color: inherit; text-decoration: none; }
 }
 .barFill {
   width: 100%;
-  background: linear-gradient(180deg, #2d7a3c, #72bd6e);
+  background: var(--bar-grad);
   border-radius: 5px 5px 0 0;
   min-height: 2px;
   transition: height .2s ease;
@@ -315,7 +348,7 @@ a { color: inherit; text-decoration: none; }
 .keyRowTop { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12.5px; }
 .keyName { font-family: var(--mono); font-weight: 600; color: var(--ink); }
 .keyMeta { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--muted); flex-wrap: wrap; }
-.meter { height: 6px; border-radius: 999px; background: #d8e7cf; overflow: hidden; }
+.meter { height: 6px; border-radius: 999px; background: var(--meter-bg); overflow: hidden; }
 .meter > i { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
 .meter > i.isWarn { background: var(--warn); }
 .meter > i.isDanger { background: var(--danger); }
@@ -325,7 +358,7 @@ a { color: inherit; text-decoration: none; }
 .dataTable th, .dataTable td {
   text-align: left;
   padding: 8px 9px;
-  border-bottom: 1px solid #d9e7cf;
+  border-bottom: 1px solid var(--line);
   white-space: nowrap;
 }
 .dataTable th { font-size: 11.5px; color: var(--muted); font-weight: 600; background: var(--surface); }

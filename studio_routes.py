@@ -1,0 +1,438 @@
+"""Extracted HTTP route handlers for server.py (worker, director, inspire, auth/admin).
+
+Reads mutable runtime globals (DATA, KEYS, ORIGIN, etc.) via `srv` at call time so
+tests that monkeypatch `server.DATA` / `server.KEYS` behave identically.
+"""
+import hmac
+import os
+import re
+import secrets
+import shutil
+import time
+
+import director
+import fleet
+import media
+import preparation
+import sampling
+import shot_tasks
+import usage_ledger
+
+
+def handle_pair_request(h, d, srv):
+    wid, gpu = srv.worker_fields({'worker_id': d.get('device_id'), 'gpu': d.get('gpu')})
+    ver = srv.s(d.get('verifier'), 128)
+    if not re.fullmatch(r'[0-9a-f]{64}', ver):
+        srv.fail(400, '验证摘要有误')
+    t = srv.now()
+    ip = 'pair:' + (h.headers.get('X-Real-IP', '') or h.client_address[0])
+    bucket = t // 600
+    with srv.db() as c:
+        c.execute("DELETE FROM pairs WHERE approved=0 AND expiry<=?", (t,))
+        old = c.execute("SELECT * FROM pairs WHERE verifier=?", (ver,)).fetchone()
+        if old:
+            if old['device'] != wid:
+                srv.fail(409, '设备不匹配')
+            out = {'approved': bool(old['approved']), 'code': old['code'] if not old['approved'] else None, 'expires_at': old['expiry']}
+        else:
+            r = c.execute('SELECT * FROM throttles WHERE ip=?', (ip,)).fetchone()
+            if r and r['minute'] == bucket and r['n'] >= 12:
+                srv.fail(429, '申请过于频繁')
+            c.execute(
+                'INSERT INTO throttles VALUES(?,?,1) ON CONFLICT(ip) DO UPDATE SET minute=excluded.minute,n=CASE WHEN minute=excluded.minute THEN n+1 ELSE 1 END',
+                (ip, bucket),
+            )
+            code = secrets.token_hex(5).upper()
+            c.execute('INSERT INTO pairs VALUES(?,?,?,?,?,0)', (ver, wid, gpu, code, t + 600))
+            out = {'approved': False, 'code': code, 'expires_at': t + 600}
+    return h.send(200, out)
+
+
+def handle_worker(h, p, d, srv):
+    if h.command != 'POST':
+        srv.fail(405, '不支持此操作')
+    wid, gpu = h.worker_auth(d)
+    mode = srv.precision(d)
+    slot = d.get('runtime_id', '')
+    if slot and not re.fullmatch('[a-f0-9]{24}', str(slot)):
+        srv.fail(400, '无效显卡实例')
+    if slot:
+        wid = wid + '/' + slot
+    if p == '/api/worker/preparation':
+        with srv.db() as c:
+            preparation.accept(c, wid.partition('/')[0], mode, d, srv.now(), srv.fail)
+        return h.send(200, {'ok': True})
+    if p == '/api/worker/sampler':
+        with srv.db() as c:
+            sampling.accept(c, wid, d, srv.now(), srv.fail)
+        return h.send(200, {'ok': True})
+    if p == '/api/worker/source':
+        with srv.db() as c:
+            child = c.execute("SELECT * FROM jobs WHERE id=? AND state='running' AND wid=?", (srv.s(d.get('id'), 100), wid)).fetchone()
+            if (
+                not child
+                or not hmac.compare_digest(child['lease'] or '!', srv.s(d.get('lease_token'), 128))
+                or not child['parent']
+                or not (child['total_seconds'] or 0) > child['seconds']
+            ):
+                srv.fail(403, '缺少当前续拍任务')
+            prior = c.execute('SELECT * FROM jobs WHERE id=?', (child['parent'],)).fetchone()
+        source = media.ensure_local(srv.DATA, prior, srv.KEYS) if prior else None
+        if not source or not source.is_file():
+            srv.fail(404, '原片未同步')
+        with source.open('rb') as f:
+            h.send_response(200)
+            h.send_header('Content-Type', 'video/mp4')
+            h.send_header('Cache-Control', 'no-store')
+            h.send_header('Content-Length', str(os.fstat(f.fileno()).st_size))
+            h.end_headers()
+            shutil.copyfileobj(f, h.wfile, 262144)
+        return
+    with srv.db() as c:
+        srv.cleanup(c)
+        t = srv.now()
+        c.execute("INSERT INTO workers VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET gpu=excluded.gpu,seen=excluded.seen", (wid, gpu, t))
+        c.execute('INSERT INTO worker_modes VALUES(?,?) ON CONFLICT(id) DO UPDATE SET precision=excluded.precision', (wid, mode))
+        fleet.register(c, wid, d)
+        if p == '/api/worker/claim' and (c.execute('select 1 from worker_drain where device=?', (wid.split('/')[0],)).fetchone()):
+            out = {'job': None, 'assist': None}
+        elif p == '/api/worker/heartbeat':
+            out = {'ok': True}
+        elif p == '/api/worker/media-pending':
+            out = {'jobs': media.pending(c, srv.DATA)}
+        elif p.startswith('/api/worker/shot/'):
+            out = shot_tasks.handle(c, p.rsplit('/', 1)[1], wid, d, t, srv.fail)
+        elif p == '/api/worker/claim':
+            active = c.execute(
+                "SELECT * FROM jobs WHERE state='running' AND (wid=? OR wid=? OR (?='' AND substr(wid,1,length(?)+1)=? || '/')) ORDER BY created LIMIT 1",
+                (wid, wid.split('/')[0], slot, wid, wid),
+            ).fetchone()
+            r = None
+            if (
+                active
+                and (active['precision'] or 'quantized') == mode
+                and active['wid'] == wid
+                and srv.s(d.get('resume_lease'), 128)
+                and hmac.compare_digest(active['lease'], srv.s(d.get('resume_lease'), 128))
+            ):
+                r = active
+            occupied = bool(active or shot_tasks.busy(c, wid, t))
+            assist = None
+            if not occupied:
+                r = c.execute(
+                    "SELECT * FROM jobs WHERE state='queued' AND (total_seconds IS NULL OR total_seconds=seconds OR ?) AND COALESCE(renderer,'h3')='h3' AND COALESCE(precision,'quantized')=? AND (COALESCE(quality,'standard')='standard' OR (quality='fast' AND ?) OR (quality='hd' AND ?) OR (quality='hd_fast' AND ?)) AND (COALESCE(audio_mode,'original')='original' OR ?) ORDER BY created,id LIMIT 1",
+                    (
+                        int(d.get('append_v1') is True),
+                        mode,
+                        int(d.get('turbo8') is True),
+                        int(d.get('finish_v2') is True),
+                        int(d.get('hd_fast') is True),
+                        int(d.get('finish_v2') is True),
+                    ),
+                ).fetchone()
+                if r:
+                    c.execute(
+                        "UPDATE jobs SET state='running',message='GPU 已领取任务',progress=0,wid=?,gpu=?,lease=?,deadline=?,updated=?,tries=tries+1 WHERE id=?",
+                        (wid, gpu, secrets.token_urlsafe(24), t + 600, t, r['id']),
+                    )
+                    r = c.execute("SELECT * FROM jobs WHERE id=?", (r['id'],)).fetchone()
+                    if slot and d.get('shot_v1') is True:
+                        shot_tasks.offer(c, r)
+                else:
+                    assist = shot_tasks.claim(c, wid, d, t, srv.jobrow)
+            out = {'job': srv.jobrow(r, True) if r else None, 'assist': assist}
+            if r and c.execute('SELECT 1 FROM shot_tasks WHERE job_id=? AND epoch=? LIMIT 1', (r['id'], r['lease'])).fetchone():
+                out['job']['parallel_cuts'] = True
+        elif p == '/api/worker/update':
+            r = c.execute("SELECT * FROM jobs WHERE id=?", (srv.s(d.get('id'), 100),)).fetchone()
+            if (
+                not r
+                or (r['precision'] or 'quantized') != mode
+                or r['wid'] != wid
+                or not r['lease']
+                or not hmac.compare_digest(r['lease'], srv.s(d.get('lease_token'), 128))
+            ):
+                srv.fail(409, '任务租约已失效')
+            st = d.get('state')
+            link = d.get('result_url') or None
+            if st not in ('running', 'done', 'failed') or (st == 'done' and not srv.vidlink(link)):
+                srv.fail(400, '结果状态或云盘文件链接有误')
+            if r['state'] != 'running':
+                if r['state'] == st and (st != 'done' or r['result'] == link):
+                    out = {'ok': True}
+                else:
+                    srv.fail(409, '该任务已结束')
+            else:
+                pct = d.get('progress', 0)
+                if type(pct) not in (int, float) or not 0 <= pct <= 100:
+                    srv.fail(400, '进度无效')
+                c.execute(
+                    "UPDATE jobs SET state=?,progress=?,message=?,result=?,deadline=?,updated=? WHERE id=?",
+                    (st, 100 if st == 'done' else int(pct), srv.s(d.get('message'), 360), link if st == 'done' else None, t + 600, t, r['id']),
+                )
+                out = {'ok': True}
+                if st == 'done' and link and link.startswith('gcs://'):
+                    media.GCS_SYNC_WAKE.set()
+        else:
+            srv.fail(404, '无此接口')
+    return h.send(200, out)
+
+
+def handle_director(h, d, srv):
+    req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
+    with srv.db() as c:
+        try:
+            h.session(c)
+            dir_vis = None
+        except srv.Problem:
+            try:
+                dir_vis = h.visitor(c)
+            except srv.Problem:
+                dir_vis = None
+            srv._throttle(c, 'director', req_ip, srv.MAX_IP_DIRECTOR, '本小时分镜编排次数较多，请稍后再试。')
+    t_dir = time.monotonic()
+    ck = srv._prompt_cache_key('plan_video', d, srv.DATA)
+    hit = None
+    if ck:
+        with srv.db() as c:
+            hit = usage_ledger.cache_get(c, ck)
+    if hit is not None:
+        res_cached, est_saved = hit
+        el_ms = max(1, int((time.monotonic() - t_dir) * 1000))
+        try:
+            with srv.db() as c:
+                usage_ledger.record(
+                    c,
+                    action='plan_video',
+                    provider='cache',
+                    model='prompt_cache',
+                    key_label='sqlite',
+                    visitor=dir_vis,
+                    client_ip=req_ip,
+                    cost_usd=0.0,
+                    saved_usd=est_saved,
+                    elapsed_ms=el_ms,
+                    ttft_ms=el_ms,
+                )
+        except Exception:
+            pass
+        if h.headers.get('Accept') != 'application/x-ndjson':
+            return h.send(200, res_cached)
+        h.send_response(200)
+        h.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+        h.send_header('Cache-Control', 'no-store')
+        h.send_header('X-Accel-Buffering', 'no')
+        h.send_header('X-Content-Type-Options', 'nosniff')
+        h.send_header('Connection', 'close')
+        h.end_headers()
+        h.close_connection = True
+        h.wfile.write((srv.pack({'type': 'done', **res_cached}) + '\n').encode())
+        h.wfile.flush()
+        return
+
+    def _log_dir(res, el_ms=0, tf_ms=0):
+        u = director.pop_usage() or {'provider': 'vertex', 'model': res.get('model') or 'vertex', 'key_label': 'vertex'}
+        try:
+            with srv.db() as c:
+                cost = usage_ledger.record(c, action='plan_video', visitor=dir_vis, client_ip=req_ip, elapsed_ms=el_ms, ttft_ms=tf_ms, **u)
+                if ck:
+                    usage_ledger.cache_put(c, ck, 'plan_video', res, est_saved_usd=cost, ttl=srv.PROMPT_CACHE_TTL)
+        except Exception:
+            pass
+
+    if h.headers.get('Accept') != 'application/x-ndjson':
+        director.pop_usage()
+        res = director.plan(d, srv.KEYS, srv.fail)
+        _log_dir(res, int((time.monotonic() - t_dir) * 1000))
+        return h.send(200, res)
+
+    start = t_dir
+    first = None
+    started = False
+
+    def event(obj):
+        nonlocal started
+        if not started:
+            h.send_response(200)
+            h.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+            h.send_header('Cache-Control', 'no-store')
+            h.send_header('X-Accel-Buffering', 'no')
+            h.send_header('X-Content-Type-Options', 'nosniff')
+            h.send_header('Connection', 'close')
+            h.end_headers()
+            started = True
+            h.close_connection = True
+        h.wfile.write((srv.pack(obj) + '\n').encode())
+        h.wfile.flush()
+
+    def preview(parts):
+        nonlocal first
+        if first is None:
+            first = round(time.monotonic() - start, 3)
+        event({'type': 'preview', 'parts': parts})
+
+    try:
+        director.pop_usage()
+        result = director.plan(d, srv.KEYS, srv.fail, preview)
+        elapsed = round(time.monotonic() - start, 3)
+        _log_dir(result, int(elapsed * 1000), int(first * 1000) if first is not None else 0)
+        event({'type': 'done', **result})
+        print('director model=%s first_s=%s total_s=%s shots=%d' % (result['model'], first, elapsed, len(result['shots'])), flush=True)
+    except (ConnectionResetError, BrokenPipeError):
+        pass
+    except Exception as e:
+        if not started:
+            raise
+        event({'type': 'error', 'error': str(e) if isinstance(e, srv.Problem) else '分镜输出中断，请重试。'})
+
+
+def handle_inspire(h, p, d, srv):
+    if p == '/api/inspire/prompts':
+        req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
+        with srv.db() as c:
+            try:
+                visitor = h.visitor(c)
+            except srv.Problem:
+                visitor = None
+            vis_log = visitor if visitor else None
+            if visitor is not None:
+                srv._throttle(c, 'inspire', req_ip, srv.MAX_IP_DIRECTOR * 3, '本小时操作较多，请稍后再试。')
+        import inspire_fast
+        out, u = inspire_fast.expand_prompts(d, srv.KEYS, srv.fail)
+        if u:
+            try:
+                with srv.db() as c:
+                    usage_ledger.record(c, action='inspire_prompts', visitor=vis_log, client_ip=req_ip, **u)
+            except Exception:
+                pass
+        return h.send(200, out)
+
+    t_insp = time.monotonic()
+    req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
+    with srv.db() as c:
+        try:
+            visitor = h.visitor(c)
+        except srv.Problem:
+            visitor = '__anon__'
+        if visitor is not None:
+            srv._throttle(c, 'inspire', req_ip, srv.MAX_IP_INSPIRE, '本小时创意发散次数较多，请稍后再试。')
+        raw_refs = d.get('refs') if isinstance(d.get('refs'), list) else []
+        if any(not srv._ref_allowed(c, srv.s(x, 32), None if visitor is None else visitor) for x in raw_refs[:4] if srv.s(x, 32)):
+            srv.fail(400, '参考图无效或已过期，请重新上传')
+    vis_log = None if visitor in (None, '__anon__') else visitor
+    ck = srv._prompt_cache_key('inspire', d, srv.DATA)
+    hit = None
+    if ck:
+        with srv.db() as c:
+            hit = usage_ledger.cache_get(c, ck)
+    if hit is not None:
+        res_cached, est_saved = hit
+        el_ms = max(1, int((time.monotonic() - t_insp) * 1000))
+        try:
+            with srv.db() as c:
+                usage_ledger.record(
+                    c,
+                    action='inspire',
+                    provider='cache',
+                    model='prompt_cache',
+                    key_label='sqlite',
+                    visitor=vis_log,
+                    client_ip=req_ip,
+                    cost_usd=0.0,
+                    saved_usd=est_saved,
+                    elapsed_ms=el_ms,
+                    ttft_ms=el_ms,
+                )
+        except Exception:
+            pass
+        if h.headers.get('Accept') != 'application/x-ndjson':
+            return h.send(200, res_cached)
+        h.send_response(200)
+        h.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+        h.send_header('Cache-Control', 'no-store')
+        h.send_header('X-Accel-Buffering', 'no')
+        h.send_header('X-Content-Type-Options', 'nosniff')
+        h.send_header('Connection', 'close')
+        h.end_headers()
+        h.close_connection = True
+        h.wfile.write((srv.pack({'type': 'done', 'data': res_cached}) + '\n').encode())
+        h.wfile.flush()
+        return
+
+    def _log_inspire(res, el_ms=0, tf_ms=0, part_ms=0):
+        u = director.pop_usage() or {'provider': 'vertex', 'model': 'gemini-3.8-flash', 'key_label': 'vertex'}
+        try:
+            with srv.db() as c:
+                cost = usage_ledger.record(c, action='inspire', visitor=vis_log, client_ip=req_ip, elapsed_ms=el_ms, ttft_ms=tf_ms, **u)
+                if ck:
+                    usage_ledger.cache_put(c, ck, 'inspire', res, est_saved_usd=cost, ttl=srv.PROMPT_CACHE_TTL)
+        except Exception:
+            pass
+        print('inspire model=%s ttft_ms=%d partial_ms=%d total_ms=%d' % (u.get('model'), tf_ms, part_ms, el_ms), flush=True)
+
+    if h.headers.get('Accept') != 'application/x-ndjson':
+        director.pop_usage()
+        res = director.inspire(d, srv.KEYS, srv.fail, data=srv.DATA)
+        _log_inspire(res, int((time.monotonic() - t_insp) * 1000))
+        return h.send(200, res)
+    import inspire_fast
+    inspire_fast.stream_inspire(
+        h, d, srv.KEYS, srv.DATA, srv.db, srv.fail, srv.pack, srv.Problem, _log_inspire, vis_log, req_ip, t_insp,
+        cache_key=ck, cache_ttl=srv.PROMPT_CACHE_TTL,
+    )
+
+
+def handle_auth_admin(h, p, qs, d, cookie_attr, srv):
+    if p == '/api/activate' and h.command == 'POST':
+        raw = srv.s(d.get('token'), 180)
+        with srv.db() as c:
+            c.execute('DELETE FROM activations WHERE expiry<=?', (srv.now(),))
+            if not c.execute('DELETE FROM activations WHERE digest=? AND expiry>?', (srv.digest(raw), srv.now())).rowcount:
+                srv.fail(410, '激活链接已用过或已过期，请在已连接设备上创建新链接')
+            tok = secrets.token_urlsafe(36)
+            c.execute('DELETE FROM sessions WHERE expiry<?', (srv.now(),))
+            c.execute('INSERT INTO sessions VALUES(?,?)', (srv.digest(tok), srv.now() + 180 * 86400))
+        h.send(200, {'ok': True}, hdr={'Set-Cookie': f'h3_sid={tok}; Max-Age=15552000' + cookie_attr})
+        return True
+    if p == '/api/login' and h.command == 'POST':
+        ip = h.headers.get('X-Real-IP', '') or h.client_address[0]
+        bucket = srv.now() // 600
+        uname = srv.s(d.get('username'), 80)
+        pwd = srv.s(d.get('password'), 256)
+        with srv.db() as c:
+            row = c.execute('SELECT * FROM throttles WHERE ip=?', (ip,)).fetchone()
+            if row and row['minute'] == bucket and row['n'] >= 10:
+                srv.fail(429, '尝试过多，请稍后再试')
+            ok = usage_ledger.verify_admin(srv.KEYS, uname, pwd)
+            if not ok:
+                c.execute(
+                    'INSERT INTO throttles VALUES(?,?,1) ON CONFLICT(ip) DO UPDATE SET minute=excluded.minute,n=CASE WHEN minute=excluded.minute THEN n+1 ELSE 1 END',
+                    (ip, bucket),
+                )
+            else:
+                tok = secrets.token_urlsafe(36)
+                c.execute('DELETE FROM sessions WHERE expiry<?', (srv.now(),))
+                c.execute('INSERT INTO sessions VALUES(?,?)', (srv.digest(tok), srv.now() + 30 * 86400))
+        if not ok:
+            srv.fail(401, '账号或密码不正确' if uname else '口令不正确')
+        h.send(200, {'ok': True}, hdr={'Set-Cookie': f'h3_sid={tok}; Max-Age=2592000' + cookie_attr})
+        return True
+    if p in ('/api/admin/me', '/api/admin/usage', '/api/admin/usage.csv') and h.command == 'GET':
+        with srv.db() as c:
+            h.session(c)
+            if p == '/api/admin/me':
+                h.send(200, {'ok': True, 'role': 'owner'})
+                return True
+            raw_days = (qs.get('days') or ['7'])[0]
+            days = int(raw_days) if raw_days.isdigit() else 7
+            day_q = srv.s((qs.get('day') or [''])[0], 20) or None
+            actor_q = srv.s((qs.get('actor') or [''])[0], 120) or None
+            if p == '/api/admin/usage.csv':
+                blob = usage_ledger.export_csv(c, days=days, day=day_q, actor=actor_q)
+                fname = f'yingshi-usage-{day_q or (str(days) + "d" if days else "all")}.csv'
+                h.send(200, blob, 'text/csv; charset=utf-8', {'Content-Disposition': f'attachment; filename="{fname}"'})
+                return True
+            out = {**usage_ledger.summary(c, days=days, day=day_q, actor=actor_q), 'flow': srv.flow_state(c, public=False)}
+        h.send(200, out)
+        return True
+    return False
