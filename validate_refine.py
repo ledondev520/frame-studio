@@ -300,12 +300,59 @@ def run():
             with server.ro_db() as roc:
                 r_int = roc.execute("SELECT * FROM jobs WHERE id=?", (old_id_hex,)).fetchone()
                 j_int = server.jobrow(r_int, internal=True)
-                assert j_int["shots"][0]["prompt"] == "HUGE_ENGLISH_VIDEO_PROMPT", j_int["shots"]
+                assert j_int["shots"][0]["prompt"] == "HUGE_ENGLISH_VIDEO_PROMPT", j_int
+
+            # 7. Soft archive & restore + X-Accel-Redirect zero-copy local media/thumbs + static bundler (clean72)
+            # Visitor B cannot archive Visitor A's job
+            code_ab, _ = req(port, "POST", "/api/jobs/archive", {"id": "newvid1", "archived": True}, hdr_b)
+            assert code_ab == 404, code_ab
+            # Running/queued active job cannot be archived
+            code_aq, _ = req(port, "POST", "/api/jobs/archive", {"id": "expjob1", "archived": True}, hdr_a)
+            assert code_aq == 409, code_aq
+            # Visitor A archives newvid1 -> disappears from /api/state, shows in archived_count & /api/jobs/archived
+            code_a1, raw_a1 = req(port, "POST", "/api/jobs/archive", {"id": "newvid1", "archived": True}, hdr_a)
+            assert code_a1 == 200 and json.loads(raw_a1).get("archived") is True, (code_a1, raw_a1)
+            code_st2, raw_st2 = req(port, "GET", "/api/state", headers=hdr_a)
+            st2_obj = json.loads(raw_st2)
+            assert st2_obj["archived_count"] == 1 and all(x["id"] != "newvid1" for x in st2_obj["jobs"]), st2_obj["archived_count"]
+            code_al, raw_al = req(port, "GET", "/api/jobs/archived", headers=hdr_a)
+            assert code_al == 200 and [x["id"] for x in json.loads(raw_al)["jobs"]] == ["newvid1"], raw_al
+            # Restore newvid1 -> returns to /api/state, archived_count drops to 0
+            code_a0, _ = req(port, "POST", "/api/jobs/archive", {"id": "newvid1", "archived": False}, hdr_a)
+            assert code_a0 == 200, code_a0
+            code_st3, raw_st3 = req(port, "GET", "/api/state", headers=hdr_a)
+            st3_obj = json.loads(raw_st3)
+            assert st3_obj["archived_count"] == 0 and any(x["id"] == "newvid1" for x in st3_obj["jobs"])
+
+            # Local X-Accel-Redirect zero-copy path returns internal /_h3_local/... header with 0 body
+            conn_acc = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn_acc.request("GET", "/api/media/clipA", headers={**hdr_a, "X-H3-Accel-Local": "1"})
+            resp_acc = conn_acc.getresponse()
+            body_acc = resp_acc.read()
+            conn_acc.close()
+            assert resp_acc.status == 200 and resp_acc.getheader("X-Accel-Redirect") == "/_h3_local/media/clipA.mp4" and body_acc == b"", (resp_acc.status, resp_acc.getheader("X-Accel-Redirect"), len(body_acc))
         finally:
             srv.shutdown()
             srv.server_close()
 
-    print("PASS validate_refine: universal 2K/4K GPU upscale, prewarm, last-frame grab, lossless stitch, Route A remaster, isolation, clean71 perf")
+    # 8. Release static bundler & level-9 gzip pre-compressor check (in isolated temp copy)
+    import deploy.bundle_static as bundle_static
+    with tempfile.TemporaryDirectory(prefix="feimu-bundle-") as btd:
+        broot = Path(btd)
+        src_root = Path(__file__).resolve().parent
+        (broot / "css").mkdir()
+        (broot / "js").mkdir()
+        for f in ("index.html", "app.js", "theme.js"):
+            (broot / f).write_bytes((src_root / f).read_bytes())
+        for sub in ("css", "js"):
+            for fp in (src_root / sub).glob(f"*.{sub}"):
+                (broot / sub / fp.name).write_bytes(fp.read_bytes())
+        bundle_static.bundle(broot)
+        b_idx = (broot / "index.html").read_text(encoding="utf-8")
+        assert "css/studio-bundle.css?v=" in b_idx and "js/studio-bundle.js?v=" in b_idx, "bundled index.html"
+        assert (broot / "css" / "studio-bundle.css.gz").is_file() and (broot / "js" / "studio-bundle.js.gz").is_file()
+
+    print("PASS validate_refine: universal 2K/4K GPU upscale, prewarm, last-frame grab, lossless stitch, Route A remaster, isolation, clean71+72")
 
 
 if __name__ == "__main__":

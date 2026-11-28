@@ -87,6 +87,11 @@ document.addEventListener('keydown', e => {
     closeContactInspector();
     return;
   }
+  if (typeof isArchiveModalOpen === 'function' && isArchiveModalOpen()) {
+    e.preventDefault();
+    closeArchiveModal();
+    return;
+  }
   if (typeof isStitchOpen === 'function' && isStitchOpen()) {
     e.preventDefault();
     closeStitchModal();
@@ -374,6 +379,7 @@ $('submit').onclick = async () => {
 async function boot() {
   applyTheme(theme, false);
   applyStaticI18n();
+  if (typeof initJobSearch === 'function') initJobSearch();
   const prefs = readPrefs();
   creationKind = prefs.kind;
   imageAspect = prefs.aspect;

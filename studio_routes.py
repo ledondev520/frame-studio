@@ -728,3 +728,22 @@ def handle_ref_from_job(h, d, cookie_attr, srv):
     with srv.db() as c:
         srv._bind_ref(c, out.get('id'), visitor)
     return h.send(200, out, hdr=extra_hdr)
+
+
+def handle_job_archive(h, d, srv):
+    """Soft-archive or restore a finished/failed/cancelled job without deleting media files."""
+    jid = srv.s(d.get('id'), 100)
+    if not jid:
+        srv.fail(400, '请指定作品编号')
+    archived = 1 if d.get('archived', True) else 0
+    wtok = srv.s(d.get('watch_token'), 64) or h.headers.get('X-H3-Watch-Token', '')
+    watch_ok = srv.valid_watch(jid, wtok)
+    with srv.db() as c:
+        visitor = None if watch_ok else h.visitor(c)
+        r = c.execute('SELECT id, visitor, state FROM jobs WHERE id=?', (jid,)).fetchone()
+        if not r or (not watch_ok and visitor and r['visitor'] != visitor):
+            srv.fail(404, '没有此作品任务')
+        if archived and r['state'] in ('planning', 'queued', 'running'):
+            srv.fail(409, '进行中的任务无法归档')
+        c.execute('UPDATE jobs SET archived=?, updated=? WHERE id=?', (archived, srv.now(), jid))
+    return h.send(200, {'ok': True, 'id': jid, 'archived': bool(archived)})

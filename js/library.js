@@ -741,6 +741,8 @@ function buildJobCard(j) {
     secSheetItems.push({ label: L('复制分享链接', 'Copy Share Link'), icon: 'share', onSelect: () => copyShare(null) });
   }
 
+  if (typeof archiveBtnForJob === 'function') { const ab = archiveBtnForJob(j); if (ab) { actions.append(ab); secSheetItems.push({ label: L('归档隐藏（可恢复）', 'Archive (restorable)'), icon: 'archive', onSelect: () => archiveJob(j, true) }); } }
+
   if (secSheetItems.length && typeof openActionSheet === 'function') {
     const moreBtn = tx('button', '', 'actBtn iconOnlyBtn jobMoreBtn');
     moreBtn.type = 'button';
@@ -808,8 +810,9 @@ function renderJobs() {
 
   const isImageView = workKind === 'image';
   const kindJobs = isImageView ? imageJobs : videoJobs;
-  const activeDone = kindJobs.filter(j => !isFailedState(j.state));
-  const failedList = kindJobs.filter(j => isFailedState(j.state));
+  const filteredKind = typeof matchesJobQuery === 'function' && jobSearchQuery.trim() ? kindJobs.filter(matchesJobQuery) : kindJobs;
+  const activeDone = filteredKind.filter(j => !isFailedState(j.state));
+  const failedList = filteredKind.filter(j => isFailedState(j.state));
   updateFilterTabs(activeDone);
 
   const curFilter = filters[workKind] || 'all';
@@ -900,6 +903,7 @@ async function refresh(first = false) {
     showRole(d.role || 'guest');
     const owner = role === 'owner';
     jobTotals = d.job_totals || null;
+    if (typeof archivedCount !== 'undefined') { archivedCount = Number(d.archived_count) || 0; if (typeof syncArchiveEntryBtn === 'function') syncArchiveEntryBtn(); }
     rememberJobs(d.jobs || []);
     jobs = owner ? (d.jobs || []) : await recoverGuestJobs(d.jobs || []);
     if (typeof applyHydratedShots === 'function') applyHydratedShots(jobs);

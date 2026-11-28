@@ -50,6 +50,36 @@ html[data-theme="light"] .jobbar { background: var(--panel); border-color: var(-
   min-width: 0;
 }
 .jobbarRight { margin-left: auto; }
+.jobSearchWrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 8px;
+  transition: background .16s ease, border-color .16s ease;
+}
+.jobSearchWrap[data-open="1"] {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  padding: 1px 4px;
+}
+.jobSearchToggle,
+.jobSearchClear { width: 28px; height: 28px; flex-shrink: 0; }
+.jobSearchInp {
+  width: 148px;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  outline: none;
+  padding: 2px 4px;
+}
+.jobSearchInp::-webkit-search-cancel-button { -webkit-appearance: none; }
+.archiveEntryBtn { display: inline-flex; align-items: center; gap: 4px; padding: 5px 8px; }
+@media (max-width: 560px) {
+  .jobSearchWrap[data-open="1"] { flex: 1 1 160px; }
+  .jobSearchInp { width: 100%; }
+}
 .libSeg > button { padding: 5px 10px; font-size: 12.5px; }
 .libSeg > button[aria-selected="true"] .segCount { color: var(--accent); }
 html[data-theme="light"] .libSeg > button[aria-selected="true"] .segCount { color: var(--ink); }

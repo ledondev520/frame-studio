@@ -113,6 +113,9 @@ echo "[h3-deploy] Running pre-deploy validation checks..."
       [ -f "$js_file" ] && node --check "$js_file" >/dev/null
     done
   fi
+  if [ -f deploy/bundle_static.py ]; then
+    python3 deploy/bundle_static.py "$STAGE_DIR.tmp"
+  fi
 )
 
 rm -rf "$STAGE_DIR"

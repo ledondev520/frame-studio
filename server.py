@@ -97,6 +97,7 @@ def setup():
   cols={r[1] for r in c.execute('PRAGMA table_info(jobs)')}
   if 'total_seconds' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN total_seconds INTEGER')
   if 'queue_at' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN queue_at INTEGER')
+  if 'archived' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
   for k in ('visitor','parent','brief','media_sha','quality','route','director_model','audio_mode','precision','aspect','renderer','engine','note','frame','refs','slug'):
    if k not in cols:c.execute('ALTER TABLE jobs ADD COLUMN '+k+' TEXT')
   c.execute('CREATE INDEX IF NOT EXISTS jobs_visitor_prec_created ON jobs(visitor,precision,created DESC)')
@@ -104,6 +105,7 @@ def setup():
   c.execute('CREATE INDEX IF NOT EXISTS jobs_prec_created ON jobs(precision,created DESC)')
   c.execute('CREATE INDEX IF NOT EXISTS jobs_renderer_state_created ON jobs(renderer,state,created)')
   c.execute('CREATE INDEX IF NOT EXISTS jobs_created_desc ON jobs(created DESC)')
+  c.execute('CREATE INDEX IF NOT EXISTS jobs_arch_created ON jobs(archived,created DESC)')
   # The GPU image path is gone: unfinished image jobs from it are rendered by Flow now.
   c.execute("UPDATE jobs SET renderer='flow' WHERE precision='image-bf16' AND renderer IS NULL AND state IN ('planning','queued','running')")
   c.row_factory=sqlite3.Row
@@ -612,24 +614,37 @@ class Handler(BaseHTTPRequestHandler):
      return self.send(200,{'role':'guest','jobs':[],'topics':[],'draft':None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c,public=True),'now':now()},hdr={'Set-Cookie':f'h3_vid={tok}; Max-Age=15552000'+cookie_attr})
     dr=c.execute('SELECT data FROM drafts WHERE id=1').fetchone();wr=c.execute('SELECT gpu,seen FROM workers ORDER BY seen DESC LIMIT 1').fetchone()
     if visitor is None:
-     img_cnt=c.execute("SELECT COUNT(*) FROM jobs WHERE precision='image-bf16'").fetchone()[0]
-     all_cnt=c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+     img_cnt=c.execute("SELECT COUNT(*) FROM jobs WHERE COALESCE(archived,0)=0 AND precision='image-bf16'").fetchone()[0]
+     all_cnt=c.execute("SELECT COUNT(*) FROM jobs WHERE COALESCE(archived,0)=0").fetchone()[0]
+     arch_cnt=c.execute("SELECT COUNT(*) FROM jobs WHERE COALESCE(archived,0)=1").fetchone()[0]
      totals={'video':all_cnt-img_cnt,'image':img_cnt}
-     vrows=c.execute("SELECT rowid,* FROM jobs WHERE precision IS NULL OR precision!='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200").fetchall()
-     irows=c.execute("SELECT rowid,* FROM jobs WHERE precision='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200").fetchall()
+     vrows=c.execute("SELECT rowid,* FROM jobs WHERE COALESCE(archived,0)=0 AND (precision IS NULL OR precision!='image-bf16') ORDER BY created DESC,rowid DESC LIMIT 200").fetchall()
+     irows=c.execute("SELECT rowid,* FROM jobs WHERE COALESCE(archived,0)=0 AND precision='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200").fetchall()
     else:
-     tot_row=c.execute("SELECT COUNT(*),COALESCE(SUM(CASE WHEN precision='image-bf16' THEN 1 ELSE 0 END),0) FROM jobs WHERE visitor=?",(visitor,)).fetchone()
+     tot_row=c.execute("SELECT COUNT(*),COALESCE(SUM(CASE WHEN precision='image-bf16' THEN 1 ELSE 0 END),0) FROM jobs WHERE visitor=? AND COALESCE(archived,0)=0",(visitor,)).fetchone()
+     arch_cnt=c.execute("SELECT COUNT(*) FROM jobs WHERE visitor=? AND COALESCE(archived,0)=1",(visitor,)).fetchone()[0]
      totals={'video':tot_row[0]-tot_row[1],'image':tot_row[1]}
-     vrows=c.execute("SELECT rowid,* FROM jobs WHERE visitor=? AND (precision IS NULL OR precision!='image-bf16') ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,)).fetchall()
-     irows=c.execute("SELECT rowid,* FROM jobs WHERE visitor=? AND precision='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,)).fetchall()
+     vrows=c.execute("SELECT rowid,* FROM jobs WHERE visitor=? AND COALESCE(archived,0)=0 AND (precision IS NULL OR precision!='image-bf16') ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,)).fetchall()
+     irows=c.execute("SELECT rowid,* FROM jobs WHERE visitor=? AND COALESCE(archived,0)=0 AND precision='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,)).fetchall()
     full_ids={r['id'] for r in (*vrows[:1],*irows[:1])}
     rows=sorted([*vrows,*irows],key=lambda r:(r['created'] or 0,r['rowid']),reverse=True)
     jlist=[jobrow(r,c=c,slim=not (r['id'] in full_ids or r['state'] in ('planning','queued','running'))) for r in rows]
-    out={'role':'guest' if visitor else 'owner','jobs':jlist,'job_totals':totals,'topics':load_topics(c,visitor),'draft':json.loads(dr['data']) if dr and not visitor else None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c,public=bool(visitor)),'now':now()}
+    out={'role':'guest' if visitor else 'owner','jobs':jlist,'job_totals':totals,'archived_count':arch_cnt,'topics':load_topics(c,visitor),'draft':json.loads(dr['data']) if dr and not visitor else None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c,public=bool(visitor)),'now':now()}
    etag=hashlib.sha256(pack({k:v for k,v in out.items() if k!='now'}).encode()).hexdigest()[:20]
    req_etag=s(qs.get('etag',[''])[0],40)
    out={'unchanged':True,'etag':etag,'now':out['now']} if (req_etag and req_etag==etag) else {**out,'etag':etag}
    return self.send(200,out)
+  if p=='/api/jobs/archived' and self.command=='GET':
+   with ro_db() as c:
+    visitor=self.visitor(c)
+    if visitor is None:
+     rows=c.execute("SELECT rowid,* FROM jobs WHERE COALESCE(archived,0)=1 ORDER BY updated DESC,created DESC LIMIT 100").fetchall()
+    else:
+     rows=c.execute("SELECT rowid,* FROM jobs WHERE visitor=? AND COALESCE(archived,0)=1 ORDER BY updated DESC,created DESC LIMIT 100",(visitor,)).fetchall()
+    out={'jobs':[jobrow(r,c=c,slim=True) for r in rows]}
+   return self.send(200,out)
+  if p=='/api/jobs/archive' and self.command=='POST':
+   return studio_routes.handle_job_archive(self,d,sys.modules[__name__])
   mc=re.fullmatch(r'/api/creation/([a-f0-9]{32})',p)
   if mc and self.command=='GET':
    _maybe_cleanup_ro()

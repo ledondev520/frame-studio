@@ -408,11 +408,19 @@ function closeStitchModal() {
   m.hidden = true;
 }
 
-function openStitchModal() {
+let stitchPresetTitle = '';
+
+function openStitchModal(preselectIds = null, presetTitle = '') {
   const readyVideos = jobs.filter(j => jobKind(j) === 'video' && j.state === 'done' && j.media_ready);
   if (readyVideos.length < 2) return;
   const readySet = new Set(readyVideos.map(j => j.id));
-  stitchSelected = stitchSelected.filter(id => readySet.has(id));
+  if (Array.isArray(preselectIds) && preselectIds.length >= 2) {
+    stitchSelected = preselectIds.filter((id, i, arr) => readySet.has(id) && arr.indexOf(id) === i).slice(0, 12);
+    stitchPresetTitle = String(presetTitle || '').trim().slice(0, 100);
+  } else {
+    stitchSelected = stitchSelected.filter(id => readySet.has(id));
+    stitchPresetTitle = '';
+  }
   const modal = ensureStitchModal();
   modal.hidden = false;
   renderStitchModal();
@@ -505,7 +513,9 @@ function renderStitchModal() {
   titleInp.type = 'text';
   titleInp.maxLength = 120;
   titleInp.className = 'stitchTitleInp';
+  titleInp.value = stitchPresetTitle || '';
   titleInp.placeholder = L('可选：成片标题', 'Optional: stitched title');
+  titleInp.oninput = () => { stitchPresetTitle = titleInp.value; };
   const xfLabel = document.createElement('label');
   xfLabel.className = 'stitchXfToggle';
   const xfChk = document.createElement('input');
@@ -655,10 +665,224 @@ function jobCardStructSig(j) {
 }
 
 function shouldSkipFailedDrawer(wrap, failedList) {
-  const fSig = [workKind, lang, ...failedList.map(jobCardStructSig)].join('\x1e');
+  const fSig = [workKind, lang, jobSearchQuery, ...failedList.map(jobCardStructSig)].join('\x1e');
   if (wrap.dataset.failSig === fSig && wrap.firstElementChild) return true;
   wrap.dataset.failSig = fSig;
   return false;
+}
+
+// ---------- Work Library Search & Soft Archive / Restore (clean72) ----------
+let jobSearchQuery = '';
+let archivedCount = 0;
+
+function matchesJobQuery(j) {
+  const q = jobSearchQuery.trim().toLowerCase();
+  if (!q) return true;
+  const hay = [j.brief, j.prompt, j.gpu, j.note, j.quality, j.refine_res, j.aspect, j.id].filter(Boolean).join(' ').toLowerCase();
+  return q.split(/\s+/).every(tok => hay.includes(tok));
+}
+
+function initJobSearch() {
+  const wrap = $('jobSearchWrap');
+  const btn = $('jobSearchBtn');
+  const inp = $('jobSearchInput');
+  const clr = $('jobSearchClear');
+  if (!wrap || !btn || !inp || !clr) return;
+  btn.replaceChildren(svgIcon('search', 14));
+  clr.replaceChildren(svgIcon('x', 13));
+  const setOpen = open => {
+    wrap.dataset.open = open ? '1' : '0';
+    inp.hidden = !open;
+    clr.hidden = !open || !inp.value;
+    if (open) inp.focus();
+  };
+  btn.onclick = () => {
+    const isOpen = wrap.dataset.open === '1';
+    if (isOpen && !inp.value.trim()) setOpen(false);
+    else setOpen(true);
+  };
+  let timer = 0;
+  inp.oninput = () => {
+    jobSearchQuery = inp.value;
+    clr.hidden = !inp.value;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      pages[workKind] = 1;
+      if (typeof renderJobs === 'function') renderJobs();
+    }, 90);
+  };
+  inp.onkeydown = e => {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      jobSearchQuery = '';
+      inp.value = '';
+      setOpen(false);
+      pages[workKind] = 1;
+      if (typeof renderJobs === 'function') renderJobs();
+    }
+  };
+  clr.onclick = () => {
+    jobSearchQuery = '';
+    inp.value = '';
+    clr.hidden = true;
+    pages[workKind] = 1;
+    if (typeof renderJobs === 'function') renderJobs();
+    inp.focus();
+  };
+}
+
+function showUndoToast(text, onUndo, ms = 6000) {
+  let el = $('floatToast');
+  if (!el) {
+    el = tx('div', '', 'floatToast');
+    el.id = 'floatToast';
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+    document.body.append(el);
+  }
+  el.replaceChildren(tx('span', text));
+  if (typeof onUndo === 'function') {
+    const u = tx('button', L('撤销', 'Undo'), 'floatToastUndo');
+    u.type = 'button';
+    u.onclick = () => {
+      el.hidden = true;
+      onUndo();
+    };
+    el.append(u);
+  }
+  el.hidden = false;
+  clearTimeout(floatToastTimer);
+  floatToastTimer = setTimeout(() => { if (el) el.hidden = true; }, ms);
+}
+
+function syncArchiveEntryBtn() {
+  const btn = $('openArchiveBtn');
+  if (!btn) return;
+  const show = archivedCount > 0;
+  btn.hidden = !show;
+  if (show) {
+    btn.replaceChildren(svgIcon('archive', 13), tx('span', String(archivedCount), 'segCount'));
+    const tip = L(`已归档 ${archivedCount} 项（可恢复）`, `${archivedCount} archived (restorable)`);
+    btn.title = tip;
+    btn.setAttribute('aria-label', tip);
+    btn.onclick = () => openArchiveModal();
+  }
+}
+
+function archiveBtnForJob(j) {
+  if (!j || isActiveState(j.state)) return null;
+  const b = tx('button', '', 'actBtn iconOnlyBtn jobSecAct archiveActBtn');
+  b.type = 'button';
+  const tip = L('归档隐藏（可恢复）', 'Archive (restorable)');
+  b.title = tip;
+  b.setAttribute('aria-label', tip);
+  b.append(svgIcon('archive', 14));
+  b.onclick = () => archiveJob(j, true);
+  return b;
+}
+
+async function archiveJob(j, archived = true) {
+  if (!j?.id) return;
+  const tok = j.watch_token || jobToken(j.id);
+  try {
+    await api('jobs/archive', { id: j.id, archived, ...(tok ? { watch_token: tok } : {}) });
+    lastStateEtag = '';
+    if (archived) {
+      jobs = jobs.filter(x => x.id !== j.id);
+      archivedCount = Math.max(0, archivedCount + 1);
+      syncArchiveEntryBtn();
+      renderJobs();
+      showUndoToast(L('已归档隐藏', 'Archived'), () => archiveJob(j, false));
+    } else {
+      archivedCount = Math.max(0, archivedCount - 1);
+      syncArchiveEntryBtn();
+      if (typeof showFloatToast === 'function') showFloatToast(L('已恢复到作品库', 'Restored to library'), 2600);
+      await refresh(false);
+    }
+  } catch (e) {
+    showJobsMsg(formatUserError(e, '归档操作失败，请重试。', 'Archive action failed. Please retry.'));
+  }
+}
+
+function ensureArchiveModal() {
+  let modal = $('archiveModal');
+  if (modal) return modal;
+  modal = document.createElement('div');
+  modal.id = 'archiveModal';
+  modal.className = 'previewModal refineModal archiveModal';
+  modal.setAttribute('role', 'dialog');
+  modal.setAttribute('aria-modal', 'true');
+  modal.setAttribute('aria-labelledby', 'archiveModalHeading');
+  modal.tabIndex = -1;
+  modal.hidden = true;
+  modal.innerHTML = `
+    <div class="previewBackdrop" aria-hidden="true"></div>
+    <div class="previewCard refineCard archiveCard">
+      <div class="playerHead refineHead">
+        <strong id="archiveModalHeading"></strong>
+        <button id="closeArchive" type="button" class="iconCloseBtn"></button>
+      </div>
+      <div id="archiveBody" class="refineBody archiveBody"></div>
+    </div>
+  `;
+  document.body.append(modal);
+  $('closeArchive').append(svgIcon('x', 16));
+  $('closeArchive').onclick = () => closeArchiveModal();
+  modal.addEventListener('click', e => {
+    if (e.target === modal || e.target.classList.contains('previewBackdrop')) closeArchiveModal();
+  });
+  return modal;
+}
+
+function isArchiveModalOpen() {
+  const m = $('archiveModal');
+  return Boolean(m && !m.hidden);
+}
+
+function closeArchiveModal() {
+  const m = $('archiveModal');
+  if (m) m.hidden = true;
+}
+
+async function openArchiveModal() {
+  const modal = ensureArchiveModal();
+  $('archiveModalHeading').textContent = L('已归档作品', 'Archived Works');
+  $('closeArchive').setAttribute('aria-label', L('关闭', 'Close'));
+  const body = $('archiveBody');
+  body.replaceChildren(tx('p', L('加载中…', 'Loading…'), 'statusLine'));
+  modal.hidden = false;
+  modal.focus();
+  try {
+    const r = await api('jobs/archived');
+    const list = Array.isArray(r?.jobs) ? r.jobs : [];
+    archivedCount = list.length;
+    syncArchiveEntryBtn();
+    body.replaceChildren();
+    if (!list.length) {
+      body.append(tx('p', L('暂无归档记录', 'No archived items'), 'statusLine'));
+      return;
+    }
+    const wrap = tx('div', '', 'archiveList');
+    for (const j of list) {
+      const row = tx('div', '', 'archiveRow');
+      const meta = tx('div', '', 'archiveRowMeta');
+      const title = (j.brief || j.prompt || j.id).replace(/\s+/g, ' ').trim();
+      meta.append(tx('strong', title.slice(0, 60)), tx('span', `${jobKind(j) === 'image' ? L('图片', 'Image') : L('视频', 'Video')} · ${stateLabel(j.state)} · ${detailDate(j.created)}`));
+      const btn = tx('button', L('恢复', 'Restore'), 'actBtn');
+      btn.type = 'button';
+      btn.onclick = async () => {
+        btn.disabled = true;
+        await archiveJob(j, false);
+        row.remove();
+        if (!wrap.childElementCount) body.replaceChildren(tx('p', L('已全部恢复', 'All restored'), 'statusLine'));
+      };
+      row.append(meta, btn);
+      wrap.append(row);
+    }
+    body.append(wrap);
+  } catch (e) {
+    body.replaceChildren(tx('p', formatUserError(e, '加载归档失败', 'Could not load archived items'), 'statusLine statusWarn'));
+  }
 }
 
 function patchJobsInPlace(container, pageItems) {

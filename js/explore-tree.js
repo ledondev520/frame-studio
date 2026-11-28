@@ -278,6 +278,24 @@ function patchExploreMediaOnly() {
       });
       vidBtn.textContent = (hasReadyImg && videoEngine !== 'h3') ? L('图生样片', 'Animate Frame') : L('动态样片', 'Video Reel');
     }
+    // Keep direction stitch CTA synced when >=2 ready video clips exist
+    const actsEl = card.querySelector('.angleActions');
+    const readyVids = (dir.videoJobs || []).map(x => findJobById(x.id)).filter(j => j && j.state === 'done' && j.media_ready);
+    let stBtn = actsEl?.querySelector('.dirStitchBtn');
+    if (actsEl && readyVids.length >= 2 && typeof openStitchModal === 'function') {
+      if (!stBtn) {
+        stBtn = iconBtn('film', L(`拼片(${readyVids.length})`, `Stitch (${readyVids.length})`), 'actBtn dirStitchBtn', 13);
+        stBtn.title = L('按顺序拼接此方向的视频片段', 'Stitch ready clips from this direction');
+        const moreEl = actsEl.querySelector('.angleMoreBtn');
+        if (moreEl) actsEl.insertBefore(stBtn, moreEl);
+        else actsEl.append(stBtn);
+      } else {
+        setIconLabel(stBtn, 'film', L(`拼片(${readyVids.length})`, `Stitch (${readyVids.length})`), 13);
+      }
+      stBtn.onclick = () => openStitchModal(readyVids.map(x => x.id), dir.title);
+    } else if (stBtn) {
+      stBtn.remove();
+    }
   }
   if (typeof renderContactSheet === 'function' && exploreView === 'sheet') {
     renderContactSheet(true);
@@ -454,6 +472,13 @@ function buildAngleCard(dir, childCount) {
   branchBtn.onclick = toggleSteer;
 
   acts.append(imgBtn, vidBtn, branchBtn);
+  const readyDirVids = (dir.videoJobs || []).map(x => findJobById(x.id)).filter(j => j && j.state === 'done' && j.media_ready);
+  if (readyDirVids.length >= 2 && typeof openStitchModal === 'function') {
+    const dirStitchBtn = iconBtn('film', L(`拼片(${readyDirVids.length})`, `Stitch (${readyDirVids.length})`), 'actBtn dirStitchBtn', 13);
+    dirStitchBtn.title = L('按顺序拼接此方向的视频片段', 'Stitch ready clips from this direction');
+    dirStitchBtn.onclick = () => openStitchModal(readyDirVids.map(x => x.id), dir.title);
+    acts.append(dirStitchBtn);
+  }
   if (typeof openActionSheet === 'function') {
     const moreBtn = tx('button', '', 'actBtn iconOnlyBtn angleMoreBtn');
     moreBtn.type = 'button';

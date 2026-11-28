@@ -7,29 +7,29 @@
   <meta name="theme-color" content="#111311" media="(prefers-color-scheme: dark)">
   <meta name="description" content="飞幕 · 商业创意发散与影像生成工作台">
   <title>飞幕</title>
-  <link rel="icon" type="image/png" href="logo.png?v=clean71">
-  <link rel="apple-touch-icon" href="logo.png?v=clean71">
-  <script src="theme.js?v=clean71"></script>
-  <link rel="stylesheet" href="css/base.css?v=clean71">
-  <link rel="stylesheet" href="css/controls.css?v=clean71">
-  <link rel="stylesheet" href="css/composer.css?v=clean71">
-  <link rel="stylesheet" href="css/explore.css?v=clean71">
-  <link rel="stylesheet" href="css/library.css?v=clean71">
-  <link rel="stylesheet" href="css/overlays.css?v=clean71">
-  <link rel="stylesheet" href="css/refine.css?v=clean71">
-  <link rel="stylesheet" href="css/sheet.css?v=clean71">
-  <script src="js/core.js?v=clean71" defer></script>
-  <script src="js/ui-chrome.js?v=clean71" defer></script>
-  <script src="js/status.js?v=clean71" defer></script>
-  <script src="js/composer.js?v=clean71" defer></script>
-  <script src="js/explore-stream.js?v=clean71" defer></script>
-  <script src="js/explore-tree.js?v=clean71" defer></script>
-  <script src="js/explore-sheet.js?v=clean71" defer></script>
-  <script src="js/export.js?v=clean71" defer></script>
-  <script src="js/refine.js?v=clean71" defer></script>
-  <script src="js/library.js?v=clean71" defer></script>
-  <script src="js/preview.js?v=clean71" defer></script>
-  <script src="app.js?v=clean71" defer></script>
+  <link rel="icon" type="image/png" href="logo.png?v=clean72">
+  <link rel="apple-touch-icon" href="logo.png?v=clean72">
+  <script src="theme.js?v=clean72"></script>
+  <link rel="stylesheet" href="css/base.css?v=clean72">
+  <link rel="stylesheet" href="css/controls.css?v=clean72">
+  <link rel="stylesheet" href="css/composer.css?v=clean72">
+  <link rel="stylesheet" href="css/explore.css?v=clean72">
+  <link rel="stylesheet" href="css/library.css?v=clean72">
+  <link rel="stylesheet" href="css/overlays.css?v=clean72">
+  <link rel="stylesheet" href="css/refine.css?v=clean72">
+  <link rel="stylesheet" href="css/sheet.css?v=clean72">
+  <script src="js/core.js?v=clean72" defer></script>
+  <script src="js/ui-chrome.js?v=clean72" defer></script>
+  <script src="js/status.js?v=clean72" defer></script>
+  <script src="js/composer.js?v=clean72" defer></script>
+  <script src="js/explore-stream.js?v=clean72" defer></script>
+  <script src="js/explore-tree.js?v=clean72" defer></script>
+  <script src="js/explore-sheet.js?v=clean72" defer></script>
+  <script src="js/export.js?v=clean72" defer></script>
+  <script src="js/refine.js?v=clean72" defer></script>
+  <script src="js/library.js?v=clean72" defer></script>
+  <script src="js/preview.js?v=clean72" defer></script>
+  <script src="app.js?v=clean72" defer></script>
 </head>
 <body>
   <header class="top">
@@ -39,7 +39,7 @@
       </button>
       <div class="brand">
         <span class="brandLogoWrap" aria-hidden="true">
-          <img class="brandLogo brandLogoNight" src="logo.png?v=clean71" width="30" height="30" alt="">
+          <img class="brandLogo brandLogoNight" src="logo.png?v=clean72" width="30" height="30" alt="">
           <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="30" height="30" fill="none">
             <defs>
               <radialGradient id="sproutSunGlow" cx="50%" cy="50%" r="50%">
@@ -103,7 +103,7 @@
     <div class="navDrawerHead">
       <div class="brand">
         <span class="drawerLogoWrap" aria-hidden="true">
-          <img class="brandLogo brandLogoNight" src="logo.png?v=clean71" width="26" height="26" alt="">
+          <img class="brandLogo brandLogoNight" src="logo.png?v=clean72" width="26" height="26" alt="">
           <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="26" height="26" fill="none">
             <defs>
               <radialGradient id="drawerSunGlow" cx="50%" cy="50%" r="50%">
@@ -392,6 +392,12 @@
             </div>
           </div>
           <div class="jobbarRight">
+            <div id="jobSearchWrap" class="jobSearchWrap" data-open="0">
+              <button id="jobSearchBtn" type="button" class="iconCloseBtn jobSearchToggle" aria-label="搜索作品" title="搜索作品"></button>
+              <input id="jobSearchInput" type="search" class="jobSearchInp" placeholder="搜索作品…" aria-label="搜索作品" hidden>
+              <button id="jobSearchClear" type="button" class="iconCloseBtn jobSearchClear" aria-label="清空搜索" hidden></button>
+            </div>
+            <button id="openArchiveBtn" type="button" class="ghostBtn compactBtn archiveEntryBtn" hidden></button>
             <button id="openStitchBtn" type="button" class="ghostBtn compactBtn stitchEntryBtn" hidden></button>
             <div id="topPager" class="topPager" hidden></div>
           </div>

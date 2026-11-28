@@ -6,6 +6,31 @@
   flex-direction: column;
   overflow: hidden;
 }
+.archiveList { display: flex; flex-direction: column; gap: 8px; }
+.archiveRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.archiveRowMeta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.archiveRowMeta strong { font-size: 13px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.archiveRowMeta span { font-size: 11.5px; color: var(--muted); }
+.floatToastUndo {
+  margin-left: 10px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
 .refineHead {
   padding: 16px 20px;
   border-bottom: 1px solid var(--line);

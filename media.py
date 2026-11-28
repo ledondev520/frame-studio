@@ -580,6 +580,29 @@ def serve_bundle(h,jids,tokens,data,db,fail,valid_watch,keys=None):
   if tmp:tmp.unlink(missing_ok=True)
   BUNDLE_SLOTS.release()
 
+def _serve_local_accel(h,data,target,ctype,etag,cc,download_name=None):
+ if h.headers.get('X-H3-Accel-Local')!='1':return False
+ try:
+  rp=target.resolve()
+  rel=rp.relative_to(data.resolve()).as_posix()
+ except Exception:return False
+ if not rel.startswith(('media/','previews/')) or '..' in rel or not re.fullmatch(r'(?:media|previews)/[A-Za-z0-9._-]+',rel):return False
+ try:
+  st=rp.stat()
+  if not (st.st_mode&0o040):
+   os.chmod(rp,0o640)
+   st=rp.stat()
+  if not (st.st_mode&0o040) or st.st_gid!=rp.parent.stat().st_gid:return False
+ except OSError:return False
+ h.send_response(200)
+ h.send_header('X-Accel-Redirect','/_h3_local/'+rel)
+ h.send_header('Content-Type',ctype);h.send_header('ETag',etag);h.send_header('Cache-Control',cc)
+ h.send_header('Accept-Ranges','bytes');h.send_header('X-Content-Type-Options','nosniff');h.send_header('Cross-Origin-Resource-Policy','same-origin')
+ if download_name:h.send_header('Content-Disposition',f'attachment; filename="{download_name}"')
+ h.send_header('Content-Length','0')
+ h.end_headers()
+ return True
+
 def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False,ver='',keys=None):
  with db() as c:
   visitor=None if watch_ok else h.visitor(c)
@@ -608,6 +631,9 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False,ver='',
    dl_name=download_name(r) if download else None
    if _serve_gcs(h,obj,bucket=b,keys=keys,download_name=dl_name,cc=cc):return
    gcs_store.download_to(obj,target,bucket=b,keys=keys)
+ ctype='image/png' if is_img else 'video/mp4'
+ dl_name=download_name(r) if download else None
+ if _serve_local_accel(h,data,target,ctype,etag,cc,download_name=dl_name):return
  with open(target,'rb') as f:
   size=os.fstat(f.fileno()).st_size;first,last=0,size-1;partial=False
   ifr=h.headers.get('If-Range')
@@ -661,6 +687,7 @@ def serve_thumb(h,jid,data,db,fail,watch_ok=False,size='sm',ver='',keys=None):
   else:
    fail(404,'封面尚未就绪')
  if gcs_store.enabled(keys):GCS_SYNC_WAKE.set()
+ if _serve_local_accel(h,data,target,ctype,etag,cc):return
  blob=target.read_bytes()
  h.send_response(200)
  h.send_header('Content-Type',ctype);h.send_header('Content-Length',str(len(blob)));h.send_header('ETag',etag)
@@ -689,6 +716,7 @@ def serve_strip(h,jid,data,db,fail,watch_ok=False,ver='',keys=None):
  if not target.is_file():target=make_strip(data,r)
  if target is None:fail(404,'关键帧速览尚未就绪')
  if gcs_store.enabled(keys):GCS_SYNC_WAKE.set()
+ if _serve_local_accel(h,data,target,'image/jpeg',etag,cc):return
  blob=target.read_bytes()
  h.send_response(200)
  h.send_header('Content-Type','image/jpeg');h.send_header('Content-Length',str(len(blob)));h.send_header('ETag',etag)
