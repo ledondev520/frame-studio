@@ -336,11 +336,17 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
             _note_api_ok('video')
             used_prov = uinfo.get('provider') or 'gemini'
             used_name = uinfo.get('renderer_name') or (videoapi.VERTEX_NAME if used_prov == 'vertex' else videoapi.NAME)
+            fb_note = f'Vertex AI 回退 {videoapi.NAME}' if uinfo.get('vertex_fallback') else ''
             with server.db() as c:
-                c.execute("UPDATE jobs SET gpu=? WHERE id=? AND lease=? AND state='running'", (used_name, job['id'], job['lease']))
+                c.execute(
+                    "UPDATE jobs SET gpu=?,note=CASE WHEN ?='' THEN note ELSE COALESCE(REPLACE(note,'Vertex AI 视频极速生成','Gemini API 视频极速生成')||char(10),'')||? END WHERE id=? AND lease=? AND state='running'",
+                    (used_name, fb_note, fb_note, job['id'], job['lease']),
+                )
+            el_ms = int((time.monotonic() - t_vid) * 1000)
+            print(f'video-api done job={job["id"][:8]} shot={ix} prov={used_prov} key={uinfo.get("key_label") or "primary"} dur={el_ms / 1000:.1f}s', flush=True)
             _record_usage(job, action='render_video', provider=used_prov, model=uinfo.get('model') or videoapi.MODEL,
                           key_label=uinfo.get('key_label') or 'primary', duration_sec=clip_len(shot['seconds']),
-                          elapsed_ms=int((time.monotonic() - t_vid) * 1000))
+                          elapsed_ms=el_ms)
         except imgapi.Failed as exc:
             if exc.code in (400, 401, 403, 404, 429, 500, 502, 503):
                 # Confirmed rejected before generation/billing: free the reservation so Flow or a later retry can run this shot.
@@ -711,9 +717,12 @@ def gpu_ok(job):
 def work(job, profile=None, home=None, force_api=False, overflow_reason='', slot=None):
     eng = job_engine(job)
     video = gpu_ok(job) and eng == 'auto'
+    t_job = time.monotonic()
+    kind = 'image' if job['precision'] == 'image-bf16' else 'video'
     try:
         process(job, profile=profile, home=home, force_api=force_api, overflow_reason=overflow_reason)
         with _api_state_lock: _rate_retries.pop(job['id'], None)
+        print(f'flow job done id={job["id"][:8]} kind={kind} slot={profile or ("api" if force_api else PROFILE)} dur={time.monotonic() - t_job:.1f}s', flush=True)
     except LeaseLost:
         print('lease lost', job['id'], flush=True)
     except ClipDeliveryError as e:

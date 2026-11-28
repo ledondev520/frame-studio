@@ -362,8 +362,6 @@ def plan(d, keys, fail, emit=None):
         '同一首配乐跨段保持速度、乐器与节拍；无音乐/仅环境声要求优先。'
         '中文分镜与英文多模态描述均不限制字数和词数，请按叙事与画面张力充分展开、持续增补丰富细节，保留画幅、声音与人物约束。')
     if flow:instructions+=FLOW_RULES
-    if sep and dyn_ctx.strip():
-        instructions+=sep+dyn_ctx
     payload={'创意':brief,'总秒数':total,'参考时长':suggested}
     req_aspect=str(d.get('aspect') or 'landscape').strip().lower()
     if req_aspect=='portrait':
@@ -375,7 +373,10 @@ def plan(d, keys, fail, emit=None):
     if d.get('avoid'):
         payload['同创意焕新要求']='用户点击重试希望用同一核心创意生成全新一版。请在忠实保留用户主体与核心设定前提下，更换全新的构图视角、运镜切入点、场景调度与提示词细节，避免复刻此前版本。'
         payload['此前已生成版本摘要']=d['avoid']
-    base_parts=[{'text':json.dumps(payload,ensure_ascii=False)}]
+    base_parts=[]
+    if sep and dyn_ctx.strip():
+        base_parts.append({'text':(sep+dyn_ctx).strip()})
+    base_parts.append({'text':json.dumps(payload,ensure_ascii=False)})
     gen_cfg={'responseMimeType':'application/json','responseSchema':{'type':'ARRAY','items':{'type':'STRING'},'minItems':3,'maxItems':14},'thinkingConfig':{'thinkingLevel':'MEDIUM'},'maxOutputTokens':16384}
     if d.get('avoid'):gen_cfg['temperature']=0.95
     body={'systemInstruction':{'parts':[{'text':instructions}]},'contents':[{'role':'user','parts':list(base_parts)}],

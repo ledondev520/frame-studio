@@ -69,6 +69,7 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
     payload = json.dumps(body).encode()
 
     vresp = None
+    vertex_fb = ''
     if has_vertex:
         proj = imgapi.vertex_project()
         submitted = False
@@ -85,10 +86,14 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
                         'duration_sec': int(seconds), 'renderer_name': VERTEX_NAME}
             if not (keys and isinstance(vresp, dict) and vresp.get('status') in ('failed', 'cancelled')):
                 raise imgapi.Failed(_fail_msg('Vertex AI 未交付有效 MP4', vresp))
+            vertex_fb = _fail_msg('Vertex AI 失败', vresp)
+            print('videoapi vertex->gemini fallback:', vertex_fb, flush=True)
         except imgapi.Failed as exc:
             # Fall back to Gemini Developer API only when rejected pre-charge (or token mint failed before POST).
             if not (keys and (not submitted or exc.code in (400, 401, 403, 404, 429, 500, 502, 503))):
                 raise
+            vertex_fb = imgapi.scrub(f'HTTP {exc.code}: {exc}')[:140]
+            print('videoapi vertex->gemini fallback:', vertex_fb, flush=True)
 
     if not keys:
         raise imgapi.Failed(_fail_msg('Vertex AI 未交付有效 MP4', vresp))
@@ -106,6 +111,9 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
                 continue
             raise
     if _extract_mp4(response, out):
-        return {'provider': 'gemini', 'model': MODEL, 'key_label': used_label,
-                'duration_sec': int(seconds), 'renderer_name': NAME}
+        out_meta = {'provider': 'gemini', 'model': MODEL, 'key_label': used_label,
+                    'duration_sec': int(seconds), 'renderer_name': NAME}
+        if vertex_fb:
+            out_meta['vertex_fallback'] = vertex_fb
+        return out_meta
     raise imgapi.Failed(_fail_msg('Gemini API 未交付有效 MP4', response))

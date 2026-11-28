@@ -157,7 +157,7 @@ def run():
                 assert [l for l, _ in imgapi.sticky_gemini_keys()] == ['key2', 'primary']
                 imgapi._gemini_cool.clear()
 
-            # Cancelled 6-way race branches record partial SSE usageMetadata (or input estimate) as inspire_hedge without inflating inspires count.
+            # Cancelled 4-way race branch (1 call per key on 4-key pool) records partial SSE usageMetadata as inspire_hedge without inflating inspires count.
             import io, time as _t
             n_idx = [0]
             n_lock = threading.Lock()
@@ -188,13 +188,11 @@ def run():
                     ev = {'candidates': [{'finishReason': 'STOP', 'content': {'parts': [{'text': raw}]}}],
                           'usageMetadata': {'promptTokenCount': 700, 'candidatesTokenCount': 250, 'thoughtsTokenCount': 1000}}
                     return _FakeResp([b'data: ' + json.dumps(ev, ensure_ascii=False).encode() + b'\n\n'], delay=0.06)
-                # Losers: idx=3,4 emit partial thought chunk with real usageMetadata before being cancelled; idx=5 stalls pre-chunk.
-                if idx < 5:
-                    ev_t = {'candidates': [{'content': {'parts': [{'text': '思考中', 'thought': True}]}}],
-                            'usageMetadata': {'promptTokenCount': 700, 'thoughtsTokenCount': 1200}}
-                    line = b'data: ' + json.dumps(ev_t, ensure_ascii=False).encode() + b'\n\n'
-                    return _FakeResp([line] + [line] * 20, delay=0.025)
-                return _FakeResp([b'data: {"candidates":[{"content":{"parts":[{"text":"late","thought":true}]}}]}\n\n'] * 20, delay=0.25)
+                # Loser idx=3 emits partial thought chunk with real usageMetadata before being cancelled.
+                ev_t = {'candidates': [{'content': {'parts': [{'text': '思考中', 'thought': True}]}}],
+                        'usageMetadata': {'promptTokenCount': 700, 'thoughtsTokenCount': 1200}}
+                line = b'data: ' + json.dumps(ev_t, ensure_ascii=False).encode() + b'\n\n'
+                return _FakeResp([line] + [line] * 20, delay=0.025)
             class _H:
                 def __init__(self): self.wfile = io.BytesIO(); self.close_connection = False
                 def send_response(self, c): pass
@@ -210,10 +208,9 @@ def run():
                 h_rows = c.execute("SELECT input_tokens, output_tokens, cost_usd FROM usage_events WHERE client_ip='198.51.100.77' AND action='inspire_hedge'").fetchall()
                 w_rows = c.execute("SELECT cost_usd FROM usage_events WHERE client_ip='198.51.100.77' AND action='inspire'").fetchall()
                 s_rec = next(x for x in ul.summary(c, days=7)['by_actor'] if x['actor'] == '198.51.100.77')
-            assert len(w_rows) == 3 and len(h_rows) == 3, (len(w_rows), len(h_rows))
-            assert sum(1 for r in h_rows if r['output_tokens'] == 1200 and r['input_tokens'] == 700) >= 2, [dict(r) for r in h_rows]
-            assert all(r['input_tokens'] > 0 and r['cost_usd'] > 0 for r in h_rows), [dict(r) for r in h_rows]
-            assert s_rec['inspires'] == 3 and s_rec['cost_usd'] > sum(r['cost_usd'] for r in w_rows) + 0.035, s_rec
+            assert len(w_rows) == 3 and len(h_rows) == 1, (len(w_rows), len(h_rows))
+            assert h_rows[0]['output_tokens'] == 1200 and h_rows[0]['input_tokens'] == 700 and h_rows[0]['cost_usd'] > 0, dict(h_rows[0])
+            assert s_rec['inspires'] == 3 and s_rec['cost_usd'] > sum(r['cost_usd'] for r in w_rows) + 0.015, s_rec
         finally:
             http.shutdown()
             http.server_close()

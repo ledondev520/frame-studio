@@ -496,6 +496,8 @@ class Handler(BaseHTTPRequestHandler):
     cc='public, max-age=31536000, immutable' if qver else 'public, max-age=3600'
     ctype='application/javascript; charset=utf-8' if asset_m[3]=='js' else 'text/css; charset=utf-8'
     return self.send(200,asset_path.read_bytes(),ctype,{'Cache-Control':cc})
+  if self.command in ('GET','HEAD') and p in ('/favicon.ico','/apple-touch-icon.png','/apple-touch-icon-precomposed.png'):
+   return self.send(200,(ROOT/'logo.png').read_bytes(),'image/png',{'Cache-Control':'public, max-age=86400'})
   if self.command in ('GET','HEAD') and p in ('/','/index.html','/theme.js','/app.js','/studio-art.svg','/logo.png','/admin','/admin.html','/admin.js','/admin.css','/voice','/voice.html','/voice.js','/voice.css'):
    name='index.html' if p in ('/','/index.html') else ('admin.html' if p in ('/admin','/admin.html') else ('voice.html' if p in ('/voice','/voice.html') else p[1:]))
    cc='no-cache' if name in ('index.html','admin.html','voice.html') else ('public, max-age=31536000, immutable' if qver else 'public, max-age=3600')
@@ -788,6 +790,9 @@ class Handler(BaseHTTPRequestHandler):
     irows=c.execute("SELECT rowid,* FROM jobs WHERE (? IS NULL OR visitor=?) AND precision='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,visitor)).fetchall()
     rows=sorted([*vrows,*irows],key=lambda r:(r['created'] or 0,r['rowid']),reverse=True)
     out={'role':'guest' if visitor else 'owner','jobs':[jobrow(r,c=c) for r in rows],'job_totals':totals,'topics':load_topics(c,visitor),'draft':json.loads(dr['data']) if dr and not visitor else None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c,public=bool(visitor)),'now':now()}
+    etag=hashlib.sha256(pack({k:v for k,v in out.items() if k!='now'}).encode()).hexdigest()[:20]
+    req_etag=s(qs.get('etag',[''])[0],40)
+    out={'unchanged':True,'etag':etag,'now':out['now']} if (req_etag and req_etag==etag) else {**out,'etag':etag}
    elif p=='/api/topics/save' and self.command=='POST':
     if visitor is not None:
      _throttle(c,'topics',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_TOPICS,'保存主题过于频繁，请稍后再试。')
@@ -964,7 +969,10 @@ class Handler(BaseHTTPRequestHandler):
   self.send(200,out,hdr=extra_hdr)
  def handle_req(self):
   try:self.dispatch()
-  except Problem as e:self.send(e.code,{'error':str(e)})
+  except Problem as e:
+   if self.path.startswith('/api/') and not (e.code==404 and str(e)=='无此接口'):
+    print(f'api {e.code} {self.command} {self.path.split("?",1)[0]} {str(e)[:100]}',flush=True)
+   self.send(e.code,{'error':str(e)})
   except (ValueError,TypeError,UnicodeError):self.send(400,{'error':'请求内容有误'})
   except (ConnectionResetError,BrokenPipeError):pass
   except Exception as e:

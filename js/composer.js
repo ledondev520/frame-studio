@@ -593,6 +593,17 @@ function topicHasContent(t) {
   return Boolean(t && ((t.brief || '').trim() || (t.title || '').trim() || (t.diagnosis || '').trim() || (t.directions || []).length || (t.refs || []).length));
 }
 
+const syncedTopicSigs = new Map();
+let lastSyncedDraftSig = '';
+
+function stripTopicForServer(t) {
+  return { ...t, refs: (t.refs || []).map(r => ({ id: r.id, thumb: '' })) };
+}
+
+function topicSyncSig(t) {
+  return JSON.stringify({ ...stripTopicForServer(t), updatedAt: 0, _role: role });
+}
+
 function mergeServerTopics(serverList) {
   if (!Array.isArray(serverList) || !serverList.length) return false;
   const localById = new Map(topics.map(t => [t.id, t]));
@@ -601,6 +612,7 @@ function mergeServerTopics(serverList) {
 
   for (const raw of serverList) {
     const st = newTopic(raw);
+    syncedTopicSigs.set(st.id, topicSyncSig(st));
     const lt = localById.get(st.id);
     if (!lt) {
       merged.set(st.id, st);
@@ -650,13 +662,35 @@ function save(doneLabel = 'saved') {
       localWrite('draft', draftData);
       let synced = false;
       if (topicHasContent(cur)) {
-        try {
-          await api('topics/save', { id: cur.id, topic: { ...cur, refs: (cur.refs || []).map(r => ({ id: r.id, thumb: '' })) } });
+        const sig = topicSyncSig(cur);
+        if (syncedTopicSigs.get(cur.id) === sig) {
           synced = true;
-        } catch {}
+        } else {
+          try {
+            await api('topics/save', { id: cur.id, topic: stripTopicForServer(cur) });
+            syncedTopicSigs.set(cur.id, sig);
+            synced = true;
+          } catch (e) {
+            // Locally-cached guest topic opened after owner activation: fork under a fresh owner-owned ID once.
+            if (e && e.status === 403) {
+              const freshId = 'topic-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+              if (activeTopicId === cur.id) activeTopicId = freshId;
+              cur.id = freshId;
+              await TopicStore.persist({ activeId: activeTopicId, topics });
+              try {
+                await api('topics/save', { id: cur.id, topic: stripTopicForServer(cur) });
+                syncedTopicSigs.set(cur.id, topicSyncSig(cur));
+                synced = true;
+              } catch {}
+            }
+          }
+        }
       }
       if (logged && role === 'owner') {
-        api('draft', draftData).catch(() => {});
+        const draftSig = JSON.stringify({ ...draftData, _role: role });
+        if (draftSig !== lastSyncedDraftSig) {
+          api('draft', draftData).then(() => { lastSyncedDraftSig = draftSig; }).catch(() => {});
+        }
       }
       if (v === version) setDraftStatus(doneLabel ? (synced && doneLabel === 'saved' ? 'synced' : doneLabel) : '');
     } catch {

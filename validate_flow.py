@@ -771,13 +771,21 @@ def run():
             assert not any(x[0] == '/v1beta/interactions' for x in seen_req), 'Vertex success must not touch Gemini Developer API'
             with server.db() as c:
                 assert c.execute("SELECT provider FROM usage_events WHERE job_id='v-vid-ok'").fetchone()[0] == 'vertex'
-            # Overflow video: Vertex Interactions returns 429 -> seamlessly falls back to Gemini Developer API without double-billing.
+            # Overflow video: Vertex Interactions returns 429 -> seamlessly falls back to Gemini Developer API without double-billing, and updates note accurately.
             add('v-vid-fb', 'flow', [{'seconds': 10, 'prompt': 'rain window'}]); seen_req.clear(); am.update(vvideo='quota', video='ok')
-            j_vf = fw.claim(api_only=True, allow_overflow=True); fw.work(j_vf, force_api=True); r = row('v-vid-fb')
-            assert r['state'] == 'done' and r['gpu'] == fw.videoapi.NAME, dict(r)
+            j_vf = fw.claim(api_only=True, allow_overflow=True); fw.work(j_vf, force_api=True, overflow_reason='Flow 正忙，已并行走 Vertex AI 视频极速生成'); r = row('v-vid-fb')
+            assert r['state'] == 'done' and r['gpu'] == fw.videoapi.NAME and 'Gemini API' in (r['note'] or '') and 'Vertex AI 视频极速生成' not in (r['note'] or ''), dict(r)
             assert any(x[0].endswith('/global/interactions') for x in seen_req) and any(x[0] == '/v1beta/interactions' for x in seen_req), [x[0] for x in seen_req]
             with server.db() as c:
                 assert c.execute("SELECT provider FROM usage_events WHERE job_id='v-vid-fb'").fetchone()[0] == 'gemini'
+            # /api/state?etag=... returns tiny unchanged payload when idle; icon routes return 200 PNG instead of 404.
+            st_full = json.loads(api('state'))
+            assert st_full.get('etag')
+            st_hit = json.loads(api('state?etag=' + st_full['etag']))
+            assert st_hit.get('unchanged') is True and st_hit.get('etag') == st_full['etag'], st_hit
+            for icon_p in ('favicon.ico', 'apple-touch-icon.png', 'apple-touch-icon-precomposed.png'):
+                with urllib.request.urlopen(base.rsplit('api/', 1)[0] + icon_p, timeout=5) as ir:
+                    assert ir.status == 200 and ir.headers['Content-Type'] == 'image/png' and len(ir.read()) > 100
             # Overflow video: Vertex 504 timeout must NOT fall through to Gemini API (ambiguous charge state).
             add('v-vid-504', 'flow', [{'seconds': 10, 'prompt': 'mist'}]); seen_req.clear(); am.update(vvideo='timeout', video='ok')
             j_v5 = fw.claim(api_only=True, allow_overflow=True); fw.work(j_v5, force_api=True); r = row('v-vid-504')

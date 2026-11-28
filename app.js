@@ -413,9 +413,28 @@ window.addEventListener('resize', () => {
 });
 
 boot();
-setInterval(() => {
-  if (!document.hidden) refresh(!logged);
-}, 5000);
+let pollTimer = null;
+function hasActiveStudioWork() {
+  return (
+    jobs.some(j => j.state === 'planning' || j.state === 'queued' || j.state === 'running') ||
+    streamTasks.size > 0 ||
+    (typeof hasActivePackJobs === 'function' && hasActivePackJobs())
+  );
+}
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  const ms = hasActiveStudioWork() ? 5000 : 20000;
+  pollTimer = setTimeout(async () => {
+    if (!document.hidden) await refresh(!logged);
+    schedulePoll();
+  }, ms);
+}
+schedulePoll();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    refresh(!logged).finally(schedulePoll);
+  }
+});
 
 (() => {
   const logo = document.querySelector('.brandLogoWrap');

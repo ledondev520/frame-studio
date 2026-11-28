@@ -1,8 +1,9 @@
-"""Ultra-fast zero-blocking 6-way Gemini 4 Neon HIGH race (first-3-win), 2-way hedged Flash preview, and pipelined prompt expansion."""
+"""Ultra-fast zero-blocking 4-way Gemini 4 Neon race (first-3-win, 1 key/branch), 2-way hedged Flash preview, and pipelined prompt expansion."""
 import base64
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 import hashlib
 import json
+import os
 import threading
 import time
 import urllib.error
@@ -18,6 +19,7 @@ import usage_ledger
 FAST_MODEL = 'gemini-3.8-flash'
 EXPAND_MODEL = 'gemini-3.8-flash'
 TARGET_WINNERS = 3
+SINGLE_THINKING = os.environ.get('H3_INSPIRE_SINGLE_THINKING', 'MEDIUM').strip().upper() or 'MEDIUM'
 
 _rr_lock = threading.Lock()
 _rr_seq = 0
@@ -299,7 +301,7 @@ def _call_expand_prompts(direction, brief, style, lang, aspect, keys):
             },
         },
     }
-    obj, usage = _call_fast_json(keys, body, preferred_model=EXPAND_MODEL, thinking_level='LOW', req_timeout=12, hedge=True)
+    obj, usage = _call_fast_json(keys, body, preferred_model=EXPAND_MODEL, thinking_level='LOW', req_timeout=9, hedge=True)
     if not obj:
         return None, None
     img_p = str(obj.get('image_prompt') or '').strip()[:3000]
@@ -445,7 +447,7 @@ def _stream_single_direction(slot_idx, arch_zh, arch_en, arch_desc, d, keys, ima
             'maxOutputTokens': 8192,
             'temperature': 0.85,
             'responseMimeType': 'application/json',
-            'thinkingConfig': {'thinkingLevel': director.INSPIRE_THINKING, 'includeThoughts': True},
+            'thinkingConfig': {'thinkingLevel': SINGLE_THINKING, 'includeThoughts': True},
             'responseSchema': {
                 'type': 'OBJECT',
                 'properties': {
@@ -611,7 +613,12 @@ def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, 
     if len(gkeys) >= 2:
         try:
             n_keys = len(gkeys)
-            race_n = 6 if n_keys >= 3 else 4
+            default_race = min(4, max(TARGET_WINNERS, n_keys))
+            try:
+                env_race = int(os.environ.get('H3_INSPIRE_RACE') or default_race)
+            except ValueError:
+                env_race = default_race
+            race_n = max(TARGET_WINNERS, min(len(_ROOT_ARCHETYPES), env_race))
             archetypes = list(_BRANCH_ARCHETYPES if isinstance(d.get('parent_angle'), dict) else _ROOT_ARCHETYPES)
             rot = _next_rot(len(archetypes))
             archetypes = (archetypes[rot:] + archetypes[:rot])[:race_n]

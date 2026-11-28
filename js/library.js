@@ -822,9 +822,17 @@ async function recoverGuestJobs(current) {
 
 async function refresh(first = false) {
   try {
-    const d = await api('state');
-    const prev = role;
+    const useEtag = Boolean(!first && !focusJobId && logged && lastStateEtag);
+    const d = await api(useEtag ? ('state?etag=' + encodeURIComponent(lastStateEtag)) : 'state');
     if (Number.isFinite(d.now)) serverClockOffset = d.now - Math.floor(Date.now() / 1000);
+    if (d.etag) lastStateEtag = d.etag;
+    if (d.unchanged) {
+      if (typeof syncPackagerState === 'function' && typeof hasActivePackJobs === 'function' && hasActivePackJobs()) {
+        syncPackagerState(false);
+      }
+      return;
+    }
+    const prev = role;
     showRole(d.role || 'guest');
     const owner = role === 'owner';
     jobTotals = d.job_totals || null;
@@ -905,6 +913,7 @@ async function refresh(first = false) {
     if (first) $('submit').disabled = false;
     const needPackSync = first || prev !== role || (typeof hasActivePackJobs === 'function' && hasActivePackJobs());
     if (typeof syncPackagerState === 'function' && needPackSync) syncPackagerState(first || prev !== role);
+    if (typeof schedulePoll === 'function') schedulePoll();
   } catch {
     if (first) {
       if (!topics.length) topics = [newTopic(localRead('draft', null) || {})];
