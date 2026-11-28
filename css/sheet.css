@@ -417,6 +417,7 @@ html[data-theme="light"] .fmSheetItem.isDanger { color: #c8231c; }
   gap: 10px;
   min-width: 0;
   cursor: pointer;
+  scroll-margin-top: 72px;
 }
 .csPlateFrame {
   position: relative;

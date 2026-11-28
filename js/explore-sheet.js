@@ -152,7 +152,10 @@ function renderContactInspector(topic, dir, idxNum) {
     im.src = thumbUrl(shown.job, 'lg');
     im.alt = dir.title;
     im.onerror = () => {
-      if (im.dataset.fb) return;
+      if (im.dataset.fb) {
+        im.hidden = true;
+        return;
+      }
       im.dataset.fb = '1';
       im.src = shown.kind === 'video' ? thumbUrl(shown.job, 'sm') : mediaUrl(shown.job);
     };
@@ -182,6 +185,14 @@ function renderContactInspector(topic, dir, idxNum) {
       const tim = document.createElement('img');
       tim.src = thumbUrl(item.job, 'sm');
       tim.alt = '';
+      tim.onerror = () => {
+        if (tim.dataset.fb || item.kind === 'video') {
+          tim.hidden = true;
+          return;
+        }
+        tim.dataset.fb = '1';
+        tim.src = mediaUrl(item.job);
+      };
       tb.append(tim);
       tb.onclick = () => {
         sheetInspMediaIdx = i;
@@ -238,6 +249,7 @@ function renderContactInspector(topic, dir, idxNum) {
     if (isSheetNarrow()) closeContactInspector();
   };
   inp.onkeydown = e => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && !goBtn.disabled) {
       e.preventDefault();
       goBtn.click();
@@ -365,7 +377,10 @@ function renderContactSheet(fromPoll = false) {
         im.decoding = 'async';
         im.alt = d.title;
         im.onerror = () => {
-          if (im.dataset.fb) return;
+          if (im.dataset.fb || m.hero.kind === 'video') {
+            im.hidden = true;
+            return;
+          }
           im.dataset.fb = '1';
           im.src = mediaUrl(m.hero.job);
         };

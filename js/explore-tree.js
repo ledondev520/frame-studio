@@ -44,7 +44,10 @@ function buildDirectionMedia(dir, prevMedia = null) {
       im.alt = dir.title + L(' 概念图', ' concept image');
       im.dataset.jobId = j.id;
       im.onerror = () => {
-        if (im.dataset.fb) return;
+        if (im.dataset.fb) {
+          im.hidden = true;
+          return;
+        }
         im.dataset.fb = '1';
         im.src = mediaUrl(j);
       };
@@ -379,6 +382,7 @@ function buildAngleCard(dir, childCount) {
     go.disabled = dirStreaming;
     go.onclick = () => exploreDirections(dir, inp.value);
     inp.onkeydown = e => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter' && !streamTasks.has(dir.id)) {
         e.preventDefault();
         go.click();

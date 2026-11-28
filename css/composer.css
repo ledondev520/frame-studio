@@ -226,7 +226,7 @@ html[data-theme="light"] .msg { color: #92400e; }
 html[data-theme="light"] .topicDel:hover { color: #c8231c; background: #fee2e2; }
 
 /* ---------- Main Composer Stage ---------- */
-#desk { margin-top: 0; }
+#desk { margin-top: 0; scroll-margin-top: 72px; }
 .stageBox {
   position: relative;
   border-radius: 18px;
