@@ -743,6 +743,8 @@ html[data-theme="light"] .csInspMedia::after {
   align-items: stretch;
   gap: 6px;
 }
+.csInspAlert.isLive .csInspAlertHead { align-items: center; }
+.csInspAlertHead .streamDot { flex: 0 0 auto; }
 .csInspReflect {
   margin: 0;
   font-size: 12px;
@@ -772,7 +774,7 @@ html[data-theme="light"] .csInspAlert.isErr {
   color: #f87171;
 }
 html[data-theme="light"] .csInspAlertHead .uiIcon { color: #dc2626; }
-.csInspAlertHead span { flex: 1 1 auto; min-width: 0; }
+.csInspAlertHead > span:not(.streamDot) { flex: 1 1 auto; min-width: 0; }
 .csInspAlertActs {
   display: flex;
   align-items: center;
