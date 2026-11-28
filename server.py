@@ -10,7 +10,7 @@ import director
 import image_director
 import sampling
 import preparation
-import shot_tasks, fleet, shot_relay, usage_ledger, openai_tools, packager, studio_routes
+import shot_tasks, fleet, shot_relay, usage_ledger, openai_tools, packager, refine, studio_routes
 import base64, contextlib, hashlib, hmac, json, os, re, secrets, sqlite3, sys, time, uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -194,6 +194,8 @@ def jobrow(r,internal=False,c=None):
  x['route']=r['route'];x['model']=r['director_model'];x['renderer']='flow' if r['renderer']=='flow' or x['kind']=='image' else 'h3'
  x['engine']=(r['engine'] if 'engine' in r.keys() else None) or 'auto'
  x['note']=r['note'] or '';x['frame']=bool(r['frame']);x['refs']=len(json.loads(r['refs'] or '[]'))
+ x['can_upscale']=refine.source_has_flow_upscale(r)
+ x['refine_mode']='upscale' if x['quality']=='refine_upscale' else ('remaster' if x['quality']=='refine_pro' else '')
  if not internal and x['kind']=='image' and x['state']=='done' and x['gpu']:
   # The card already credits the final renderer. Keep fallback diagnostics in the job record.
   x['note']=re.split(r'(?m)^Flow 不可用（',x['note'],maxsplit=1)[0].rstrip()
@@ -560,6 +562,8 @@ class Handler(BaseHTTPRequestHandler):
     except Problem:
      tok=secrets.token_hex(32);wr=c.execute('SELECT gpu,seen FROM workers ORDER BY seen DESC LIMIT 1').fetchone()
      return self.send(200,{'role':'guest','jobs':[],'topics':[],'draft':None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c,public=True),'now':now()},hdr={'Set-Cookie':f'h3_vid={tok}; Max-Age=15552000'+cookie_attr})
+  if p=='/api/refine' and self.command=='POST':
+   return studio_routes.handle_refine(self,d,cookie_attr,sys.modules[__name__])
   if studio_routes.handle_auth_admin(self,p,qs,d,cookie_attr,sys.modules[__name__]):
    return
   if p in ('/api/tts','/api/realtime/token','/api/voice/status','/api/interview/turn','/api/cockpit/notes'):

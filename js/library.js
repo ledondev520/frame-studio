@@ -583,9 +583,9 @@ function buildJobCard(j) {
       actions.append(pb);
     }
 
-    if (typeof packagerBtnForJob === 'function') {
-      const pkgBtn = packagerBtnForJob(j);
-      if (pkgBtn) actions.append(pkgBtn);
+    if (typeof refineBtnForJob === 'function') {
+      const refBtn = refineBtnForJob(j);
+      if (refBtn) actions.append(refBtn);
     }
 
     const busy = rerunningJobs.has(j.id);
@@ -883,12 +883,7 @@ async function refresh(first = false) {
     const d = await api(useEtag ? ('state?etag=' + encodeURIComponent(lastStateEtag)) : 'state');
     if (Number.isFinite(d.now)) serverClockOffset = d.now - Math.floor(Date.now() / 1000);
     if (d.etag) lastStateEtag = d.etag;
-    if (d.unchanged) {
-      if (typeof syncPackagerState === 'function' && typeof hasActivePackJobs === 'function' && hasActivePackJobs()) {
-        syncPackagerState(false);
-      }
-      return;
-    }
+    if (d.unchanged) return;
     const prev = role;
     showRole(d.role || 'guest');
     const owner = role === 'owner';
@@ -969,8 +964,6 @@ async function refresh(first = false) {
       if (current) renderPreview(current);
     }
     if (first) $('submit').disabled = false;
-    const needPackSync = first || prev !== role || (typeof hasActivePackJobs === 'function' && hasActivePackJobs());
-    if (typeof syncPackagerState === 'function' && needPackSync) syncPackagerState(first || prev !== role);
     if (typeof schedulePoll === 'function') schedulePoll();
   } catch {
     if (first) {

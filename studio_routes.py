@@ -4,6 +4,7 @@ Reads mutable runtime globals (DATA, KEYS, ORIGIN, etc.) via `srv` at call time 
 tests that monkeypatch `server.DATA` / `server.KEYS` behave identically.
 """
 import hmac
+import json
 import os
 import re
 import secrets
@@ -441,3 +442,136 @@ def handle_auth_admin(h, p, qs, d, cookie_attr, srv):
         h.send(200, out)
         return True
     return False
+
+
+def handle_refine(h, d, cookie_attr, srv):
+    """Create a first-class lossless upscale (Route B) or Neon+Pro remaster (Route A) job off the SQLite lock."""
+    import uuid
+    import media as media_mod
+    import refine
+    import refs as refs_mod
+
+    src_id = srv.s(d.get('source_job_id'), 100)
+    src_tok = srv.s(d.get('source_watch_token'), 64)
+    mode = 'remaster' if srv.s(d.get('mode'), 20) == 'remaster' else 'upscale'
+    note = srv.s(d.get('note'), 600)
+    if not src_id:
+        srv.fail(400, '请选择要精修的已完成作品')
+
+    extra_hdr = None
+    req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
+    with srv.db() as c:
+        try:
+            visitor = h.visitor(c)
+        except srv.Problem:
+            new_tok = secrets.token_hex(32)
+            visitor = srv.digest(new_tok)
+            extra_hdr = {'Set-Cookie': f'h3_vid={new_tok}; Max-Age=15552000' + cookie_attr}
+        if c.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('planning','queued','running')").fetchone()[0] >= srv.MAX_PENDING:
+            srv.fail(429, '队列已满，请稍后再试')
+        if visitor is not None:
+            srv._throttle(c, 'public', req_ip, srv.MAX_IP_SUBMISSIONS, '本小时提交较多，请稍后再试。')
+            if c.execute("SELECT COUNT(*) FROM jobs WHERE visitor=? AND state IN ('planning','queued','running')", (visitor,)).fetchone()[0] >= srv.MAX_VISITOR_PENDING:
+                srv.fail(429, f'已有 {srv.MAX_VISITOR_PENDING} 个任务等待或生成，请等任务完成后再提交。')
+        src_row = c.execute('SELECT * FROM jobs WHERE id=?', (src_id,)).fetchone()
+        if not src_row or (visitor is not None and not srv.valid_watch(src_id, src_tok) and src_row['visitor'] != visitor):
+            srv.fail(404, '未找到该源作品')
+        if src_row['state'] != 'done' or not media_mod.ready(srv.DATA, src_row, srv.KEYS):
+            srv.fail(409, '源作品尚未就绪，请稍后再试')
+        src = dict(src_row)
+        fs = srv.flow_state(c)
+
+    is_img = (src['precision'] or '') == 'image-bf16'
+    if mode == 'upscale' and not is_img:
+        if not refine.source_has_flow_upscale(src):
+            srv.fail(400, '该视频非 Flow 原片，暂不支持免重拍 1080p 直出，请选择「高阶模型重拍」')
+        if not fs['online']:
+            srv.fail(503, 'Google Flow 当前未在线，无法执行原生 1080p 无损精修，请稍后重试或改用「高阶模型重拍」')
+
+    jid = uuid.uuid4().hex
+    req_id = 'rf-' + jid[:24]
+    src_brief = (src['brief'] or src['prompt'] or '').strip()
+    aspect = src['aspect'] or 'landscape'
+    slug = (src['slug'] + '-pro')[:72] if src['slug'] else None
+    keep_refs = [x for x in json.loads(src['refs'] or '[]') if isinstance(x, str) and refs_mod.path(srv.DATA, x)]
+    keep_frame = src['frame'] if (src['frame'] and refs_mod.path(srv.DATA, src['frame'])) else None
+    src_ref_id = ''
+    if is_img:
+        src_png = media_mod.path(srv.DATA, src_id, True)
+        if src_png.is_file():
+            try:
+                src_ref_id = refs_mod.save_bytes(src_png.read_bytes(), srv.DATA, srv.fail)['id']
+            except Exception:
+                src_ref_id = ''
+
+    usage = None
+    if mode == 'upscale':
+        qual = 'refine_upscale'
+        if is_img:
+            is_flow_img = str(src['gpu'] or '').startswith('Flow') and fs['online']
+            eng = 'auto' if is_flow_img else 'gemini'
+            ref_list = (([src_ref_id] if src_ref_id else []) + [x for x in keep_refs if x != src_ref_id])[:4]
+            up_prompt = (
+                '无损超分精修：严格锁定参考原图的构图、主体、人物五官、色彩与比例不变，全面提升至超高清 2K/4K 电影级清晰度，'
+                '修复压缩噪点，增强皮肤、毛发、织物与器物的真实微距质感，严禁改变画面内容或添加任何文字水印。'
+            )
+            shots = [{'prompt': up_prompt, 'h3_prompt': up_prompt, 'seconds': 0, 'refine_source': src_id}]
+            msg = '等待 Flow 4K 无损精修' if is_flow_img else '等待 Nano Banana Pro 2K 无损精修'
+            summary = '无损画质精修（保原构图与细节）'
+            j_note, sec, tot = summary, 0, 0
+        else:
+            eng = 'flow'
+            sec = int(src['seconds'] or 15)
+            tot = int(src['total_seconds'] or sec)
+            shots = [{'prompt': src_brief, 'seconds': sec, 'refine_source': src_id}]
+            msg = '等待 Flow 原生 1080p 无损精修'
+            summary = 'Flow 原生 1080p 无损精修（保留原声与动作）'
+            j_note, ref_list = summary, []
+        brief = f'【无损精修】{src_brief}'[:8000]
+        prompt_col = src_brief
+    else:
+        shots, summary, usage = refine.build_remaster_plan(src, note, srv.DATA, srv.KEYS, srv.fail)
+        qual = 'refine_pro'
+        if is_img:
+            eng = 'auto' if fs['online'] else 'gemini'
+            ref_list = ([*keep_refs, src_ref_id] if src_ref_id else keep_refs)[:4]
+            msg = '等待 Flow Nano Banana Pro 4K 精修' if fs['online'] else '等待 Nano Banana Pro 2K 精修'
+            sec, tot = 0, 0
+        else:
+            eng = 'auto'
+            ref_list = keep_refs[:6]
+            for sh in shots:
+                if sh.get('frame') and not refs_mod.path(srv.DATA, sh['frame']):
+                    sh.pop('frame', None)
+                if isinstance(sh.get('refs'), list):
+                    sh['refs'] = [x for x in sh['refs'] if refs_mod.path(srv.DATA, x)][:6]
+                if not sh.get('frame') and not sh.get('refs') and ref_list:
+                    sh['refs'] = list(ref_list)
+            if keep_frame and shots and not shots[0].get('frame') and not shots[0].get('refs'):
+                shots[0]['frame'] = keep_frame
+            msg = '等待 Flow 1080p 高阶精修重拍' if fs['online'] else '等待高阶模型精修重拍'
+            sec = sum(int(sh.get('seconds') or 0) for sh in shots) or int(src['seconds'] or 15)
+            tot = sec
+        brief = f'【高阶精修】{src_brief}'[:8000]
+        prompt_col = shots[0]['prompt'][:8000]
+        j_note = f'高阶精修：{summary}' + (f'（要求：{note[:80]}）' if note else '')
+
+    t = srv.now()
+    with srv.db() as c:
+        if src_ref_id:
+            srv._bind_ref(c, src_ref_id, visitor)
+        c.execute(
+            """INSERT INTO jobs(precision,visitor,client_ip,id,request,parent,brief,prompt,seconds,total_seconds,state,progress,shots,message,created,updated,quality,route,aspect,renderer,engine,note,frame,refs,slug)
+               VALUES(?,?,?,?,?,NULL,?,?,?,?,'queued',0,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ('image-bf16' if is_img else 'quantized', visitor, req_ip, jid, req_id, brief, prompt_col, sec, tot,
+             srv.pack(shots), msg, t, t, qual, 'image' if is_img else (src['route'] or 'story'), aspect, 'flow', eng, j_note,
+             (keep_frame if (mode == 'remaster' and not is_img) else None), srv.pack(ref_list) if ref_list else None, slug),
+        )
+        if usage:
+            try:
+                usage_ledger.record(c, action='refine_plan', job_id=jid, visitor=visitor, client_ip=req_ip, **usage)
+            except Exception:
+                pass
+        row = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+        out = {'job': srv.jobrow(row, c=c), 'summary': summary}
+    return h.send(200, out, hdr=extra_hdr)

@@ -98,9 +98,8 @@ function contactSheetSig(topic) {
       const st = m.activeJob
         ? `${m.activeJob.state}:${m.activeJob.progress || 0}`
         : (m.failedJob ? `fail:${m.failedJob.id}:${(m.failedJob.message || '').slice(0, 40)}` : 'ok');
-      const pk = m.hero && typeof packSigForSource === 'function' ? packSigForSource(m.hero.job.id) : '';
       const sn = d.lastSafetyNote ? `${d.lastSafetyNote.attempt || 0}:${d.lastSafetyNote.jobId || ''}` : '';
-      return `${d.id}:${d.starred ? 1 : 0}:${m.ready.length}:${st}:${pk}:${sn}:${d.image_prompt ? 1 : 0}${d.video_prompt ? 1 : 0}:${busyDirActions.has('img:' + d.id) ? 1 : 0}:${busyDirActions.has('vid:' + d.id) ? 1 : 0}:${busyDirActions.has('safe:' + d.id) ? 1 : 0}`;
+      return `${d.id}:${d.starred ? 1 : 0}:${m.ready.length}:${st}:${sn}:${d.image_prompt ? 1 : 0}${d.video_prompt ? 1 : 0}:${busyDirActions.has('img:' + d.id) ? 1 : 0}:${busyDirActions.has('vid:' + d.id) ? 1 : 0}:${busyDirActions.has('safe:' + d.id) ? 1 : 0}`;
     })
   ].join('|');
 }
@@ -353,14 +352,14 @@ function renderContactInspector(topic, dir, idxNum) {
   insp.append(acts);
 
   const foot = tx('div', '', 'csInspFoot');
-  const packTarget = shown?.job || m.ready[0]?.job || null;
-  if (typeof openPackagerModal === 'function' && packagerStatus?.enabled && packTarget) {
-    const packBtn = iconBtn('sparkles', L('AI 精包装', 'AI Package'), 'ghostBtn', 14);
-    packBtn.onclick = () => {
+  const refineTarget = shown?.job || m.ready[0]?.job || null;
+  if (typeof openRefineModal === 'function' && refineTarget) {
+    const refBtn = iconBtn('sparkles', L('无损精修', 'Refine'), 'ghostBtn', 14);
+    refBtn.onclick = () => {
       if (isSheetNarrow()) closeContactInspector();
-      openPackagerModal(packTarget, dir);
+      openRefineModal(refineTarget, dir);
     };
-    foot.append(packBtn);
+    foot.append(refBtn);
   } else {
     foot.append(tx('span', ''));
   }
@@ -524,14 +523,14 @@ function renderContactSheet(fromPoll = false) {
             openPreview(m.hero.job);
           };
           quick.append(zoomBtn);
-          if (typeof openPackagerModal === 'function' && packagerStatus?.enabled) {
-            const pkBtn = tx('button', L('精包装', 'Package'), 'csPlateQuickBtn');
-            pkBtn.type = 'button';
-            pkBtn.onclick = e => {
+          if (typeof openRefineModal === 'function') {
+            const rfBtn = tx('button', L('精修', 'Refine'), 'csPlateQuickBtn');
+            rfBtn.type = 'button';
+            rfBtn.onclick = e => {
               e.stopPropagation();
-              openPackagerModal(m.hero.job, d);
+              openRefineModal(m.hero.job, d);
             };
-            quick.append(pkBtn);
+            quick.append(rfBtn);
           }
           bottom.append(quick);
         }

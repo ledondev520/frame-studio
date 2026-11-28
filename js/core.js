@@ -508,7 +508,7 @@ function applyLang(next, persist = true) {
     const cur = findJobById(previewJob);
     if (cur) syncPreviewChrome(cur);
   }
-  if (typeof refreshPackagerI18n === 'function') refreshPackagerI18n();
+  if (typeof refreshRefineI18n === 'function') refreshRefineI18n();
 }
 
 const stateLabel = st => ({
@@ -781,12 +781,14 @@ function modelBadgeSpec(raw) {
   const full = displayModelName(raw);
   if (!full) return null;
   if (/nano\s*banana/i.test(full)) {
+    const resTag = /\b(4K|2K)\b/i.exec(full)?.[1]?.toUpperCase() || '';
     const ver = /\bpro\b/i.test(full) ? 'Pro' : (/\b(\d+(?:\.\d+)?)\b/.exec(full)?.[1] || '');
-    return { icon: 'banana', label: ver || 'Banana', full };
+    return { icon: 'banana', label: [ver || 'Banana', resTag].filter(Boolean).join(' '), full };
   }
   if (/gpt\s*image|sunburst/i.test(full)) {
     const ver = /\b(\d+(?:\.\d+)?)\b/.exec(full)?.[1] || '';
-    return { icon: 'sunburst', label: ver || 'GPT', full };
+    const hi = /\bhigh\b/i.test(full) ? 'High' : '';
+    return { icon: 'sunburst', label: [ver || 'GPT', hi].filter(Boolean).join(' '), full };
   }
   if (/omni/i.test(full)) {
     const ver = /\b(\d+(?:\.\d+)?)\b/.exec(full)?.[1] || '';

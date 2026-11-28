@@ -7,29 +7,29 @@
   <meta name="theme-color" content="#111311" media="(prefers-color-scheme: dark)">
   <meta name="description" content="飞幕 · 商业创意发散与影像生成工作台">
   <title>飞幕</title>
-  <link rel="icon" type="image/png" href="logo.png?v=clean64">
-  <link rel="apple-touch-icon" href="logo.png?v=clean64">
-  <script src="theme.js?v=clean64"></script>
-  <link rel="stylesheet" href="css/base.css?v=clean64">
-  <link rel="stylesheet" href="css/controls.css?v=clean64">
-  <link rel="stylesheet" href="css/composer.css?v=clean64">
-  <link rel="stylesheet" href="css/explore.css?v=clean64">
-  <link rel="stylesheet" href="css/library.css?v=clean64">
-  <link rel="stylesheet" href="css/overlays.css?v=clean64">
-  <link rel="stylesheet" href="css/packager.css?v=clean64">
-  <link rel="stylesheet" href="css/sheet.css?v=clean64">
-  <script src="js/core.js?v=clean64" defer></script>
-  <script src="js/ui-chrome.js?v=clean64" defer></script>
-  <script src="js/status.js?v=clean64" defer></script>
-  <script src="js/composer.js?v=clean64" defer></script>
-  <script src="js/explore-stream.js?v=clean64" defer></script>
-  <script src="js/explore-tree.js?v=clean64" defer></script>
-  <script src="js/explore-sheet.js?v=clean64" defer></script>
-  <script src="js/export.js?v=clean64" defer></script>
-  <script src="js/packager.js?v=clean64" defer></script>
-  <script src="js/library.js?v=clean64" defer></script>
-  <script src="js/preview.js?v=clean64" defer></script>
-  <script src="app.js?v=clean64" defer></script>
+  <link rel="icon" type="image/png" href="logo.png?v=clean65">
+  <link rel="apple-touch-icon" href="logo.png?v=clean65">
+  <script src="theme.js?v=clean65"></script>
+  <link rel="stylesheet" href="css/base.css?v=clean65">
+  <link rel="stylesheet" href="css/controls.css?v=clean65">
+  <link rel="stylesheet" href="css/composer.css?v=clean65">
+  <link rel="stylesheet" href="css/explore.css?v=clean65">
+  <link rel="stylesheet" href="css/library.css?v=clean65">
+  <link rel="stylesheet" href="css/overlays.css?v=clean65">
+  <link rel="stylesheet" href="css/refine.css?v=clean65">
+  <link rel="stylesheet" href="css/sheet.css?v=clean65">
+  <script src="js/core.js?v=clean65" defer></script>
+  <script src="js/ui-chrome.js?v=clean65" defer></script>
+  <script src="js/status.js?v=clean65" defer></script>
+  <script src="js/composer.js?v=clean65" defer></script>
+  <script src="js/explore-stream.js?v=clean65" defer></script>
+  <script src="js/explore-tree.js?v=clean65" defer></script>
+  <script src="js/explore-sheet.js?v=clean65" defer></script>
+  <script src="js/export.js?v=clean65" defer></script>
+  <script src="js/refine.js?v=clean65" defer></script>
+  <script src="js/library.js?v=clean65" defer></script>
+  <script src="js/preview.js?v=clean65" defer></script>
+  <script src="app.js?v=clean65" defer></script>
 </head>
 <body>
   <header class="top">
@@ -39,7 +39,7 @@
       </button>
       <div class="brand">
         <span class="brandLogoWrap" aria-hidden="true">
-          <img class="brandLogo brandLogoNight" src="logo.png?v=clean64" width="30" height="30" alt="">
+          <img class="brandLogo brandLogoNight" src="logo.png?v=clean65" width="30" height="30" alt="">
           <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="30" height="30" fill="none">
             <defs>
               <radialGradient id="sproutSunGlow" cx="50%" cy="50%" r="50%">
@@ -103,7 +103,7 @@
     <div class="navDrawerHead">
       <div class="brand">
         <span class="drawerLogoWrap" aria-hidden="true">
-          <img class="brandLogo brandLogoNight" src="logo.png?v=clean64" width="26" height="26" alt="">
+          <img class="brandLogo brandLogoNight" src="logo.png?v=clean65" width="26" height="26" alt="">
           <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="26" height="26" fill="none">
             <defs>
               <radialGradient id="drawerSunGlow" cx="50%" cy="50%" r="50%">
@@ -433,8 +433,7 @@
       <div class="playerFoot">
         <p id="previewStatus" role="status"></p>
         <div class="playerActions">
-          <button id="packFromPreview" type="button" class="actPrimary downloadBtn previewPackBtn" hidden></button>
-          <button id="packCustomPreview" type="button" class="secondary downloadBtn iconOnlyBtn" aria-label="自定义精包装" title="自定义精包装" hidden></button>
+          <button id="refineFromPreview" type="button" class="actPrimary downloadBtn previewRefineBtn" hidden></button>
           <button id="retryPreview" type="button" class="secondary downloadBtn iconOnlyBtn" aria-label="重试" title="重试" hidden></button>
           <button id="saveToPhotos" type="button" class="actPrimary downloadBtn" hidden>存相册</button>
           <a id="downloadFilm" class="secondary downloadBtn iconOnlyBtn" href="#" download aria-label="下载高清" title="下载高清"></a>

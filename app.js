@@ -87,9 +87,9 @@ document.addEventListener('keydown', e => {
     closeContactInspector();
     return;
   }
-  if (typeof isPackagerOpen === 'function' && isPackagerOpen()) {
+  if (typeof isRefineOpen === 'function' && isRefineOpen()) {
     e.preventDefault();
-    closePackagerModal();
+    closeRefineModal();
     return;
   }
   if (trayOpen) {
@@ -444,8 +444,7 @@ let pollTimer = null;
 function hasActiveStudioWork() {
   return (
     jobs.some(j => j.state === 'planning' || j.state === 'queued' || j.state === 'running') ||
-    streamTasks.size > 0 ||
-    (typeof hasActivePackJobs === 'function' && hasActivePackJobs())
+    streamTasks.size > 0
   );
 }
 function schedulePoll() {

@@ -2,8 +2,7 @@
 
 // ---------- Creative Exploration Branching Tree & Cards ----------
 function makeTileKey(kind, refId, j, extra = '') {
-  const pk = typeof packSigForSource === 'function' ? packSigForSource(refId) : '';
-  return `${lang}:${kind}:${refId}:${j ? `${j.state}:${j.media_ready ? 1 : 0}:${j.progress || 0}:${j.gpu || ''}:${j.message || ''}` : 'sync'}:${pk}:${extra}`;
+  return `${lang}:${kind}:${refId}:${j ? `${j.state}:${j.media_ready ? 1 : 0}:${j.progress || 0}:${j.gpu || ''}:${j.message || ''}` : 'sync'}:${extra}`;
 }
 
 function buildDirectionMedia(dir, prevMedia = null) {
@@ -62,9 +61,9 @@ function buildDirectionMedia(dir, prevMedia = null) {
       acts.style.display = 'inline-flex';
       acts.style.gap = '4px';
       acts.style.alignItems = 'center';
-      if (typeof packagerTileBtnForJob === 'function') {
-        const pTileBtn = packagerTileBtnForJob(j, dir);
-        if (pTileBtn) acts.append(pTileBtn);
+      if (typeof refineTileBtnForJob === 'function') {
+        const rTileBtn = refineTileBtnForJob(j, dir);
+        if (rTileBtn) acts.append(rTileBtn);
       }
       if (videoEngine !== 'h3') {
         const animBtn = busyDirActions.has('vid:' + dir.id)
@@ -168,9 +167,9 @@ function buildDirectionMedia(dir, prevMedia = null) {
       acts.style.display = 'inline-flex';
       acts.style.gap = '6px';
       acts.style.alignItems = 'center';
-      if (typeof packagerTileBtnForJob === 'function') {
-        const pTileBtn = packagerTileBtnForJob(j, dir);
-        if (pTileBtn) acts.append(pTileBtn);
+      if (typeof refineTileBtnForJob === 'function') {
+        const rTileBtn = refineTileBtnForJob(j, dir);
+        if (rTileBtn) acts.append(rTileBtn);
       }
       const rm = removeBtn(L('从卡片移除', 'Remove from card'));
       rm.onclick = () => {

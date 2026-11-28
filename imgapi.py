@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 GEMINI_MODEL = 'gemini-nano-banana-2.1'
+PRO_GEMINI_MODEL = os.environ.get('H3_PRO_IMAGE_MODEL', 'gemini-3-pro-image')
 GEMINI_BASE = os.environ.get('H3_GEMINI_BASE', 'https://generativelanguage.googleapis.com/v1beta')
 VERTEX_BASE = os.environ.get('H3_VERTEX_BASE', 'https://aiplatform.googleapis.com')
 VERTEX_TOKEN_URL = os.environ.get('H3_VERTEX_TOKEN_URL', 'https://oauth2.googleapis.com/token')
@@ -262,16 +263,18 @@ def post(url, headers, body, ctype='application/json', *, attempts=2, timeout=TI
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             raise Failed(scrub(type(e).__name__), retryable=True)
 
-def vertex_image(prompt, aspect, refs):
-    """Vertex AI Nano Banana 2.1 via project global endpoint (vertex-api-key header first, SA OAuth2 fallback)."""
+def vertex_image(prompt, aspect, refs, model=None, image_size=None):
+    """Vertex AI image via project global endpoint (vertex-api-key header first, SA OAuth2 fallback)."""
     proj = vertex_project()
     vkey = vertex_api_key()
     has_sa = bool(vertex_sa_data())
     if not proj or not (vkey or has_sa):
         raise Unavailable('未配置 Vertex 图像 API')
+    mod = model or GEMINI_MODEL
+    img_cfg = {'aspectRatio': aspect, **({'imageSize': image_size} if image_size else {})}
     parts = [{'text': prompt}] + [{'inlineData': {'mimeType': mime(p), 'data': base64.b64encode(Path(p).read_bytes()).decode()}} for p in refs]
-    body = {'contents': [{'role': 'user', 'parts': parts}], 'generationConfig': {'responseModalities': ['IMAGE'], 'imageConfig': {'aspectRatio': aspect}}}
-    url = f'{VERTEX_BASE}/v1/projects/{proj}/locations/global/publishers/google/models/{GEMINI_MODEL}:generateContent'
+    body = {'contents': [{'role': 'user', 'parts': parts}], 'generationConfig': {'responseModalities': ['IMAGE'], 'imageConfig': img_cfg}}
+    url = f'{VERTEX_BASE}/v1/projects/{proj}/locations/global/publishers/google/models/{mod}:generateContent'
     auth_modes = []
     if vkey: auth_modes.append(('api-key', {'X-goog-api-key': vkey}))
     if has_sa: auth_modes.append(('sa', None))
@@ -288,7 +291,7 @@ def vertex_image(prompt, aspect, refs):
                         um = d.get('usageMetadata') if isinstance(d.get('usageMetadata'), dict) else {}
                         in_tok = int(um.get('promptTokenCount') or 0)
                         _set_usage({
-                            'provider': 'vertex', 'model': GEMINI_MODEL, 'key_label': 'vertex',
+                            'provider': 'vertex', 'model': mod, 'key_label': 'vertex',
                             'input_tokens': in_tok,
                             'cached_input_tokens': min(in_tok, max(0, int(um.get('cachedContentTokenCount') or 0))),
                             'output_tokens': int(um.get('candidatesTokenCount') or 0) + int(um.get('thoughtsTokenCount') or 0),
@@ -301,10 +304,12 @@ def vertex_image(prompt, aspect, refs):
             if n + 1 == len(auth_modes) or not (e.code in (401, 403, 429) or re.search(r'quota|billing|insufficient|resource_exhausted', f'{e.reason} {e}', re.I)):
                 raise Failed('；'.join(notes), code=e.code, reason=e.reason, retry_after=e.retry_after, retryable=e.retryable)
 
-def gemini_once(key, prompt, aspect, refs, key_label='primary'):
+def gemini_once(key, prompt, aspect, refs, key_label='primary', model=None, image_size=None):
+    mod = model or GEMINI_MODEL
+    img_cfg = {'aspectRatio': aspect, **({'imageSize': image_size} if image_size else {})}
     parts = [{'text': prompt}] + [{'inline_data': {'mime_type': mime(p), 'data': base64.b64encode(Path(p).read_bytes()).decode()}} for p in refs]
-    body = {'contents': [{'parts': parts}], 'generationConfig': {'responseModalities': ['IMAGE'], 'imageConfig': {'aspectRatio': aspect}}}
-    d = post(f'{GEMINI_BASE}/models/{GEMINI_MODEL}:generateContent', {'x-goog-api-key': key}, json.dumps(body).encode())
+    body = {'contents': [{'parts': parts}], 'generationConfig': {'responseModalities': ['IMAGE'], 'imageConfig': img_cfg}}
+    d = post(f'{GEMINI_BASE}/models/{mod}:generateContent', {'x-goog-api-key': key}, json.dumps(body).encode())
     for cand in d.get('candidates') or []:
         for part in (cand.get('content') or {}).get('parts') or []:
             inline = part.get('inlineData') or part.get('inline_data') or {}
@@ -312,7 +317,7 @@ def gemini_once(key, prompt, aspect, refs, key_label='primary'):
                 um = d.get('usageMetadata') if isinstance(d.get('usageMetadata'), dict) else {}
                 in_tok = int(um.get('promptTokenCount') or 0)
                 _set_usage({
-                    'provider': 'gemini', 'model': GEMINI_MODEL, 'key_label': key_label,
+                    'provider': 'gemini', 'model': mod, 'key_label': key_label,
                     'input_tokens': in_tok,
                     'cached_input_tokens': min(in_tok, max(0, int(um.get('cachedContentTokenCount') or 0))),
                     'output_tokens': int(um.get('candidatesTokenCount') or 0) + int(um.get('thoughtsTokenCount') or 0),
@@ -321,20 +326,20 @@ def gemini_once(key, prompt, aspect, refs, key_label='primary'):
                 return base64.b64decode(inline['data'])
     raise Failed('没有返回图片（可能被安全策略拦截）')
 
-def gemini(prompt, aspect, refs):
+def gemini(prompt, aspect, refs, model=None, image_size=None):
     keys = rotated_gemini_keys()
     if not keys: raise Unavailable('未配置 GEMINI_API_KEY')
     notes = []
     for n, (label, key) in enumerate(keys):
         try:
-            return gemini_once(key, prompt, aspect, refs, key_label=label), ('' if label == 'primary' else label), notes
+            return gemini_once(key, prompt, aspect, refs, key_label=label, model=model, image_size=image_size), ('' if label == 'primary' else label), notes
         except Failed as e:
             notes.append(f'{label} 失败（{e}）' if len(keys) > 1 else str(e))
             if n + 1 == len(keys) or not (e.code in (401, 403, 429) or re.search(r'quota|billing|insufficient|resource_exhausted', f'{e.reason} {e}', re.I)):
                 raise Failed('；'.join(notes), code=e.code, reason=e.reason, retry_after=e.retry_after, retryable=e.retryable)
 
-def openai_once(key, prompt, aspect, refs, key_label='primary'):
-    fields = {'model': OPENAI_MODEL, 'prompt': prompt, 'size': OPENAI_SIZE.get(aspect, '1024x1024'), 'n': 1}   # JSON wants an integer n (OpenAI answers 400 invalid_type for "1")
+def openai_once(key, prompt, aspect, refs, key_label='primary', quality=None):
+    fields = {'model': OPENAI_MODEL, 'prompt': prompt, 'size': OPENAI_SIZE.get(aspect, '1024x1024'), 'n': 1, **({'quality': quality} if quality else {})}
     auth = {'Authorization': 'Bearer ' + key}
     if refs:   # image-to-image: the edits endpoint takes the reference images as files
         b = uuid.uuid4().hex
@@ -362,14 +367,14 @@ def openai_once(key, prompt, aspect, refs, key_label='primary'):
     })
     return base64.b64decode(item['b64_json'])
 
-def openai(prompt, aspect, refs):
+def openai(prompt, aspect, refs, quality=None):
     """Primary key first. On 401/403/429/quota or billing trouble the same request goes to the secondary key; any other failure
     (a refused prompt, a server error) would repeat with the second key, so it stops. Only 'primary'/'secondary' is ever recorded."""
     keys = openai_keys()
     if not keys: raise Unavailable('未配置 H3_OPENAI_API_KEY')
     notes = []
     for n, (label, key) in enumerate(keys):
-        try: return openai_once(key, prompt, aspect, refs, key_label=label), label, notes
+        try: return openai_once(key, prompt, aspect, refs, key_label=label, quality=quality), label, notes
         except Failed as e:
             notes.append(f'{label} 失败（{e}）')
             if n + 1 == len(keys) or not (e.code in (401, 403, 429) or re.search(r'quota|billing|insufficient', f'{e.reason} {e}', re.I)):
@@ -421,4 +426,38 @@ def render(prompt, aspect, refs, out, providers=('openai', 'vertex', 'gemini')):
         finally:
             source.unlink(missing_ok=True)
         return NAMES[name] + (f' · {label}' if label else ''), trail
+    raise Failed('；'.join(trail), code=last_code, retry_after=max_ra, retryable=(any_retryable and not any_400))
+
+
+def render_pro(prompt, aspect, refs, out):
+    """High-tier Pro image refinement: Gemini Nano Banana Pro (2K) -> Vertex Nano Banana 2.1 (2K) -> OpenAI GPT Image 2.6 High."""
+    chain = (
+        ('Nano Banana Pro · 2K', lambda: gemini(prompt, aspect, refs, model=PRO_GEMINI_MODEL, image_size='2K')),
+        ('Vertex AI · Nano Banana 2.1 · 2K', lambda: vertex_image(prompt, aspect, refs, model=GEMINI_MODEL, image_size='2K')),
+        ('OpenAI GPT Image 2.6 High', lambda: openai(prompt, aspect, refs, quality='high')),
+    )
+    trail, any_retryable, any_400, max_ra, last_code = [], False, False, 0, 0
+    for disp, fn in chain:
+        try:
+            data, label, notes = fn()
+        except Unavailable as e:
+            trail.append(f'{disp} 未配置（{e}）'); continue
+        except Failed as e:
+            trail.append(f'{disp} 失败（{e}）')
+            if e.code == 400: any_400 = True
+            if e.retryable: any_retryable, max_ra, last_code = True, max(max_ra, e.retry_after), e.code or last_code
+            continue
+        except Exception as e:
+            trail.append(f'{disp} 失败（{scrub(type(e).__name__)}）'); continue
+        trail += [f'{disp} {x}' for x in notes]
+        source = Path(str(out) + '.src')
+        source.write_bytes(data)
+        try:
+            save_png(source, out)
+        except Exception:
+            trail.append(f'{disp} 返回了无法转换的图片')
+            Path(out).unlink(missing_ok=True); continue
+        finally:
+            source.unlink(missing_ok=True)
+        return disp + (f' · {label}' if label else ''), trail
     raise Failed('；'.join(trail), code=last_code, retry_after=max_ra, retryable=(any_retryable and not any_400))

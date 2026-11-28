@@ -15,7 +15,7 @@ Quote only:   python3 flow_worker.py quote [seconds] [t2v|i2v|r2v]   (free: cap 
 import hashlib, json, os, re, secrets, shutil, signal, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
-import checkpoints, director, imgapi, media, refs, server, usage_ledger, videoapi
+import checkpoints, director, imgapi, media, refine, refs, server, usage_ledger, videoapi
 
 _venv = Path('/opt/h3-studio/flow-venv/bin/gflow')
 BIN = os.environ.get('H3_FLOW_BIN') or (str(_venv) if _venv.is_file() else 'gflow')   # deploy/install-flow.sh puts it in the venv
@@ -210,11 +210,11 @@ def clip_args(sec, aspect, out, cap, frame=None, refs=(), profile=None):
         for r in refs: a += ['--ref', str(r)]
     return a + ['--model', MODEL, '--duration', str(clip_len(sec)), '--resolution', RESOLUTION, '--aspect', aspect, '--max-credits', str(cap), '--out-dir', str(out.parent), '--out-file', str(out), '--json', '--profile', profile or PROFILE]
 
-def image_args(aspect, out, refs=(), profile=None):
+def image_args(aspect, out, refs=(), profile=None, model=None):
     """t2i from text; i2i when reference images are given (each --ref is a local path, uploaded by gflow)."""
     a = ['image', 'i2i' if refs else 't2i']
     for r in refs: a += ['--ref', str(r)]
-    return a + ['--model', IMAGE_MODEL, '--aspect', aspect, '-n', '1', '--out-file', str(out), '--json', '--profile', profile or PROFILE]
+    return a + ['--model', model or IMAGE_MODEL, '--aspect', aspect, '-n', '1', '--out-file', str(out), '--json', '--profile', profile or PROFILE]
 
 def recover_clip(job, media_id, out, profile=None, home=None):
     if not isinstance(media_id, str) or not re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', media_id):
@@ -465,14 +465,25 @@ def continues(job, shots, ix):
 
 def process_video(job, scratch, profile=None, home=None, force_api=False, overflow_reason=''):
     jid, shots, fp = job['id'], json.loads(job['shots']), checkpoints.spec(job)
+    qual = (job['quality'] if 'quality' in job.keys() else '') or ''
+    if qual == 'refine_upscale':
+        src_id = (shots[0].get('refine_source') if shots and isinstance(shots[0], dict) else '') or ''
+        tmp = None
+        try:
+            tmp, rnote = refine.run_video_upscale(job, src_id, scratch, run, beat, discover_slots(), server.DATA)
+            with tmp.open('rb') as f:
+                if not media.video_file(f, tmp.stat().st_size): raise ClipError('精修结果不是有效 MP4')
+                sha = sha_of(f)
+            finish(job, tmp, sha, note=rnote, name='Flow 1080p 无损精修', by='Flow 1080p 无损精修')
+            return
+        except LeaseLost: raise
+        except Exception as exc: raise ClipDeliveryError(str(exc)[:320]) from exc
+        finally:
+            if tmp: Path(tmp).unlink(missing_ok=True)
     eng = job_engine(job)
     raw_aspect = ((job['aspect'] if 'aspect' in job.keys() else None) or '').strip().lower()
-    if raw_aspect == 'portrait':
-        aspect = '9:16'
-    elif raw_aspect == 'landscape':
-        aspect = '16:9'
-    else:
-        aspect = '9:16' if re.search(r'竖屏|竖版|9:16|抖音|小红书|portrait', job['brief'] or job['prompt'], re.I) else '16:9'
+    aspect = '9:16' if raw_aspect == 'portrait' else ('16:9' if raw_aspect == 'landscape' else ('9:16' if re.search(r'竖屏|竖版|9:16|抖音|小红书|portrait', job['brief'] or job['prompt'], re.I) else '16:9'))
+    upscaled_any = False
     for ix, shot in enumerate(shots):
         clip = checkpoints.path(server.DATA, jid, ix, fp)
         if have(job, ix, clip):
@@ -480,10 +491,8 @@ def process_video(job, scratch, profile=None, home=None, force_api=False, overfl
             continue
         label = ('Vertex AI' if imgapi.has_vertex_video() else 'Gemini API') if (eng == 'api' or force_api) else 'Flow'
         beat(job, int(4 + 85 * ix / len(shots)), f'{label} 正在生成第 {ix + 1}/{len(shots)} 镜')
-        frame = None
-        if shot.get('frame'):
-            frame = ref_files([shot['frame']])[0]
-        elif continues(job, shots, ix):
+        frame = ref_files([shot['frame']])[0] if shot.get('frame') else None
+        if frame is None and continues(job, shots, ix):
             frame = scratch / f'{ix}.png'; last_frame(checkpoints.path(server.DATA, jid, ix - 1, fp), frame)
         out = scratch / f'{ix}.mp4'
         try:
@@ -491,15 +500,17 @@ def process_video(job, scratch, profile=None, home=None, force_api=False, overfl
         except ClipError as exc:
             if len(shots) > 1 and not str(exc).startswith(f'第 {ix + 1}/{len(shots)} 镜'):
                 prefix = f'第 {ix + 1}/{len(shots)} 镜：'
-                if isinstance(exc, FlowUnavailable):
-                    raise FlowUnavailable(prefix + str(exc), requeue=exc.requeue) from exc
-                if isinstance(exc, ClipDeliveryError):
-                    raise ClipDeliveryError(prefix + str(exc)) from exc
+                if isinstance(exc, FlowUnavailable): raise FlowUnavailable(prefix + str(exc), requeue=exc.requeue) from exc
+                if isinstance(exc, ClipDeliveryError): raise ClipDeliveryError(prefix + str(exc)) from exc
                 raise ClipError(prefix + str(exc), requeue=exc.requeue, pre_charge=exc.pre_charge, auth_lost=exc.auth_lost, retry_after=exc.retry_after) from exc
             raise
+        if qual == 'refine_pro' and not force_api and eng != 'api':
+            upscaled_any = refine.maybe_upscale_pro_clip(job, jid, ix, len(shots), out, scratch, run, beat, profile or PROFILE, home or HOME) or upscaled_any
         keep(job, ix, out)
     beat(job, 95, '正在拼接成片')
     stitch(job, fp, shots)
+    if qual == 'refine_pro' and upscaled_any:
+        with server.db() as c: c.execute("UPDATE jobs SET gpu='Flow 1080p 高阶精修' WHERE id=? AND state='done'", (jid,))
 
 def signed_in():
     with server.db() as c:
@@ -516,8 +527,16 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
         raw_aspect = 'portrait' if re.search(r'竖屏|竖图|竖版|9:16|3:4|抖音|小红书|portrait', prompt, re.I) else ('square' if re.search(r'1:1|方图|方形|square', prompt, re.I) else 'landscape')
     aspect = RATIOS.get(raw_aspect, '4:3')
     eng = job_engine(job)
+    qual = (job['quality'] if 'quality' in job.keys() else '') or ''
     by, name, note = 'Google Flow', None, ''
-    if eng in ('gemini', 'openai') or force_api:
+    if qual in ('refine_upscale', 'refine_pro'):
+        by, name, note, u_meta = refine.run_image_refine(
+            job, qual, shot, prompt, aspect, files, out, scratch, eng, force_api, signed_in(),
+            render, image_args, run, beat, discover_slots, profile or PROFILE, home or HOME,
+        )
+        if u_meta:
+            _note_api_ok('image'); _record_usage(job, action='render_image', **u_meta)
+    elif eng in ('gemini', 'openai') or force_api:
         providers = (eng,) if eng in ('gemini', 'openai') else ('openai', 'vertex', 'gemini')
         msg = overflow_reason or f'正在通过 {imgapi.NAMES.get(eng, imgapi.NAMES[providers[0]])} 生成图片'
         beat(job, 25, msg)
@@ -630,13 +649,14 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
                 if (FLOW_VIDEO_ONLY or (allow_overflow and OVERFLOW_IMAGE)) and has_img_api:
                     img_engs.append('auto')
                 if img_engs:
-                    parts.append(f"(precision='image-bf16' AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in img_engs)}))")
+                    parts.append(f"(precision='image-bf16' AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in img_engs)}) AND COALESCE(quality,'') NOT IN ('refine_pro','refine_upscale'))")
+                    parts.append(f"(precision='image-bf16' AND COALESCE(quality,'') IN ('refine_pro','refine_upscale') AND COALESCE(engine,'auto') IN ('gemini','openai'))")
             if allow_video:
                 vid_engs = ['api'] if has_vid_api else []
                 if allow_overflow and OVERFLOW_VIDEO and has_vid_api:
                     vid_engs.append('auto')
                 if vid_engs:
-                    parts.append(f"(COALESCE(precision,'quantized')!='image-bf16' AND parent IS NULL AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in vid_engs)}))")
+                    parts.append(f"(COALESCE(precision,'quantized')!='image-bf16' AND parent IS NULL AND COALESCE(quality,'') NOT IN ('refine_upscale','refine_pro') AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in vid_engs)}))")
             if not parts: return None
             only = ' AND (' + ' OR '.join(parts) + ')'
         elif owner_images_only:   # Flow signed out: only claim jobs that configured APIs can execute
@@ -645,12 +665,12 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             if img_engs:
                 parts.append(f"(precision='image-bf16' AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in img_engs)}))")
             if has_vid_api:
-                parts.append("(COALESCE(precision,'quantized')!='image-bf16' AND parent IS NULL AND COALESCE(engine,'auto') IN ('auto','api'))")
+                parts.append("(COALESCE(precision,'quantized')!='image-bf16' AND parent IS NULL AND COALESCE(quality,'')!='refine_upscale' AND COALESCE(engine,'auto') IN ('auto','api'))")
             if not parts: return None
             only = ' AND (' + ' OR '.join(parts) + ')'
         elif flow_only:
             if FLOW_VIDEO_ONLY and has_img_api:
-                only = " AND ((COALESCE(precision,'quantized')!='image-bf16' AND COALESCE(engine,'auto') IN ('auto','flow')) OR (precision='image-bf16' AND engine='flow'))"
+                only = " AND ((COALESCE(precision,'quantized')!='image-bf16' AND COALESCE(engine,'auto') IN ('auto','flow')) OR (precision='image-bf16' AND (engine='flow' OR (COALESCE(engine,'auto')='auto' AND COALESCE(quality,'') IN ('refine_pro','refine_upscale')))))"
             else:
                 only = " AND COALESCE(engine,'auto') IN ('auto','flow')"
         order = "COALESCE(precision,'quantized')='image-bf16' ASC,COALESCE(queue_at,created),id" if (flow_only and FLOW_VIDEO_ONLY) else "precision='image-bf16' DESC,COALESCE(queue_at,created),id"
