@@ -58,8 +58,6 @@ function topicCoverSrc(t) {
 function renderTopicTray() {
   const countEl = $('topicCount');
   if (countEl) countEl.textContent = String(topics.length);
-  const drawerCountEl = $('drawerTopicCount');
-  if (drawerCountEl) drawerCountEl.textContent = String(topics.length);
   const toggleBtn = $('historyToggle');
   if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(trayOpen));
   const tray = $('topicTray');
@@ -440,7 +438,9 @@ function autoSizePrompt() {
   const ta = $('prompt');
   if (!ta) return;
   ta.style.height = 'auto';
-  const next = Math.min(280, Math.max(116, ta.scrollHeight + 2));
+  const border = Math.max(0, ta.offsetHeight - ta.clientHeight);
+  const maxH = Math.min(440, Math.max(240, Math.round(window.innerHeight * 0.52)));
+  const next = Math.min(maxH, Math.max(116, ta.scrollHeight + border + 4));
   ta.style.height = next + 'px';
 }
 
@@ -450,6 +450,7 @@ function syncComposerMeta() {
   $('count').hidden = len < 500;
   $('clearPrompt').hidden = !len && !parentId;
   autoSizePrompt();
+  requestAnimationFrame(autoSizePrompt);
 }
 
 function paintReply() {

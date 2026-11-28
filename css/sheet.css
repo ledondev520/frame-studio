@@ -29,21 +29,24 @@ html[data-theme="light"] .navDrawerBackdrop {
   left: 0;
   bottom: 0;
   z-index: 61;
-  width: min(312px, 85vw);
+  width: min(296px, 84vw);
   height: 100dvh;
   overflow-y: auto;
   overscroll-behavior: contain;
-  background: var(--panel);
+  background: var(--surface);
   border-right: 1px solid var(--line);
-  padding: 16px 14px max(24px, env(safe-area-inset-bottom));
+  padding: 18px 14px max(24px, env(safe-area-inset-bottom));
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 20px;
   transform: translateX(-100%);
   visibility: hidden;
   pointer-events: none;
   box-shadow: none;
   transition: transform .22s var(--ease-craft), visibility 0s linear .22s;
+}
+html[data-theme="light"] .navDrawer {
+  background: var(--panel);
 }
 .navDrawer.isDrawerOpen {
   transform: translateX(0);
@@ -60,69 +63,97 @@ html[data-theme="light"] .navDrawer.isDrawerOpen {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-bottom: 12px;
+  padding: 0 4px 12px;
   border-bottom: 1px solid var(--line);
 }
-.navDrawerTitle {
-  font-size: 15px;
+.drawerLogoWrap {
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.drawerLogoWrap .brandLogo {
+  width: 26px;
+  height: 26px;
+}
+.drawerBrandName {
+  font-family: var(--serif);
+  font-size: 17px;
   font-weight: 700;
-  letter-spacing: -0.01em;
+  letter-spacing: 0.04em;
   color: var(--ink);
 }
 .navDrawerHeadBtns {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
 .navDrawerGroup {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 .navDrawerLabelRow {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 4px;
+  padding: 0 8px;
   font-size: 11.5px;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
   color: var(--muted);
 }
 .navDrawerLabelRow b {
   font: 11px var(--mono);
   font-weight: 600;
-  color: var(--dim);
+  color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 .navDrawer .topicCards {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 2px;
 }
 .navDrawer .topicCard {
-  grid-template-columns: 40px minmax(0, 1fr);
+  grid-template-columns: 26px minmax(0, 1fr);
   gap: 10px;
-  padding: 7px 9px;
-  border-radius: 10px;
-  background: var(--surface);
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: transparent;
   border: 1px solid transparent;
+  overflow: hidden;
 }
 .navDrawer .topicCard:hover {
   background: var(--panel2);
 }
 .navDrawer .topicCard.isCurrent {
-  border-color: var(--accent);
+  border-color: transparent;
   background: var(--panel2);
 }
 .navDrawer .topicCover {
-  width: 40px;
-  height: 30px;
+  width: 26px;
+  height: 26px;
   border-radius: 6px;
 }
-.navDrawer .topicMeta strong { font-size: 13px; }
-.navDrawer .topicMeta span { font-size: 11px; }
+.navDrawer .topicMeta strong {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--dim);
+}
+.navDrawer .topicCard.isCurrent .topicMeta strong,
+.navDrawer .topicCard:hover .topicMeta strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+.navDrawer .topicMeta span { display: none; }
+@media (hover: hover) {
+  .navDrawer .topicDel { opacity: 0; }
+  .navDrawer .topicCard:hover .topicDel,
+  .navDrawer .topicCard:focus-within .topicDel { opacity: 1; }
+}
 
 .drOutlineList {
   display: flex;

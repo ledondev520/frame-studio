@@ -394,14 +394,13 @@ function applyStaticI18n() {
   if (desc) desc.content = L('飞幕 · 商业创意发散与影像生成工作台', 'Frame · Commercial Creative Pitch & Visual Generation Studio');
 
   setText('brandName', '飞幕', 'Frame');
-  setText('historyToggleLabel', '项目', 'Projects');
-  setText('drawerBrandTitle', '工作台导航', 'Workspace');
+  setText('drawerBrandTitle', '飞幕', 'Frame');
   setText('outlineHeading', '发散大纲', 'Outline');
-  setAttr('historyToggle', 'aria-label', '项目与大纲', 'Projects & Outline');
+  setAttr('historyToggle', 'aria-label', '展开项目与大纲抽屉', 'Open projects & outline drawer');
   setAttr('historyToggle', 'title', '项目与大纲', 'Projects & Outline');
   setAttr('topicTray', 'aria-label', '项目与发散大纲', 'Projects & Outline');
   setText('trayTitle', '项目', 'Projects');
-  setIconLabel($('newTopicBtn'), 'plus', L('新建', 'New'), 13);
+  if ($('newTopicBtn')) $('newTopicBtn').replaceChildren(svgIcon('plus', 16));
   setAttr('newTopicBtn', 'aria-label', '新建项目', 'New project');
   setAttr('newTopicBtn', 'title', '新建项目', 'New project');
   setAttr('closeTray', 'aria-label', '关闭', 'Close');

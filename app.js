@@ -501,7 +501,12 @@ setInterval(() => {
     const wrap = document.querySelector(sel);
     if (wrap) mo.observe(wrap, { attributes: true, attributeFilter: ['hidden', 'data-mode', 'data-kind'] });
   }
-  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => syncAll(true));
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => {
+      syncAll(true);
+      if (typeof autoSizePrompt === 'function') autoSizePrompt();
+    });
+  }
   window.addEventListener('resize', () => syncAll(true), { passive: true });
   syncAll(true);
 })();

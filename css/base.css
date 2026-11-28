@@ -84,10 +84,35 @@ html[data-theme="light"] header.top {
   border-bottom: 1px solid var(--line);
 }
 
+.topLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.navMenuBtn {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dim);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  flex-shrink: 0;
+  transition: background-color .14s ease, border-color .14s ease, color .14s ease;
+}
+.navMenuBtn:hover,
+.navMenuBtn[aria-expanded="true"] {
+  background: var(--panel2);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -355,6 +380,8 @@ footer {
 
 @media (max-width: 760px) {
   header.top { height: 52px; margin-bottom: 10px; }
+  .topLeft { gap: 8px; }
+  .navMenuBtn { width: 32px; height: 32px; border-radius: 9px; }
   .brandLogoWrap,
   .brandLogo { width: 28px; height: 28px; }
   .brandName { font-size: 18px; letter-spacing: 0.04em; }
