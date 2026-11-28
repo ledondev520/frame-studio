@@ -269,17 +269,23 @@ def _prune_inflight(now_m):
             _inflight_prompts.pop(k, None)
 
 
-def _call_expand_prompts(direction, brief, style, lang, aspect, keys):
+def _call_expand_prompts(direction, brief, style, lang, aspect, keys, image_parts=None):
     title = str(direction.get('title') or '').strip()[:120]
     visual = str(direction.get('visual_metaphor') or '').strip()[:1500]
     sec = 10 if direction.get('recommended_seconds') == 10 else 15
     hook = str(direction.get('hook_line') or '').strip()[:400]
 
+    ref_lock = (
+        '参考图强一致锁定：已附带用户参考图，两条提示词必须严格还原参考图中人物的真实五官、年龄段、发型、穿着配色与核心主体细节，绝不擅自换装、改龄或替换人物特征，并在 video_prompt 开头显式写明严格保持参考图中同一人物外貌与服饰高度一致。\n'
+        if image_parts else ''
+    )
     sys_prompt = (
         '你是顶级商业广告分镜与摄影指导。基于给定创意方向，补齐两条可直接交付生图/生片模型的专业提示词，输出严格 JSON 对象：\n'
         '1. image_prompt（单一静止决定性瞬间，120-200字）：不写时间流水账；写清主体形态姿态、材质纹理与物理状态、前中后景构图留白、光源方向/色温/阴影、景别机位与色彩控制；无乱码文字和水印。\n'
         f'2. video_prompt（{sec}秒连续概念样片，160-260字）：起幅与 image_prompt 保持同一主体、场景与光线；安排 1 个清晰稳定的物理/动作弧线，写明运镜轨迹与速度、画内真实声景与克制配乐；'
         '如有 hook_line，必须把原文用引号自然融入开场原声旁白或角色台词，注明音色与节奏，画面不加文字字幕。\n'
+        + ref_lock +
+        '安全合规：禁止使用易触发视频平台内容安全拦截的暴力/爆炸隐喻词（如炸弹、引爆、巴掌、袭击、武器、偷拍等）；涉及亲子或儿童时优先采用明亮客厅、公园或器物特写，避开床铺/床垫、光脚或密闭漆黑容器描写。\n'
         + ('Write both values in vivid, concise commercial English.' if lang == 'en' else '两条提示词均使用精炼、具象的简体中文光学与镜头语言。')
     )
     ctx = {
@@ -289,7 +295,7 @@ def _call_expand_prompts(direction, brief, style, lang, aspect, keys):
     }
     body = {
         'systemInstruction': {'parts': [{'text': sys_prompt}]},
-        'contents': [{'role': 'user', 'parts': [{'text': json.dumps(ctx, ensure_ascii=False)}]}],
+        'contents': [{'role': 'user', 'parts': [*(image_parts or []), {'text': json.dumps(ctx, ensure_ascii=False)}]}],
         'generationConfig': {
             'maxOutputTokens': 1536,
             'temperature': 0.55,
@@ -311,7 +317,7 @@ def _call_expand_prompts(direction, brief, style, lang, aspect, keys):
     return {'image_prompt': img_p or visual, 'video_prompt': vid_p or visual}, usage
 
 
-def _prefetch_card_prompts(item, brief, style, lang, aspect, keys, db, vis_log, req_ip):
+def _prefetch_card_prompts(item, brief, style, lang, aspect, keys, db, vis_log, req_ip, image_parts=None):
     """Immediately expand prompts in background when a card finishes; deduped with /api/inspire/prompts."""
     pkey = _prompt_key(item.get('title') or '', item.get('visual_metaphor') or '', lang, aspect)
     fut = Future()
@@ -325,7 +331,7 @@ def _prefetch_card_prompts(item, brief, style, lang, aspect, keys, db, vis_log, 
 
     def _run():
         try:
-            out, usage = _call_expand_prompts(item, brief, style, lang, aspect, keys)
+            out, usage = _call_expand_prompts(item, brief, style, lang, aspect, keys, image_parts=image_parts)
             if usage and db is not None:
                 try:
                     with db() as c:
@@ -341,7 +347,7 @@ def _prefetch_card_prompts(item, brief, style, lang, aspect, keys, db, vis_log, 
     return fut
 
 
-def expand_prompts(d, keys, fail):
+def expand_prompts(d, keys, fail, data=None):
     """Return production-ready image_prompt & video_prompt, joining any server-side prefetched future first."""
     direction = d.get('direction') if isinstance(d.get('direction'), dict) else {}
     title = str(direction.get('title') or '').strip()[:120]
@@ -364,10 +370,54 @@ def expand_prompts(d, keys, fail):
         except Exception:
             pass
 
-    out, usage = _call_expand_prompts(direction, brief, style, lang, aspect, keys)
+    image_parts = _load_image_parts(d, data)
+    out, usage = _call_expand_prompts(direction, brief, style, lang, aspect, keys, image_parts=image_parts)
     if not out:
         fail(503, '提示词补全服务暂时繁忙，请重试。')
     return out, usage
+
+
+def safe_rewrite(d, keys, fail):
+    """Rewrite a safety-blocked prompt into a platform-safe equivalent while preserving the creative insight."""
+    kind = 'image' if str(d.get('kind') or '').strip().lower() == 'image' else 'video'
+    prompt = str(d.get('prompt') or '').strip()[:3000]
+    hook = str(d.get('hook_line') or '').strip()[:400]
+    title = str(d.get('title') or '').strip()[:120]
+    reason = str(d.get('reason') or '').strip()[:300]
+    if not prompt and not title:
+        fail(400, '缺少待改写的画面描述。')
+    lang = 'en' if str(d.get('lang') or '').strip().lower().startswith('en') else 'zh'
+    sec = 10 if d.get('recommended_seconds') == 10 else 15
+    sys_prompt = (
+        '你是商业广告合规制片与分镜导演。原脚本触发了视频/图像生成平台的内容安全拦截，请保留原创意洞察与情感反差，改写为 100% 温和合规、可直接通过 Google Veo/Omni 安全审核的镜头描述，输出严格 JSON 对象：\n'
+        '1. prompt（140-240字完整镜头描述）：彻底移除所有易误触安全拦截的比喻或危险词（如炸弹、引爆、巴掌、打击、暗箱、袭击等）；若原片涉及儿童/幼童且触发画面风控，改为明亮日光客厅/餐桌/公园场景、或聚焦象征器物与家人手部互动/成年家庭成员温馨互动，严禁出现床铺/床垫、光脚、衣着单薄、密闭黑暗容器或幼童脸部特写。\n'
+        '2. hook_line（12-26字温和口语开场旁白，去掉任何敏感词；原无旁白可返回空串）。\n'
+        '3. summary（18字内中文说明本次改写了哪些风险点）。\n'
+        + (f'Target duration: {sec}s {kind}. Write prompt/hook_line/summary in concise English.' if lang == 'en' else f'目标：{sec}秒{("概念图" if kind == "image" else "概念样片")}，全部使用简体中文。')
+    )
+    ctx = {'标题': title, '原提示词': prompt, '原旁白': hook, '平台拦截原因': reason or '内容安全策略拦截'}
+    body = {
+        'systemInstruction': {'parts': [{'text': sys_prompt}]},
+        'contents': [{'role': 'user', 'parts': [{'text': json.dumps(ctx, ensure_ascii=False)}]}],
+        'generationConfig': {
+            'maxOutputTokens': 1024,
+            'temperature': 0.45,
+            'responseMimeType': 'application/json',
+            'responseSchema': {
+                'type': 'OBJECT',
+                'properties': {'prompt': {'type': 'STRING'}, 'hook_line': {'type': 'STRING'}, 'summary': {'type': 'STRING'}},
+                'required': ['prompt', 'hook_line', 'summary'],
+            },
+        },
+    }
+    obj, usage = _call_fast_json(keys, body, preferred_model=EXPAND_MODEL, thinking_level='LOW', req_timeout=12, hedge=True)
+    if not obj or not str(obj.get('prompt') or '').strip():
+        fail(503, '安全改写服务暂时繁忙，请稍后重试。')
+    return {
+        'prompt': str(obj.get('prompt') or '').strip()[:3000],
+        'hook_line': str(obj.get('hook_line') or '').strip()[:400],
+        'summary': str(obj.get('summary') or '').strip()[:120],
+    }, usage
 
 
 def _load_image_parts(d, data):
@@ -415,7 +465,8 @@ def _stream_single_direction(slot_idx, arch_zh, arch_en, arch_desc, d, keys, ima
     sys_prompt = (
         '你是顶级商业广告与视觉导演工作室的创意总监。只专注把分配给你的【这 1 个破局切口】打磨到甲方一眼想拍的极致水准。\n'
         '推演时直击核心反差与标志性画面，一击即中、避免冗长发散；严禁陈词滥调（禁泛泛夜景特写/模板化慢镜微笑/空洞口号/AI塑料词）；'
-        '10-15秒内钉死「1 核心主体 + 1 视觉奇观/转折 + 1 完整物理动作弧线」；首帧即奇观，有附图须忠实还原产品外形、材质与配色，绝不虚构品牌文字。\n'
+        '10-15秒内钉死「1 核心主体 + 1 视觉奇观/转折 + 1 完整物理动作弧线」；首帧即奇观，有附图须忠实还原产品外形、材质与配色，绝不虚构品牌文字；'
+        '严禁使用易触发视频安全审核的隐喻词（如炸弹、引爆、巴掌、武器、偷拍等），涉及亲子/儿童时采用明亮日常客厅/户外或器物聚焦，避免床铺/床垫、光脚或密闭漆黑空间。\n'
         '只输出严格 JSON 对象（7字段）：\n'
         'tag（4字内切口标签）、title（18字内强钩子标题）、slug（2-3个小写英文连字符词，24字符内，如 tea-pour）、'
         'why_unexpected（1-2句犀利反常规理由）、visual_metaphor（最抓人的标志性画面，具象到主体/材质/光线/构图与动作）、'
@@ -769,7 +820,7 @@ def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, 
                                 total_cost[0] += usage_ledger.record(c, action='inspire', visitor=vis_log, client_ip=req_ip, **u_dict)
                         except Exception:
                             pass
-                    pfut = _prefetch_card_prompts(snap, brief, cur_style, lang, req_aspect, keys, db, vis_log, req_ip)
+                    pfut = _prefetch_card_prompts(snap, brief, cur_style, lang, req_aspect, keys, db, vis_log, req_ip, image_parts=image_parts)
                     with state_lock:
                         prompt_futs[idx] = pfut
 

@@ -24,7 +24,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
   for (let idx = 0; idx < imgList.length; idx++) {
     const ref = imgList[idx];
     const j = findJobById(ref.id);
-    const tKey = makeTileKey('img', ref.id, j, `${videoEngine === 'h3' ? 'h3' : 'v'}:${busyDirActions.has('vid:' + dir.id) ? 1 : 0}:${idx}`);
+    const tKey = makeTileKey('img', ref.id, j, `${videoEngine === 'h3' ? 'h3' : 'v'}:${busyDirActions.has('vid:' + dir.id) ? 1 : 0}:${busyDirActions.has('safe:' + dir.id) ? 1 : 0}:${idx}`);
     sigParts.push(tKey);
     if (reusable.has(tKey)) {
       wrap.append(reusable.get(tKey));
@@ -100,16 +100,26 @@ function buildDirectionMedia(dir, prevMedia = null) {
       acts.style.gap = '4px';
       acts.style.alignItems = 'center';
       if (j?.state === 'failed') {
-        const retryBtn = tx('button', '', 'mediaTileBtn iconOnlyBtn');
-        retryBtn.type = 'button';
-        retryBtn.title = L('重试', 'Retry');
-        retryBtn.setAttribute('aria-label', retryBtn.title);
-        retryBtn.append(svgIcon('refresh', 12));
-        retryBtn.onclick = () => {
-          dir.imageJobs.splice(idx, 1);
-          generateDirectionImage(dir);
-        };
-        acts.append(retryBtn);
+        const isSafety = typeof classifySafetyBlock === 'function' && Boolean(classifySafetyBlock(j.message));
+        if (isSafety && typeof safeRewriteAndRetry === 'function') {
+          const safeBusy = busyDirActions.has('safe:' + dir.id);
+          const rwBtn = tx('button', safeBusy ? L('改写中…', 'Rewriting…') : L('安全改写重试', 'Safe Retry'), 'mediaTileBtn');
+          rwBtn.type = 'button';
+          rwBtn.disabled = safeBusy;
+          rwBtn.onclick = () => safeRewriteAndRetry(dir, j);
+          acts.append(rwBtn);
+        } else {
+          const retryBtn = tx('button', '', 'mediaTileBtn iconOnlyBtn');
+          retryBtn.type = 'button';
+          retryBtn.title = L('重试', 'Retry');
+          retryBtn.setAttribute('aria-label', retryBtn.title);
+          retryBtn.append(svgIcon('refresh', 12));
+          retryBtn.onclick = () => {
+            dir.imageJobs.splice(idx, 1);
+            generateDirectionImage(dir);
+          };
+          acts.append(retryBtn);
+        }
       }
       const rm = removeBtn(L('移除记录', 'Remove'));
       rm.onclick = () => {
@@ -127,7 +137,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
   for (let idx = 0; idx < vidList.length; idx++) {
     const ref = vidList[idx];
     const j = findJobById(ref.id);
-    const tKey = makeTileKey('vid', ref.id, j, String(idx));
+    const tKey = makeTileKey('vid', ref.id, j, `${busyDirActions.has('safe:' + dir.id) ? 1 : 0}:${idx}`);
     sigParts.push(tKey);
     if (reusable.has(tKey)) {
       wrap.append(reusable.get(tKey));
@@ -183,16 +193,26 @@ function buildDirectionMedia(dir, prevMedia = null) {
       acts.style.gap = '4px';
       acts.style.alignItems = 'center';
       if (j?.state === 'failed') {
-        const retryBtn = tx('button', '', 'mediaTileBtn iconOnlyBtn');
-        retryBtn.type = 'button';
-        retryBtn.title = L('重试', 'Retry');
-        retryBtn.setAttribute('aria-label', retryBtn.title);
-        retryBtn.append(svgIcon('refresh', 12));
-        retryBtn.onclick = () => {
-          dir.videoJobs.splice(idx, 1);
-          generateDirectionVideo(dir);
-        };
-        acts.append(retryBtn);
+        const isSafety = typeof classifySafetyBlock === 'function' && Boolean(classifySafetyBlock(j.message));
+        if (isSafety && typeof safeRewriteAndRetry === 'function') {
+          const safeBusy = busyDirActions.has('safe:' + dir.id);
+          const rwBtn = tx('button', safeBusy ? L('改写中…', 'Rewriting…') : L('安全改写重试', 'Safe Retry'), 'mediaTileBtn');
+          rwBtn.type = 'button';
+          rwBtn.disabled = safeBusy;
+          rwBtn.onclick = () => safeRewriteAndRetry(dir, j);
+          acts.append(rwBtn);
+        } else {
+          const retryBtn = tx('button', '', 'mediaTileBtn iconOnlyBtn');
+          retryBtn.type = 'button';
+          retryBtn.title = L('重试', 'Retry');
+          retryBtn.setAttribute('aria-label', retryBtn.title);
+          retryBtn.append(svgIcon('refresh', 12));
+          retryBtn.onclick = () => {
+            dir.videoJobs.splice(idx, 1);
+            generateDirectionVideo(dir);
+          };
+          acts.append(retryBtn);
+        }
       }
       const rm = removeBtn(L('移除记录', 'Remove'));
       rm.onclick = () => {
@@ -213,11 +233,12 @@ function buildDirectionMedia(dir, prevMedia = null) {
 
 function dirMediaSig(dir) {
   const parts = [];
+  const safeBusy = busyDirActions.has('safe:' + dir.id) ? 1 : 0;
   (dir.imageJobs || []).forEach((ref, idx) => {
-    parts.push(makeTileKey('img', ref.id, findJobById(ref.id), `${videoEngine === 'h3' ? 'h3' : 'v'}:${busyDirActions.has('vid:' + dir.id) ? 1 : 0}:${idx}`));
+    parts.push(makeTileKey('img', ref.id, findJobById(ref.id), `${videoEngine === 'h3' ? 'h3' : 'v'}:${busyDirActions.has('vid:' + dir.id) ? 1 : 0}:${safeBusy}:${idx}`));
   });
   (dir.videoJobs || []).forEach((ref, idx) => {
-    parts.push(makeTileKey('vid', ref.id, findJobById(ref.id), String(idx)));
+    parts.push(makeTileKey('vid', ref.id, findJobById(ref.id), `${safeBusy}:${idx}`));
   });
   return parts.join('|');
 }

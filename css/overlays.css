@@ -8,7 +8,7 @@
 .previewModal {
   position: fixed;
   inset: 0;
-  z-index: 55;
+  z-index: 68;
   display: grid;
   place-items: center;
   padding: 16px;

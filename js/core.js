@@ -34,7 +34,9 @@ const ICON_PATHS = {
   share: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M12 4V14"/><path d="M8.5 7.5L12 4L15.5 7.5"/><path d="M5 13V18A2 2 0 0 0 7 20H17A2 2 0 0 0 19 18V13"/></g>',
   edit: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M4 20H8L18.5 9.5A2 2 0 0 0 15.7 6.7L5.2 17.2L4 20Z"/>',
   image: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="M20 16L15 11L7 19"/></g>',
-  film: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M7.5 5V19M16.5 5V19M3.5 9.5H7.5M3.5 14.5H7.5M16.5 9.5H20.5M16.5 14.5H20.5"/></g>'
+  film: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M7.5 5V19M16.5 5V19M3.5 9.5H7.5M3.5 14.5H7.5M16.5 9.5H20.5M16.5 14.5H20.5"/></g>',
+  maximize: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M15 4H20V9M20 4L14 10M9 20H4V15M4 20L10 14"/></g>',
+  alert: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M12 4L21 19.5H3L12 4Z"/><path d="M12 10V13.8"/><circle cx="12" cy="16.8" r=".7" fill="currentColor" stroke="none"/></g>'
 };
 
 const MODEL_ICON_SVGS = {
@@ -295,7 +297,7 @@ function readPrefs() {
     kind: p.kind === 'image' ? 'image' : 'video',
     aspect: VALID_ASPECTS.includes(p.aspect) ? p.aspect : 'auto',
     seconds: ALLOWED_SECONDS.includes(Number(p.seconds)) ? Number(p.seconds) : 15,
-    refUse: p.refUse === 'refs' ? 'refs' : 'frame'
+    refUse: p.refUse === 'frame' ? 'frame' : 'refs'
   };
 }
 
@@ -433,8 +435,8 @@ function applyStaticI18n() {
 
   setIconLabel(document.querySelector('#refBox label.chipBtn'), 'plus', L('参考图', 'Reference'), 13);
   setAttr('refUse', 'aria-label', '参考图用途', 'Reference usage');
+  setSelText('#refUse input[value="refs"] + span', '人物参考', 'Character ref');
   setSelText('#refUse input[value="frame"] + span', '首帧', 'First frame');
-  setSelText('#refUse input[value="refs"] + span', '参考', 'Style ref');
 
   setAttr('imageCanvas', 'aria-label', '画幅比例', 'Aspect ratio');
   setText('aspectAutoLabel', '自动', 'Auto');

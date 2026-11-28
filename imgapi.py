@@ -258,7 +258,7 @@ def post(url, headers, body, ctype='application/json', *, attempts=2, timeout=TI
             except Exception: err = {}
             reason = str(err.get('code') or err.get('type') or err.get('status') or '')
             ra = _parse_retry_after(e.headers)
-            raise Failed(scrub(f'HTTP {e.code} {reason} {err.get("message") or ""}')[:160], e.code, scrub(reason)[:60], retry_after=ra, retryable=(e.code in (429, 500, 502, 503, 504)))   # scrub first, then cut
+            raise Failed(scrub(f'HTTP {e.code} {reason} {err.get("message") or ""}')[:260], e.code, scrub(reason)[:60], retry_after=ra, retryable=(e.code in (429, 500, 502, 503, 504)))   # scrub first, then cut
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             raise Failed(scrub(type(e).__name__), retryable=True)
 

@@ -325,7 +325,7 @@ def _flow_fit(shots, total):
 FLOW_RULES = (
     '\n本片由 Google Flow 逐段生成，一段就是一次生成。每个镜头的秒数只能是整数 10 或 15，总和严格等于总秒数。'
     '默认每段 10 秒（积分最省，10 秒 30 积分、15 秒 60 积分）；只有某一镜确实需要更长的连续动作时才用 15 秒。参考时长就是成本最优的方案。'
-    '\n若用户附带了参考图（首帧图或人物/物体/风格参考图），第一段必须从该图开始，并把图中人物的外貌、服装、场景逐字写入每一段的提示词，保持全片一致。'
+    '\n若用户附带了参考图（首帧图或人物/主体参考图），必须严格还原参考图中人物的真实五官、年龄、发型、穿着配色与核心主体细节，绝不擅自换脸、改龄或换装，并把从参考图观察到的真实外貌与服装特征逐字写入每一段的提示词，保持全片极高一致性。'
     '\n无缝衔接是最高优先级：段与段之间绝不能出现硬切或跳变。不要使用 [CUT]，每一段都接续上一段。'
     '\n【导演级接缝工艺——必须逐条落实到中文分镜与英文时间线】：'
     '\n1. 外貌与环境锁死：每一段的提示词都必须完整重述同一批人物的外貌、年龄、发型、服装，以及同一场景、光线色温与镜头语言，用逐字一致的外观关键词，不能只写“他”“她”。'
@@ -335,7 +335,25 @@ FLOW_RULES = (
     '\n5. 声音跨段一致：保持同一环境声底噪与同一首配乐的配器、调性与节拍速度，不要在段首段尾重新起落或静音收尾。')
 
 
-def plan(d, keys, fail, emit=None):
+def _load_ref_parts(d, data=None, limit=4):
+    root = data or d.get('_data')
+    if not root: return []
+    import base64, imgapi, refs as refs_mod
+    ids = [str(d['frame']).strip()[:32]] if d.get('frame') else []
+    raw_refs = d.get('refs')
+    if isinstance(raw_refs, str) and raw_refs.strip():
+        try: raw_refs = json.loads(raw_refs)
+        except Exception: raw_refs = []
+    if isinstance(raw_refs, list):
+        ids.extend(s for x in raw_refs if (s := str(x).strip()[:32]) and s not in ids)
+    parts = []
+    for rid in ids[:limit]:
+        p = refs_mod.path(root, rid)
+        if p and p.is_file() and len(raw := p.read_bytes()) <= 4 * 1024 * 1024:
+            parts.append({'inlineData': {'mimeType': imgapi.mime(p), 'data': base64.b64encode(raw).decode()}})
+    return parts
+
+def plan(d, keys, fail, emit=None, data=None):
     brief,total=d.get('prompt'),d.get('seconds')
     if not isinstance(brief,str) or not 1<=len(brief.strip())<=8000 or type(total) is not int or total not in ALLOWED_SECONDS:
         fail(400,'请输入创意，并选择 10 至 120 秒（5 秒一档）。')
@@ -373,7 +391,11 @@ def plan(d, keys, fail, emit=None):
     if d.get('avoid'):
         payload['同创意焕新要求']='用户点击重试希望用同一核心创意生成全新一版。请在忠实保留用户主体与核心设定前提下，更换全新的构图视角、运镜切入点、场景调度与提示词细节，避免复刻此前版本。'
         payload['此前已生成版本摘要']=d['avoid']
-    base_parts=[]
+    ref_parts = _load_ref_parts(d, data)
+    if ref_parts:
+        mode_note = '首帧图（第一段第 0 秒须直接从参考图当前姿态与光线起动）' if d.get('frame') else '人物/主体参考图（全片严格保持图中同一人物真实五官、脸型、年龄、发型与核心服饰，可按剧情展开新动作与镜头）'
+        payload['参考图人物与主体绝对锁定'] = f'已附带 {len(ref_parts)} 张参考图，用途：{mode_note}。【最高优先级】必须仔细观察附图真实画面：精确记录人物年龄段、五官轮廓、发型、服装款式颜色及核心道具，逐字写入每段中英文分镜提示词并在段首强调“严格保持参考图中同一人物面部五官、年龄、发型与穿着高度一致”；严禁篡改附图人物年龄、服装或发型。'
+    base_parts=[*ref_parts]
     if sep and dyn_ctx.strip():
         base_parts.append({'text':(sep+dyn_ctx).strip()})
     base_parts.append({'text':json.dumps(payload,ensure_ascii=False)})

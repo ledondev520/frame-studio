@@ -820,6 +820,25 @@ async function recoverGuestJobs(current) {
   return merged;
 }
 
+const seenJobStates = new Map();
+
+function notifyNewlyFailedJobs(nextJobs, silent = false) {
+  let latestFail = null;
+  for (const j of nextJobs || []) {
+    if (!j?.id) continue;
+    const prev = seenJobStates.get(j.id);
+    if (!silent && prev && isActiveState(prev) && j.state === 'failed') {
+      latestFail = j;
+    }
+    seenJobStates.set(j.id, j.state);
+  }
+  if (latestFail && typeof showFloatToast === 'function') {
+    const label = jobKind(latestFail) === 'image' ? L('概念图', 'Image') : L('动态样片', 'Video');
+    const detail = cleanUserStatus(latestFail.message) || L('生成未完成，请重试。', 'Generation failed.');
+    showFloatToast(`${label}：${detail}`, 6500);
+  }
+}
+
 async function refresh(first = false) {
   try {
     const useEtag = Boolean(!first && !focusJobId && logged && lastStateEtag);
@@ -839,6 +858,7 @@ async function refresh(first = false) {
     rememberJobs(d.jobs || []);
     jobs = owner ? (d.jobs || []) : await recoverGuestJobs(d.jobs || []);
     rememberJobs(jobs);
+    notifyNewlyFailedJobs(jobs, first);
 
     const w = d.worker || {};
     onlineModes = d.online_modes || null;

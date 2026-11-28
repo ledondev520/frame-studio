@@ -56,20 +56,20 @@ function collectDirMedia(dir) {
   const ready = [];
   let activeJob = null;
   let failedJob = null;
-  for (const ref of dir.videoJobs || []) {
-    const j = findJobById(ref.id);
-    if (!j) continue;
-    if (j.state === 'done' && j.media_ready) ready.push({ kind: 'video', job: j });
-    else if (isActiveState(j.state) && !activeJob) activeJob = j;
-    else if (j.state === 'failed' && !failedJob) failedJob = j;
-  }
-  for (const ref of dir.imageJobs || []) {
-    const j = findJobById(ref.id);
-    if (!j) continue;
-    if (j.state === 'done' && j.media_ready) ready.push({ kind: 'image', job: j });
-    else if (isActiveState(j.state) && !activeJob) activeJob = j;
-    else if (j.state === 'failed' && !failedJob) failedJob = j;
-  }
+  const scan = (refs, kind) => {
+    const resolved = [];
+    for (const ref of refs || []) {
+      const j = findJobById(ref.id);
+      if (!j) continue;
+      resolved.push(j);
+      if (j.state === 'done' && j.media_ready) ready.push({ kind, job: j });
+      else if (isActiveState(j.state) && !activeJob) activeJob = j;
+    }
+    const latest = resolved[resolved.length - 1];
+    if (latest && latest.state === 'failed' && !failedJob) failedJob = latest;
+  };
+  scan(dir.videoJobs, 'video');
+  scan(dir.imageJobs, 'image');
   return {
     ready,
     hero: ready[0] || null,
@@ -95,9 +95,11 @@ function contactSheetSig(topic) {
     streamTasks.size,
     ...dirs.map(d => {
       const m = collectDirMedia(d);
-      const st = m.activeJob ? `${m.activeJob.state}:${m.activeJob.progress || 0}` : (m.failedJob ? 'fail' : 'ok');
+      const st = m.activeJob
+        ? `${m.activeJob.state}:${m.activeJob.progress || 0}`
+        : (m.failedJob ? `fail:${m.failedJob.id}:${(m.failedJob.message || '').slice(0, 40)}` : 'ok');
       const pk = m.hero && typeof packSigForSource === 'function' ? packSigForSource(m.hero.job.id) : '';
-      return `${d.id}:${d.starred ? 1 : 0}:${m.ready.length}:${st}:${pk}:${d.image_prompt ? 1 : 0}${d.video_prompt ? 1 : 0}:${busyDirActions.has('img:' + d.id) ? 1 : 0}:${busyDirActions.has('vid:' + d.id) ? 1 : 0}`;
+      return `${d.id}:${d.starred ? 1 : 0}:${m.ready.length}:${st}:${pk}:${d.image_prompt ? 1 : 0}${d.video_prompt ? 1 : 0}:${busyDirActions.has('img:' + d.id) ? 1 : 0}:${busyDirActions.has('vid:' + d.id) ? 1 : 0}:${busyDirActions.has('safe:' + d.id) ? 1 : 0}`;
     })
   ].join('|');
 }
@@ -153,7 +155,7 @@ function renderContactInspector(topic, dir, idxNum) {
 
   insp.append(tx('h3', dir.title, 'csInspTitle'));
 
-  const mediaBox = tx('div', '', 'csInspMedia');
+  const mediaBox = tx('div', '', 'csInspMedia' + (shown ? (' hasMedia' + (shown.kind === 'video' ? ' isVideo' : '')) : ' isEmpty'));
   if (shown) {
     const im = document.createElement('img');
     im.src = thumbUrl(shown.job, 'lg');
@@ -171,6 +173,11 @@ function renderContactInspector(topic, dir, idxNum) {
       const badge = tx('span', '', 'csInspPlayBadge');
       badge.append(svgIcon('play', 14), document.createTextNode(`${shown.job.seconds || dir.recommended_seconds}s`));
       mediaBox.append(badge);
+    } else {
+      const zoomChip = tx('span', '', 'csInspZoomBadge');
+      zoomChip.setAttribute('aria-hidden', 'true');
+      zoomChip.append(svgIcon('maximize', 14));
+      mediaBox.append(zoomChip);
     }
     mediaBox.onclick = () => openPreview(shown.job);
   } else {
@@ -208,6 +215,58 @@ function renderContactInspector(topic, dir, idxNum) {
       strip.append(tb);
     });
     insp.append(strip);
+  }
+
+  if (m.activeJob && shown) {
+    const liveAlert = tx('div', '', 'csInspAlert isLive');
+    const dot = tx('span', '', 'streamDot');
+    dot.setAttribute('aria-hidden', 'true');
+    const kindLbl = jobKind(m.activeJob) === 'image' ? L('概念图', 'Concept Frame') : L('动态样片', 'Video Reel');
+    liveAlert.append(dot, tx('span', `${kindLbl} · ${activeJobStatusLabel(m.activeJob)}`));
+    insp.append(liveAlert);
+  }
+
+  if (m.failedJob) {
+    const fj = m.failedJob;
+    const isImgFail = jobKind(fj) === 'image';
+    const isSafety = typeof classifySafetyBlock === 'function' && Boolean(classifySafetyBlock(fj.message));
+    const safeBusy = busyDirActions.has('safe:' + dir.id);
+    const errBox = tx('div', '', 'csInspAlert isErr');
+    errBox.setAttribute('role', 'alert');
+    const headRow = tx('div', '', 'csInspAlertHead');
+    const kindPrefix = isImgFail ? L('概念图未完成：', 'Image failed: ') : L('样片未完成：', 'Video failed: ');
+    headRow.append(svgIcon('alert', 15), tx('span', kindPrefix + (cleanUserStatus(fj.message) || L('生成失败，请重试。', 'Generation failed, please retry.'))));
+    const actRow = tx('div', '', 'csInspAlertActs');
+    if (isSafety && typeof safeRewriteAndRetry === 'function') {
+      const rwBtn = tx('button', safeBusy ? L('改写中…', 'Rewriting…') : L('安全改写重试', 'Safe Rewrite & Retry'), 'actBtn actPrimary');
+      rwBtn.type = 'button';
+      rwBtn.disabled = safeBusy;
+      rwBtn.onclick = () => safeRewriteAndRetry(dir, fj);
+      actRow.append(rwBtn);
+    } else {
+      const rtBtn = tx('button', L('重试', 'Retry'), 'ghostBtn');
+      rtBtn.type = 'button';
+      rtBtn.onclick = () => {
+        if (isImgFail) {
+          dir.imageJobs = (dir.imageJobs || []).filter(x => x.id !== fj.id);
+          generateDirectionImage(dir);
+        } else {
+          dir.videoJobs = (dir.videoJobs || []).filter(x => x.id !== fj.id);
+          generateDirectionVideo(dir, m.readyImg || null);
+        }
+      };
+      actRow.append(rtBtn);
+    }
+    const dismissBtn = removeBtn(L('忽略失败记录', 'Dismiss error'));
+    dismissBtn.onclick = () => {
+      if (isImgFail) dir.imageJobs = (dir.imageJobs || []).filter(x => x.id !== fj.id);
+      else dir.videoJobs = (dir.videoJobs || []).filter(x => x.id !== fj.id);
+      changed();
+      renderExploreStage(false);
+    };
+    actRow.append(dismissBtn);
+    errBox.append(headRow, actRow);
+    insp.append(errBox);
   }
 
   if (dir.why_unexpected) insp.append(tx('p', dir.why_unexpected, 'csInspCopy'));
@@ -426,15 +485,24 @@ function renderContactSheet(fromPoll = false) {
       topRight.append(starBtn);
       frame.append(topRight);
 
-      if (m.hero || m.activeJob) {
+      if (m.hero || m.activeJob || m.failedJob) {
         const bottom = tx('div', '', 'csPlateBottom');
         if (m.activeJob) {
           bottom.append(tx('span', activeJobStatusLabel(m.activeJob), 'csPlateBadge isLive'));
+        } else if (m.failedJob) {
+          const isImgFail = jobKind(m.failedJob) === 'image';
+          const isSafety = typeof classifySafetyBlock === 'function' && Boolean(classifySafetyBlock(m.failedJob.message));
+          const errLabel = isSafety
+            ? (isImgFail ? L('生图被安全拦截', 'Image Safety Block') : L('样片被安全拦截', 'Video Safety Block'))
+            : (isImgFail ? L('生图未完成', 'Image Failed') : L('样片未完成', 'Video Failed'));
+          bottom.append(tx('span', errLabel, 'csPlateBadge isErr'));
         } else if (m.hero) {
           const bLabel = m.hasVideo
             ? `${m.hero.job.seconds || d.recommended_seconds}s ${L('样片', 'Reel')}`
             : (displayModelName(m.hero.job.gpu) || L('概念帧', 'Frame'));
           bottom.append(tx('span', bLabel, 'csPlateBadge'));
+        }
+        if (m.hero && !m.activeJob) {
           const quick = tx('div', '', 'csPlateQuick');
           const zoomBtn = tx('button', L('放大', 'Inspect'), 'csPlateQuickBtn');
           zoomBtn.type = 'button';

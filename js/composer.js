@@ -203,7 +203,7 @@ function setStudioMode(nextMode, persist = true) {
 }
 
 // ---------- Composer controls (engine always auto: Flow + parallel API pool) ----------
-const refUse = () => document.querySelector('[name=refUse]:checked')?.value || 'frame';
+const refUse = () => document.querySelector('[name=refUse]:checked')?.value || 'refs';
 
 function paintMode() {
   const isPitch = studioMode === 'pitch';

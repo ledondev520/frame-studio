@@ -586,6 +586,7 @@ function ensureDirectionPrompts(dir, topic = currentTopic()) {
         style_anchor: ($('styleAnchorInput')?.value || topic?.styleAnchor || '').trim(),
         lang,
         aspect: imageAspect,
+        refs: (topic?.refs || []).map(r => r.id).filter(Boolean).slice(0, 4),
         direction: {
           tag: dir.tag,
           title: dir.title,
@@ -625,11 +626,17 @@ async function generateDirectionImage(dir) {
       showFormMsg(L('这个方向缺少画面描述。', 'This angle is missing an image prompt.'), 3500);
       return;
     }
-    const fullPrompt = combineWithStyle(topic.styleAnchor, basePrompt).slice(0, 8000);
+    const refIds = (topic.refs || []).map(r => r.id).slice(0, 4);
+    const idLock = refIds.length
+      ? L(
+          '参考图人物与主体高度一致锁定：严格保持参考图中人物的真实五官、脸型、年龄、发型与核心服饰细节，绝不换脸、改龄或替换主体。',
+          'Strict subject & character consistency: faithfully preserve the exact face, age, hair, outfit, and core identity from the reference image(s). '
+        )
+      : '';
+    const fullPrompt = combineWithStyle(topic.styleAnchor, idLock + basePrompt).slice(0, 8000);
     const aspect = imageAspect !== 'auto'
       ? imageAspect
       : (inferAspectFromStyle(topic.styleAnchor + ' ' + basePrompt) || 'auto');
-    const refIds = (topic.refs || []).map(r => r.id).slice(0, 4);
     let r;
     let droppedExpiredRefs = false;
     try {
@@ -694,10 +701,11 @@ function attachHookLine(promptText, hookLine) {
   return base ? `${base}\n${cue}` : cue;
 }
 
-async function generateDirectionVideo(dir, specificImgJob = null) {
+async function generateDirectionVideo(dir, specificImgJob = null, opts = {}) {
   const key = 'vid:' + dir.id;
   if (busyDirActions.has(key)) return;
   const topic = currentTopic();
+  const skipFrame = Boolean(opts && opts.skipFrame);
   busyDirActions.add(key);
   renderExploreStage(true);
   try {
@@ -707,19 +715,17 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
       showFormMsg(L('这个方向缺少动态画面描述。', 'This angle is missing a video prompt.'), 3500);
       return;
     }
-    const withVoice = attachHookLine(basePrompt, dir.hook_line);
-    const fullPrompt = combineWithStyle(topic.styleAnchor, withVoice).slice(0, 8000);
     const sec = dir.recommended_seconds === 10 ? 10 : 15;
-    const maxRefN = flowInfo?.online ? 7 : 6;
-    const topicRefIds = (topic.refs || []).map(r => r.id).filter(Boolean).slice(0, maxRefN);
+    const maxRefN = flowInfo?.online ? 6 : 6;
+    const topicRefIds = skipFrame ? [] : (topic.refs || []).map(r => r.id).filter(Boolean).slice(0, maxRefN);
     let frameId = '';
-    const candidateImg = specificImgJob || (() => {
+    const candidateImg = skipFrame ? null : (specificImgJob || (() => {
       for (const ref of [...(dir.imageJobs || [])].reverse()) {
         const j = findJobById(ref.id);
         if (j && j.state === 'done' && j.media_ready) return j;
       }
       return null;
-    })();
+    })());
 
     if (candidateImg && videoEngine !== 'h3') {
       const tok = candidateImg.watch_token || jobToken(candidateImg.id);
@@ -731,14 +737,28 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
       }
     }
 
+    const useCombinedRefs = Boolean(frameId && topicRefIds.length > 0 && videoEngine !== 'h3');
     const useTopicRefs = !frameId && videoEngine !== 'h3' && topicRefIds.length > 0;
+    const idLock = useCombinedRefs
+      ? L(
+          '参考图1为真实人物/主体原图，请极高还原其中人物的五官、神态、年龄、发型与核心服饰，其余参考图作构图与光影参考；全片严禁换脸、改龄或变装。',
+          'Reference image 1 is the real subject/character photo: strictly preserve the exact face, age, hair, and outfit; use the remaining reference for framing and lighting. '
+        )
+      : (frameId || useTopicRefs)
+        ? L(
+            '人物与主体高度一致：严格锁定并还原参考图/首帧图中的同一人物真实面容、五官轮廓、年龄、发型与穿着细节，全片禁止换脸、改龄或变装。',
+            'Strict character consistency: faithfully preserve the exact face, age, hair, and outfit from the reference/first-frame image throughout. '
+          )
+        : '';
+    const withVoice = attachHookLine(idLock + basePrompt, dir.hook_line);
+    const fullPrompt = combineWithStyle(topic.styleAnchor, withVoice).slice(0, 8000);
     const vidAspect = (imageAspect === 'landscape' || imageAspect === 'portrait')
       ? imageAspect
       : (() => {
           const inf = inferAspectFromStyle(topic.styleAnchor + ' ' + basePrompt);
           return (inf === 'portrait' || inf === 'landscape') ? inf : 'auto';
         })();
-    const makePayload = includeRefs => ({
+    const makePayload = (mode) => ({
       prompt: fullPrompt,
       kind: 'video',
       engine: videoEngine,
@@ -750,19 +770,26 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
       shots: [{
         seconds: sec,
         prompt: fullPrompt,
-        ...(frameId ? { frame: frameId } : includeRefs ? { refs: topicRefIds } : {})
+        ...(mode === 'combined'
+          ? { refs: [...topicRefIds.slice(0, 5), frameId] }
+          : mode === 'frame' && frameId
+            ? { frame: frameId }
+            : mode === 'refs' && topicRefIds.length
+              ? { refs: topicRefIds }
+              : {})
       }],
       request_id: crypto.randomUUID()
     });
 
     let r;
     let droppedExpiredRefs = false;
+    const initMode = useCombinedRefs ? 'combined' : (frameId ? 'frame' : (useTopicRefs ? 'refs' : 'none'));
     try {
-      r = await api('create', makePayload(useTopicRefs));
+      r = await api('create', makePayload(initMode));
     } catch (err) {
-      if (useTopicRefs && String(err?.message || '').includes('参考图无效或已过期')) {
+      if ((initMode === 'combined' || initMode === 'refs') && String(err?.message || '').includes('参考图无效或已过期')) {
         droppedExpiredRefs = true;
-        r = await api('create', makePayload(false));
+        r = await api('create', makePayload(frameId ? 'frame' : 'none'));
       } else {
         throw err;
       }
@@ -772,19 +799,73 @@ async function generateDirectionVideo(dir, specificImgJob = null) {
     changed();
     setWorkKind('video', true);
     showFormMsg(
-      frameId
-        ? L(`已基于概念帧为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel from frame for "${dir.title}".`)
-        : useTopicRefs && !droppedExpiredRefs
-          ? L(`已结合参考图为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel using reference images for "${dir.title}".`)
-          : droppedExpiredRefs
-            ? L(`原参考图已超过有效期，已按文字描述为「${dir.title}」提交 ${sec} 秒动态样片。`, `Expired reference dropped. Submitted ${sec}s concept reel for "${dir.title}" from text.`)
-            : L(`已为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel for "${dir.title}".`),
+      skipFrame
+        ? L(`已使用安全改写脚本为「${dir.title}」提交 ${sec} 秒动态样片。`, `Submitted ${sec}s reel with safe-rewritten script for "${dir.title}".`)
+        : useCombinedRefs && !droppedExpiredRefs
+          ? L(`已锁定人物参考图与概念帧，为「${dir.title}」提交 ${sec} 秒高一致样片！`, `Submitted ${sec}s reel locking reference subject + concept frame for "${dir.title}".`)
+          : frameId
+            ? L(`已基于概念帧为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel from frame for "${dir.title}".`)
+            : useTopicRefs && !droppedExpiredRefs
+              ? L(`已结合人物参考图为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel using character reference for "${dir.title}".`)
+              : droppedExpiredRefs
+                ? L(`原参考图已超过有效期，已按文字描述为「${dir.title}」提交 ${sec} 秒动态样片。`, `Expired reference dropped. Submitted ${sec}s concept reel for "${dir.title}" from text.`)
+                : L(`已为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel for "${dir.title}".`),
       5000
     );
     watchJob(r.job);
     await refresh();
   } catch (e) {
     showFormMsg(formatUserError(e, '动态样片提交失败，请重试。', 'Could not start video generation. Please retry.'), 5500);
+  } finally {
+    busyDirActions.delete(key);
+    renderExploreStage(true);
+  }
+}
+
+async function safeRewriteAndRetry(dir, failedJob) {
+  if (!dir || !failedJob) return;
+  const key = 'safe:' + dir.id;
+  if (busyDirActions.has(key)) return;
+  const isImg = jobKind(failedJob) === 'image';
+  const blockKind = typeof classifySafetyBlock === 'function' ? classifySafetyBlock(failedJob.message) : 'output';
+  const hadFrame = Boolean(failedJob.frame || failedJob.shots?.some(sh => sh && (sh.frame || (sh.refs && sh.refs.length))));
+  busyDirActions.add(key);
+  renderExploreStage(true);
+  showFloatToast(L('正在安全改写敏感词与镜头描述…', 'Rewriting prompt for content safety…'), 4000);
+  try {
+    const res = await api('inspire/safe-rewrite', {
+      kind: isImg ? 'image' : 'video',
+      title: dir.title || '',
+      prompt: isImg ? (dir.image_prompt || dir.visual_metaphor || dir.title) : (dir.video_prompt || dir.visual_metaphor || dir.title),
+      hook_line: dir.hook_line || '',
+      reason: failedJob.message || '',
+      lang,
+      recommended_seconds: dir.recommended_seconds === 10 ? 10 : 15
+    });
+    if (res?.prompt) {
+      if (isImg) dir.image_prompt = String(res.prompt).trim().slice(0, 3000);
+      else dir.video_prompt = String(res.prompt).trim().slice(0, 3000);
+    }
+    if (typeof res?.hook_line === 'string' && dir.hook_line) {
+      dir.hook_line = res.hook_line.trim().slice(0, 400);
+    }
+    if (isImg) dir.imageJobs = (dir.imageJobs || []).filter(x => x.id !== failedJob.id);
+    else dir.videoJobs = (dir.videoJobs || []).filter(x => x.id !== failedJob.id);
+    syncDirectionPromptInputs(dir);
+    changed();
+    const dropFrame = !isImg && blockKind === 'output' && hadFrame;
+    const sum = res?.summary ? `（${res.summary}）` : '';
+    showFloatToast(
+      dropFrame
+        ? L(`已安全改写${sum}，并避开触发风控的首帧图重拍`, `Safely rewritten${sum}; retrying without flagged frame`)
+        : L(`已安全改写${sum}，正在重新提交`, `Safely rewritten${sum}; resubmitting`),
+      4800
+    );
+    busyDirActions.delete(key);
+    if (isImg) await generateDirectionImage(dir);
+    else await generateDirectionVideo(dir, null, { skipFrame: dropFrame });
+  } catch (e) {
+    showFloatToast(formatUserError(e, '安全改写失败，请展开提示词手动修改后重试。', 'Safe rewrite failed. Edit prompts manually and retry.'), 5000);
   } finally {
     busyDirActions.delete(key);
     renderExploreStage(true);

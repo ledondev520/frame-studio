@@ -170,6 +170,26 @@ def safety_and_recovery():
    stop.set();server.plan_wake.set();t.join(2)
   assert rows['img429']['state']=='queued' and rows['img429']['director_model']=='direct-fallback' and '限流' in (rows['img429']['note'] or ''),rows
   assert rows['img422']['state']=='failed',rows
- print('PASS Argon/Hydrogen safety fast-fail (422, 0 retries), stream retry, MAX_TOKENS expansion, tolerant unpack, duration reconciliation & 429 direct-queue fallback')
+ # 5. Multimodal reference photo injection in director.plan + inspire_fast.safe_rewrite.
+ import inspire_fast, refs as refs_mod
+ with tempfile.TemporaryDirectory() as tmp:
+  root=Path(tmp);(root/'vertex-api-key').write_text('test-only')
+  png_bytes=b'\x89PNG\r\n\x1a\n'+b'\x00'*32
+  rid=refs_mod.save_bytes(png_bytes,root,server.fail)['id']
+  seen_ref_bodies=[]
+  valid_flow=['story','hd|family-moment','10s|客厅父女相视而笑|||Father and daughter smiling in sunlit living room.|||Gentle laughter.|||N/A']
+  def ref_resp(req,**kw):
+   seen_ref_bodies.append(json.loads(req.data))
+   return io.BytesIO(b'data: '+json.dumps({'candidates':[{'finishReason':'STOP','content':{'parts':[{'text':json.dumps(valid_flow,ensure_ascii=False)}]}}]}).encode()+b'\n\n')
+  with patch('urllib.request.urlopen',side_effect=ref_resp):
+   res_ref=director.plan({'prompt':'父女温馨瞬间','seconds':10,'renderer':'flow','refs':json.dumps([rid])},root,server.fail,lambda *_:None,data=root)
+  parts_sent=seen_ref_bodies[0]['contents'][0]['parts']
+  assert any(isinstance(p,dict) and p.get('inlineData',{}).get('mimeType')=='image/png' for p in parts_sent),parts_sent
+  assert '参考图人物与主体绝对锁定' in json.dumps(parts_sent,ensure_ascii=False)
+  assert res_ref['shots'][0]['refs']==[rid]
+  with patch('inspire_fast._call_fast_json',return_value=({'prompt':'阳光客厅里父女微笑看水平尺','hook_line':'这把尺子说，爸爸的心全偏向你。','summary':'移除敏感词并改用明亮客厅'},{'provider':'gemini','model':'gemini-3.8-flash'})):
+   rw,rw_u=inspire_fast.safe_rewrite({'kind':'video','title':'测偏心','prompt':'床垫光脚炸弹','hook_line':'甜度炸弹','reason':'HTTP 400 safety'},root,server.fail)
+  assert '水平尺' in rw['prompt'] and rw['summary'] and rw_u['provider']=='gemini',rw
+ print('PASS Argon/Hydrogen safety fast-fail (422, 0 retries), stream retry, MAX_TOKENS expansion, tolerant unpack, duration reconciliation, multimodal ref locking & safe rewrite')
 
 if __name__=='__main__':streaming();independent(False);independent(True);safety_and_recovery()

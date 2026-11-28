@@ -347,7 +347,7 @@ def run_planner(images=False):
     message='正在创作' if images else '正在写第 '+str(len(parts))+' 段分镜'
     with db() as c:c.execute("UPDATE jobs SET shots=?,updated=?,message=? WHERE id=? AND state='planning'",(pack(shots),now(),message,r['id']))
    try:
-    plan_in={**dict(r),'avoid':avoid}
+    plan_in={**dict(r),'avoid':avoid,'_data':DATA}
     director.pop_usage()
     result=image_director.plan(plan_in,KEYS,fail,progress) if images else director.plan(plan_in,KEYS,fail,progress)
     u_meta=director.pop_usage() or {'provider':'vertex','model':result.get('model') or 'vertex','key_label':'vertex'}
@@ -435,7 +435,7 @@ def _prompt_cache_key(action,d,data=None):
   }
  elif action=='plan_video':
   key_obj={
-   'v':2,'action':'plan_video','model':director.MODEL,
+   'v':3,'action':'plan_video','model':director.MODEL,
    'prompt':str(d.get('prompt') or '').strip(),
    'seconds':d.get('seconds'),
    'renderer':str(d.get('renderer') or ''),
@@ -549,7 +549,7 @@ class Handler(BaseHTTPRequestHandler):
   if self.command=='POST' and not valid_origin(self.headers.get('Origin')):fail(403,'来源不匹配')
   if p=='/api/director' and self.command=='POST':
    return studio_routes.handle_director(self,d,sys.modules[__name__])
-  if p in ('/api/inspire','/api/inspire/prompts') and self.command=='POST':
+  if p in ('/api/inspire','/api/inspire/prompts','/api/inspire/safe-rewrite') and self.command=='POST':
    return studio_routes.handle_inspire(self,p,d,sys.modules[__name__])
   at_root=self.headers.get('X-Studio-Root')=='1' or self.headers.get('Origin')==PUBLIC_ORIGIN
   cookie_path='/' if at_root else f'{PREFIX}/'

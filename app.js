@@ -77,14 +77,14 @@ document.addEventListener('keydown', e => {
     closeActionSheet();
     return;
   }
-  if (typeof isContactInspectorOpen === 'function' && isContactInspectorOpen()) {
-    e.preventDefault();
-    closeContactInspector();
-    return;
-  }
   if (isPreviewOpen()) {
     e.preventDefault();
     closePreview();
+    return;
+  }
+  if (typeof isContactInspectorOpen === 'function' && isContactInspectorOpen()) {
+    e.preventDefault();
+    closeContactInspector();
     return;
   }
   if (typeof isPackagerOpen === 'function' && isPackagerOpen()) {

@@ -242,7 +242,7 @@ def handle_director(h, d, srv):
 
     if h.headers.get('Accept') != 'application/x-ndjson':
         director.pop_usage()
-        res = director.plan(d, srv.KEYS, srv.fail)
+        res = director.plan({**d, '_data': srv.DATA}, srv.KEYS, srv.fail)
         _log_dir(res, int((time.monotonic() - t_dir) * 1000))
         return h.send(200, res)
 
@@ -273,7 +273,7 @@ def handle_director(h, d, srv):
 
     try:
         director.pop_usage()
-        result = director.plan(d, srv.KEYS, srv.fail, preview)
+        result = director.plan({**d, '_data': srv.DATA}, srv.KEYS, srv.fail, preview)
         elapsed = round(time.monotonic() - start, 3)
         _log_dir(result, int(elapsed * 1000), int(first * 1000) if first is not None else 0)
         event({'type': 'done', **result})
@@ -287,7 +287,7 @@ def handle_director(h, d, srv):
 
 
 def handle_inspire(h, p, d, srv):
-    if p == '/api/inspire/prompts':
+    if p in ('/api/inspire/prompts', '/api/inspire/safe-rewrite'):
         req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
         with srv.db() as c:
             try:
@@ -298,11 +298,16 @@ def handle_inspire(h, p, d, srv):
             if visitor is not None:
                 srv._throttle(c, 'inspire', req_ip, srv.MAX_IP_DIRECTOR * 3, '本小时操作较多，请稍后再试。')
         import inspire_fast
-        out, u = inspire_fast.expand_prompts(d, srv.KEYS, srv.fail)
+        if p == '/api/inspire/safe-rewrite':
+            out, u = inspire_fast.safe_rewrite(d, srv.KEYS, srv.fail)
+            act = 'inspire_safe_rewrite'
+        else:
+            out, u = inspire_fast.expand_prompts(d, srv.KEYS, srv.fail, data=srv.DATA)
+            act = 'inspire_prompts'
         if u:
             try:
                 with srv.db() as c:
-                    usage_ledger.record(c, action='inspire_prompts', visitor=vis_log, client_ip=req_ip, **u)
+                    usage_ledger.record(c, action=act, visitor=vis_log, client_ip=req_ip, **u)
             except Exception:
                 pass
         return h.send(200, out)
