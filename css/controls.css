@@ -124,7 +124,7 @@ input:focus-visible,
   background: var(--panel2);
   border: 1px solid transparent;
 }
-html[data-theme="light"] .ghostBtn { background: var(--surface); }
+html[data-theme="light"] .ghostBtn { background: var(--surface); border-color: var(--line); }
 .ghostBtn:hover:not(:disabled) {
   background: var(--panel2);
   border-color: var(--line-strong);
@@ -165,6 +165,7 @@ html[data-theme="light"] .ghostBtn { background: var(--surface); }
   color: var(--accent);
   background: var(--accent-soft);
 }
+.tag:empty { display: none; }
 
 .pill {
   display: inline-flex;
@@ -218,7 +219,7 @@ html[data-theme="light"] .pill[data-state="failed"] { background: #fee2e2; color
 }
 html[data-theme="light"] .modeSwitch {
   background: var(--surface);
-  border-color: transparent;
+  border-color: var(--line);
 }
 .modeSwitch::before {
   content: "";
@@ -287,7 +288,7 @@ html[data-theme="light"] .modeSwitch > button[aria-selected="true"] .modeTabTitl
 html[data-theme="light"] .segGroup,
 html[data-theme="light"] .durPills {
   background: var(--surface);
-  border-color: transparent;
+  border-color: var(--line);
 }
 .segGroup label,
 .segGroup > button,

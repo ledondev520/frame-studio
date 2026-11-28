@@ -3,344 +3,385 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0e0e10" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f4f5ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#111311" media="(prefers-color-scheme: dark)">
   <meta name="description" content="飞幕 · 商业创意发散与影像生成工作台">
   <title>飞幕</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="icon" type="image/png" href="logo.png?v=clean54">
-  <link rel="apple-touch-icon" href="logo.png?v=clean54">
-  <script src="theme.js?v=clean54"></script>
-  <link rel="stylesheet" href="css/base.css?v=clean54">
-  <link rel="stylesheet" href="css/controls.css?v=clean54">
-  <link rel="stylesheet" href="css/composer.css?v=clean54">
-  <link rel="stylesheet" href="css/explore.css?v=clean54">
-  <link rel="stylesheet" href="css/library.css?v=clean54">
-  <link rel="stylesheet" href="css/overlays.css?v=clean54">
-  <link rel="stylesheet" href="css/packager.css?v=clean54">
-  <link rel="stylesheet" href="css/sheet.css?v=clean54">
-  <link rel="stylesheet" href="css/darkroom.css?v=clean54">
-  <script src="js/core.js?v=clean54" defer></script>
-  <script src="js/ui-chrome.js?v=clean54" defer></script>
-  <script src="js/status.js?v=clean54" defer></script>
-  <script src="js/composer.js?v=clean54" defer></script>
-  <script src="js/explore-stream.js?v=clean54" defer></script>
-  <script src="js/explore-tree.js?v=clean54" defer></script>
-  <script src="js/explore-sheet.js?v=clean54" defer></script>
-  <script src="js/darkroom-monitor.js?v=clean54" defer></script>
-  <script src="js/export.js?v=clean54" defer></script>
-  <script src="js/packager.js?v=clean54" defer></script>
-  <script src="js/library.js?v=clean54" defer></script>
-  <script src="js/preview.js?v=clean54" defer></script>
-  <script src="app.js?v=clean54" defer></script>
+  <link rel="icon" type="image/png" href="logo.png?v=clean55">
+  <link rel="apple-touch-icon" href="logo.png?v=clean55">
+  <script src="theme.js?v=clean55"></script>
+  <link rel="stylesheet" href="css/base.css?v=clean55">
+  <link rel="stylesheet" href="css/controls.css?v=clean55">
+  <link rel="stylesheet" href="css/composer.css?v=clean55">
+  <link rel="stylesheet" href="css/explore.css?v=clean55">
+  <link rel="stylesheet" href="css/library.css?v=clean55">
+  <link rel="stylesheet" href="css/overlays.css?v=clean55">
+  <link rel="stylesheet" href="css/packager.css?v=clean55">
+  <link rel="stylesheet" href="css/sheet.css?v=clean55">
+  <script src="js/core.js?v=clean55" defer></script>
+  <script src="js/ui-chrome.js?v=clean55" defer></script>
+  <script src="js/status.js?v=clean55" defer></script>
+  <script src="js/composer.js?v=clean55" defer></script>
+  <script src="js/explore-stream.js?v=clean55" defer></script>
+  <script src="js/explore-tree.js?v=clean55" defer></script>
+  <script src="js/explore-sheet.js?v=clean55" defer></script>
+  <script src="js/export.js?v=clean55" defer></script>
+  <script src="js/packager.js?v=clean55" defer></script>
+  <script src="js/library.js?v=clean55" defer></script>
+  <script src="js/preview.js?v=clean55" defer></script>
+  <script src="app.js?v=clean55" defer></script>
 </head>
 <body>
-  <!-- Mobile Sticky Header (<= 760px): Drawer trigger + Brand + Export -->
-  <header class="drMobileBar">
-    <div class="drMobBarLeft">
-      <button id="historyToggle" type="button" class="drDrawerBtn" aria-expanded="false" aria-controls="topicTray" aria-label="项目与大纲">
-        <svg class="uiIcon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M4 7H20"/><path d="M4 12H20"/><path d="M4 17H14"/></g></svg>
-        <span id="mobileOutlineLabel">大纲</span>
-        <b id="mobileOutlineCount" class="drDrawerCount">0</b>
-      </button>
-      <span id="mobileBrandName" class="drMobBrand">飞幕</span>
+  <header class="top">
+    <div class="brand">
+      <span class="brandLogoWrap" aria-hidden="true">
+        <img class="brandLogo brandLogoNight" src="logo.png?v=clean55" width="30" height="30" alt="">
+        <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="30" height="30" fill="none">
+          <defs>
+            <radialGradient id="sproutSunGlow" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="#fde047" stop-opacity=".95"/>
+              <stop offset="55%" stop-color="#fbbf24" stop-opacity=".42"/>
+              <stop offset="100%" stop-color="#fbbf24" stop-opacity="0"/>
+            </radialGradient>
+            <linearGradient id="sproutBodyDay" x1="25%" y1="15%" x2="75%" y2="95%">
+              <stop offset="0%" stop-color="#34d399"/>
+              <stop offset="48%" stop-color="#1ca885"/>
+              <stop offset="100%" stop-color="#12896c"/>
+            </linearGradient>
+            <linearGradient id="sproutLeafDay" x1="15%" y1="90%" x2="88%" y2="12%">
+              <stop offset="0%" stop-color="#18a37f"/>
+              <stop offset="100%" stop-color="#4ade80"/>
+            </linearGradient>
+          </defs>
+          <circle cx="97" cy="21" r="22" fill="url(#sproutSunGlow)"/>
+          <circle cx="97" cy="21" r="9.5" fill="#fbbf24"/>
+          <g stroke="#f59e0b" stroke-width="2.4" stroke-linecap="round">
+            <path d="M97 5V8.5"/>
+            <path d="M97 33.5V37"/>
+            <path d="M81 21H84.5"/>
+            <path d="M109.5 21H113"/>
+            <path d="M85.5 9.5L88 12"/>
+            <path d="M108.5 32.5L106 30"/>
+          </g>
+          <ellipse cx="55" cy="109" rx="28" ry="4.5" fill="#14523f" opacity=".88"/>
+          <path d="M50 45C45 31 31 25 17 31C17 45 30 53 46 49Z" fill="#145b46"/>
+          <path d="M45 46C38 40 30 37 23 36" stroke="#f7f9f2" stroke-width="2.1" stroke-linecap="round" opacity=".92"/>
+          <path d="M55 46C50 25 63 10 88 12C92 31 79 47 59 49Z" fill="url(#sproutLeafDay)"/>
+          <path d="M58 45C64 34 71 27 80 21" stroke="#f7f9f2" stroke-width="2.5" stroke-linecap="round" opacity=".94"/>
+          <path d="M57 44C75 45 86 67 82 88C79 103 67 110 53 109C37 108 26 96 29 77C32 58 43 43 57 44Z" fill="url(#sproutBodyDay)"/>
+          <path d="M62 49C74 53 80 68 77 84" stroke="#a7f3d0" stroke-width="2.8" stroke-linecap="round" opacity=".55"/>
+          <ellipse cx="42" cy="81" rx="6.2" ry="3.8" transform="rotate(-10 42 81)" fill="#fb923c" opacity=".52"/>
+          <ellipse cx="71" cy="74" rx="6.2" ry="3.8" transform="rotate(-10 71 74)" fill="#fb923c" opacity=".52"/>
+          <path d="M40 73C42.5 66.5 49.5 65 53 70.5" stroke="#0d3b2e" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M59 68.5C61.5 62 68.5 60.5 72 66" stroke="#0d3b2e" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M52 77.5C54.5 82.5 61.5 81 62.5 75.5" stroke="#0d3b2e" stroke-width="3.2" stroke-linecap="round"/>
+        </svg>
+      </span>
+      <span id="brandName" class="brandName">飞幕</span>
     </div>
-    <div class="drMobBarRight">
-      <button id="exportPitchBtn" type="button" class="primary compactBtn iconBadgeBtn" aria-label="导出提案" title="导出提案" hidden></button>
+    <div class="topRight">
+      <button id="historyToggle" type="button" class="topPillBtn" aria-expanded="false" aria-controls="topicTray" aria-label="项目与大纲" title="项目与大纲">
+        <svg class="uiIcon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M3.5 7A2 2 0 0 1 5.5 5H9.5L11.5 7.2H18.5A2 2 0 0 1 20.5 9.2V17A2 2 0 0 1 18.5 19H5.5A2 2 0 0 1 3.5 17V7Z"/></svg>
+        <span id="historyToggleLabel" class="topPillLabel">项目</span>
+        <b id="topicCount">1</b>
+      </button>
+      <div class="topend" role="status" aria-live="polite" title="服务就绪">
+        <span id="gpuDot" class="pulse" aria-hidden="true"></span>
+        <span id="gpu"></span>
+      </div>
+      <button id="themeToggle" type="button" class="topPillBtn topToggleBtn themeToggleBtn" aria-label="切换至白天模式" title="切换至白天模式">
+        <svg class="themeIcon iconSun" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="3.1"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>
+        <svg class="themeIcon iconMoon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 9.8A5.4 5.4 0 0 1 6.2 2.8a5.4 5.4 0 1 0 7 7Z"/></svg>
+      </button>
+      <button id="langToggle" type="button" class="topPillBtn topToggleBtn langToggleBtn" aria-label="Switch to English" title="Switch to English">EN</button>
     </div>
   </header>
 
-  <div id="railBackdrop" class="drBackdrop"></div>
-
-  <div id="drShell" class="drShell" data-mob-tab="stage">
-    <!-- Column 1: Left Rail (Desktop Sticky) / Slide-Over Drawer (Mobile) -->
-    <aside id="topicTray" class="drLeftRail" aria-label="项目与发散大纲">
-      <div class="drRailHead">
-        <div class="brand">
-          <span class="brandLogoWrap" aria-hidden="true">
-            <img class="brandLogo brandLogoNight" src="logo.png?v=clean54" width="28" height="28" alt="">
-            <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="28" height="28" fill="none">
-              <defs>
-                <radialGradient id="sproutSunGlow" cx="50%" cy="50%" r="50%">
-                  <stop offset="0%" stop-color="#fde047" stop-opacity=".95"/>
-                  <stop offset="55%" stop-color="#fbbf24" stop-opacity=".42"/>
-                  <stop offset="100%" stop-color="#fbbf24" stop-opacity="0"/>
-                </radialGradient>
-                <linearGradient id="sproutBodyDay" x1="25%" y1="15%" x2="75%" y2="95%">
-                  <stop offset="0%" stop-color="#34d399"/>
-                  <stop offset="48%" stop-color="#1ca885"/>
-                  <stop offset="100%" stop-color="#12896c"/>
-                </linearGradient>
-                <linearGradient id="sproutLeafDay" x1="15%" y1="90%" x2="88%" y2="12%">
-                  <stop offset="0%" stop-color="#18a37f"/>
-                  <stop offset="100%" stop-color="#4ade80"/>
-                </linearGradient>
-              </defs>
-              <circle cx="97" cy="21" r="22" fill="url(#sproutSunGlow)"/>
-              <circle cx="97" cy="21" r="9.5" fill="#fbbf24"/>
-              <ellipse cx="55" cy="109" rx="28" ry="4.5" fill="#14523f" opacity=".88"/>
-              <path d="M50 45C45 31 31 25 17 31C17 45 30 53 46 49Z" fill="#145b46"/>
-              <path d="M55 46C50 25 63 10 88 12C92 31 79 47 59 49Z" fill="url(#sproutLeafDay)"/>
-              <path d="M57 44C75 45 86 67 82 88C79 103 67 110 53 109C37 108 26 96 29 77C32 58 43 43 57 44Z" fill="url(#sproutBodyDay)"/>
-              <path d="M40 73C42.5 66.5 49.5 65 53 70.5" stroke="#0d3b2e" stroke-width="3.6" stroke-linecap="round"/>
-              <path d="M59 68.5C61.5 62 68.5 60.5 72 66" stroke="#0d3b2e" stroke-width="3.6" stroke-linecap="round"/>
-              <path d="M52 77.5C54.5 82.5 61.5 81 62.5 75.5" stroke="#0d3b2e" stroke-width="3.2" stroke-linecap="round"/>
-            </svg>
-          </span>
-          <span id="brandName" class="brandName">飞幕</span>
-          <span id="gpuDot" class="pulse" aria-hidden="true"></span>
-        </div>
-        <div class="drRailHeadActions">
-          <button id="newTopicBtn" type="button" class="iconCloseBtn" aria-label="新建项目" title="新建项目">
-            <svg class="uiIcon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M5 12H19"/><path d="M12 5V19"/></g></svg>
-          </button>
-          <button id="closeTray" type="button" class="iconCloseBtn drRailCloseMobile" aria-label="关闭">
-            <svg class="uiIcon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M18 6L6 18"/><path d="M6 6L18 18"/></g></svg>
-          </button>
-        </div>
+  <!-- Slide-Over Left Drawer: Projects + Outline Tree (Desktop & Mobile) -->
+  <div id="railBackdrop" class="navDrawerBackdrop"></div>
+  <aside id="topicTray" class="navDrawer" aria-label="项目与发散大纲" aria-hidden="true">
+    <div class="navDrawerHead">
+      <strong id="drawerBrandTitle" class="navDrawerTitle">工作台导航</strong>
+      <div class="navDrawerHeadBtns">
+        <button id="newTopicBtn" type="button" class="ghostBtn compactBtn" aria-label="新建项目" title="新建项目">新建</button>
+        <button id="closeTray" type="button" class="iconCloseBtn" aria-label="关闭">
+          <svg class="uiIcon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M18 6L6 18"/><path d="M6 6L18 18"/></g></svg>
+        </button>
       </div>
+    </div>
 
-      <section class="drRailGroup" aria-label="项目列表">
-        <div class="drRailLabelRow">
-          <span id="trayTitle">项目</span>
-          <b id="topicCount">1</b>
-        </div>
-        <div id="topicCards" class="topicCards"></div>
-      </section>
-
-      <section class="drRailGroup" aria-label="发散大纲">
-        <div class="drRailLabelRow">
-          <span id="outlineHeading">发散大纲</span>
-          <b id="outlineCount">0</b>
-        </div>
-        <div id="outlineList" class="drOutlineList"></div>
-      </section>
-
-      <div class="drRailFoot">
-        <div class="drRailStatus" role="status" aria-live="polite" title="服务就绪">
-          <span id="gpu"></span>
-        </div>
-        <div class="drRailFootBtns">
-          <button id="themeToggle" type="button" class="topPillBtn topToggleBtn themeToggleBtn" aria-label="切换至白天模式" title="切换至白天模式">
-            <svg class="themeIcon iconSun" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="3.1"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>
-            <svg class="themeIcon iconMoon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 9.8A5.4 5.4 0 0 1 6.2 2.8a5.4 5.4 0 1 0 7 7Z"/></svg>
-          </button>
-          <button id="langToggle" type="button" class="topPillBtn topToggleBtn langToggleBtn" aria-label="Switch to English" title="Switch to English">EN</button>
-        </div>
+    <section class="navDrawerGroup" aria-label="项目列表">
+      <div class="navDrawerLabelRow">
+        <span id="trayTitle">项目</span>
+        <b id="drawerTopicCount">1</b>
       </div>
-    </aside>
+      <div id="topicCards" class="topicCards"></div>
+    </section>
 
-    <!-- Column 2: Center Cinema Monitor & Director Stage -->
-    <main id="desk" class="drCenter" data-mode="pitch" data-empty-stage="1">
-      <div class="drStageHead">
-        <div class="drStageHeadLeft">
-          <nav id="studioModeSwitch" class="modeSwitch" role="tablist" aria-label="工作模式">
-            <button id="modePitchTab" type="button" role="tab" data-studio-mode="pitch" aria-selected="true">
-              <span id="pitchTabTitle" class="modeTabTitle">审片台</span>
-            </button>
-            <button id="modeDirectTab" type="button" role="tab" data-studio-mode="direct" aria-selected="false">
-              <span class="modeTabTitle"><span id="directTabText">直接生成</span></span>
-            </button>
-            <button id="modeWatchTab" type="button" role="tab" data-mobile-watch="1" class="drWatchTabBtn" aria-selected="false">
-              <span class="modeTabTitle"><span id="watchTabText">监视</span> <i id="directActiveBadge" class="segActiveDot" hidden></i></span>
-            </button>
-          </nav>
-
-          <div id="exploreViewSwitch" class="segGroup miniSeg exploreViewSeg" role="tablist" aria-label="视图切换" hidden>
-            <button id="viewCardsTab" type="button" role="tab" data-explore-view="cards" aria-selected="true">监视器</button>
-            <button id="viewSheetTab" type="button" role="tab" data-explore-view="sheet" aria-selected="false">选片墙</button>
-          </div>
-        </div>
-
-        <div class="drStageHeadRight">
-          <button id="batchImagesBtn" type="button" class="ghostBtn" hidden>批量出图</button>
-          <button id="exploreMoreBtn" type="button" class="ghostBtn iconOnlyBtn" aria-label="换一批" title="换一批" hidden></button>
-          <button id="exportPitchBtn2" type="button" class="primary compactBtn iconBadgeBtn" aria-label="导出提案" title="导出提案" hidden></button>
-        </div>
+    <section class="navDrawerGroup" aria-label="发散大纲">
+      <div class="navDrawerLabelRow">
+        <span id="outlineHeading">发散大纲</span>
+        <b id="outlineCount">0</b>
       </div>
+      <div id="outlineList" class="drOutlineList"></div>
+    </section>
+  </aside>
 
-      <p id="activationMsg" class="msg bannerMsg" role="status"></p>
-
-      <div class="drCenterBody">
-        <section class="hero">
-          <div class="heroText">
-            <h1 id="heroTitle">入夜起念，静候成片<span>。</span></h1>
-            <p id="heroSub">暗房收光，打磨创意与每一帧。</p>
-          </div>
-        </section>
-
-        <section id="exploreStage" class="exploreStage" hidden aria-label="创意审片台">
-          <div id="streamBar" class="streamBar" hidden role="status" aria-live="polite">
-            <div class="streamBarHead">
-              <span class="streamDot" aria-hidden="true"></span>
-              <span id="streamText" class="streamText">正在分析需求并构思破局切口…</span>
-              <button id="streamThoughtToggle" type="button" class="streamThoughtToggle" hidden aria-expanded="true" aria-label="收起思考" title="收起思考"></button>
-              <span id="streamElapsed" class="streamElapsed">0s</span>
-            </div>
-            <div id="streamThoughtBox" class="streamThoughtBox" hidden>
-              <pre id="streamThoughtText" class="streamThoughtText"></pre>
-            </div>
-          </div>
-
-          <div id="monitorStage" hidden></div>
-
-          <div id="branchTree" class="branchTree"></div>
-
-          <div id="contactSheetStage" class="contactSheetStage" hidden aria-label="选片墙">
-            <div class="csToolbar">
-              <div id="csFilters" class="csFilters" role="group" aria-label="选片筛选"></div>
-              <span id="csMetaCount" class="csMetaCount"></span>
-            </div>
-            <div id="csInspBackdrop" class="csInspBackdrop"></div>
-            <div id="csLayout" class="csLayout">
-              <div id="csGrid" class="csGrid"></div>
-              <aside id="csInspector" class="csInspector" aria-label="单帧精修面板"></aside>
-            </div>
-          </div>
-
-          <div id="diagnosisBar" class="diagnosisBar">
-            <div class="diagMain">
-              <div class="diagTopRow">
-                <strong id="topicHeading" class="topicHeading"></strong>
-              </div>
-              <p id="diagnosisText" class="diagnosisText"></p>
-              <div class="styleAnchorRow">
-                <label for="styleAnchorInput">基调</label>
-                <input id="styleAnchorInput" type="text" maxlength="1200" placeholder="画面与声音基调">
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- Docked Quick Composer (Bottom of Monitor in Pitch Mode / Top in Direct or Empty Mode) -->
-        <section class="stageBox" id="feedDropZone">
-          <div class="composerTop">
-            <div class="composerControls">
-              <div class="segGroup kindSeg" id="kindSeg" role="radiogroup" aria-label="创作类型">
-                <label><input type="radio" name="creationKind" value="video" checked><span>视频</span></label>
-                <label><input type="radio" name="creationKind" value="image"><span>图片</span></label>
-              </div>
-            </div>
-            <div class="composerTopRight">
-              <span id="draftStatus" class="saveBadge"></span>
-              <button id="clearPrompt" type="button" class="iconCloseBtn" aria-label="清空" title="清空" hidden></button>
-            </div>
-          </div>
-
-          <div id="reply" hidden>
-            <span id="replyText"></span>
-            <button id="newIdea" type="button" class="iconCloseBtn" aria-label="取消续拍" title="取消续拍"><svg class="uiIcon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M18 6L6 18"/><path d="M6 6L18 18"/></g></svg></button>
-          </div>
-
-          <textarea id="prompt" maxlength="8000" aria-label="主题、需求或画面描述" placeholder="输入客户需求、产品卖点或创意想法，流式发散破局方向…"></textarea>
-
-          <div class="composerDock">
-            <div id="refBox" class="refDock">
-              <label class="chipBtn" for="refInput">参考图</label>
-              <input id="refInput" type="file" accept="image/png,image/jpeg" multiple hidden>
-              <span id="refThumbs" class="refThumbs"></span>
-              <div id="refUse" class="segGroup miniSeg" role="radiogroup" aria-label="参考图用途" hidden>
-                <label><input type="radio" name="refUse" value="frame" checked><span>首帧</span></label>
-                <label><input type="radio" name="refUse" value="refs"><span>参考</span></label>
-              </div>
-            </div>
-            <span id="count" class="countBadge" hidden>0 / 8000</span>
-          </div>
-
-          <div class="composerFoot">
-            <div class="composerParams" id="composerParams">
-              <div id="imageCanvasWrap" class="aspectDock">
-                <div id="imageCanvas" class="segGroup miniSeg" role="radiogroup" aria-label="画幅比例">
-                  <label title="自动判定画幅"><input type="radio" name="imageAspect" value="auto" checked><span class="aspectOpt" id="aspectAutoLabel">自动</span></label>
-                  <label title="横屏（16:9 / 4:3）"><input type="radio" name="imageAspect" value="landscape" aria-label="横屏"><span class="aspectOpt"><i class="aspectGlyph aspectGlyph43" aria-hidden="true"></i></span></label>
-                  <label title="竖屏（9:16 / 3:4）"><input type="radio" name="imageAspect" value="portrait" aria-label="竖屏"><span class="aspectOpt"><i class="aspectGlyph aspectGlyph34" aria-hidden="true"></i></span></label>
-                  <label id="aspectSquareOpt" title="方形（1:1）"><input type="radio" name="imageAspect" value="square" aria-label="方形 1:1"><span class="aspectOpt"><i class="aspectGlyph aspectGlyph11" aria-hidden="true"></i></span></label>
-                </div>
-              </div>
-
-              <div id="videoDuration" class="durDock">
-                <div id="durationStops" class="durPills" role="group" aria-label="成片时长">
-                  <button type="button" data-sec="10" aria-pressed="false">10s</button>
-                  <button type="button" data-sec="15" aria-pressed="true">15s</button>
-                  <button type="button" data-sec="30" aria-pressed="false">30s</button>
-                  <button type="button" data-sec="60" aria-pressed="false">60s</button>
-                  <button type="button" data-sec="90" aria-pressed="false">90s</button>
-                  <button type="button" data-sec="120" aria-pressed="false">120s</button>
-                </div>
-                <div class="durSliderWrap">
-                  <input type="range" id="duration" min="10" max="120" step="5" value="15" aria-label="视频时长">
-                  <output id="durationText" for="duration">15s</output>
-                </div>
-              </div>
-            </div>
-
-            <div class="composerBtns">
-              <button id="exploreBtn" type="button" class="primary">发散方向</button>
-              <button id="submit" disabled class="primary directSubmitBtn" hidden>生成视频</button>
-            </div>
-          </div>
-          <p id="workMsg" class="msg" role="status"></p>
-        </section>
-
-        <article id="boardCard" class="board liveBoard" data-empty="1" hidden>
-          <div class="boardTitle">
-            <h3 id="boardHeading">实时分镜</h3>
-            <div class="boardMeta">
-              <span id="shotLabel" class="tag"></span>
-              <button id="toggleShots" type="button" class="ghostBtn" hidden>展开</button>
-            </div>
-          </div>
-          <p class="sub" id="shotHint"></p>
-          <div id="shots"></div>
-        </article>
+  <main>
+    <section class="hero">
+      <svg class="heroArt" viewBox="0 0 1240 380" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+        <defs>
+          <linearGradient id="heroBgDark" x2="1" y2=".3">
+            <stop stop-color="#111315"/><stop offset=".49" stop-color="#1a2220"/><stop offset=".78" stop-color="#354336"/><stop offset="1" stop-color="#161c1b"/>
+          </linearGradient>
+          <linearGradient id="heroBgLight" x2="1" y2=".3">
+            <stop stop-color="#f7f9f2"/><stop offset=".48" stop-color="#edf3e4"/><stop offset=".78" stop-color="#dce9cc"/><stop offset="1" stop-color="#edf4e4"/>
+          </linearGradient>
+          <radialGradient id="heroGlowDark">
+            <stop stop-color="#fffce2"/><stop offset=".14" stop-color="#f6df9b"/><stop offset=".38" stop-color="#b8c779" stop-opacity=".75"/><stop offset=".8" stop-color="#7a9e65" stop-opacity=".08"/><stop offset="1" stop-color="#5f846e" stop-opacity="0"/>
+          </radialGradient>
+          <radialGradient id="heroGlowLight">
+            <stop stop-color="#ffffff"/><stop offset=".24" stop-color="#fef5c8"/><stop offset=".54" stop-color="#d7ecac" stop-opacity=".86"/><stop offset=".82" stop-color="#9cc677" stop-opacity=".35"/><stop offset="1" stop-color="#7aa85e" stop-opacity="0"/>
+          </radialGradient>
+          <linearGradient id="heroBladeDark" x2=".2" y2="1">
+            <stop stop-color="#172420"/><stop offset=".75" stop-color="#3d4d3b"/><stop offset="1" stop-color="#adba83"/>
+          </linearGradient>
+          <linearGradient id="heroBladeLight" x2=".2" y2="1">
+            <stop stop-color="#e5eed9"/><stop offset=".68" stop-color="#cbdcb9"/><stop offset="1" stop-color="#9cb980"/>
+          </linearGradient>
+          <linearGradient id="heroEdgeDark" x2="1" y2=".8">
+            <stop stop-color="#ebefb2"/><stop offset=".36" stop-color="#9daa75"/><stop offset=".7" stop-color="#3b685a"/><stop offset="1" stop-color="#181f1b"/>
+          </linearGradient>
+          <linearGradient id="heroEdgeLight" x2="1" y2=".8">
+            <stop stop-color="#5d7e47"/><stop offset=".48" stop-color="#8ca676"/><stop offset="1" stop-color="#c4d3b4"/>
+          </linearGradient>
+          <clipPath id="heroLensClip"><circle r="159"/></clipPath>
+        </defs>
+        <rect class="heroBgRect heroBgDarkRect" width="1240" height="380" fill="url(#heroBgDark)"/>
+        <rect class="heroBgRect heroBgLightRect" width="1240" height="380" fill="url(#heroBgLight)"/>
+        <path class="heroBeam" d="M967 188L460 380H160L845 55Z"/>
+        <g transform="translate(967 188) rotate(-19) scale(1.55)">
+          <circle class="heroGlow heroGlowDarkCircle" r="148" fill="url(#heroGlowDark)"/>
+          <circle class="heroGlow heroGlowLightCircle" r="158" fill="url(#heroGlowLight)"/>
+          <g class="heroLensGlass">
+            <circle r="102" fill="none" stroke="#ffffff" stroke-opacity=".62" stroke-width="1.2"/>
+            <circle r="76" fill="none" stroke="#f5d56a" stroke-opacity=".42" stroke-width="2.2"/>
+            <circle r="44" fill="#fffdf2" fill-opacity=".55"/>
+            <circle cx="-28" cy="-26" r="14" fill="#ffffff" fill-opacity=".68"/>
+            <circle cx="38" cy="30" r="7" fill="#fde68a" fill-opacity=".55"/>
+          </g>
+          <g clip-path="url(#heroLensClip)">
+            <g transform="rotate(0)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
+            <g transform="rotate(60)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
+            <g transform="rotate(120)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
+            <g transform="rotate(180)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
+            <g transform="rotate(240)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
+            <g transform="rotate(300)"><path class="heroBlade" d="M-30 -155Q55 -172 123 -104L72 4 21 -37Z"/></g>
+          </g>
+          <circle class="heroRingInner" r="160" fill="none" stroke-width=".8"/>
+          <circle class="heroRingTrack" r="172" fill="none" stroke-width="8"/>
+          <circle class="heroRingRim" r="173" fill="none" stroke-width=".6"/>
+          <circle class="heroRingOuter" r="184" fill="none" stroke-width="3"/>
+          <circle class="heroRingTicks" r="192" fill="none" stroke-width=".8" stroke-dasharray="1 3"/>
+        </g>
+      </svg>
+      <div class="heroText">
+        <h1 id="heroTitle">入夜起念，静候成片<span>。</span></h1>
+        <p id="heroSub">暗房收光，打磨创意与每一帧。</p>
       </div>
-    </main>
+    </section>
 
-    <!-- Column 3: Right Live Watch Column (Desktop Sticky / Mobile Watch Tab) -->
-    <aside id="workLibrary" class="workLibrary drRightRail" data-kind="video" data-paged="0" aria-label="监视列">
-      <div class="drQueueHead">
-        <h2 id="watchHeading" class="drQueueTitle">监视列</h2>
-        <div id="workSwitch" class="segGroup miniSeg libSeg" role="tablist" aria-label="作品类型">
-          <button id="kindVideoTab" type="button" role="tab" data-work-kind="video" aria-selected="true" aria-controls="workLibrary">
-            <span>视频</span>
-            <b id="videoKindCount" class="segCount">0</b>
-            <i id="videoActiveBadge" class="segActiveDot" hidden></i>
-          </button>
-          <button id="kindImageTab" type="button" role="tab" data-work-kind="image" aria-selected="false" aria-controls="workLibrary">
-            <span>图片</span>
-            <b id="imageKindCount" class="segCount">0</b>
-            <i id="imageActiveBadge" class="segActiveDot" hidden></i>
-          </button>
-        </div>
-      </div>
+    <p id="activationMsg" class="msg bannerMsg" role="status"></p>
 
-      <div class="jobbar">
-        <div class="jobbarLeft">
-          <div id="tabs" class="tabs" role="group" aria-label="筛选状态">
-            <button type="button" data-filter="all" aria-pressed="true">全部</button>
-            <button type="button" data-filter="active" aria-pressed="false">进行中</button>
-            <button type="button" data-filter="done" aria-pressed="false">已完成</button>
-          </div>
-        </div>
-        <div class="jobbarRight">
-          <div id="topPager" class="topPager" hidden></div>
-        </div>
-      </div>
-
-      <p id="jobsMsg" class="msg jobsMsg" role="status"></p>
-      <div id="preparation" hidden aria-label="GPU 准备进度"></div>
-      <div id="jobs" aria-live="off"></div>
-
-      <nav id="jobPager" class="jobPager" aria-label="分页" hidden>
-        <span id="pagerInfo" class="pagerInfo"></span>
-        <div id="pagerControls" class="pagerControls"></div>
+    <div id="desk" data-mode="pitch">
+      <nav id="studioModeSwitch" class="modeSwitch" role="tablist" aria-label="工作模式">
+        <button id="modePitchTab" type="button" role="tab" data-studio-mode="pitch" aria-selected="true">
+          <span id="pitchTabTitle" class="modeTabTitle">创意提案</span>
+        </button>
+        <button id="modeDirectTab" type="button" role="tab" data-studio-mode="direct" aria-selected="false">
+          <span class="modeTabTitle"><span id="directTabText">直接生成</span> <i id="directActiveBadge" class="segActiveDot" hidden></i></span>
+        </button>
       </nav>
 
-      <div id="failedWrap"></div>
-    </aside>
-  </div>
+      <section class="stageBox" id="feedDropZone">
+        <div class="composerTop">
+          <div class="composerControls">
+            <div class="segGroup kindSeg" id="kindSeg" role="radiogroup" aria-label="创作类型">
+              <label><input type="radio" name="creationKind" value="video" checked><span>视频</span></label>
+              <label><input type="radio" name="creationKind" value="image"><span>图片</span></label>
+            </div>
+          </div>
+          <div class="composerTopRight">
+            <span id="draftStatus" class="saveBadge"></span>
+            <button id="clearPrompt" type="button" class="iconCloseBtn" aria-label="清空" title="清空" hidden></button>
+          </div>
+        </div>
+
+        <div id="reply" hidden>
+          <span id="replyText"></span>
+          <button id="newIdea" type="button" class="iconCloseBtn" aria-label="取消续拍" title="取消续拍"><svg class="uiIcon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M18 6L6 18"/><path d="M6 6L18 18"/></g></svg></button>
+        </div>
+
+        <textarea id="prompt" maxlength="8000" aria-label="主题、需求或画面描述" placeholder="输入客户需求、产品卖点或创意想法，流式发散破局方向…"></textarea>
+
+        <div class="composerDock">
+          <div id="refBox" class="refDock">
+            <label class="chipBtn" for="refInput">参考图</label>
+            <input id="refInput" type="file" accept="image/png,image/jpeg" multiple hidden>
+            <span id="refThumbs" class="refThumbs"></span>
+            <div id="refUse" class="segGroup miniSeg" role="radiogroup" aria-label="参考图用途" hidden>
+              <label><input type="radio" name="refUse" value="frame" checked><span>首帧</span></label>
+              <label><input type="radio" name="refUse" value="refs"><span>参考</span></label>
+            </div>
+          </div>
+          <span id="count" class="countBadge" hidden>0 / 8000</span>
+        </div>
+
+        <div class="composerFoot">
+          <div class="composerParams" id="composerParams">
+            <div id="imageCanvasWrap" class="aspectDock">
+              <div id="imageCanvas" class="segGroup miniSeg" role="radiogroup" aria-label="画幅比例">
+                <label title="自动判定画幅"><input type="radio" name="imageAspect" value="auto" checked><span class="aspectOpt" id="aspectAutoLabel">自动</span></label>
+                <label title="横屏（16:9 / 4:3）"><input type="radio" name="imageAspect" value="landscape" aria-label="横屏"><span class="aspectOpt"><i class="aspectGlyph aspectGlyph43" aria-hidden="true"></i></span></label>
+                <label title="竖屏（9:16 / 3:4）"><input type="radio" name="imageAspect" value="portrait" aria-label="竖屏"><span class="aspectOpt"><i class="aspectGlyph aspectGlyph34" aria-hidden="true"></i></span></label>
+                <label id="aspectSquareOpt" title="方形（1:1）"><input type="radio" name="imageAspect" value="square" aria-label="方形 1:1"><span class="aspectOpt"><i class="aspectGlyph aspectGlyph11" aria-hidden="true"></i></span></label>
+              </div>
+              <span id="aspectHint" class="aspectHint"></span>
+            </div>
+
+            <div id="videoDuration" class="durDock">
+              <div id="durationStops" class="durPills" role="group" aria-label="成片时长">
+                <button type="button" data-sec="10" aria-pressed="false">10s</button>
+                <button type="button" data-sec="15" aria-pressed="true">15s</button>
+                <button type="button" data-sec="30" aria-pressed="false">30s</button>
+                <button type="button" data-sec="60" aria-pressed="false">60s</button>
+                <button type="button" data-sec="90" aria-pressed="false">90s</button>
+                <button type="button" data-sec="120" aria-pressed="false">120s</button>
+              </div>
+              <div class="durSliderWrap">
+                <input type="range" id="duration" min="10" max="120" step="5" value="15" aria-label="视频时长">
+                <output id="durationText" for="duration">15s</output>
+              </div>
+            </div>
+          </div>
+
+          <div class="composerBtns">
+            <button id="exploreBtn" type="button" class="primary">发散方向</button>
+            <button id="submit" disabled class="primary directSubmitBtn" hidden>生成视频</button>
+          </div>
+        </div>
+        <p id="workMsg" class="msg" role="status"></p>
+      </section>
+
+      <article id="boardCard" class="board liveBoard" data-empty="1" hidden>
+        <div class="boardTitle">
+          <h3 id="boardHeading">实时分镜</h3>
+          <div class="boardMeta">
+            <span id="shotLabel" class="tag"></span>
+            <button id="toggleShots" type="button" class="ghostBtn" hidden>展开</button>
+          </div>
+        </div>
+        <p class="sub" id="shotHint"></p>
+        <div id="shots"></div>
+      </article>
+
+      <section id="exploreStage" class="exploreStage" hidden aria-label="创意提案">
+        <div id="streamBar" class="streamBar" hidden role="status" aria-live="polite">
+          <div class="streamBarHead">
+            <span class="streamDot" aria-hidden="true"></span>
+            <span id="streamText" class="streamText">正在分析需求并构思破局切口…</span>
+            <button id="streamThoughtToggle" type="button" class="streamThoughtToggle" hidden aria-expanded="true" aria-label="收起思考" title="收起思考"></button>
+            <span id="streamElapsed" class="streamElapsed">0s</span>
+          </div>
+          <div id="streamThoughtBox" class="streamThoughtBox" hidden>
+            <pre id="streamThoughtText" class="streamThoughtText"></pre>
+          </div>
+        </div>
+
+        <div id="diagnosisBar" class="diagnosisBar">
+          <div class="diagMain">
+            <div class="diagTopRow">
+              <strong id="topicHeading" class="topicHeading"></strong>
+            </div>
+            <p id="diagnosisText" class="diagnosisText"></p>
+            <div class="styleAnchorRow">
+              <label for="styleAnchorInput">基调</label>
+              <input id="styleAnchorInput" type="text" maxlength="1200" placeholder="画面与声音基调">
+            </div>
+          </div>
+          <div class="diagActions">
+            <div id="exploreViewSwitch" class="segGroup miniSeg exploreViewSeg" role="tablist" aria-label="视图切换" hidden>
+              <button id="viewCardsTab" type="button" role="tab" data-explore-view="cards" aria-selected="true">卡片流</button>
+              <button id="viewSheetTab" type="button" role="tab" data-explore-view="sheet" aria-selected="false">选片墙</button>
+            </div>
+            <button id="batchImagesBtn" type="button" class="ghostBtn">批量出图</button>
+            <button id="exploreMoreBtn" type="button" class="ghostBtn iconOnlyBtn" aria-label="换一批" title="换一批"></button>
+            <button id="exportPitchBtn2" type="button" class="primary compactBtn iconBadgeBtn" aria-label="导出提案" title="导出提案"></button>
+          </div>
+        </div>
+
+        <div id="branchTree" class="branchTree"></div>
+
+        <div id="contactSheetStage" class="contactSheetStage" hidden aria-label="选片墙">
+          <div class="csToolbar">
+            <div id="csFilters" class="csFilters" role="group" aria-label="选片筛选"></div>
+            <span id="csMetaCount" class="csMetaCount"></span>
+          </div>
+          <div id="csInspBackdrop" class="csInspBackdrop"></div>
+          <div id="csLayout" class="csLayout">
+            <div id="csGrid" class="csGrid"></div>
+            <aside id="csInspector" class="csInspector" aria-label="单帧精修面板"></aside>
+          </div>
+        </div>
+      </section>
+
+      <section id="workLibrary" class="workLibrary" data-kind="video" data-paged="0" aria-label="作品列表">
+        <div class="jobbar">
+          <div class="jobbarLeft">
+            <div id="workSwitch" class="segGroup libSeg" role="tablist" aria-label="作品类型">
+              <button id="kindVideoTab" type="button" role="tab" data-work-kind="video" aria-selected="true" aria-controls="workLibrary">
+                <span>视频</span>
+                <b id="videoKindCount" class="segCount">0</b>
+                <i id="videoActiveBadge" class="segActiveDot" hidden></i>
+              </button>
+              <button id="kindImageTab" type="button" role="tab" data-work-kind="image" aria-selected="false" aria-controls="workLibrary">
+                <span>图片</span>
+                <b id="imageKindCount" class="segCount">0</b>
+                <i id="imageActiveBadge" class="segActiveDot" hidden></i>
+              </button>
+            </div>
+            <div id="tabs" class="tabs" role="group" aria-label="筛选状态">
+              <button type="button" data-filter="all" aria-pressed="true">全部</button>
+              <button type="button" data-filter="active" aria-pressed="false">进行中</button>
+              <button type="button" data-filter="done" aria-pressed="false">已完成</button>
+            </div>
+          </div>
+          <div class="jobbarRight">
+            <div id="topPager" class="topPager" hidden></div>
+          </div>
+        </div>
+
+        <p id="jobsMsg" class="msg jobsMsg" role="status"></p>
+        <div id="preparation" hidden aria-label="GPU 准备进度"></div>
+        <div id="jobs" aria-live="off"></div>
+
+        <nav id="jobPager" class="jobPager" aria-label="分页" hidden>
+          <span id="pagerInfo" class="pagerInfo"></span>
+          <div id="pagerControls" class="pagerControls"></div>
+        </nav>
+
+        <div id="failedWrap"></div>
+      </section>
+    </div>
+
+    <footer>
+      <span id="footerBrand">飞幕</span>
+      <span id="workerSeen" class="tag"></span>
+    </footer>
+  </main>
 
   <div id="preview" class="previewModal" role="dialog" aria-modal="true" aria-labelledby="previewHeading" tabindex="-1" hidden>
     <div class="previewBackdrop" aria-hidden="true"></div>

@@ -92,14 +92,8 @@ document.addEventListener('keydown', e => {
 
 if ($('studioModeSwitch')) {
   $('studioModeSwitch').onclick = e => {
-    const watchBtn = e.target.closest('[data-mobile-watch]');
-    if (watchBtn && typeof setMobileTab === 'function') {
-      setMobileTab('watch');
-      return;
-    }
     const b = e.target.closest('[data-studio-mode]');
     if (!b) return;
-    if (typeof setMobileTab === 'function') setMobileTab('stage');
     setStudioMode(b.dataset.studioMode, true);
   };
 }
@@ -269,7 +263,6 @@ if ($('exploreMoreBtn')) {
     'Break away from the existing angles and propose a fresh set of contrasting creative perspectives and visual approaches.'
   ));
 }
-if ($('exportPitchBtn')) $('exportPitchBtn').onclick = () => exportPitchHtml();
 if ($('exportPitchBtn2')) $('exportPitchBtn2').onclick = () => exportPitchHtml();
 if ($('exploreViewSwitch')) {
   $('exploreViewSwitch').onclick = e => {
@@ -370,7 +363,6 @@ async function boot() {
   }
   setStudioMode(studioMode, false);
   if (typeof setExploreView === 'function') setExploreView(exploreView, false);
-  if (typeof setMobileTab === 'function') setMobileTab('stage');
   renderTopicTray();
   renderJobs();
   const hash = new URLSearchParams(location.hash.slice(1));
@@ -411,6 +403,7 @@ window.addEventListener('hashchange', () => {
 let lastMobile = isMobileViewport();
 window.addEventListener('resize', () => {
   renderShots();
+  if (typeof autoSizePrompt === 'function') autoSizePrompt();
   const nowMobile = isMobileViewport();
   if (nowMobile !== lastMobile) {
     lastMobile = nowMobile;

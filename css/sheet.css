@@ -1,4 +1,203 @@
-/* Phase 2 Mobile Bottom Action Sheet + Phase 3 Contact Sheet & Inspector / Bottom Sheet */
+/* Slide-Over Left Drawer (Projects + Outline), Phase 2 Mobile Bottom Action Sheet, Phase 3 Contact Sheet */
+
+/* ---------- Slide-Over Left Drawer (Desktop & Mobile, Zero Closed Shadow Leak) ---------- */
+.navDrawerBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(11, 14, 11, 0.52);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity .2s var(--ease-craft), visibility 0s linear .2s;
+}
+.navDrawerBackdrop.isOpen {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity .2s var(--ease-craft), visibility 0s linear 0s;
+}
+html[data-theme="light"] .navDrawerBackdrop {
+  background: rgba(24, 34, 22, 0.28);
+}
+
+.navDrawer {
+  position: fixed;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  z-index: 61;
+  width: min(312px, 85vw);
+  height: 100dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+  padding: 16px 14px max(24px, env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  transform: translateX(-100%);
+  visibility: hidden;
+  pointer-events: none;
+  box-shadow: none;
+  transition: transform .22s var(--ease-craft), visibility 0s linear .22s;
+}
+.navDrawer.isDrawerOpen {
+  transform: translateX(0);
+  visibility: visible;
+  pointer-events: auto;
+  box-shadow: 16px 0 48px rgba(0, 0, 0, 0.38);
+  transition: transform .22s var(--ease-craft), visibility 0s linear 0s;
+}
+html[data-theme="light"] .navDrawer.isDrawerOpen {
+  box-shadow: 12px 0 40px rgba(24, 38, 20, 0.14);
+}
+.navDrawerHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.navDrawerTitle {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+.navDrawerHeadBtns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.navDrawerGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.navDrawerLabelRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.navDrawerLabelRow b {
+  font: 11px var(--mono);
+  font-weight: 600;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+.navDrawer .topicCards {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.navDrawer .topicCard {
+  grid-template-columns: 40px minmax(0, 1fr);
+  gap: 10px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid transparent;
+}
+.navDrawer .topicCard:hover {
+  background: var(--panel2);
+}
+.navDrawer .topicCard.isCurrent {
+  border-color: var(--accent);
+  background: var(--panel2);
+}
+.navDrawer .topicCover {
+  width: 40px;
+  height: 30px;
+  border-radius: 6px;
+}
+.navDrawer .topicMeta strong { font-size: 13px; }
+.navDrawer .topicMeta span { font-size: 11px; }
+
+.drOutlineList {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.drOutlineEmpty {
+  margin: 2px 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.drOutlineItem {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--dim);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color .14s ease, color .14s ease;
+}
+.drOutlineItem.isChild {
+  padding-left: 22px;
+}
+.drOutlineItem:hover,
+.drOutlineItem.isActive {
+  background: var(--panel2);
+  color: var(--ink);
+}
+.drOutlineMain {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.drOutlineNum {
+  font: 11.5px var(--mono);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.drOutlineItem.isActive .drOutlineNum { color: var(--accent); font-weight: 600; }
+.drOutlineTitle {
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.drOutlineItem.isActive .drOutlineTitle { font-weight: 600; }
+.drOutlineRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.drOutlineStar {
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+}
+.drOutlineDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: streamPulse 1.2s ease-in-out infinite;
+}
 
 /* ---------- Reusable Bottom Action Sheet ---------- */
 .fmSheetBackdrop {
@@ -35,8 +234,8 @@ html[data-theme="light"] .fmSheetBackdrop { background: rgba(24, 24, 27, 0.36); 
 }
 .fmActionSheet.isOpen { transform: translateY(0); }
 html[data-theme="light"] .fmActionSheet {
-  background: var(--bg);
-  box-shadow: 0 -12px 40px rgba(24, 24, 27, 0.14);
+  background: var(--panel);
+  box-shadow: 0 -12px 40px rgba(24, 38, 20, 0.14);
 }
 .fmSheetHandle {
   width: 36px;
@@ -550,8 +749,8 @@ html[data-theme="light"] .csInspMedia::after {
     transition: transform .24s var(--ease-craft);
   }
   html[data-theme="light"] .csInspector {
-    background: var(--bg);
-    box-shadow: 0 -12px 40px rgba(24, 24, 27, 0.14);
+    background: var(--panel);
+    box-shadow: 0 -12px 40px rgba(24, 38, 20, 0.14);
   }
   .csInspector.isSheetOpen { transform: translateY(0); }
   .csInspHandle {

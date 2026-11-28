@@ -38,8 +38,8 @@
   border: 1px solid var(--line);
 }
 html[data-theme="light"] .diagnosisBar {
-  background: var(--surface);
-  border-color: transparent;
+  background: var(--panel);
+  border-color: var(--line);
 }
 .diagnosisBar::before {
   content: "";
@@ -155,6 +155,10 @@ html[data-theme="light"] .styleAnchorRow input { background: #ffffff; border-col
   transition: border-color .16s ease, background-color .16s ease;
 }
 .angleCard:hover { border-color: var(--line-strong); }
+.angleCard.isJumpHighlight {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
 .angleCard.isStarred { border-color: var(--accent); }
 .angleCard.isStarred::before {
   content: "";

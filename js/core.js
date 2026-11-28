@@ -367,7 +367,7 @@ function applyTheme(next, persist = true) {
   const prev = theme;
   theme = next === 'light' ? 'light' : 'dark';
   const isLight = theme === 'light';
-  const bg = isLight ? '#ffffff' : '#0e0e10';
+  const bg = isLight ? '#f4f5ef' : '#111311';
   if (isLight) document.documentElement.dataset.theme = 'light';
   else delete document.documentElement.dataset.theme;
   // Explicitly sync root surface, color-scheme, and replace meta[name="theme-color"] so iOS Safari repaints the top status bar immediately.
@@ -394,16 +394,14 @@ function applyStaticI18n() {
   if (desc) desc.content = L('飞幕 · 商业创意发散与影像生成工作台', 'Frame · Commercial Creative Pitch & Visual Generation Studio');
 
   setText('brandName', '飞幕', 'Frame');
-  setText('mobileBrandName', '飞幕', 'Frame');
-  setText('mobileOutlineLabel', '大纲', 'Outline');
+  setText('historyToggleLabel', '项目', 'Projects');
+  setText('drawerBrandTitle', '工作台导航', 'Workspace');
   setText('outlineHeading', '发散大纲', 'Outline');
-  setText('watchHeading', '监视列', 'Watch Queue');
-  setText('watchTabText', '监视', 'Queue');
   setAttr('historyToggle', 'aria-label', '项目与大纲', 'Projects & Outline');
   setAttr('historyToggle', 'title', '项目与大纲', 'Projects & Outline');
   setAttr('topicTray', 'aria-label', '项目与发散大纲', 'Projects & Outline');
   setText('trayTitle', '项目', 'Projects');
-  if ($('newTopicBtn')) $('newTopicBtn').replaceChildren(svgIcon('plus', 15));
+  setIconLabel($('newTopicBtn'), 'plus', L('新建', 'New'), 13);
   setAttr('newTopicBtn', 'aria-label', '新建项目', 'New project');
   setAttr('newTopicBtn', 'title', '新建项目', 'New project');
   setAttr('closeTray', 'aria-label', '关闭', 'Close');
@@ -411,8 +409,8 @@ function applyStaticI18n() {
   updateHeroCopy(false);
 
   setAttr('studioModeSwitch', 'aria-label', '工作模式', 'Workspace mode');
-  setIconLabel($('pitchTabTitle'), 'sparkles', L('审片台', 'Monitor'), 14);
-  setIconLabel($('directTabText'), 'play', L('直接生成', 'Direct'), 13);
+  setIconLabel($('pitchTabTitle'), 'sparkles', L('创意提案', 'Creative Pitch'), 14);
+  setIconLabel($('directTabText'), 'play', L('直接生成', 'Direct Studio'), 13);
 
   setAttr('kindSeg', 'aria-label', '创作类型', 'Creation type');
   setSelText('#kindSeg input[value="video"] + span', '视频', 'Video');
@@ -447,9 +445,9 @@ function applyStaticI18n() {
 
   if ($('exploreBtn') && !$('exploreBtn').dataset.busy) setIconLabel($('exploreBtn'), 'sparkles', L('发散方向', 'Explore'), 14);
 
-  setAttr('exploreStage', 'aria-label', '创意审片台', 'Cinema monitor');
+  setAttr('exploreStage', 'aria-label', '创意提案', 'Creative pitch');
   setAttr('exploreViewSwitch', 'aria-label', '视图切换', 'View mode');
-  setIconLabel($('viewCardsTab'), 'film', L('监视器', 'Monitor'), 13);
+  setIconLabel($('viewCardsTab'), 'list', L('卡片流', 'Cards'), 13);
   setIconLabel($('viewSheetTab'), 'grid', L('选片墙', 'Sheet'), 13);
   setSelText('.styleAnchorRow label', '基调', 'Tone');
   setAttr('styleAnchorInput', 'placeholder', '画面与声音基调', 'Visual & audio tone');

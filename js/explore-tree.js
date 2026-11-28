@@ -250,9 +250,6 @@ function patchExploreMediaOnly() {
   if (typeof renderContactSheet === 'function' && exploreView === 'sheet') {
     renderContactSheet(true);
   }
-  if (typeof renderCinemaMonitor === 'function' && exploreView !== 'sheet') {
-    renderCinemaMonitor(true);
-  }
 }
 
 function removeDirectionWithDescendants(topic, id) {
@@ -517,6 +514,101 @@ function renderBranchGroup(items, byParent, depth = 0) {
 }
 
 let lastExploreStructKey = '';
+let lastOutlineSig = '';
+
+function renderLeftOutline(topic) {
+  const listEl = $('outlineList');
+  const countEl = $('outlineCount');
+  const dirs = topic.directions || [];
+  if (countEl) countEl.textContent = String(dirs.length);
+  if (!listEl) return;
+
+  const sig = [
+    lang,
+    topic.id,
+    typeof sheetSelectedDirId !== 'undefined' ? sheetSelectedDirId : '',
+    ...dirs.map(d => {
+      const hasLive = [...(d.imageJobs || []), ...(d.videoJobs || [])].some(ref => {
+        const j = findJobById(ref.id);
+        return j && isActiveState(j.state);
+      });
+      return `${d.id}:${d.parentId}:${d.starred ? 1 : 0}:${hasLive ? 1 : 0}:${d.title}`;
+    })
+  ].join('|');
+  if (sig === lastOutlineSig) return;
+  lastOutlineSig = sig;
+
+  if (!dirs.length) {
+    listEl.replaceChildren(tx('p', L('发散后这里会按父子层级列出方向，点击可直达对应卡片。', 'Angles appear here after exploring. Tap any item to jump to it.'), 'drOutlineEmpty'));
+    return;
+  }
+
+  const idSet = new Set(dirs.map(d => d.id));
+  const byParent = new Map();
+  const roots = [];
+  for (const d of dirs) {
+    if (!d.parentId || !idSet.has(d.parentId)) roots.push(d);
+    else {
+      if (!byParent.has(d.parentId)) byParent.set(d.parentId, []);
+      byParent.get(d.parentId).push(d);
+    }
+  }
+
+  const rows = [];
+  const pushRow = (d, code, isChild) => {
+    const isActive = typeof exploreView !== 'undefined' && exploreView === 'sheet' && typeof sheetSelectedDirId !== 'undefined' && sheetSelectedDirId === d.id;
+    const hasLive = [...(d.imageJobs || []), ...(d.videoJobs || [])].some(ref => {
+      const j = findJobById(ref.id);
+      return j && isActiveState(j.state);
+    });
+    const btn = tx('button', '', 'drOutlineItem' + (isChild ? ' isChild' : '') + (isActive ? ' isActive' : ''));
+    btn.type = 'button';
+    btn.onclick = () => {
+      trayOpen = false;
+      renderTopicTray();
+      if (studioMode !== 'pitch') setStudioMode('pitch', true);
+      if (typeof exploreView !== 'undefined' && exploreView === 'sheet' && typeof renderContactSheet === 'function') {
+        sheetSelectedDirId = d.id;
+        sheetInspMediaIdx = 0;
+        sheetInspectorOpen = true;
+        lastSheetSig = '';
+        lastOutlineSig = '';
+        renderContactSheet(false);
+        renderLeftOutline(topic);
+      } else {
+        const card = document.querySelector(`.angleCard[data-dir-id="${d.id}"]`);
+        if (card) {
+          card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          card.classList.remove('isJumpHighlight');
+          void card.offsetWidth;
+          card.classList.add('isJumpHighlight');
+          setTimeout(() => card.classList.remove('isJumpHighlight'), 1500);
+        }
+      }
+    };
+    const main = tx('span', '', 'drOutlineMain');
+    main.append(tx('span', code, 'drOutlineNum'), tx('span', d.title, 'drOutlineTitle'));
+    const right = tx('span', '', 'drOutlineRight');
+    if (d.starred) {
+      const st = tx('span', '', 'drOutlineStar');
+      st.append(svgIcon('starFilled', 12));
+      right.append(st);
+    }
+    if (hasLive) right.append(tx('span', '', 'drOutlineDot'));
+    btn.append(main, right);
+    rows.push(btn);
+  };
+
+  roots.forEach((root, idx) => {
+    const rootCode = String(idx + 1).padStart(2, '0');
+    pushRow(root, rootCode, false);
+    const kids = byParent.get(root.id) || [];
+    kids.forEach((k, kIdx) => {
+      pushRow(k, `${rootCode}-${String.fromCharCode(65 + (kIdx % 26))}`, true);
+    });
+  });
+  listEl.replaceChildren(...rows);
+}
 
 function exploreStructKey(topic) {
   return [
@@ -533,11 +625,9 @@ function renderExploreStage(fromPoll = false) {
   const stage = $('exploreStage');
   const tree = $('branchTree');
   const hasDirs = (topic.directions || []).length > 0;
-  if (typeof renderLeftOutline === 'function') renderLeftOutline(topic);
-  if ($('desk')) $('desk').dataset.emptyStage = (hasDirs || streamTasks.size > 0) ? '0' : '1';
+  renderLeftOutline(topic);
 
   const showPitchCtrls = studioMode === 'pitch' && hasDirs;
-  if ($('exportPitchBtn')) $('exportPitchBtn').hidden = !showPitchCtrls;
   if ($('exportPitchBtn2')) $('exportPitchBtn2').hidden = !showPitchCtrls;
   if ($('batchImagesBtn')) $('batchImagesBtn').hidden = !showPitchCtrls;
   if ($('exploreMoreBtn')) $('exploreMoreBtn').hidden = !showPitchCtrls;
@@ -559,7 +649,6 @@ function renderExploreStage(fromPoll = false) {
   if (!showStage) {
     lastExploreStructKey = '';
     tree.replaceChildren();
-    if ($('monitorStage')) $('monitorStage').hidden = true;
     if ($('contactSheetStage')) $('contactSheetStage').hidden = true;
     return;
   }
@@ -577,20 +666,10 @@ function renderExploreStage(fromPoll = false) {
   const starredN = topic.directions.filter(d => d.starred).length;
   paintExportPitchBtns(starredN);
 
-  if (hasDirs && !streamTasks.size) {
-    if (typeof exploreView !== 'undefined' && exploreView === 'sheet' && typeof renderContactSheet === 'function') {
-      if ($('monitorStage')) $('monitorStage').hidden = true;
-      renderContactSheet(fromPoll);
-      return;
-    }
-    if (typeof renderCinemaMonitor === 'function') {
-      if ($('contactSheetStage')) $('contactSheetStage').hidden = true;
-      tree.hidden = true;
-      renderCinemaMonitor(fromPoll);
-      return;
-    }
+  if (typeof exploreView !== 'undefined' && exploreView === 'sheet' && hasDirs && !streamTasks.size && typeof renderContactSheet === 'function') {
+    renderContactSheet(fromPoll);
+    return;
   }
-  if ($('monitorStage')) $('monitorStage').hidden = true;
   if ($('contactSheetStage')) $('contactSheetStage').hidden = true;
   tree.hidden = false;
 

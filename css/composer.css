@@ -229,15 +229,16 @@ html[data-theme="light"] .topicDel:hover { color: #c8231c; background: #fee2e2; 
 #desk { margin-top: 0; }
 .stageBox {
   position: relative;
-  border-radius: 20px;
-  padding: 20px 24px;
+  border-radius: 18px;
+  padding: 14px 20px 18px;
   border: 1px solid var(--line);
   background: var(--panel);
   transition: border-color .14s ease, background-color .14s ease;
 }
 html[data-theme="light"] .stageBox {
-  background: var(--surface);
-  border-color: transparent;
+  background: var(--panel);
+  border-color: var(--line);
+  box-shadow: 0 2px 12px rgba(24, 38, 20, 0.04);
 }
 .stageBox:focus-within { border-color: var(--line-strong); }
 .stageBox.isDragOver { border-color: var(--accent); background: var(--panel2); }
@@ -246,14 +247,12 @@ html[data-theme="light"] .stageBox {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+  min-height: 24px;
 }
 .composerTop:not(:has(#kindSeg:not([hidden]))):not(:has(.saveBadge:not(:empty))):not(:has(#clearPrompt:not([hidden]))) {
   display: none;
-}
-.composerTop:not(:has(#kindSeg:not([hidden]))):not(:has(.saveBadge:not(:empty))):not(:has(#clearPrompt:not([hidden]))) ~ textarea {
-  margin-top: 0;
 }
 .composerControls {
   display: inline-flex;
@@ -262,12 +261,19 @@ html[data-theme="light"] .stageBox {
   flex-wrap: wrap;
   min-width: 0;
 }
+.composerControls:not(:has(> :not([hidden]))) {
+  display: none;
+}
 .composerTopRight {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin-left: auto;
   flex-shrink: 0;
+}
+.composerTopRight .iconCloseBtn {
+  width: 26px;
+  height: 26px;
 }
 .saveBadge {
   font-size: 12px;
@@ -276,17 +282,29 @@ html[data-theme="light"] .stageBox {
 }
 
 .stageBox textarea {
-  margin-top: 12px;
-  padding: 4px 0;
-  min-height: 92px;
+  display: block;
+  margin-top: 0;
+  padding: 12px 14px;
+  min-height: 116px;
+  max-height: 280px;
   width: 100%;
   resize: vertical;
-  border: 0;
-  background: transparent;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #121612;
   font-size: 15.5px;
   line-height: 1.65;
   color: var(--ink);
   outline: none;
+  transition: border-color .14s ease, background-color .14s ease;
+}
+html[data-theme="light"] .stageBox textarea {
+  background: #ffffff;
+  border-color: var(--line);
+}
+.stageBox textarea:focus {
+  border-color: var(--line-strong);
 }
 .stageBox textarea::placeholder { color: var(--muted); }
 
@@ -388,11 +406,10 @@ html[data-theme="light"] .stageBox {
   .board[data-empty="1"] { display: none; }
   .idea,
   .board { padding: 16px; border-radius: 16px; }
-  .stageBox { border-radius: 16px; padding: 16px; }
-  .composerControls { width: 100%; justify-content: space-between; }
-  .composerTopRight { width: 100%; justify-content: flex-end; margin-top: -2px; }
+  .stageBox { border-radius: 16px; padding: 10px 14px 14px; }
+  .composerTop { margin-bottom: 6px; min-height: 22px; }
   .composerTopRight:not(:has(.saveBadge:not(:empty))):not(:has(#clearPrompt:not([hidden]))) { display: none; }
-  .stageBox textarea { min-height: 76px; font-size: 16px; margin-top: 8px; }
+  .stageBox textarea { min-height: 116px; padding: 10px 12px; font-size: 16px; }
   .composerFoot { gap: 10px; padding-top: 12px; }
   .composerParams { flex-basis: 100%; }
   .composerParams:not(:has(> :not([hidden]))) { display: none; }

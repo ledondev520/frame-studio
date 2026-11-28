@@ -58,14 +58,17 @@ function topicCoverSrc(t) {
 function renderTopicTray() {
   const countEl = $('topicCount');
   if (countEl) countEl.textContent = String(topics.length);
+  const drawerCountEl = $('drawerTopicCount');
+  if (drawerCountEl) drawerCountEl.textContent = String(topics.length);
   const toggleBtn = $('historyToggle');
   if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(trayOpen));
   const tray = $('topicTray');
   if (!tray) return;
   tray.hidden = false;
   tray.classList.toggle('isDrawerOpen', Boolean(trayOpen));
+  tray.setAttribute('aria-hidden', String(!trayOpen));
   const backdrop = $('railBackdrop');
-  if (backdrop) backdrop.classList.toggle('isOpen', Boolean(trayOpen && isMobileViewport()));
+  if (backdrop) backdrop.classList.toggle('isOpen', Boolean(trayOpen));
 
   const box = $('topicCards');
   if (!box) return;
@@ -77,7 +80,6 @@ function renderTopicTray() {
     card.onclick = e => {
       if (e.target.closest('.topicDel')) return;
       loadTopicIntoDom(t);
-      if (typeof setMobileTab === 'function') setMobileTab('stage');
       trayOpen = false;
       renderTopicTray();
       save('local');
@@ -220,7 +222,7 @@ function paintMode() {
   $('refUse').hidden = isPitch || image || !topicRefs.length || Boolean(parentId);
   if ($('exploreBtn')) $('exploreBtn').hidden = !isPitch;
   if ($('submit')) $('submit').hidden = isPitch;
-  if ($('workLibrary')) $('workLibrary').hidden = false;
+  if ($('workLibrary')) $('workLibrary').hidden = isPitch;
 
   const promptEl = $('prompt');
   if (promptEl) {
@@ -434,11 +436,20 @@ function durations() {
   }
 }
 
+function autoSizePrompt() {
+  const ta = $('prompt');
+  if (!ta) return;
+  ta.style.height = 'auto';
+  const next = Math.min(280, Math.max(116, ta.scrollHeight + 2));
+  ta.style.height = next + 'px';
+}
+
 function syncComposerMeta() {
   const len = $('prompt').value.length;
   $('count').textContent = len + ' / 8000';
   $('count').hidden = len < 500;
   $('clearPrompt').hidden = !len && !parentId;
+  autoSizePrompt();
 }
 
 function paintReply() {
