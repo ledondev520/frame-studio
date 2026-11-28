@@ -256,12 +256,13 @@ def main():
                 ["ffmpeg", "-nostdin", "-v", "error", "-i", str(in_path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
+            enc_threads = str(max(2, min(6, (os.cpu_count() or 4) - 2)))
             enc = subprocess.Popen(
                 [
                     "ffmpeg", "-y", "-nostdin", "-v", "error",
                     "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{tw}x{th}", "-r", fps_str, "-i", "-",
                     "-i", str(in_path), "-map", "0:v:0", "-map", "1:a:0?",
-                    "-c:v", "libx264", "-preset", "medium", "-crf", "15", "-pix_fmt", "yuv420p",
+                    "-c:v", "libx264", "-preset", "medium", "-crf", "15", "-threads", enc_threads, "-pix_fmt", "yuv420p",
                     "-c:a", "copy", "-movflags", "+faststart", str(out_path),
                 ],
                 stdin=subprocess.PIPE, stderr=subprocess.PIPE,

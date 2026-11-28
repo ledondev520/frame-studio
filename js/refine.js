@@ -152,8 +152,8 @@ function renderRefineModal(j) {
   };
 
   const upSub = isImg
-    ? L('保 100% 原构图 · 2K / 4K', '100% exact frame · 2K / 4K')
-    : L('保原构图、动作与原声 · 2K / 4K', 'Exact frame & audio · 2K / 4K');
+    ? L('保 100% 原构图与细节', '100% exact frame & detail')
+    : L('保原构图、动作与原声', 'Exact frame, motion & audio');
   const reSub = isImg
     ? L('Neon 调优 + Pro 重绘', 'Neon critique + Pro render')
     : L('Neon 调优 + 高阶重拍', 'Neon critique + Pro reshoot');

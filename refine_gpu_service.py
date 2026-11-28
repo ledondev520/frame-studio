@@ -46,7 +46,7 @@ IDLE_TTL = int(os.environ.get("H3_REFINE_IDLE_TTL", "600"))
 LEASE_TTL = int(os.environ.get("H3_REFINE_LEASE_TTL", "600"))
 MAX_JOB_SEC = int(os.environ.get("H3_REFINE_MAX_JOB_SEC", "1800"))
 SKU_COOLDOWN_SEC = int(os.environ.get("H3_REFINE_SKU_COOLDOWN", "180"))
-GPU_ORDER = [x.strip().upper() for x in os.environ.get("H3_REFINE_GPU_ORDER", "L4,A100,T4,H100,G4").split(",") if x.strip()]
+GPU_ORDER = [x.strip().upper() for x in os.environ.get("H3_REFINE_GPU_ORDER", "G4,A100,L4,T4,H100").split(",") if x.strip()]
 MODEL_2K = os.environ.get("H3_REFINE_MODEL_2K", "span_2x")
 MODEL_4K = os.environ.get("H3_REFINE_MODEL_4K", "span_4x")
 MODEL_IMG = os.environ.get("H3_REFINE_MODEL_IMG", "nomos8k_sc")
@@ -431,15 +431,26 @@ class ColabRefinePool:
             base_url = st.url.rstrip("/")
             deadline = time.monotonic() + MAX_JOB_SEC
             missing_status_since = time.monotonic()
+            poll_errs = 0
             last_meta = {}
             while True:
                 time.sleep(2.5)
                 if time.monotonic() > deadline:
                     raise RuntimeError("云端 GPU 精修超时，将自动重试")
-                r = requests.get(
-                    f"{base_url}/api/contents/content/{status_name}",
-                    headers=hdr, params={"content": "1", "format": "text"}, timeout=(8, 25),
-                )
+                try:
+                    r = requests.get(
+                        f"{base_url}/api/contents/content/{status_name}",
+                        headers=hdr, params={"content": "1", "format": "text"}, timeout=(10, 30),
+                    )
+                    poll_errs = 0
+                except requests.RequestException as pe:
+                    poll_errs += 1
+                    print(f"[refine-gpu] job={jid} transient poll err ({poll_errs}/6): {type(pe).__name__}", flush=True)
+                    if poll_errs >= 6:
+                        raise
+                    if not beat(last_meta.get("pct", 20), last_meta.get("msg") or f"GPU {res_tag} 无损精修中"):
+                        return
+                    continue
                 if r.status_code == 404:
                     if not beat(12, f"云端 {machine.accelerator.value} 正在初始化精修进程"):
                         print(f"[refine-gpu] job {jid} cancelled while starting", flush=True)
