@@ -275,7 +275,7 @@ def run():
                 )
                 c.execute(
                     "INSERT INTO jobs(id,visitor,brief,prompt,seconds,total_seconds,state,progress,shots,aspect,renderer,engine,gpu,quality,precision,deadline,created,updated) VALUES('expjob1',?,'过期任务','过期任务',15,15,'running',10,?,'portrait','h3','h3','A100','hd_fast','quantized',?,?,?)",
-                    (vis_a, json.dumps([{"prompt": "过期分镜", "h3_prompt": "EXP_H3", "seconds": 15}]), t - 5, t + 60, t),
+                    (vis_a, json.dumps([{"prompt": "过期分镜", "h3_prompt": "EXP_H3", "seconds": 15}]), t - 5, t + 10, t),
                 )
             code_st, raw_st = req(port, "GET", "/api/state", headers=hdr_a)
             assert code_st == 200, (code_st, raw_st)
