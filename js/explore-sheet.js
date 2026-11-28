@@ -102,6 +102,13 @@ function contactSheetSig(topic) {
   ].join('|');
 }
 
+function activeJobStatusLabel(job) {
+  if (!job) return '';
+  if (job.state === 'planning') return L('编排中…', 'Planning…');
+  if (job.state === 'queued') return L('排队中…', 'Queued…');
+  return job.progress ? L(`渲染中 ${job.progress}%`, `Rendering ${job.progress}%`) : L('渲染中…', 'Rendering…');
+}
+
 function renderContactInspector(topic, dir, idxNum) {
   const insp = $('csInspector');
   if (!insp) return;
@@ -169,7 +176,7 @@ function renderContactInspector(topic, dir, idxNum) {
   } else {
     const empty = tx('div', '', 'csPlateEmpty');
     const txt = m.activeJob
-      ? L(`正在生成中${m.activeJob.progress ? ' ' + m.activeJob.progress + '%' : '…'}`, `Rendering${m.activeJob.progress ? ' ' + m.activeJob.progress + '%' : '…'}`)
+      ? activeJobStatusLabel(m.activeJob)
       : (dir.visual_metaphor || L('尚未生成视觉帧，点击下方「概念图」立即出图。', 'No visual frames yet. Click Concept Frame below.'));
     empty.append(tx('p', txt, 'csPlateEmptyText'));
     mediaBox.append(empty);
@@ -422,7 +429,7 @@ function renderContactSheet(fromPoll = false) {
       if (m.hero || m.activeJob) {
         const bottom = tx('div', '', 'csPlateBottom');
         if (m.activeJob) {
-          bottom.append(tx('span', L(`渲染中 ${m.activeJob.progress || 10}%`, `Rendering ${m.activeJob.progress || 10}%`), 'csPlateBadge isLive'));
+          bottom.append(tx('span', activeJobStatusLabel(m.activeJob), 'csPlateBadge isLive'));
         } else if (m.hero) {
           const bLabel = m.hasVideo
             ? `${m.hero.job.seconds || d.recommended_seconds}s ${L('样片', 'Reel')}`

@@ -85,7 +85,7 @@ html[data-theme="light"] #frame img {
   background: var(--surface);
   box-shadow: 0 0 0 1px rgba(24, 24, 27, 0.08);
 }
-#frame video { width: 100%; height: auto; }
+#frame video { width: auto; min-width: min(320px, 100%); height: auto; }
 .playerFoot {
   display: flex;
   align-items: center;
