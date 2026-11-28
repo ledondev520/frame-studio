@@ -567,6 +567,10 @@ class Handler(BaseHTTPRequestHandler):
    return studio_routes.handle_refine(self,d,cookie_attr,sys.modules[__name__])
   if p=='/api/refine/prewarm' and self.command=='POST':
    return studio_routes.handle_refine_prewarm(self,d,sys.modules[__name__])
+  if p=='/api/stitch' and self.command=='POST':
+   return studio_routes.handle_stitch(self,d,cookie_attr,sys.modules[__name__])
+  if p=='/api/refs/from-job' and self.command=='POST':
+   return studio_routes.handle_ref_from_job(self,d,cookie_attr,sys.modules[__name__])
   if studio_routes.handle_auth_admin(self,p,qs,d,cookie_attr,sys.modules[__name__]):
    return
   if p in ('/api/tts','/api/realtime/token','/api/voice/status','/api/interview/turn','/api/cockpit/notes'):
@@ -624,15 +628,6 @@ class Handler(BaseHTTPRequestHandler):
     tid=s(d.get('id'),80)
     if tid:c.execute("DELETE FROM topics WHERE id=? AND ((? IS NULL AND visitor IS NULL) OR visitor=?)",(tid,visitor,visitor))
     out={'ok':True}
-   elif p=='/api/refs/from-job' and self.command=='POST':
-    jid=s(d.get('job_id'),100)
-    r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
-    if not r or (not watch_ref and visitor and r['visitor']!=visitor):fail(404,'没有此图片任务')
-    if r['precision']!='image-bf16' or r['state']!='done' or not media.ready(DATA,r,KEYS):fail(409,'图片尚未就绪')
-    src=media.ensure_local(DATA,r,KEYS)
-    if not src:fail(409,'图片尚未就绪')
-    out=refs.copy_file(src,DATA,fail,keep=_active_refs(c))
-    _bind_ref(c,out.get('id'),visitor)
    elif p=='/api/devices/link' and self.command=='POST':
     token=secrets.token_urlsafe(36);exp=now()+600
     c.execute('DELETE FROM activations WHERE expiry<=?',(now(),));c.execute('INSERT INTO activations VALUES(?,?)',(digest(token),exp))

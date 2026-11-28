@@ -354,12 +354,26 @@ function renderContactInspector(topic, dir, idxNum) {
   const foot = tx('div', '', 'csInspFoot');
   const refineTarget = shown?.job || m.ready[0]?.job || null;
   if (typeof openRefineModal === 'function' && refineTarget) {
+    const footLeft = tx('div', '', 'csInspFootLeft');
     const refBtn = iconBtn('sparkles', L('无损精修', 'Refine'), 'ghostBtn', 14);
     refBtn.onclick = () => {
       if (isSheetNarrow()) closeContactInspector();
       openRefineModal(refineTarget, dir);
     };
-    foot.append(refBtn);
+    footLeft.append(refBtn);
+    if (typeof grabLastFrameAsRef === 'function' && jobKind(refineTarget) === 'video') {
+      const lfBtn = tx('button', '', 'ghostBtn iconOnlyBtn');
+      lfBtn.type = 'button';
+      lfBtn.title = L('提取尾帧设为参考图', 'Grab last frame as reference');
+      lfBtn.setAttribute('aria-label', lfBtn.title);
+      lfBtn.append(svgIcon('image', 14));
+      lfBtn.onclick = () => {
+        if (isSheetNarrow()) closeContactInspector();
+        grabLastFrameAsRef(refineTarget, lfBtn);
+      };
+      footLeft.append(lfBtn);
+    }
+    foot.append(footLeft);
   } else {
     foot.append(tx('span', ''));
   }

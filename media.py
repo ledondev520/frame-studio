@@ -761,6 +761,107 @@ def _diff(a,b):return sum(abs(x-y) for x,y in zip(a,b))/len(a)
 JUMP_MIN=14.0    # mean grey-level change (0-255) between neighbouring frames that is never just motion
 JUMP_RATIO=4.0   # ... and it must also stand out from the video's own frame-to-frame change
 
+def extract_last_frame(mp4_path):
+ """Extract the final frame of an MP4 as full-resolution PNG bytes plus a compact 240px JPEG data URL."""
+ import base64
+ png_bytes=b''
+ for off in ('-0.12','-0.5','-1.5'):
+  r=subprocess.run(
+   ['ffmpeg','-nostdin','-v','error','-sseof',off,'-i',str(mp4_path),
+    '-update','1','-frames:v','1','-f','image2pipe','-vcodec','png','pipe:1'],
+   capture_output=True,timeout=20)
+  if r.returncode==0 and len(r.stdout)>100 and r.stdout.startswith(b'\x89PNG\r\n\x1a\n'):
+   png_bytes=r.stdout;break
+ if not png_bytes:
+  r=subprocess.run(
+   ['ffmpeg','-nostdin','-v','error','-i',str(mp4_path),
+    '-frames:v','1','-f','image2pipe','-vcodec','png','pipe:1'],
+   capture_output=True,timeout=20)
+  if r.returncode==0 and r.stdout.startswith(b'\x89PNG\r\n\x1a\n'):png_bytes=r.stdout
+ if not png_bytes:raise ValueError('无法读取视频尾帧')
+ thumb_b64=''
+ tr=subprocess.run(
+  ['ffmpeg','-nostdin','-v','error','-f','png_pipe','-i','pipe:0',
+   '-vf',"scale='min(iw,240)':'min(ih,240)':force_original_aspect_ratio=decrease",
+   '-frames:v','1','-f','image2pipe','-vcodec','mjpeg','-q:v','5','pipe:1'],
+  input=png_bytes,capture_output=True,timeout=15)
+ if tr.returncode==0 and len(tr.stdout)>100:
+  thumb_b64='data:image/jpeg;base64,'+base64.b64encode(tr.stdout).decode('ascii')
+ return png_bytes,thumb_b64
+
+def _stream_sig(p):
+ r=subprocess.run(
+  ['ffprobe','-v','error','-show_entries',
+   'format=duration:stream=codec_type,codec_name,width,height,pix_fmt,r_frame_rate,sample_rate,channels',
+   '-of','json',str(p)],
+  capture_output=True,text=True,check=True,timeout=20)
+ d=json.loads(r.stdout)
+ vs=next((s for s in d.get('streams',[]) if s.get('codec_type')=='video'),{})
+ au=next((s for s in d.get('streams',[]) if s.get('codec_type')=='audio'),None)
+ dur=float((d.get('format') or {}).get('duration') or 0)
+ return {
+  'v':(vs.get('codec_name'),int(vs.get('width') or 0),int(vs.get('height') or 0),vs.get('pix_fmt'),vs.get('r_frame_rate')),
+  'a':(au.get('codec_name'),str(au.get('sample_rate') or ''),int(au.get('channels') or 0)) if au else None,
+  'w':int(vs.get('width') or 0),'h':int(vs.get('height') or 0),'dur':dur,
+ }
+
+def stitch_lossless(clips,dest,crossfade=False):
+ """Stitch multiple videos cleanly: true zero-reencode -c copy when all specs match (and no crossfade),
+ otherwise visually lossless CRF 15 master at the highest clip resolution with 15ms audio micro-fades."""
+ sigs=[_stream_sig(p) for p in clips]
+ total_dur=sum(s['dur'] for s in sigs)
+ same_spec=len(clips)>=2 and all(s['v']==sigs[0]['v'] and s['a']==sigs[0]['a'] for s in sigs[1:]) and sigs[0]['w']>0
+ if same_spec and not crossfade:
+  lst=Path(dest).with_suffix('.concat.txt')
+  try:
+   lst.write_text(''.join("file '"+str(Path(p).resolve()).replace("'","'\\''")+"'\n" for p in clips),encoding='utf-8')
+   r=subprocess.run(
+    ['ffmpeg','-y','-nostdin','-loglevel','error','-f','concat','-safe','0','-i',str(lst),
+     '-map','0:v:0','-map','0:a:0?','-c','copy','-movflags','+faststart','-f','mp4',str(dest)],
+    capture_output=True,timeout=120)
+   if r.returncode==0 and Path(dest).is_file() and Path(dest).stat().st_size>1024:
+    with Path(dest).open('rb') as f:
+     if video_file(f,Path(dest).stat().st_size):
+      return {'mode':'stream_copy','duration':round(total_dur,2),'w':sigs[0]['w'],'h':sigs[0]['h']}
+  finally:
+   lst.unlink(missing_ok=True)
+ # Mixed-resolution or crossfade fallback: preserve highest resolution & orientation at visually lossless CRF 15.
+ port=sigs[0]['h']>sigs[0]['w']
+ best=max(sigs,key=lambda s:s['w']*s['h'])
+ tw,th=best['w'] or 1280,best['h'] or 720
+ if port and tw>th:tw,th=th,tw
+ elif not port and th>tw:tw,th=th,tw
+ tw=max(2,(tw//2)*2);th=max(2,(th//2)*2)
+ cmd=['ffmpeg','-y','-nostdin','-loglevel','error'];parts=[];extra=len(clips);durs=[]
+ for p in clips:cmd+=['-i',str(p)]
+ for i,s in enumerate(sigs):
+  vdur=max(0.2,s['dur'])
+  if s['a'] is None:
+   cmd+=['-f','lavfi','-t',f'{vdur:.3f}','-i','anullsrc=r=48000:cl=stereo'];asrc=extra;extra+=1
+  else:asrc=i
+  af=f'[{asrc}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,atrim=end={vdur:.5f}'
+  if not crossfade or i==0:af+=f',afade=t=in:d={EDGE_FADE}'
+  if not crossfade or i==len(clips)-1:af+=f',afade=t=out:st={max(vdur-EDGE_FADE,0):.5f}:d={EDGE_FADE}'
+  parts.append(f'[{i}:v]setpts=PTS-STARTPTS,fps={FPS},settb=1/{FPS},scale={tw}:{th}:force_original_aspect_ratio=decrease,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{i}]')
+  parts.append(af+f'[a{i}]');durs.append(vdur)
+ v_cur,a_cur,cur_dur='v0','a0',durs[0]
+ xf=0.25
+ for i in range(1,len(clips)):
+  nv,na=f'vx{i}',f'ax{i}'
+  if crossfade and cur_dur>xf*2 and durs[i]>xf*2:
+   off=cur_dur-xf
+   parts.append(f'[{v_cur}][v{i}]xfade=transition=fade:duration={xf:.4f}:offset={off:.4f},settb=1/{FPS}[{nv}]')
+   parts.append(f'[{a_cur}][a{i}]acrossfade=d={xf:.4f}:c1=tri:c2=tri[{na}]')
+   cur_dur=off+durs[i]
+  else:
+   parts.append(f'[{v_cur}][{a_cur}][v{i}][a{i}]concat=n=2:v=1:a=1[vc{i}][{na}];[vc{i}]fps={FPS},settb=1/{FPS}[{nv}]')
+   cur_dur+=durs[i]
+  v_cur,a_cur=nv,na
+ cmd+=['-filter_complex',';'.join(parts),'-map',f'[{v_cur}]','-map',f'[{a_cur}]',
+       '-c:v','libx264','-preset','fast','-crf','15','-c:a','aac','-b:a','256k','-movflags','+faststart','-f','mp4',str(dest)]
+ subprocess.run(cmd,check=True,capture_output=True,timeout=300)
+ return {'mode':'crf15_master','duration':round(cur_dur,2),'w':tw,'h':th}
+
 def join_report(path,times):
  """Check every join of the final video for a visible jump. Compares each pair of neighbouring frames around the join with the
  video's own typical frame-to-frame change. Returns {'joins':[{'t','diff'}],'baseline','jumps':[join numbers],'ok'}."""

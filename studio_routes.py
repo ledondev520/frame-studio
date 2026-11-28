@@ -582,3 +582,149 @@ def handle_refine_prewarm(h, d, srv):
     except OSError:
         tmp.unlink(missing_ok=True)
     return h.send(200, {'ok': True, 'until': t + 240})
+
+
+def handle_stitch(h, d, cookie_attr, srv):
+    """Losslessly stitch 2-12 completed videos into a single first-class master video job."""
+    import hashlib
+    import tempfile
+    import uuid
+    from pathlib import Path
+    import media as media_mod
+
+    raw_ids = d.get('job_ids')
+    if not isinstance(raw_ids, list) or not 2 <= len(raw_ids) <= 12:
+        srv.fail(400, '请选择 2 至 12 条已完成视频进行拼片')
+    jids = [srv.s(x, 100) for x in raw_ids if srv.s(x, 100)]
+    if len(jids) < 2:
+        srv.fail(400, '至少需要 2 条有效视频')
+    tok_map = d.get('tokens') if isinstance(d.get('tokens'), dict) else {}
+    crossfade = bool(d.get('crossfade'))
+    custom_title = srv.s(d.get('title'), 120)
+
+    extra_hdr = None
+    req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
+    rows = []
+    with srv.db() as c:
+        try:
+            visitor = h.visitor(c)
+        except srv.Problem:
+            new_tok = secrets.token_hex(32)
+            visitor = srv.digest(new_tok)
+            extra_hdr = {'Set-Cookie': f'h3_vid={new_tok}; Max-Age=15552000' + cookie_attr}
+        if visitor is not None:
+            srv._throttle(c, 'public', req_ip, srv.MAX_IP_SUBMISSIONS, '本小时操作较多，请稍后再试。')
+        for sid in jids:
+            r = c.execute('SELECT * FROM jobs WHERE id=?', (sid,)).fetchone()
+            tok = srv.s(tok_map.get(sid), 64)
+            if not r or (visitor is not None and r['visitor'] != visitor and not srv.valid_watch(sid, tok)):
+                srv.fail(404, '包含不存在或无权访问的视频片段')
+            if r['state'] != 'done' or (r['precision'] or '') == 'image-bf16' or not media_mod.ready(srv.DATA, r, srv.KEYS):
+                srv.fail(409, '所选视频中存在尚未就绪或非视频任务')
+            rows.append(dict(r))
+
+    if not media_mod.BUNDLE_SLOTS.acquire(blocking=False):
+        srv.fail(429, '正在拼片或打包其他作品，请稍后重试')
+    tmp_out = None
+    try:
+        clips = []
+        for r in rows:
+            fp = media_mod.ensure_local(srv.DATA, r, srv.KEYS)
+            if not fp or not fp.is_file():
+                srv.fail(409, '原片尚未同步至本机，请稍后重试')
+            clips.append(fp)
+        media_dir = srv.DATA / 'media'
+        media_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(prefix='put-stitch-', suffix='.part', dir=media_dir, delete=False) as tf:
+            tmp_out = Path(tf.name)
+        try:
+            info = media_mod.stitch_lossless(clips, tmp_out, crossfade=crossfade)
+        except Exception as exc:
+            srv.fail(500, '拼片合成失败，请稍后重试')
+        nbytes = tmp_out.stat().st_size
+        with tmp_out.open('rb') as f:
+            if not media_mod.video_file(f, nbytes):
+                srv.fail(500, '拼片输出校验失败')
+            f.seek(0)
+            sha = hashlib.file_digest(f, 'sha256').hexdigest()
+            os.fsync(f.fileno())
+        jid = uuid.uuid4().hex
+        os.replace(tmp_out, media_mod.path(srv.DATA, jid, False))
+        tmp_out = None
+    finally:
+        if tmp_out:
+            tmp_out.unlink(missing_ok=True)
+        media_mod.BUNDLE_SLOTS.release()
+
+    total_sec = max(1, int(round(info['duration'])))
+    n_clips = len(rows)
+    mode_lbl = '无损直拼' if info['mode'] == 'stream_copy' else ('转场拼片' if crossfade else '母版拼片')
+    first_brief = (rows[0].get('brief') or rows[0].get('prompt') or '拼接成片').strip()
+    brief = (f'【{mode_lbl} · {n_clips}段】' + (custom_title or first_brief))[:8000]
+    shots = [
+        {'prompt': (r.get('brief') or r.get('prompt') or '')[:400], 'seconds': int(r.get('total_seconds') or r.get('seconds') or 5), 'source_job': r['id']}
+        for r in rows
+    ]
+    aspect = rows[0].get('aspect') or ('portrait' if info['h'] > info['w'] else 'landscape')
+    slug_base = rows[0].get('slug') or 'stitch'
+    slug = f'{slug_base}-cut'[:72]
+    gpu_lbl = f'{mode_lbl} · {n_clips}段'
+    msg = f'已完成{mode_lbl}（{n_clips} 段，{info["w"]}×{info["h"]}，共 {total_sec} 秒）'
+    t = srv.now()
+    with srv.db() as c:
+        c.execute(
+            """INSERT INTO jobs(precision,visitor,client_ip,id,request,parent,brief,prompt,seconds,total_seconds,state,progress,shots,message,created,updated,quality,route,aspect,renderer,engine,gpu,media_sha,note,slug)
+               VALUES('refine-gpu',?,?,?,?,NULL,?,?,?,?,'done',100,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (visitor, req_ip, jid, 'st-' + jid[:24], brief, brief, total_sec, total_sec,
+             srv.pack(shots), msg, t, t, 'stitch', 'story', aspect, 'refine_gpu', 'stitch', gpu_lbl, sha, msg, slug),
+        )
+        row = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+        out = {'job': srv.jobrow(row, c=c), 'stitch': info}
+    media_mod.PREVIEW_WAKE.set()
+    media_mod.GCS_SYNC_WAKE.set()
+    return h.send(200, out, hdr=extra_hdr)
+
+
+def handle_ref_from_job(h, d, cookie_attr, srv):
+    """Create a reference image from a completed image job OR the last frame of a completed video job (off SQLite lock)."""
+    import media as media_mod
+    import refs as refs_mod
+
+    jid = srv.s(d.get('job_id'), 100)
+    wtok = srv.s(d.get('watch_token'), 64) or h.headers.get('X-H3-Watch-Token', '')
+    watch_ok = srv.valid_watch(jid, wtok)
+    extra_hdr = None
+    with srv.db() as c:
+        if watch_ok:
+            visitor = None
+        else:
+            try:
+                visitor = h.visitor(c)
+            except srv.Problem:
+                new_tok = secrets.token_hex(32)
+                visitor = srv.digest(new_tok)
+                extra_hdr = {'Set-Cookie': f'h3_vid={new_tok}; Max-Age=15552000' + cookie_attr}
+        r = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+        if not r or (not watch_ok and visitor and r['visitor'] != visitor):
+            srv.fail(404, '没有此作品任务')
+        if r['state'] != 'done' or not media_mod.ready(srv.DATA, r, srv.KEYS):
+            srv.fail(409, '作品尚未就绪')
+        row_d = dict(r)
+        keep_refs = srv._active_refs(c)
+
+    src = media_mod.ensure_local(srv.DATA, row_d, srv.KEYS)
+    if not src or not src.is_file():
+        srv.fail(409, '作品尚未就绪')
+    if (row_d.get('precision') or '') == 'image-bf16':
+        out = refs_mod.copy_file(src, srv.DATA, srv.fail, keep=keep_refs)
+    else:
+        try:
+            png_bytes, thumb_data = media_mod.extract_last_frame(src)
+        except Exception:
+            srv.fail(422, '提取视频尾帧失败，请重试')
+        out = refs_mod.save_bytes(png_bytes, srv.DATA, srv.fail, keep=keep_refs)
+        if thumb_data:
+            out['thumb_data'] = thumb_data
+    with srv.db() as c:
+        srv._bind_ref(c, out.get('id'), visitor)
+    return h.send(200, out, hdr=extra_hdr)

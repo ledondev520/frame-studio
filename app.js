@@ -87,6 +87,11 @@ document.addEventListener('keydown', e => {
     closeContactInspector();
     return;
   }
+  if (typeof isStitchOpen === 'function' && isStitchOpen()) {
+    e.preventDefault();
+    closeStitchModal();
+    return;
+  }
   if (typeof isRefineOpen === 'function' && isRefineOpen()) {
     e.preventDefault();
     closeRefineModal();

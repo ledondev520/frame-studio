@@ -510,8 +510,8 @@ function buildJobCard(j) {
   if (!isImage && j.parent) metaRow.append(tx('span', L('续拍', 'Sequel'), 'seqBadge'));
   const specs = tx('span', '', 'specGroup');
   const modelRaw = isImage
-    ? (j.renderer === 'flow' ? j.gpu : '')
-    : (j.renderer === 'flow'
+    ? ((j.renderer === 'flow' || j.renderer === 'refine_gpu') ? j.gpu : '')
+    : ((j.renderer === 'flow' || j.renderer === 'refine_gpu')
         ? (j.gpu || flowInfo?.video || '')
         : (j.quality === 'hd_fast' ? 'H3 · 768p' : j.quality === 'fast' ? 'H3 · 448p' : j.quality === 'hd' ? 'H3 · 768p' : 'H3'));
   const specItems = isImage
@@ -637,6 +637,11 @@ function buildJobCard(j) {
       seq.onclick = runSequel;
       actions.append(seq);
       secSheetItems.push({ label: L('从结尾续拍下一段', 'Extend Video Sequel'), icon: 'film', onSelect: runSequel });
+      if (typeof lastFrameBtnForJob === 'function') {
+        const lfBtn = lastFrameBtnForJob(j);
+        if (lfBtn) actions.append(lfBtn);
+        secSheetItems.push({ label: L('提取尾帧设为参考图', 'Grab Last Frame as Ref'), icon: 'image', onSelect: () => grabLastFrameAsRef(j) });
+      }
     }
   }
 
@@ -797,6 +802,7 @@ function renderJobs() {
   const videoJobs = jobs.filter(j => jobKind(j) === 'video');
   const imageJobs = jobs.filter(j => jobKind(j) === 'image');
   updateWorkSwitch(videoJobs, imageJobs);
+  if (typeof syncStitchEntryBtn === 'function') syncStitchEntryBtn(videoJobs);
 
   const isImageView = workKind === 'image';
   const kindJobs = isImageView ? imageJobs : videoJobs;

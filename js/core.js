@@ -799,6 +799,9 @@ function modelBadgeSpec(raw) {
     const resTag = /\b(4K|2K)\b/i.exec(full)?.[1]?.toUpperCase() || '2K';
     return { icon: 'omni', label: `${resTag} 无损`, full };
   }
+  if (/无损直拼|母版拼片|转场拼片/.test(full)) {
+    return { icon: 'h3', label: full, full };
+  }
   if (/^h3\b/i.test(full)) {
     return { icon: 'h3', label: full, full };
   }

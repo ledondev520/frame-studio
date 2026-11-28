@@ -5,6 +5,7 @@ import http.client
 import json
 import sqlite3
 import struct
+import subprocess
 import tempfile
 import threading
 import zlib
@@ -195,11 +196,59 @@ def run():
             assert code == 200, (code, raw)
             j_re = json.loads(raw)["job"]
             assert j_re["refine_mode"] == "remaster" and j_re["renderer"] == "flow" and "胶片质感" in j_re["shots"][0]["prompt"], j_re
+
+            # 5. Real ffmpeg tests: Grab video last frame (/api/refs/from-job) + Lossless multi-clip stitch (/api/stitch)
+            mp4_a = root / "clip_a.mp4"
+            mp4_b = root / "clip_b.mp4"
+            mp4_hi = root / "clip_hi.mp4"
+            for fp, color, sz in [(mp4_a, "red", "160x284"), (mp4_b, "blue", "160x284"), (mp4_hi, "green", "320x568")]:
+                subprocess.run([
+                    "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+                    "-f", "lavfi", "-i", f"color=c={color}:s={sz}:d=1.2:r=24",
+                    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=1.2",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(fp),
+                ], check=True)
+            for jid_c, fp_c in [("clipA", mp4_a), ("clipB", mp4_b), ("clipHi", mp4_hi)]:
+                raw_c = fp_c.read_bytes()
+                sha_c = hashlib.sha256(raw_c).hexdigest()
+                media.path(root, jid_c, False).write_bytes(raw_c)
+                with server.db() as c:
+                    c.execute(
+                        "INSERT INTO jobs(id,visitor,brief,prompt,seconds,total_seconds,state,progress,shots,aspect,renderer,engine,gpu,quality,precision,media_sha,created,updated) VALUES(?,?,?,?,'1','1','done',100,?,'portrait','flow','auto','Flow Omni 1.2 Flash','hd_fast','quantized',?,?,?)",
+                        (jid_c, vis_a, jid_c, jid_c, json.dumps([{"prompt": jid_c, "seconds": 1}]), sha_c, t, t),
+                    )
+
+            # Visitor B blocked from grabbing Visitor A's video last frame
+            code_lfb, _ = req(port, "POST", "/api/refs/from-job", {"job_id": "clipA"}, hdr_b)
+            assert code_lfb == 404, code_lfb
+            # Visitor A grabs real PNG last frame + thumb_data from MP4 video
+            code_lf, raw_lf = req(port, "POST", "/api/refs/from-job", {"job_id": "clipA"}, hdr_a)
+            assert code_lf == 200, (code_lf, raw_lf)
+            lf_obj = json.loads(raw_lf)
+            assert lf_obj.get("id") and lf_obj.get("thumb_data", "").startswith("data:image/jpeg;base64,"), lf_obj
+
+            # Same-spec lossless stitch uses zero-reencode stream_copy!
+            code_st1, raw_st1 = req(port, "POST", "/api/stitch", {"job_ids": ["clipA", "clipB"], "title": "双镜直拼"}, hdr_a)
+            assert code_st1 == 200, (code_st1, raw_st1)
+            st1 = json.loads(raw_st1)
+            assert st1["stitch"]["mode"] == "stream_copy" and st1["job"]["state"] == "done" and st1["job"]["media_ready"], st1
+            code_st_m, raw_st_m = req(port, "GET", f"/api/media/{st1['job']['id']}", headers=hdr_a)
+            assert code_st_m == 200 and len(raw_st_m) > 2000, (code_st_m, len(raw_st_m))
+
+            # Mixed-resolution + crossfade stitch preserves highest resolution (320x568) in crf15_master mode
+            code_st2, raw_st2 = req(port, "POST", "/api/stitch", {"job_ids": ["clipA", "clipHi"], "crossfade": True}, hdr_a)
+            assert code_st2 == 200, (code_st2, raw_st2)
+            st2 = json.loads(raw_st2)
+            assert st2["stitch"]["mode"] == "crf15_master" and st2["stitch"]["w"] == 320 and st2["stitch"]["h"] == 568, st2
+
+            # Visitor B cannot stitch Visitor A's videos
+            code_stb, _ = req(port, "POST", "/api/stitch", {"job_ids": ["clipA", "clipB"]}, hdr_b)
+            assert code_stb == 404, code_stb
         finally:
             srv.shutdown()
             srv.server_close()
 
-    print("PASS validate_refine: universal 2K/4K GPU upscale (Flow+API+Image), daemon lifecycle, Route A remaster, isolation")
+    print("PASS validate_refine: universal 2K/4K GPU upscale, prewarm, last-frame grab, lossless stitch, Route A remaster, isolation")
 
 
 if __name__ == "__main__":

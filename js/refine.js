@@ -52,16 +52,31 @@ function refineTileBtnForJob(j, dir) {
 
 function syncPreviewRefineBtn(j) {
   const btn = $('refineFromPreview');
-  if (!btn) return;
-  const show = Boolean(j && j.state === 'done' && j.media_ready);
-  btn.hidden = !show;
-  if (!show) return;
-  btn.replaceChildren(svgIcon('sparkles', 14), document.createTextNode(L('精修', 'Refine')));
-  btn.title = L('无损画质精修 / 高阶模型重拍', 'Lossless upscale or Pro-model remaster');
-  btn.onclick = () => {
-    closePreview();
-    openRefineModal(j);
-  };
+  if (btn) {
+    const show = Boolean(j && j.state === 'done' && j.media_ready);
+    btn.hidden = !show;
+    if (show) {
+      btn.replaceChildren(svgIcon('sparkles', 14), document.createTextNode(L('精修', 'Refine')));
+      btn.title = L('无损画质精修 / 高阶模型重拍', 'Lossless upscale or Pro-model remaster');
+      btn.onclick = () => {
+        closePreview();
+        openRefineModal(j);
+      };
+    }
+  }
+  const lf = $('grabLastFramePreview');
+  if (lf) {
+    const showLf = Boolean(j && j.state === 'done' && j.media_ready && jobKind(j) === 'video');
+    lf.hidden = !showLf;
+    if (showLf) {
+      lf.disabled = false;
+      lf.replaceChildren(svgIcon('image', 15));
+      const tip = L('抓尾帧设为参考图', 'Grab last frame as ref');
+      lf.title = tip;
+      lf.setAttribute('aria-label', tip);
+      lf.onclick = () => grabLastFrameAsRef(j, lf, true);
+    }
+  }
 }
 
 function ensureRefineModal() {
@@ -282,4 +297,282 @@ function refreshRefineI18n() {
   if (isRefineOpen() && refineSourceId) {
     renderRefineModal(findJobById(refineSourceId));
   }
+  if (isStitchOpen()) renderStitchModal();
+}
+
+// ---------- Grab Video Last Frame as Reference Image ----------
+const grabbingLastFrameIds = new Set();
+
+function lastFrameBtnForJob(j) {
+  if (!j || j.state !== 'done' || !j.media_ready || jobKind(j) !== 'video') return null;
+  const busy = grabbingLastFrameIds.has(j.id);
+  const btn = iconBtn('image', busy ? L('提取中…', 'Grabbing…') : L('抓尾帧', 'Last Frame'), 'actBtn jobSecAct', 13);
+  btn.type = 'button';
+  btn.disabled = busy;
+  btn.title = L('提取该视频最后一帧加入参考图，便于顺拍下一镜', 'Extract last frame as a reference image for the next shot');
+  btn.onclick = () => grabLastFrameAsRef(j, btn);
+  return btn;
+}
+
+async function grabLastFrameAsRef(j, btn = null, fromPreview = false) {
+  if (!j || jobKind(j) !== 'video' || !j.media_ready || grabbingLastFrameIds.has(j.id)) return;
+  const topic = currentTopic();
+  if ((topic.refs || []).length >= 7) {
+    const msg = L('当前主题参考图已达 7 张上限，请先移除不需要的图', 'Project already has 7 reference images. Remove one first.');
+    if (typeof showFloatToast === 'function') showFloatToast(msg, 4200);
+    else showJobsMsg(msg, 4200);
+    return;
+  }
+  grabbingLastFrameIds.add(j.id);
+  if (btn) btn.disabled = true;
+  try {
+    const tok = j.watch_token || jobToken(j.id);
+    const data = await api('refs/from-job', { job_id: j.id, ...(tok ? { watch_token: tok } : {}) });
+    topic.refs.push({ id: data.id, thumb: data.thumb_data || thumbUrl(j, 'sm') });
+    if (fromPreview && typeof closePreview === 'function') closePreview();
+    paintRefs();
+    paintMode();
+    renderTopicTray();
+    changed();
+    const okMsg = L('已提取尾帧加入参考图，可直接接拍下一镜', 'Last frame added to references for your next shot');
+    if (typeof showFloatToast === 'function') showFloatToast(okMsg, 4200);
+    else showFormMsg(okMsg, 4200);
+    if ($('refBox') && !$('refBox').hidden) {
+      $('refBox').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  } catch (e) {
+    const err = formatUserError(e, '提取尾帧失败，请重试。', 'Could not grab last frame. Please retry.');
+    if (typeof showFloatToast === 'function') showFloatToast(err, 4500);
+    else showJobsMsg(err, 4500);
+  } finally {
+    grabbingLastFrameIds.delete(j.id);
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ---------- Multi-Clip Lossless Stitch Modal ----------
+let stitchSelected = [];
+let stitchCrossfade = false;
+let stitchSubmitting = false;
+
+function syncStitchEntryBtn(videoJobs) {
+  const btn = $('openStitchBtn');
+  if (!btn) return;
+  const readyCount = (videoJobs || []).filter(j => j.state === 'done' && j.media_ready).length;
+  const show = workKind === 'video' && readyCount >= 2;
+  btn.hidden = !show;
+  if (!show) return;
+  btn.replaceChildren(svgIcon('film', 14), document.createTextNode(L('拼片', 'Stitch')));
+  btn.title = L('选择多段视频无损拼接为一条长片', 'Losslessly stitch multiple clips into one video');
+  btn.onclick = () => openStitchModal();
+}
+
+function ensureStitchModal() {
+  let modal = $('stitchModal');
+  if (modal) return modal;
+  modal = document.createElement('div');
+  modal.id = 'stitchModal';
+  modal.className = 'previewModal refineModal stitchModal';
+  modal.setAttribute('role', 'dialog');
+  modal.setAttribute('aria-modal', 'true');
+  modal.setAttribute('aria-labelledby', 'stitchModalHeading');
+  modal.tabIndex = -1;
+  modal.hidden = true;
+  modal.innerHTML = `
+    <div class="previewBackdrop" aria-hidden="true"></div>
+    <div class="previewCard stitchCard">
+      <div class="playerHead refineHead">
+        <strong id="stitchModalHeading"></strong>
+        <button id="closeStitch" type="button" class="iconCloseBtn"></button>
+      </div>
+      <div id="stitchBody" class="stitchBody"></div>
+    </div>
+  `;
+  document.body.append(modal);
+  $('closeStitch').append(svgIcon('x', 16));
+  $('closeStitch').onclick = () => closeStitchModal();
+  modal.addEventListener('click', e => {
+    if (e.target === modal || e.target.classList.contains('previewBackdrop')) closeStitchModal();
+  });
+  return modal;
+}
+
+function isStitchOpen() {
+  const m = $('stitchModal');
+  return Boolean(m && !m.hidden);
+}
+
+function closeStitchModal() {
+  const m = $('stitchModal');
+  if (!m) return;
+  m.hidden = true;
+}
+
+function openStitchModal() {
+  const readyVideos = jobs.filter(j => jobKind(j) === 'video' && j.state === 'done' && j.media_ready);
+  if (readyVideos.length < 2) return;
+  const readySet = new Set(readyVideos.map(j => j.id));
+  stitchSelected = stitchSelected.filter(id => readySet.has(id));
+  const modal = ensureStitchModal();
+  modal.hidden = false;
+  renderStitchModal();
+  modal.focus();
+}
+
+function renderStitchModal() {
+  if (!isStitchOpen()) return;
+  $('stitchModalHeading').textContent = L('无损拼片', 'Lossless Stitch');
+  $('closeStitch').setAttribute('aria-label', L('关闭', 'Close'));
+  const body = $('stitchBody');
+  body.replaceChildren();
+
+  const readyVideos = jobs.filter(j => jobKind(j) === 'video' && j.state === 'done' && j.media_ready);
+  const byId = new Map(readyVideos.map(j => [j.id, j]));
+  stitchSelected = stitchSelected.filter(id => byId.has(id));
+
+  // Ordered sequence strip
+  const seqWrap = tx('div', '', 'stitchSeq');
+  if (!stitchSelected.length) {
+    seqWrap.append(tx('span', L('按播放顺序点选 2–12 段视频', 'Tap 2–12 clips in playback order'), 'stitchSeqHint'));
+  } else {
+    stitchSelected.forEach((id, idx) => {
+      const j = byId.get(id);
+      const pill = tx('div', '', 'stitchSeqItem');
+      pill.append(tx('b', String(idx + 1).padStart(2, '0')));
+      const im = document.createElement('img');
+      im.src = thumbUrl(j, 'sm');
+      im.alt = '';
+      im.onerror = () => im.remove();
+      pill.append(im);
+      const title = (j.brief || j.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 12) || L(`片段 ${idx + 1}`, `Clip ${idx + 1}`);
+      pill.append(tx('span', title, 'stitchSeqTxt'));
+      if (idx > 0) {
+        const up = tx('button', '', 'stitchMiniBtn');
+        up.type = 'button';
+        up.title = L('前移', 'Move left');
+        up.append(svgIcon('chevronLeft', 12));
+        up.onclick = () => { [stitchSelected[idx - 1], stitchSelected[idx]] = [stitchSelected[idx], stitchSelected[idx - 1]]; renderStitchModal(); };
+        pill.append(up);
+      }
+      if (idx < stitchSelected.length - 1) {
+        const dn = tx('button', '', 'stitchMiniBtn');
+        dn.type = 'button';
+        dn.title = L('后移', 'Move right');
+        dn.append(svgIcon('chevronRight', 12));
+        dn.onclick = () => { [stitchSelected[idx + 1], stitchSelected[idx]] = [stitchSelected[idx], stitchSelected[idx + 1]]; renderStitchModal(); };
+        pill.append(dn);
+      }
+      const rm = tx('button', '', 'stitchMiniBtn');
+      rm.type = 'button';
+      rm.title = L('移除', 'Remove');
+      rm.append(svgIcon('x', 12));
+      rm.onclick = () => { stitchSelected.splice(idx, 1); renderStitchModal(); };
+      pill.append(rm);
+      seqWrap.append(pill);
+    });
+  }
+  body.append(seqWrap);
+
+  // Selectable video clip grid
+  const grid = tx('div', '', 'stitchGrid');
+  for (const j of readyVideos.slice(0, 36)) {
+    const orderIdx = stitchSelected.indexOf(j.id);
+    const tile = tx('button', '', 'stitchTile' + (orderIdx >= 0 ? ' isSelected' : ''));
+    tile.type = 'button';
+    const thumbWrap = tx('div', '', 'stitchThumbWrap');
+    const im = document.createElement('img');
+    im.src = thumbUrl(j, 'sm');
+    im.alt = '';
+    im.loading = 'lazy';
+    im.onerror = () => im.remove();
+    thumbWrap.append(im);
+    if (orderIdx >= 0) thumbWrap.append(tx('span', String(orderIdx + 1), 'stitchOrderBadge'));
+    thumbWrap.append(tx('span', `${j.total_seconds || j.seconds || 0}s`, 'stitchDurBadge'));
+    const cap = tx('span', (j.brief || j.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 26) || j.id.slice(0, 6), 'stitchTileTitle');
+    tile.append(thumbWrap, cap);
+    tile.onclick = () => {
+      const i = stitchSelected.indexOf(j.id);
+      if (i >= 0) stitchSelected.splice(i, 1);
+      else if (stitchSelected.length < 12) stitchSelected.push(j.id);
+      renderStitchModal();
+    };
+    grid.append(tile);
+  }
+  body.append(grid);
+
+  const optRow = tx('div', '', 'stitchOptRow');
+  const titleInp = document.createElement('input');
+  titleInp.type = 'text';
+  titleInp.maxLength = 120;
+  titleInp.className = 'stitchTitleInp';
+  titleInp.placeholder = L('可选：成片标题', 'Optional: stitched title');
+  const xfLabel = document.createElement('label');
+  xfLabel.className = 'stitchXfToggle';
+  const xfChk = document.createElement('input');
+  xfChk.type = 'checkbox';
+  xfChk.checked = stitchCrossfade;
+  xfChk.onchange = () => { stitchCrossfade = xfChk.checked; };
+  xfLabel.append(xfChk, tx('span', L('平滑转场', 'Crossfade')));
+  optRow.append(titleInp, xfLabel);
+  body.append(optRow);
+
+  const errEl = tx('p', '', 'refineErr');
+  errEl.hidden = true;
+  body.append(errEl);
+
+  const totalSec = stitchSelected.reduce((acc, id) => acc + (Number(byId.get(id)?.total_seconds || byId.get(id)?.seconds) || 0), 0);
+  const foot = tx('div', '', 'refineFoot');
+  const cancelBtn = tx('button', L('取消', 'Cancel'), 'ghostBtn');
+  cancelBtn.type = 'button';
+  cancelBtn.onclick = () => closeStitchModal();
+  const goBtn = iconBtn(
+    'film',
+    stitchSelected.length >= 2 ? L(`开始拼片（${stitchSelected.length} 段 · ${totalSec}s）`, `Stitch (${stitchSelected.length} · ${totalSec}s)`) : L('至少选 2 段', 'Select 2+'),
+    'primary',
+    14
+  );
+  goBtn.type = 'button';
+  goBtn.disabled = stitchSelected.length < 2 || stitchSubmitting;
+  goBtn.onclick = async () => {
+    if (stitchSelected.length < 2 || stitchSubmitting) return;
+    stitchSubmitting = true;
+    errEl.hidden = true;
+    goBtn.disabled = true;
+    goBtn.textContent = L('无损拼片中…', 'Stitching…');
+    try {
+      const tokens = {};
+      for (const id of stitchSelected) {
+        const jj = byId.get(id);
+        const tok = jj?.watch_token || jobToken(id);
+        if (tok) tokens[id] = tok;
+      }
+      const res = await api('stitch', {
+        job_ids: stitchSelected,
+        tokens,
+        title: titleInp.value.trim(),
+        crossfade: stitchCrossfade
+      });
+      if (res?.job) {
+        rememberJobs([res.job]);
+        stitchSelected = [];
+        closeStitchModal();
+        setWorkKind('video', true);
+        filters.video = 'all';
+        pages.video = 1;
+        const mTxt = res.stitch?.mode === 'stream_copy' ? L('无损直拼完成', 'Lossless stitch ready') : L('拼片完成', 'Stitched video ready');
+        if (typeof showFloatToast === 'function') showFloatToast(`${mTxt}（${res.job.seconds}s）`, 4500);
+        await refresh();
+        if (typeof openPreview === 'function') openPreview(res.job);
+      }
+    } catch (err) {
+      errEl.textContent = formatUserError(err, '拼片失败，请重试。', 'Stitch failed. Please retry.');
+      errEl.hidden = false;
+      goBtn.disabled = false;
+      goBtn.replaceChildren(svgIcon('film', 14), document.createTextNode(L(`开始拼片（${stitchSelected.length} 段 · ${totalSec}s）`, `Stitch (${stitchSelected.length} · ${totalSec}s)`)));
+    } finally {
+      stitchSubmitting = false;
+    }
+  };
+  foot.append(cancelBtn, goBtn);
+  body.append(foot);
 }
