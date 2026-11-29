@@ -1,29 +1,26 @@
-"""Ultra-fast zero-blocking 4-way Gemini 4 Neon race (first-3-win, 1 key/branch), 2-way hedged Flash preview, and pipelined prompt expansion."""
-import base64
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-import hashlib
-import json
-import os
-import threading
-import time
-import urllib.error
-import urllib.request
+"""TTFT-adaptive 3-primary Gemini 4 Neon race + staggered hedging, single-copy media prefix alignment, and winner-triggered prompt expansion."""
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
+import hashlib, json, os, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
-import director
-import imgapi
-import media
-import refs as refs_mod
-import usage_ledger
+import director, imgapi, media, refs as refs_mod, stream_opt, usage_ledger
 
 FAST_MODEL = 'gemini-3.8-flash'
 EXPAND_MODEL = 'gemini-3.8-flash'
 TARGET_WINNERS = 3
 SINGLE_THINKING = os.environ.get('H3_INSPIRE_SINGLE_THINKING', 'MEDIUM').strip().upper() or 'MEDIUM'
 
+_FLASH_HEDGER = stream_opt.TTFTAdaptiveHedger(
+    window_size=128, cold_start_sec=2.5, min_delay_sec=0.6, max_delay_sec=8.0,
+    percentile=0.95, budget_ratio=0.15, bucket_cap=3.0, initial_tokens=1.0, cb_cooldown_sec=30.0,
+)
+_NEON_HEDGER = stream_opt.TTFTAdaptiveHedger(
+    window_size=128, cold_start_sec=3.5, min_delay_sec=1.2, max_delay_sec=12.0,
+    percentile=0.90, budget_ratio=0.15, bucket_cap=3.0, initial_tokens=1.0, cb_cooldown_sec=30.0,
+)
+
 _rr_lock = threading.Lock()
 _rr_seq = 0
-
 _inflight_lock = threading.Lock()
 _inflight_prompts = {}  # key -> (created_monotonic, Future)
 
@@ -45,68 +42,69 @@ _BRANCH_ARCHETYPES = (
     ('极简海报隐喻', 'Iconic Metaphor', '保留父方向洞察，抽离杂景浓缩成一帧截屏即海报的高记忆度几何/装置隐喻'),
 )
 
+_close_responses_async = stream_opt.close_responses_async
+
 
 def _next_rot(n):
     global _rr_seq
-    if n <= 1:
-        return 0
+    if n <= 1: return 0
     with _rr_lock:
-        off = _rr_seq % n
-        _rr_seq += 1
+        off = _rr_seq % n; _rr_seq += 1
     return off
 
 
-def _close_responses_async(resps):
-    if not resps:
-        return
-    def _do():
-        for r in resps:
-            try:
-                r.close()
-            except Exception:
-                pass
-    threading.Thread(target=_do, daemon=True).start()
-
-
-def _call_fast_json(keys, body, preferred_model=FAST_MODEL, thinking_level='LOW', req_timeout=12, hedge=False):
-    """Run a quick non-streaming JSON call; prefers multi-key Gemini API pool with optional 2-way key hedging."""
+def _call_fast_json(
+    keys, body, preferred_model=FAST_MODEL, thinking_level='LOW', req_timeout=12, hedge=False,
+    *, media_bundle=None, system_text=None, shared_text_bytes=None, gen_cfg=None, hedger=None,
+):
+    """Run a quick non-streaming JSON call: 1 primary + TTFT-adaptive staggered backup hedge if slow."""
     t0 = time.monotonic()
+    h = hedger or _FLASH_HEDGER
     gkeys = imgapi.sticky_gemini_keys()
     key_path = Path(keys) / 'vertex-api-key' if keys else None
     proj = director._resolve_project(keys)
     has_vertex = bool(key_path and key_path.is_file() and proj and proj != director.DEFAULT_PROJECT)
-
-    # Rotate across multi-key pool so concurrent fast/expand requests spread load cleanly.
     if len(gkeys) >= 2:
         off = _next_rot(len(gkeys))
         gkeys = gkeys[off:] + gkeys[:off]
 
     attempts = []
     if len(gkeys) >= 2:
-        for label, gkey in gkeys:
-            attempts.append(('gemini', preferred_model, label, gkey))
+        attempts.extend(('gemini', preferred_model, label, gkey) for label, gkey in gkeys)
         if has_vertex and not director._vertex_cooled(preferred_model):
             attempts.append(('vertex', preferred_model, 'vertex', None))
     else:
         if has_vertex and not director._vertex_cooled(preferred_model):
             attempts.append(('vertex', preferred_model, 'vertex', None))
-        for label, gkey in gkeys:
-            attempts.append(('gemini', preferred_model, label, gkey))
+        attempts.extend(('gemini', preferred_model, label, gkey) for label, gkey in gkeys)
     if preferred_model != FAST_MODEL:
-        for label, gkey in gkeys[:2]:
-            attempts.append(('gemini', FAST_MODEL, label, gkey))
+        attempts.extend(('gemini', FAST_MODEL, label, gkey) for label, gkey in gkeys[:2])
         if has_vertex and not director._vertex_cooled(FAST_MODEL):
             attempts.append(('vertex', FAST_MODEL, 'vertex', None))
+    if not attempts:
+        return None, None
 
-    gcfg = {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}
+    base_cfg = gen_cfg if gen_cfg is not None else (body.get('generationConfig') if isinstance(body, dict) else {})
+    gcfg = {k: v for k, v in (base_cfg or {}).items() if k != 'thinkingConfig'}
     if thinking_level:
         gcfg['thinkingConfig'] = {'thinkingLevel': thinking_level}
-    payload = json.dumps({**body, 'generationConfig': gcfg}).encode()
+    gcfg_bytes = stream_opt.json_dumps_bytes(gcfg)
+    static_payload = None if media_bundle is not None else stream_opt.json_dumps_bytes({**body, 'generationConfig': gcfg})
+
+    def _payload_for(prov, gkey):
+        if static_payload is not None:
+            return static_payload
+        body_stream = stream_opt.build_aligned_payload(
+            system_text, media_bundle, shared_text_bytes, b'', gcfg_bytes,
+            api_key=(gkey if prov == 'gemini' else ''), base_url=(imgapi.GEMINI_BASE if prov == 'gemini' else ''),
+        )
+        return body_stream if media_bundle else body_stream.to_bytes()
 
     def _run_attempt(att, cancel_ev=None, resps_out=None, resp_lock=None):
         prov, model_name, label, gkey = att
         if cancel_ev is not None and cancel_ev.is_set():
             return None, None
+        att_t0 = time.monotonic()
         try:
             if prov == 'vertex':
                 url = f'https://aiplatform.googleapis.com/v1/projects/{proj}/locations/global/publishers/google/models/{model_name}:generateContent'
@@ -114,96 +112,84 @@ def _call_fast_json(keys, body, preferred_model=FAST_MODEL, thinking_level='LOW'
             else:
                 url = f'{imgapi.GEMINI_BASE}/models/{model_name}:generateContent'
                 hdr = {'Content-Type': 'application/json', 'x-goog-api-key': gkey}
-            req = urllib.request.Request(url, data=payload, headers=hdr)
+            req = stream_opt.request_with_body(url, _payload_for(prov, gkey), hdr)
             with urllib.request.urlopen(req, timeout=req_timeout) as r:
                 if resps_out is not None and resp_lock is not None:
                     with resp_lock:
-                        if cancel_ev is not None and cancel_ev.is_set():
-                            return None, None
+                        if cancel_ev is not None and cancel_ev.is_set(): return None, None
                         resps_out.append(r)
-                ev = json.load(r)
-            if cancel_ev is not None and cancel_ev.is_set():
-                return None, None
+                ev = stream_opt.json_loads(r.read())
+            if cancel_ev is not None and cancel_ev.is_set(): return None, None
+            h.record_ttft(time.monotonic() - att_t0)
             raw, _ = director._inspect_event(ev)
-            obj = json.loads(raw)
-            if not isinstance(obj, dict):
-                return None, None
-            m = ev.get('usageMetadata') if isinstance(ev.get('usageMetadata'), dict) else {}
-            in_tok = int(m.get('promptTokenCount') or 0)
-            cached_tok = min(in_tok, max(0, int(m.get('cachedContentTokenCount') or 0)))
-            out_tok = int(m.get('candidatesTokenCount') or 0) + int(m.get('thoughtsTokenCount') or 0)
-            usage = {
-                'provider': prov,
-                'model': model_name,
-                'key_label': label,
-                'input_tokens': in_tok,
-                'cached_input_tokens': cached_tok,
-                'output_tokens': out_tok,
-                'elapsed_ms': max(1, int((time.monotonic() - t0) * 1000)),
-            }
-            return obj, usage
+            obj = stream_opt.json_loads(raw)
+            if not isinstance(obj, dict): return None, None
+            el_ms = max(1, int((time.monotonic() - t0) * 1000))
+            return obj, stream_opt.usage_from_meta(prov, model_name, label, ev.get('usageMetadata'), elapsed_ms=el_ms)
         except urllib.error.HTTPError as e:
-            if cancel_ev is not None and cancel_ev.is_set():
-                return None, None
+            if cancel_ev is not None and cancel_ev.is_set(): return None, None
+            if e.code == 429: h.record_rate_limit(429)
             if prov == 'vertex' and e.code in (429, 500, 502, 503, 504):
                 director._cool_vertex(model_name, 120 if e.code == 429 else 30)
             elif prov == 'gemini' and e.code in (401, 403, 429, 500, 502, 503, 504):
                 imgapi.cool_gemini_key(label, 300 if e.code in (401, 403) else (60 if e.code == 429 else 20))
             return None, None
         except (TimeoutError, urllib.error.URLError):
-            if cancel_ev is not None and cancel_ev.is_set():
-                return None, None
-            if prov == 'vertex':
-                director._cool_vertex(model_name, 120)
-            else:
-                imgapi.cool_gemini_key(label, 20)
+            if cancel_ev is not None and cancel_ev.is_set(): return None, None
+            h.record_timeout()
+            if prov == 'vertex': director._cool_vertex(model_name, 120)
+            else: imgapi.cool_gemini_key(label, 20)
             return None, None
         except Exception:
             return None, None
 
+    h.record_primary()
     start_idx = 0
     if hedge and len(attempts) >= 2 and attempts[0][0] == 'gemini' and attempts[1][0] == 'gemini':
-        cancel_ev = threading.Event()
-        resp_lock = threading.Lock()
-        open_resps = []
+        cancel_ev, resp_lock, open_resps = threading.Event(), threading.Lock(), []
         pool = ThreadPoolExecutor(max_workers=2)
         try:
-            futs = [pool.submit(_run_attempt, attempts[i], cancel_ev, open_resps, resp_lock) for i in range(2)]
-            for fut in as_completed(futs):
-                obj, usage = fut.result()
-                if obj is not None:
-                    cancel_ev.set()
-                    with resp_lock:
-                        to_close = list(open_resps)
-                    _close_responses_async(to_close)
-                    return obj, usage
+            f0 = pool.submit(_run_attempt, attempts[0], cancel_ev, open_resps, resp_lock)
+            futs = [f0]
+            try:
+                obj, usage = f0.result(timeout=h.hedge_delay(0.95))
+                if obj is not None: return obj, usage
+                start_idx = 1
+            except (TimeoutError, FuturesTimeoutError):
+                if h.try_acquire_hedge():
+                    futs.append(pool.submit(_run_attempt, attempts[1], cancel_ev, open_resps, resp_lock))
+                    start_idx = 2
+                else:
+                    start_idx = 1
+                for fut in as_completed(futs):
+                    obj, usage = fut.result()
+                    if obj is not None:
+                        cancel_ev.set()
+                        with resp_lock: to_close = list(open_resps)
+                        _close_responses_async(to_close)
+                        return obj, usage
         finally:
             cancel_ev.set()
             pool.shutdown(wait=False)
-        start_idx = 2
 
     for att in attempts[start_idx:]:
         obj, usage = _run_attempt(att)
-        if obj is not None:
-            return obj, usage
+        if obj is not None: return obj, usage
     return None, None
 
 
 def _aspect_instruction(req_aspect):
-    if req_aspect == 'portrait':
-        return '用户锁定竖屏（9:16 视频 / 3:4 概念图）：style_anchor 开头明确写明 9:16 竖屏。'
-    if req_aspect == 'landscape':
-        return '用户锁定横屏（16:9 视频 / 4:3 概念图）：style_anchor 开头明确写明 16:9 横屏。'
-    if req_aspect == 'square':
-        return '用户锁定 1:1 方幅构图：style_anchor 开头明确写明 1:1 方幅。'
+    if req_aspect == 'portrait': return '用户锁定竖屏（9:16 视频 / 3:4 概念图）：style_anchor 开头明确写明 9:16 竖屏。'
+    if req_aspect == 'landscape': return '用户锁定横屏（16:9 视频 / 4:3 概念图）：style_anchor 开头明确写明 16:9 横屏。'
+    if req_aspect == 'square': return '用户锁定 1:1 方幅构图：style_anchor 开头明确写明 1:1 方幅。'
     return '未强制画幅，按产品与投放场景自主判定（手机单品/竖剧优先 9:16 竖屏，宽银幕叙事/空间纵深选 16:9 横屏），务必在 style_anchor 开头明确写清 9:16 或 16:9。'
 
 
-def fast_preview(d, keys, image_parts=None):
-    """~2-3s 2-way hedged call returning topic_title, diagnosis, and style_anchor without blocking Neon."""
+def fast_preview(d, keys, image_parts=None, *, media_bundle=None):
+    """~2-3s TTFT-hedged Flash preview returning topic_title, diagnosis, and style_anchor without blocking Neon."""
     brief = str(d.get('brief') or d.get('idea') or '').strip()[:3000]
     parent = d.get('parent_angle') if isinstance(d.get('parent_angle'), dict) else None
-    if not brief and not parent and not image_parts:
+    if not brief and not parent and not image_parts and not media_bundle:
         return None, None
     lang = 'en' if str(d.get('lang') or '').strip().lower().startswith('en') else 'zh'
     req_aspect = str(d.get('aspect') or 'auto').strip().lower()
@@ -221,32 +207,27 @@ def fast_preview(d, keys, image_parts=None):
     if style: ctx['已有视觉基调'] = style
     if d.get('_bible_summary'): ctx['视觉圣经硬锁'] = str(d['_bible_summary'])[:900]
     if d.get('_lineage_text'): ctx['创意演进谱系'] = str(d['_lineage_text'])[:400]
-    if parent:
-        ctx['正在延展的父方向'] = {k: str(parent.get(k) or '')[:300] for k in ('title', 'why_unexpected', 'visual_metaphor', 'hook_line')}
-    if steer:
-        ctx['额外微调指令'] = steer
-    parts = [*(image_parts or []), {'text': json.dumps(ctx, ensure_ascii=False)}]
-    body = {
-        'systemInstruction': {'parts': [{'text': sys_prompt}]},
-        'contents': [{'role': 'user', 'parts': parts}],
-        'generationConfig': {
-            'maxOutputTokens': 512,
-            'temperature': 0.6,
-            'responseMimeType': 'application/json',
-            'responseSchema': {
-                'type': 'OBJECT',
-                'properties': {
-                    'topic_title': {'type': 'STRING'},
-                    'diagnosis': {'type': 'STRING'},
-                    'style_anchor': {'type': 'STRING'},
-                },
-                'required': ['topic_title', 'diagnosis', 'style_anchor'],
-            },
+    if parent: ctx['正在延展的父方向'] = {k: str(parent.get(k) or '')[:300] for k in ('title', 'why_unexpected', 'visual_metaphor', 'hook_line')}
+    if steer: ctx['额外微调指令'] = steer
+    gcfg = {
+        'maxOutputTokens': 512, 'temperature': 0.6, 'responseMimeType': 'application/json',
+        'responseSchema': {
+            'type': 'OBJECT',
+            'properties': {'topic_title': {'type': 'STRING'}, 'diagnosis': {'type': 'STRING'}, 'style_anchor': {'type': 'STRING'}},
+            'required': ['topic_title', 'diagnosis', 'style_anchor'],
         },
     }
-    obj, usage = _call_fast_json(keys, body, preferred_model=FAST_MODEL, thinking_level='LOW', req_timeout=10, hedge=True)
-    if not obj:
-        return None, None
+    if media_bundle is not None:
+        shared_text_b = stream_opt.json_dumps_bytes({'text': json.dumps(ctx, ensure_ascii=False)})
+        obj, usage = _call_fast_json(
+            keys, None, preferred_model=FAST_MODEL, thinking_level='LOW', req_timeout=10, hedge=True,
+            media_bundle=media_bundle, system_text=sys_prompt, shared_text_bytes=shared_text_b, gen_cfg=gcfg,
+        )
+    else:
+        parts = stream_opt.align_prefix_parts(image_parts or (), [json.dumps(ctx, ensure_ascii=False)])
+        body = {'systemInstruction': {'parts': [{'text': sys_prompt}]}, 'contents': [{'role': 'user', 'parts': parts}], 'generationConfig': gcfg}
+        obj, usage = _call_fast_json(keys, body, preferred_model=FAST_MODEL, thinking_level='LOW', req_timeout=10, hedge=True)
+    if not obj: return None, None
     out = {
         'topic_title': str(obj.get('topic_title') or brief[:16] or ('New Topic' if lang == 'en' else '新创意主题')).strip()[:60],
         'diagnosis': str(obj.get('diagnosis') or '').strip()[:500],
@@ -256,29 +237,26 @@ def fast_preview(d, keys, image_parts=None):
 
 
 def _prompt_key(title, visual, lang, aspect):
-    raw = f'{title.strip()}|{visual.strip()[:600]}|{lang}|{aspect}'.encode('utf-8')
-    return hashlib.sha256(raw).hexdigest()
+    return hashlib.sha256(f'{title.strip()}|{visual.strip()[:600]}|{lang}|{aspect}'.encode('utf-8')).hexdigest()
 
 
 def _prune_inflight(now_m):
-    stale = [k for k, (ts, _) in _inflight_prompts.items() if now_m - ts > 120]
-    for k in stale:
+    for k in [k for k, (ts, _) in _inflight_prompts.items() if now_m - ts > 120]:
         _inflight_prompts.pop(k, None)
     if len(_inflight_prompts) > 64:
-        oldest = sorted(_inflight_prompts.items(), key=lambda kv: kv[1][0])[:len(_inflight_prompts) - 48]
-        for k, _ in oldest:
+        for k, _ in sorted(_inflight_prompts.items(), key=lambda kv: kv[1][0])[:len(_inflight_prompts) - 48]:
             _inflight_prompts.pop(k, None)
 
 
-def _call_expand_prompts(direction, brief, style, lang, aspect, keys, image_parts=None):
+def _call_expand_prompts(direction, brief, style, lang, aspect, keys, image_parts=None, *, media_bundle=None):
     title = str(direction.get('title') or '').strip()[:120]
     visual = str(direction.get('visual_metaphor') or '').strip()[:1500]
     sec = 10 if direction.get('recommended_seconds') == 10 else 15
     hook = str(direction.get('hook_line') or '').strip()[:400]
-
+    has_media = bool(media_bundle) or bool(image_parts)
     ref_lock = (
         '参考图强一致锁定：已附带用户参考图，两条提示词必须严格还原参考图中人物的真实五官、年龄段、发型、穿着配色与核心主体细节，绝不擅自换装、改龄或替换人物特征，并在 video_prompt 开头显式写明严格保持参考图中同一人物外貌与服饰高度一致。\n'
-        if image_parts else ''
+        if has_media else ''
     )
     sys_prompt = (
         '你是顶级商业广告分镜与摄影指导。基于给定创意方向，补齐两条可直接交付生图/生片模型的专业提示词，输出严格 JSON 对象：\n'
@@ -294,55 +272,45 @@ def _call_expand_prompts(direction, brief, style, lang, aspect, keys, image_part
         '切口理由': str(direction.get('why_unexpected') or '').strip()[:400],
         '核心画面设想': visual, '开场旁白hook_line': hook, '目标时长秒': sec,
     }
-    body = {
-        'systemInstruction': {'parts': [{'text': sys_prompt}]},
-        'contents': [{'role': 'user', 'parts': [*(image_parts or []), {'text': json.dumps(ctx, ensure_ascii=False)}]}],
-        'generationConfig': {
-            'maxOutputTokens': 1536,
-            'temperature': 0.55,
-            'responseMimeType': 'application/json',
-            'responseSchema': {
-                'type': 'OBJECT',
-                'properties': {'image_prompt': {'type': 'STRING'}, 'video_prompt': {'type': 'STRING'}},
-                'required': ['image_prompt', 'video_prompt'],
-            },
-        },
+    gcfg = {
+        'maxOutputTokens': 1536, 'temperature': 0.55, 'responseMimeType': 'application/json',
+        'responseSchema': {'type': 'OBJECT', 'properties': {'image_prompt': {'type': 'STRING'}, 'video_prompt': {'type': 'STRING'}}, 'required': ['image_prompt', 'video_prompt']},
     }
-    obj, usage = _call_fast_json(keys, body, preferred_model=EXPAND_MODEL, thinking_level='LOW', req_timeout=9, hedge=True)
-    if not obj:
-        return None, None
-    img_p = str(obj.get('image_prompt') or '').strip()[:3000]
-    vid_p = str(obj.get('video_prompt') or '').strip()[:3000]
-    if not img_p and not vid_p:
-        return None, None
+    if media_bundle is not None:
+        shared_text_b = stream_opt.json_dumps_bytes({'text': json.dumps(ctx, ensure_ascii=False)})
+        obj, usage = _call_fast_json(
+            keys, None, preferred_model=EXPAND_MODEL, thinking_level='LOW', req_timeout=9, hedge=True,
+            media_bundle=media_bundle, system_text=sys_prompt, shared_text_bytes=shared_text_b, gen_cfg=gcfg,
+        )
+    else:
+        parts = stream_opt.align_prefix_parts(image_parts or (), [json.dumps(ctx, ensure_ascii=False)])
+        body = {'systemInstruction': {'parts': [{'text': sys_prompt}]}, 'contents': [{'role': 'user', 'parts': parts}], 'generationConfig': gcfg}
+        obj, usage = _call_fast_json(keys, body, preferred_model=EXPAND_MODEL, thinking_level='LOW', req_timeout=9, hedge=True)
+    if not obj: return None, None
+    img_p, vid_p = str(obj.get('image_prompt') or '').strip()[:3000], str(obj.get('video_prompt') or '').strip()[:3000]
+    if not img_p and not vid_p: return None, None
     return {'image_prompt': img_p or visual, 'video_prompt': vid_p or visual}, usage
 
 
-def _prefetch_card_prompts(item, brief, style, lang, aspect, keys, db, vis_log, req_ip, image_parts=None):
-    """Immediately expand prompts in background when a card finishes; deduped with /api/inspire/prompts."""
-    pkey = _prompt_key(item.get('title') or '', item.get('visual_metaphor') or '', lang, aspect)
-    fut = Future()
-    now_m = time.monotonic()
+def _prefetch_card_prompts(item, brief, style, lang, aspect, keys, db, vis_log, req_ip, image_parts=None, *, media_bundle=None):
+    """Winner-triggered lazy Flash prompt expansion; deduped with /api/inspire/prompts."""
+    pkey, fut, now_m = _prompt_key(item.get('title') or '', item.get('visual_metaphor') or '', lang, aspect), Future(), time.monotonic()
     with _inflight_lock:
         _prune_inflight(now_m)
         existing = _inflight_prompts.get(pkey)
-        if existing and now_m - existing[0] < 90:
-            return existing[1]
+        if existing and now_m - existing[0] < 90: return existing[1]
         _inflight_prompts[pkey] = (now_m, fut)
 
     def _run():
         try:
-            out, usage = _call_expand_prompts(item, brief, style, lang, aspect, keys, image_parts=image_parts)
+            out, usage = _call_expand_prompts(item, brief, style, lang, aspect, keys, image_parts=image_parts, media_bundle=media_bundle)
             if usage and db is not None:
                 try:
-                    with db() as c:
-                        usage_ledger.record(c, action='inspire_prompts', visitor=vis_log, client_ip=req_ip, **usage)
-                except Exception:
-                    pass
+                    with db() as c: usage_ledger.record(c, action='inspire_prompts', visitor=vis_log, client_ip=req_ip, **usage)
+                except Exception: pass
             fut.set_result(out)
         except Exception:
-            if not fut.done():
-                fut.set_result(None)
+            if not fut.done(): fut.set_result(None)
 
     threading.Thread(target=_run, daemon=True).start()
     return fut
@@ -351,30 +319,24 @@ def _prefetch_card_prompts(item, brief, style, lang, aspect, keys, db, vis_log, 
 def expand_prompts(d, keys, fail, data=None):
     """Return production-ready image_prompt & video_prompt, joining any server-side prefetched future first."""
     direction = d.get('direction') if isinstance(d.get('direction'), dict) else {}
-    title = str(direction.get('title') or '').strip()[:120]
-    visual = str(direction.get('visual_metaphor') or '').strip()[:1500]
+    title, visual = str(direction.get('title') or '').strip()[:120], str(direction.get('visual_metaphor') or '').strip()[:1500]
     if not title and not visual:
         fail(400, '缺少创意方向描述，无法生成提示词。')
     lang = 'en' if str(d.get('lang') or '').strip().lower().startswith('en') else 'zh'
-    brief = str(d.get('brief') or '').strip()[:2000]
-    style = str(d.get('style_anchor') or d.get('style') or '').strip()[:1200]
-    aspect = str(d.get('aspect') or 'auto').strip().lower()
+    brief, style, aspect = str(d.get('brief') or '').strip()[:2000], str(d.get('style_anchor') or d.get('style') or '').strip()[:1200], str(d.get('aspect') or 'auto').strip().lower()
 
     pkey = _prompt_key(title, visual, lang, aspect)
-    with _inflight_lock:
-        entry = _inflight_prompts.get(pkey)
+    with _inflight_lock: entry = _inflight_prompts.get(pkey)
     if entry and (time.monotonic() - entry[0]) < 120:
         try:
             prefetched = entry[1].result(timeout=14)
             if isinstance(prefetched, dict) and (prefetched.get('image_prompt') or prefetched.get('video_prompt')):
                 return prefetched, None  # Usage already recorded once by prefetch thread.
-        except Exception:
-            pass
+        except Exception: pass
 
-    image_parts = _load_image_parts(d, data)
-    out, usage = _call_expand_prompts(direction, brief, style, lang, aspect, keys, image_parts=image_parts)
-    if not out:
-        fail(503, '提示词补全服务暂时繁忙，请重试。')
+    media_bundle = _load_media_bundle(d, data)
+    out, usage = _call_expand_prompts(direction, brief, style, lang, aspect, keys, media_bundle=media_bundle)
+    if not out: fail(503, '提示词补全服务暂时繁忙，请重试。')
     return out, usage
 
 
@@ -408,9 +370,7 @@ def safe_rewrite(d, keys, fail):
         'systemInstruction': {'parts': [{'text': sys_prompt}]},
         'contents': [{'role': 'user', 'parts': [{'text': json.dumps(ctx, ensure_ascii=False)}]}],
         'generationConfig': {
-            'maxOutputTokens': 1024,
-            'temperature': 0.55 if attempt > 1 else 0.45,
-            'responseMimeType': 'application/json',
+            'maxOutputTokens': 1024, 'temperature': 0.55 if attempt > 1 else 0.45, 'responseMimeType': 'application/json',
             'responseSchema': {
                 'type': 'OBJECT',
                 'properties': {'diagnosis': {'type': 'STRING'}, 'prompt': {'type': 'STRING'}, 'hook_line': {'type': 'STRING'}, 'summary': {'type': 'STRING'}, 'drop_media': {'type': 'BOOLEAN'}},
@@ -430,41 +390,37 @@ def safe_rewrite(d, keys, fail):
     }, usage
 
 
-def _load_image_parts(d, data):
-    if not data:
-        return []
-    out = []
+def _load_media_bundle(d, data):
+    """Resolve ref files once into a SharedMediaBundle (GeminiFileCache URI or single-copy base64)."""
+    if not data: return stream_opt.SharedMediaBundle((), style='camel')
+    specs = []
     for rid in [str(x).strip()[:32] for x in (d.get('refs') or [])[:4] if str(x).strip()]:
         p = refs_mod.path(data, rid)
         if p and p.is_file():
-            raw_bytes = p.read_bytes()
-            if len(raw_bytes) <= 4 * 1024 * 1024:
-                out.append({'inlineData': {'mimeType': imgapi.mime(p), 'data': base64.b64encode(raw_bytes).decode()}})
-    return out
+            try:
+                if p.stat().st_size <= 4 * 1024 * 1024: specs.append((p, imgapi.mime(p)))
+            except OSError: pass
+    return stream_opt.SharedMediaBundle(specs, style='camel')
 
 
-def _partial_single_direction(raw):
-    parsed = director._close_partial_json(raw)
-    if not isinstance(parsed, dict):
-        return None
-    obj = {}
-    for k in ('tag', 'title', 'why_unexpected', 'visual_metaphor', 'hook_line'):
-        v = parsed.get(k)
-        if isinstance(v, str) and v.strip():
-            obj[k] = v.strip()
+def _load_image_parts(d, data):
+    return list(_load_media_bundle(d, data).inline_parts())
+
+
+def _normalize_single_direction(parsed):
+    if not isinstance(parsed, dict): return None
+    obj = {k: v.strip() for k in ('tag', 'title', 'why_unexpected', 'visual_metaphor', 'hook_line') if isinstance((v := parsed.get(k)), str) and v.strip()}
     sec = parsed.get('recommended_seconds')
-    if type(sec) is int and sec in (10, 15):
-        obj['recommended_seconds'] = sec
+    if type(sec) is int and sec in (10, 15): obj['recommended_seconds'] = sec
     return obj if (obj.get('title') or obj.get('why_unexpected')) else None
 
 
-def _stream_single_direction(slot_idx, arch_zh, arch_en, arch_desc, d, keys, image_parts, key_order, cancel_ev, register_resp, on_thought, on_partial):
-    """Run one focused Gemini 4 Neon HIGH call with lean high-signal instructions and instant cancellation support."""
-    t0 = time.monotonic()
-    first_thought_ms = None
-    first_partial_ms = None
-    lang = 'en' if str(d.get('lang') or '').strip().lower().startswith('en') else 'zh'
-    arch_label = arch_en if lang == 'en' else arch_zh
+def _partial_single_direction(raw):
+    return _normalize_single_direction(stream_opt.close_partial_json(raw))
+
+
+def _build_shared_neon_prefix(d, lang):
+    """Build byte-identical shared system prompt, user context, and generationConfig once for all tracks."""
     brief = str(d.get('brief') or d.get('idea') or '').strip()[:6000]
     req_aspect = str(d.get('aspect') or 'auto').strip().lower()
     style = str(d.get('style') or '').strip()[:1200]
@@ -483,77 +439,49 @@ def _stream_single_direction(slot_idx, arch_zh, arch_en, arch_desc, d, keys, ima
         'hook_line（12-28字开场前5秒自然口语金句/旁白）、recommended_seconds（整数 10 或 15）。'
         + ('\nWrite all JSON text values (except slug) in concise, idiomatic commercial English.' if lang == 'en' else '\n全部使用简体中文（slug 除外）。')
     )
-    ctx = {
-        '项目原始需求': brief or '(基于附图与父方向继续延展)',
-        '画幅要求': _aspect_instruction(req_aspect),
-        '你的专属破局切口': f'{arch_zh}：{arch_desc}',
-    }
-    if style: ctx['已有视觉基调'] = style
-    if d.get('_bible_summary'): ctx['视觉圣经硬锁'] = str(d['_bible_summary'])[:900]
-    if d.get('_lineage_text'): ctx['创意演进谱系'] = str(d['_lineage_text'])[:400]
-    if parent:
-        ctx['正在延展的父方向（严禁复读原标题，按你的专属切口深挖新维度）'] = {
-            k: str(parent.get(k) or '')[:300] for k in ('title', 'why_unexpected', 'visual_metaphor', 'hook_line')
-        }
-    if steer:
-        ctx['额外微调指令（务必严格服从）'] = steer
-    if existing:
-        ctx['避免重复的已有方向标题'] = existing
-
-    ctx_json = json.dumps(ctx, ensure_ascii=False)
-    est_in_tok = max(1, (len(sys_prompt) + len(ctx_json)) // 2 + len(image_parts) * 258)
-    body = {
-        'systemInstruction': {'parts': [{'text': sys_prompt}]},
-        'contents': [{'role': 'user', 'parts': [*image_parts, {'text': ctx_json}]}],
-        'generationConfig': {
-            'maxOutputTokens': 8192,
-            'temperature': 0.85,
-            'responseMimeType': 'application/json',
-            'thinkingConfig': {'thinkingLevel': SINGLE_THINKING, 'includeThoughts': True},
-            'responseSchema': {
-                'type': 'OBJECT',
-                'properties': {
-                    'tag': {'type': 'STRING'}, 'title': {'type': 'STRING'}, 'slug': {'type': 'STRING'},
-                    'why_unexpected': {'type': 'STRING'}, 'visual_metaphor': {'type': 'STRING'},
-                    'hook_line': {'type': 'STRING'}, 'recommended_seconds': {'type': 'INTEGER'},
-                },
-                'required': ['tag', 'title', 'slug', 'why_unexpected', 'visual_metaphor', 'hook_line', 'recommended_seconds'],
+    shared_ctx = {'项目原始需求': brief or '(基于附图与父方向继续延展)', '画幅要求': _aspect_instruction(req_aspect)}
+    if style: shared_ctx['已有视觉基调'] = style
+    if d.get('_bible_summary'): shared_ctx['视觉圣经硬锁'] = str(d['_bible_summary'])[:900]
+    if d.get('_lineage_text'): shared_ctx['创意演进谱系'] = str(d['_lineage_text'])[:400]
+    if parent: shared_ctx['正在延展的父方向（严禁复读原标题，按你的专属切口深挖新维度）'] = {k: str(parent.get(k) or '')[:300] for k in ('title', 'why_unexpected', 'visual_metaphor', 'hook_line')}
+    if steer: shared_ctx['额外微调指令（务必严格服从）'] = steer
+    if existing: shared_ctx['避免重复的已有方向标题'] = existing
+    shared_text_b = stream_opt.json_dumps_bytes({'text': json.dumps(shared_ctx, ensure_ascii=False)})
+    gcfg_b = stream_opt.json_dumps_bytes({
+        'maxOutputTokens': 8192, 'temperature': 0.85, 'responseMimeType': 'application/json',
+        'thinkingConfig': {'thinkingLevel': SINGLE_THINKING, 'includeThoughts': True},
+        'responseSchema': {
+            'type': 'OBJECT',
+            'properties': {
+                'tag': {'type': 'STRING'}, 'title': {'type': 'STRING'}, 'slug': {'type': 'STRING'},
+                'why_unexpected': {'type': 'STRING'}, 'visual_metaphor': {'type': 'STRING'},
+                'hook_line': {'type': 'STRING'}, 'recommended_seconds': {'type': 'INTEGER'},
             },
+            'required': ['tag', 'title', 'slug', 'why_unexpected', 'visual_metaphor', 'hook_line', 'recommended_seconds'],
         },
-    }
+    })
+    return sys_prompt, shared_text_b, gcfg_b
 
-    last_snap = None
-    last_emit = 0.0
 
-    def _on_thought(chunk=''):
-        nonlocal first_thought_ms
-        if cancel_ev.is_set():
-            return
-        if chunk and first_thought_ms is None:
-            first_thought_ms = int((time.monotonic() - t0) * 1000)
-        if chunk:
-            on_thought(slot_idx, arch_label, chunk)
+def _stream_single_direction(
+    slot_idx, arch_zh, arch_en, arch_desc, lang, shared_prefix, media_bundle, key_order,
+    cancel_ev, register_resp, on_thought, on_partial, on_first_content=None,
+):
+    """Run one focused Gemini 4 Neon stream with prefix alignment, O(L) parsing, TTFT telemetry, and hedge metering."""
+    t0 = time.monotonic()
+    first_thought_ms = first_partial_ms = None
+    recorded_ttft = False
+    arch_label = arch_en if lang == 'en' else arch_zh
+    sys_prompt, shared_text_b, gcfg_b = shared_prefix
+    dynamic_text_b = stream_opt.json_dumps_bytes({'text': json.dumps({'你的专属破局切口': f'{arch_zh}：{arch_desc}'}, ensure_ascii=False)})
+    est_in_tok = max(1, (len(sys_prompt) + len(shared_text_b) + len(dynamic_text_b)) // 2 + len(media_bundle) * 258)
 
-    def _on_raw(cur_raw):
-        nonlocal last_snap, last_emit, first_partial_ms
-        if cancel_ev.is_set():
-            return
-        now_m = time.monotonic()
-        if last_snap is not None and now_m - last_emit < 0.14:
-            return
-        snap = _partial_single_direction(cur_raw)
-        if snap and snap != last_snap:
-            if first_partial_ms is None:
-                first_partial_ms = int((time.monotonic() - t0) * 1000)
-            last_snap = snap
-            last_emit = now_m
-            on_partial(slot_idx, snap, False, None)
-
-    payload = json.dumps(body).encode()
-    raw = ''
-    usage_rec = None
-    sent_label = None
-    last_meta = {}
+    def _note_first_content(att_t0):
+        nonlocal recorded_ttft
+        if not recorded_ttft:
+            recorded_ttft = True
+            _NEON_HEDGER.record_ttft(time.monotonic() - att_t0)
+            if on_first_content is not None: on_first_content(slot_idx)
 
     def _make_usage(lbl, m, fallback_in=False):
         m = m if isinstance(m, dict) else {}
@@ -568,399 +496,355 @@ def _stream_single_direction(slot_idx, arch_zh, arch_en, arch_desc, d, keys, ima
             'elapsed_ms': el_ms, 'ttft_ms': tf_ms,
         }
 
+    raw, usage_rec, sent_label, last_meta = '', None, None, {}
+    parser = stream_opt.IncrementalCardJsonParser(min_delta_bytes=64, growth_ratio=0.05, small_limit=1024, min_interval_sec=0.14)
     for label, gkey in key_order:
-        if cancel_ev.is_set():
-            return None, None
+        if cancel_ev.is_set(): return None, None
+        att_t0 = time.monotonic()
+        parser.reset()
+        last_snap, last_emit = None, 0.0
+
+        def _on_thought(chunk=''):
+            nonlocal first_thought_ms
+            if cancel_ev.is_set() or not chunk: return
+            _note_first_content(att_t0)
+            if first_thought_ms is None: first_thought_ms = int((time.monotonic() - t0) * 1000)
+            on_thought(slot_idx, arch_label, chunk)
+
+        def _on_chunk(chunk):
+            nonlocal last_snap, last_emit, first_partial_ms
+            if cancel_ev.is_set() or not chunk: return
+            _note_first_content(att_t0)
+            parser.feed(chunk)
+            now_m = time.monotonic()
+            if last_snap is not None and now_m - last_emit < 0.14: return
+            snap = _normalize_single_direction(parser.snapshot())
+            if snap and snap != last_snap:
+                if first_partial_ms is None: first_partial_ms = int((time.monotonic() - t0) * 1000)
+                last_snap, last_emit = snap, now_m
+                on_partial(slot_idx, snap, False, None)
+
         url = f'{imgapi.GEMINI_BASE}/models/{director.INSPIRE_MODEL}:streamGenerateContent?alt=sse'
-        req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json', 'x-goog-api-key': gkey})
+        payload = stream_opt.build_aligned_payload(
+            sys_prompt, media_bundle, shared_text_b, dynamic_text_b, gcfg_b,
+            api_key=gkey, base_url=imgapi.GEMINI_BASE,
+        )
+        req = stream_opt.request_with_body(url, payload if media_bundle else payload.to_bytes(), {'Content-Type': 'application/json', 'x-goog-api-key': gkey})
         meta = {}
-        sent_label = label
-        last_meta = meta
+        sent_label, last_meta = label, meta
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
-                if not register_resp(r):
-                    return None, _make_usage(label, meta, fallback_in=True)
-                raw = director._stream_sse(r, _on_raw, _on_thought, usage_out=meta, cancel_ev=cancel_ev)
-            if cancel_ev.is_set():
-                return None, _make_usage(label, meta, fallback_in=True)
+                if not register_resp(r): return None, _make_usage(label, meta, fallback_in=True)
+                raw = director._stream_sse(r, None, _on_thought, usage_out=meta, cancel_ev=cancel_ev, on_chunk=_on_chunk)
+            if cancel_ev.is_set(): return None, _make_usage(label, meta, fallback_in=True)
             usage_rec = ('gemini', director.INSPIRE_MODEL, label, meta)
             break
         except urllib.error.HTTPError as e:
-            if cancel_ev.is_set():
-                return None, _make_usage(label, meta, fallback_in=True)
+            if cancel_ev.is_set(): return None, _make_usage(label, meta, fallback_in=True)
             sent_label = None
+            if e.code == 429: _NEON_HEDGER.record_rate_limit(429)
             if e.code in (401, 403, 429, 500, 502, 503, 504):
                 imgapi.cool_gemini_key(label, 300 if e.code in (401, 403) else (60 if e.code == 429 else 20))
                 continue
             break
-        except (director.StreamTransientError, TimeoutError, urllib.error.URLError, OSError, ValueError):
-            if cancel_ev.is_set():
-                return None, _make_usage(label, meta, fallback_in=True)
+        except (director.StreamTransientError, TimeoutError, urllib.error.URLError, OSError, ValueError) as exc:
+            if cancel_ev.is_set(): return None, _make_usage(label, meta, fallback_in=True)
             sent_label = None
+            if isinstance(exc, (TimeoutError, urllib.error.URLError)): _NEON_HEDGER.record_timeout()
+            elif isinstance(exc, director.StreamTransientError) and exc.code == 429: _NEON_HEDGER.record_rate_limit(429)
             imgapi.cool_gemini_key(label, 20)
             continue
         except Exception:
-            if cancel_ev.is_set():
-                return None, _make_usage(label, meta, fallback_in=True)
+            if cancel_ev.is_set(): return None, _make_usage(label, meta, fallback_in=True)
             sent_label = None
             continue
 
     if not raw or cancel_ev.is_set():
         return (None, _make_usage(sent_label, last_meta, fallback_in=True)) if (cancel_ev.is_set() and sent_label) else (None, None)
-    try:
-        obj = json.loads(raw)
-    except ValueError:
-        return None, None
-    title = str(obj.get('title') or '').strip()[:80]
-    vis = str(obj.get('visual_metaphor') or '').strip()[:1500]
-    if not title or not vis:
-        return None, None
+    try: obj = stream_opt.json_loads(raw)
+    except ValueError: return None, None
+    title, vis = str(obj.get('title') or '').strip()[:80], str(obj.get('visual_metaphor') or '').strip()[:1500]
+    if not title or not vis: return None, None
     sec = obj.get('recommended_seconds')
     item = {
-        'tag': str(obj.get('tag') or arch_label).strip()[:20],
-        'title': title,
+        'tag': str(obj.get('tag') or arch_label).strip()[:20], 'title': title,
         'slug': media.sanitize_slug(str(obj.get('slug') or '')),
         'why_unexpected': str(obj.get('why_unexpected') or '').strip()[:600],
-        'visual_metaphor': vis,
-        'hook_line': str(obj.get('hook_line') or '').strip()[:400],
+        'visual_metaphor': vis, 'hook_line': str(obj.get('hook_line') or '').strip()[:400],
         'recommended_seconds': sec if type(sec) is int and sec in (10, 15) else 15,
-        'image_prompt': '',
-        'video_prompt': '',
+        'image_prompt': '', 'video_prompt': '',
     }
     u_dict = _make_usage(usage_rec[2], usage_rec[3]) if usage_rec else None
     accepted = on_partial(slot_idx, item, True, u_dict)
     return (item, None) if accepted else (None, u_dict)
 
 
+def _merge_prefetched(win_ids, winners, pfuts_snap, wait_timeout=0):
+    merged_list, prefilled = [], 0
+    for wid, item in zip(win_ids, winners):
+        m = dict(item)
+        pfut = pfuts_snap.get(wid)
+        if pfut and (wait_timeout > 0 or pfut.done()) and (not m.get('image_prompt') or not m.get('video_prompt')):
+            try:
+                pr = pfut.result(timeout=wait_timeout)
+                if isinstance(pr, dict):
+                    m['image_prompt'] = m.get('image_prompt') or pr.get('image_prompt', '')
+                    m['video_prompt'] = m.get('video_prompt') or pr.get('video_prompt', '')
+            except Exception: pass
+        if m.get('image_prompt') and m.get('video_prompt'): prefilled += 1
+        merged_list.append(m)
+    return merged_list, prefilled
+
+
 def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, vis_log, req_ip, t_insp, cache_key=None, cache_ttl=1200):
-    """Stream /api/inspire NDJSON via zero-blocking 6-way Gemini 4 Neon HIGH race (first-3-win) + pipelined prompts."""
-    started = False
-    first_thought = None
-    first_partial = None
-    ev_lock = threading.Lock()
-    stop_fast = threading.Event()
-    fast_started = False
+    """Stream /api/inspire NDJSON via 3-primary Neon + TTFT-adaptive staggered hedging + lazy winner prefetch."""
+    started = fast_started = ended = False
+    first_thought = first_partial = None
+    ev_lock, stop_fast = threading.Lock(), threading.Event()
     lang = 'en' if str(d.get('lang') or '').strip().lower().startswith('en') else 'zh'
     brief = str(d.get('brief') or d.get('idea') or '').strip()[:6000]
-    req_aspect = str(d.get('aspect') or 'auto').strip().lower()
-    req_style = str(d.get('style') or '').strip()[:1200]
+    req_aspect, req_style = str(d.get('aspect') or 'auto').strip().lower(), str(d.get('style') or '').strip()[:1200]
 
     def event(obj):
-        nonlocal started, first_thought, first_partial
+        nonlocal started, ended, first_thought, first_partial
         tp = obj.get('type')
         with ev_lock:
-            if tp == 'fast_preview' and stop_fast.is_set():
-                return
-            if tp in ('partial', 'done', 'error'):
-                stop_fast.set()
+            if ended: return
+            if tp == 'fast_preview' and stop_fast.is_set(): return
+            if tp in ('partial', 'done', 'error'): stop_fast.set()
+            if tp in ('done', 'error'): ended = True
             if tp == 'thought' and obj.get('delta') and first_thought is None:
                 first_thought = int((time.monotonic() - t_insp) * 1000)
             elif tp == 'partial' and first_partial is None:
                 first_partial = int((time.monotonic() - t_insp) * 1000)
-            if not started:
-                handler.send_response(200)
-                handler.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
-                handler.send_header('Cache-Control', 'no-store')
-                handler.send_header('X-Accel-Buffering', 'no')
-                handler.send_header('X-Content-Type-Options', 'nosniff')
-                handler.send_header('Connection', 'close')
-                handler.end_headers()
-                started = True
-                handler.close_connection = True
-            handler.wfile.write((pack(obj) + '\n').encode())
-            handler.wfile.flush()
+            try:
+                if not started:
+                    handler.send_response(200)
+                    handler.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+                    handler.send_header('Cache-Control', 'no-store')
+                    handler.send_header('X-Accel-Buffering', 'no')
+                    handler.send_header('X-Content-Type-Options', 'nosniff')
+                    handler.send_header('Connection', 'close')
+                    handler.end_headers()
+                    started = True; handler.close_connection = True
+                handler.wfile.write((pack(obj) + '\n').encode())
+                handler.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                ended = True; stop_fast.set()
+                raise
 
     gkeys = imgapi.sticky_gemini_keys()
-    # Multi-key pool (>=2 keys): fire fast_preview + 6-way Gemini 4 Neon HIGH race simultaneously at t=0, first 3 win.
     if len(gkeys) >= 2:
         try:
             n_keys = len(gkeys)
-            default_race = min(4, max(TARGET_WINNERS, n_keys))
-            try:
-                env_race = int(os.environ.get('H3_INSPIRE_RACE') or default_race)
-            except ValueError:
-                env_race = default_race
-            race_n = max(TARGET_WINNERS, min(len(_ROOT_ARCHETYPES), env_race))
             import storyboard as _sb
             lens_arch = _sb.lens_archetypes(d.get('branch_lens')) if isinstance(d.get('parent_angle'), dict) else None
             archetypes = list(lens_arch or (_BRANCH_ARCHETYPES if isinstance(d.get('parent_angle'), dict) else _ROOT_ARCHETYPES))
             rot = _next_rot(len(archetypes))
-            archetypes = (archetypes[rot:] + archetypes[:rot])[:race_n]
+            archetypes = archetypes[rot:] + archetypes[:rot]
+            primary_n = TARGET_WINNERS
+            max_backups = min(2, max(1, n_keys - 1), len(archetypes) - primary_n)
 
             event({
-                'type': 'status',
-                'stage': 'thinking',
+                'type': 'status', 'stage': 'thinking',
                 'message': (
-                    f'Racing {race_n} directors in parallel across {n_keys} keys — fastest {TARGET_WINNERS} angles win…'
+                    f'Launching {primary_n} focused directors across {n_keys} keys with adaptive TTFT hedging…'
                     if lang == 'en'
-                    else f'已启动 {race_n} 路并发推演（{n_keys} Key 满速赛马），先到先得 {TARGET_WINNERS} 个破局方向…'
+                    else f'已启动 {primary_n} 路并发推演（{n_keys} Key 自适应长尾护航），快速生成 {TARGET_WINNERS} 个破局方向…'
                 ),
             })
-            image_parts = _load_image_parts(d, data)
+            media_bundle = _load_media_bundle(d, data)
+            shared_prefix = _build_shared_neon_prefix(d, lang)
 
-            state_lock = threading.Lock()
-            cancel_ev = threading.Event()
-            done_3_ev = threading.Event()
-            open_resps = []
-            meta = {
-                'topic_title': brief[:16] or ('New Topic' if lang == 'en' else '新创意主题'),
-                'diagnosis': '',
-                'style_anchor': req_style,
-            }
-            fast_ms_box = [0]
-            total_cost = [0.0]
+            state_lock, cancel_ev, done_3_ev = threading.Lock(), threading.Event(), threading.Event()
+            open_resps, fast_ms_box, total_cost = [], [0], [0.0]
+            meta = {'topic_title': brief[:16] or ('New Topic' if lang == 'en' else '新创意主题'), 'diagnosis': '', 'style_anchor': req_style}
 
             def register_resp(r):
                 with state_lock:
-                    if cancel_ev.is_set():
-                        _close_responses_async([r])
-                        return False
-                    open_resps.append(r)
-                    return True
+                    if cancel_ev.is_set(): _close_responses_async([r]); return False
+                    open_resps.append(r); return True
 
             def cancel_losers():
                 with state_lock:
-                    cancel_ev.set()
-                    to_close = list(open_resps)
-                    open_resps.clear()
+                    cancel_ev.set(); to_close = list(open_resps); open_resps.clear()
                 _close_responses_async(to_close)
 
-            # 1. Parallel non-blocking fast_preview (~2-3s, 2-way hedged) — NEVER delays Neon start.
+            # 1. Parallel non-blocking fast_preview (1 primary + staggered TTFT hedge if slow).
             fast_fut = Future()
             def _run_fast_parallel():
                 try:
-                    fp, fu = fast_preview(d, keys, image_parts=image_parts)
+                    fp, fu = fast_preview(d, keys, media_bundle=media_bundle)
                     if fu:
                         fast_ms_box[0] = fu.get('elapsed_ms', 0)
-                        try:
-                            with db() as c:
-                                total_cost[0] += usage_ledger.record(c, action='inspire_fast', visitor=vis_log, client_ip=req_ip, ttft_ms=fu.get('elapsed_ms', 0), **fu)
-                        except Exception:
-                            pass
+                        if db is not None:
+                            try:
+                                with db() as c: total_cost[0] += usage_ledger.record(c, action='inspire_fast', visitor=vis_log, client_ip=req_ip, ttft_ms=fu.get('elapsed_ms', 0), **fu)
+                            except Exception: pass
                     if fp:
                         with state_lock:
-                            if fp.get('topic_title'):
-                                meta['topic_title'] = fp['topic_title']
-                            if fp.get('diagnosis'):
-                                meta['diagnosis'] = fp['diagnosis']
-                            if fp.get('style_anchor') and not meta['style_anchor']:
-                                meta['style_anchor'] = fp['style_anchor']
-                        if not cancel_ev.is_set():
-                            event({'type': 'fast_preview', 'data': fp})
+                            if fp.get('topic_title'): meta['topic_title'] = fp['topic_title']
+                            if fp.get('diagnosis'): meta['diagnosis'] = fp['diagnosis']
+                            if fp.get('style_anchor') and not meta['style_anchor']: meta['style_anchor'] = fp['style_anchor']
+                        if not cancel_ev.is_set(): event({'type': 'fast_preview', 'data': fp})
                     fast_fut.set_result(fp)
                 except Exception:
-                    if not fast_fut.done():
-                        fast_fut.set_result(None)
+                    if not fast_fut.done(): fast_fut.set_result(None)
             threading.Thread(target=_run_fast_parallel, daemon=True).start()
 
-            # 2. Simultaneous 6-way Gemini 4 Neon HIGH race across all keys; first 3 completed directions win.
-            active_thinker = [None]
-            thought_headed = set()
-            slot_partials = {}
-            stream_order = []
-            done_order = []
-            final_map = {}
-            prompt_futs = {}
-            finished_workers = [0]
+            # 2. 3 primary Gemini 4 Neon tracks + TTFT-adaptive staggered backups (up to 1-2).
+            active_thinker, thought_headed = [None], set()
+            slot_partials, stream_order, done_order, final_map, prompt_futs = {}, [], [], {}, {}
+            first_chunk_slots, active_slots, failed_slots = set(), set(), set()
+            next_slot_idx, hedges_launched, replacements_launched, hedge_checked = [primary_n], [0], [0], [False]
+
+            def on_worker_first_content(idx):
+                with state_lock: first_chunk_slots.add(idx)
 
             def on_worker_thought(idx, arch_label, chunk):
                 with state_lock:
-                    if cancel_ev.is_set() or idx in done_order:
-                        return
-                    if active_thinker[0] is None:
-                        active_thinker[0] = idx
-                    if active_thinker[0] != idx:
-                        return
+                    if cancel_ev.is_set() or idx in done_order: return
+                    if active_thinker[0] is None: active_thinker[0] = idx
+                    if active_thinker[0] != idx: return
                     prefix = ''
                     if idx not in thought_headed:
                         thought_headed.add(idx)
-                        prefix = ('' if len(thought_headed) == 1 else '\n\n') + (
-                            f'[{arch_label}]\n' if lang == 'en' else f'【切口 · {arch_label}】\n'
-                        )
-                event({'type': 'thought', 'delta': prefix + chunk})
+                        prefix = ('' if len(thought_headed) == 1 else '\n\n') + (f'[{arch_label}]\n' if lang == 'en' else f'【切口 · {arch_label}】\n')
+                if not cancel_ev.is_set():
+                    event({'type': 'thought', 'delta': prefix + chunk})
 
             def on_worker_partial(idx, snap, is_done, u_dict):
-                should_emit_partial = False
-                should_prefetch = False
-                is_winner_3 = False
-                snap_payload = None
-                done_cnt = 0
+                should_emit = should_prefetch = is_winner_3 = False
+                snap_payload, done_cnt = None, 0
                 with state_lock:
-                    if cancel_ev.is_set():
-                        return
+                    if cancel_ev.is_set() or len(done_order) >= TARGET_WINNERS or idx in done_order: return False
                     if is_done:
-                        if len(done_order) >= TARGET_WINNERS or idx in done_order:
-                            return
-                        done_order.append(idx)
-                        final_map[idx] = snap
-                        slot_partials[idx] = {**snap, '_ready': True}
-                        if active_thinker[0] == idx:
-                            active_thinker[0] = None
-                        done_cnt = len(done_order)
-                        should_prefetch = True
+                        done_order.append(idx); final_map[idx] = snap; slot_partials[idx] = {**snap, '_ready': True}
+                        if active_thinker[0] == idx: active_thinker[0] = None
+                        done_cnt, should_prefetch = len(done_order), True
                         if done_cnt >= TARGET_WINNERS:
-                            is_winner_3 = True
-                            cancel_ev.set()
-                            stop_fast.set()
+                            is_winner_3 = True; cancel_ev.set(); stop_fast.set()
                         else:
-                            should_emit_partial = True
+                            should_emit = True
                     else:
-                        if len(done_order) >= TARGET_WINNERS or idx in done_order:
-                            return
                         slot_partials[idx] = {**snap, '_ready': False}
-                        if idx not in stream_order:
-                            stream_order.append(idx)
-                        visible_ids = list(done_order) + [i for i in stream_order if i not in done_order]
-                        visible_ids = visible_ids[:TARGET_WINNERS]
-                        if idx in visible_ids:
-                            should_emit_partial = True
-
-                    if should_emit_partial:
+                        if idx not in stream_order: stream_order.append(idx)
+                        visible_ids = (list(done_order) + [i for i in stream_order if i not in done_order])[:TARGET_WINNERS]
+                        should_emit = idx in visible_ids
+                    if should_emit:
                         visible_ids = (list(done_order) + [i for i in stream_order if i not in done_order])[:TARGET_WINNERS]
                         snap_payload = {
-                            'topic_title': meta['topic_title'],
-                            'diagnosis': meta['diagnosis'],
-                            'style_anchor': meta['style_anchor'],
+                            'topic_title': meta['topic_title'], 'diagnosis': meta['diagnosis'], 'style_anchor': meta['style_anchor'],
                             'directions': [slot_partials[i] for i in visible_ids if i in slot_partials],
                         }
                     cur_style = meta['style_anchor']
 
                 if should_prefetch:
-                    # Record winning Neon usage immediately and start background Flash prompt expansion right away!
-                    if u_dict:
+                    if u_dict and db is not None:
                         try:
-                            with db() as c:
-                                total_cost[0] += usage_ledger.record(c, action='inspire', visitor=vis_log, client_ip=req_ip, **u_dict)
-                        except Exception:
-                            pass
-                    pfut = _prefetch_card_prompts(snap, brief, cur_style, lang, req_aspect, keys, db, vis_log, req_ip, image_parts=image_parts)
-                    with state_lock:
-                        prompt_futs[idx] = pfut
+                            with db() as c: total_cost[0] += usage_ledger.record(c, action='inspire', visitor=vis_log, client_ip=req_ip, **u_dict)
+                        except Exception: pass
+                    pfut = _prefetch_card_prompts(snap, brief, cur_style, lang, req_aspect, keys, db, vis_log, req_ip, media_bundle=media_bundle)
+                    with state_lock: prompt_futs[idx] = pfut
 
                 if is_winner_3:
-                    cancel_losers()
-                    done_3_ev.set()
-                    return True
-
-                if should_emit_partial and snap_payload:
+                    cancel_losers(); done_3_ev.set(); return True
+                if should_emit and snap_payload and not cancel_ev.is_set():
                     event({'type': 'partial', 'data': snap_payload})
-                    if is_done and done_cnt < TARGET_WINNERS:
+                    if is_done and done_cnt < TARGET_WINNERS and not cancel_ev.is_set():
                         event({
-                            'type': 'status',
-                            'stage': 'streaming',
-                            'message': (
-                                f'{done_cnt}/{TARGET_WINNERS} angles ready, racing remaining tracks…'
-                                if lang == 'en'
-                                else f'已完成 {done_cnt}/{TARGET_WINNERS} 个破局方向，其余高速收尾中…'
-                            ),
+                            'type': 'status', 'stage': 'streaming',
+                            'message': (f'{done_cnt}/{TARGET_WINNERS} angles ready, finishing remaining tracks…' if lang == 'en' else f'已完成 {done_cnt}/{TARGET_WINNERS} 个破局方向，其余高速收尾中…'),
                         })
                 return should_prefetch
 
             key_rot = _next_rot(n_keys)
-            def keys_for(i):
-                start_k = (key_rot + i) % n_keys
-                return gkeys[start_k:] + gkeys[:start_k]
+            keys_for = lambda i: gkeys[(key_rot + i) % n_keys:] + gkeys[:(key_rot + i) % n_keys]
+            pool = ThreadPoolExecutor(max_workers=len(archetypes))
 
-            # shortcut: Flash 2-way hedge losers (~$0.006/round) not metered here; add if Flash cost grows.
+            def _submit_slot(idx):
+                az, ae, ad = archetypes[idx]
+                active_slots.add(idx)
+                pool.submit(_worker, idx, az, ae, ad)
+
             def _worker(i, arch_zh, arch_en, arch_desc):
                 try:
                     _, hedge_u = _stream_single_direction(
-                        i, arch_zh, arch_en, arch_desc, d, keys, image_parts, keys_for(i),
-                        cancel_ev, register_resp, on_worker_thought, on_worker_partial,
+                        i, arch_zh, arch_en, arch_desc, lang, shared_prefix, media_bundle, keys_for(i),
+                        cancel_ev, register_resp, on_worker_thought, on_worker_partial, on_worker_first_content,
                     )
-                    if hedge_u:
+                    if hedge_u and db is not None:
                         with db() as c:
                             usage_ledger.record(c, action='inspire_hedge', visitor=vis_log, client_ip=req_ip, **hedge_u)
                 except Exception:
                     pass
                 finally:
                     with state_lock:
-                        if active_thinker[0] == i:
-                            active_thinker[0] = None
-                        finished_workers[0] += 1
-                        if finished_workers[0] >= race_n:
-                            done_3_ev.set()
+                        if active_thinker[0] == i: active_thinker[0] = None
+                        active_slots.discard(i)
+                        if i not in done_order:
+                            failed_slots.add(i)
+                            if (not cancel_ev.is_set() and len(done_order) + len(active_slots) < TARGET_WINNERS
+                                    and next_slot_idx[0] < len(archetypes) and replacements_launched[0] < 2):
+                                rep_idx = next_slot_idx[0]; next_slot_idx[0] += 1; replacements_launched[0] += 1
+                                _submit_slot(rep_idx)
+                        if len(done_order) >= TARGET_WINNERS or not active_slots: done_3_ev.set()
 
-            pool = ThreadPoolExecutor(max_workers=race_n)
+            def _maybe_launch_hedges():
+                with state_lock:
+                    hedge_checked[0] = True
+                    if cancel_ev.is_set() or len(done_order) >= TARGET_WINNERS: return
+                    lagging = [i for i in range(primary_n) if i not in first_chunk_slots and i not in done_order and i not in failed_slots]
+                    needed = min(len(lagging), max_backups, len(archetypes) - next_slot_idx[0])
+                    for _ in range(needed):
+                        if not _NEON_HEDGER.try_acquire_hedge(): break
+                        h_idx = next_slot_idx[0]; next_slot_idx[0] += 1; hedges_launched[0] += 1
+                        _submit_slot(h_idx)
+
             try:
-                for i, (az, ae, ad) in enumerate(archetypes):
-                    pool.submit(_worker, i, az, ae, ad)
-                done_3_ev.wait(timeout=75)
+                with state_lock:
+                    for i in range(primary_n):
+                        _NEON_HEDGER.record_primary()
+                        _submit_slot(i)
+                deadline, hedge_at = time.monotonic() + 75.0, time.monotonic() + _NEON_HEDGER.hedge_delay()
+                while not done_3_ev.is_set():
+                    now_m = time.monotonic()
+                    if now_m >= deadline: break
+                    if not hedge_checked[0] and now_m >= hedge_at: _maybe_launch_hedges()
+                    rem_s = (hedge_at - now_m) if not hedge_checked[0] else (deadline - now_m)
+                    done_3_ev.wait(timeout=max(0.01, min(0.25 if not hedge_checked[0] else 1.0, rem_s)))
             finally:
-                cancel_losers()
-                pool.shutdown(wait=False)
+                cancel_losers(); pool.shutdown(wait=False)
 
             with state_lock:
                 winners = [final_map[i] for i in done_order if i in final_map][:TARGET_WINNERS]
-                win_ids = list(done_order)[:TARGET_WINNERS]
-                pfuts_snap = dict(prompt_futs)
+                win_ids, pfuts_snap = list(done_order)[:TARGET_WINNERS], dict(prompt_futs)
+                launched_n, hedged_n = primary_n + hedges_launched[0] + replacements_launched[0], hedges_launched[0]
 
             if len(winners) >= 2:
-                # Ensure fast_preview metadata is attached if still ~1s from landing (normally finished ~20s ago).
                 if not fast_fut.done():
-                    try:
-                        fast_fut.result(timeout=1.5)
-                    except Exception:
-                        pass
-                # Embed any already-finished background image/video prompts directly into done (0ms extra wait!).
-                prefilled = 0
-                enriched_dirs = []
-                for wid, item in zip(win_ids, winners):
-                    merged = dict(item)
-                    pfut = pfuts_snap.get(wid)
-                    if pfut and pfut.done():
-                        try:
-                            pr = pfut.result(timeout=0)
-                            if isinstance(pr, dict):
-                                if pr.get('image_prompt'):
-                                    merged['image_prompt'] = pr['image_prompt']
-                                if pr.get('video_prompt'):
-                                    merged['video_prompt'] = pr['video_prompt']
-                                if merged.get('image_prompt') and merged.get('video_prompt'):
-                                    prefilled += 1
-                        except Exception:
-                            pass
-                    enriched_dirs.append(merged)
-
+                    try: fast_fut.result(timeout=1.5)
+                    except Exception: pass
+                enriched_dirs, prefilled = _merge_prefetched(win_ids, winners, pfuts_snap, wait_timeout=0)
                 with state_lock:
-                    result = {
-                        'topic_title': meta['topic_title'],
-                        'diagnosis': meta['diagnosis'],
-                        'style_anchor': meta['style_anchor'],
-                        'directions': enriched_dirs,
-                    }
+                    result = {'topic_title': meta['topic_title'], 'diagnosis': meta['diagnosis'], 'style_anchor': meta['style_anchor'], 'directions': enriched_dirs}
                 el_ms = int((time.monotonic() - t_insp) * 1000)
-                print('inspire-race race=%d dirs=%d fast_ms=%d ttft_ms=%d first_card_ms=%d total_ms=%d prefilled=%d' % (
-                    race_n, len(enriched_dirs), fast_ms_box[0], first_thought or 0, first_partial or el_ms, el_ms, prefilled,
+                print('inspire-race launched=%d hedged=%d dirs=%d fast_ms=%d ttft_ms=%d first_card_ms=%d total_ms=%d prefilled=%d' % (
+                    launched_n, hedged_n, len(enriched_dirs), fast_ms_box[0], first_thought or 0, first_partial or el_ms, el_ms, prefilled,
                 ), flush=True)
                 event({'type': 'done', 'data': result})
 
-                # Persist fully-enriched result (with all 3 prompts) to prompt_cache asynchronously.
-                if cache_key:
+                if cache_key and db is not None:
                     def _cache_when_ready():
-                        cached_dirs = []
-                        for wid, item in zip(win_ids, enriched_dirs):
-                            m = dict(item)
-                            pfut = pfuts_snap.get(wid)
-                            if pfut and (not m.get('image_prompt') or not m.get('video_prompt')):
-                                try:
-                                    pr = pfut.result(timeout=16)
-                                    if isinstance(pr, dict):
-                                        m['image_prompt'] = m.get('image_prompt') or pr.get('image_prompt', '')
-                                        m['video_prompt'] = m.get('video_prompt') or pr.get('video_prompt', '')
-                                except Exception:
-                                    pass
-                            cached_dirs.append(m)
+                        cached_dirs, _ = _merge_prefetched(win_ids, enriched_dirs, pfuts_snap, wait_timeout=16)
                         try:
-                            with db() as c:
-                                usage_ledger.cache_put(c, cache_key, 'inspire', {**result, 'directions': cached_dirs}, est_saved_usd=total_cost[0], ttl=cache_ttl)
-                        except Exception:
-                            pass
+                            with db() as c: usage_ledger.cache_put(c, cache_key, 'inspire', {**result, 'directions': cached_dirs}, est_saved_usd=total_cost[0], ttl=cache_ttl)
+                        except Exception: pass
                     threading.Thread(target=_cache_when_ready, daemon=True).start()
                 return
         except (ConnectionResetError, BrokenPipeError):
-            stop_fast.set()
-            return
+            with ev_lock: ended = True
+            stop_fast.set(); return
         except Exception:
             pass
 
@@ -968,13 +852,10 @@ def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, 
     def _run_fast():
         try:
             fp, fu = fast_preview(d, keys)
-            if fu:
-                with db() as c:
-                    usage_ledger.record(c, action='inspire_fast', visitor=vis_log, client_ip=req_ip, ttft_ms=fu.get('elapsed_ms', 0), **fu)
-            if fp and not stop_fast.is_set():
-                event({'type': 'fast_preview', 'data': fp})
-        except Exception:
-            pass
+            if fu and db is not None:
+                with db() as c: usage_ledger.record(c, action='inspire_fast', visitor=vis_log, client_ip=req_ip, ttft_ms=fu.get('elapsed_ms', 0), **fu)
+            if fp and not stop_fast.is_set(): event({'type': 'fast_preview', 'data': fp})
+        except Exception: pass
 
     def classic_event(obj):
         nonlocal fast_started
@@ -991,9 +872,9 @@ def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, 
         log_fn(result, el_ms, ttft_ms, first_partial or el_ms)
         event({'type': 'done', 'data': result})
     except (ConnectionResetError, BrokenPipeError):
+        with ev_lock: ended = True
         stop_fast.set()
     except Exception as e:
         stop_fast.set()
-        if not started:
-            raise
+        if not started: raise
         event({'type': 'error', 'error': str(e) if isinstance(e, problem_cls) else '创意发散中断，请重试。'})

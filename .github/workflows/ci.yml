@@ -42,6 +42,8 @@ jobs:
             node --check "$js_file"
           done
           python3 validate_filesize.py
+          python3 validate_p1_perf.py
+          python3 validate_p5_perf.py
           python3 validate_previews.py
           python3 validate_pool.py
           python3 validate_preparation.py

@@ -2,16 +2,15 @@
 import contextlib, hashlib, json, os, re, shutil, subprocess, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-import gcs_store
+import db_runtime, gcs_store
 
 MAX=512*1024*1024
 HOT_CACHE_MAX=int(os.environ.get('H3_LOCAL_CACHE_MAX_BYTES',str(10*1024**3)))
-SLOTS=threading.BoundedSemaphore(2)
-BUNDLE_SLOTS=threading.BoundedSemaphore(2)
-PREVIEW_WAKE=threading.Event()
-GCS_SYNC_WAKE=threading.Event()
-_PREVIEW_LOCK=threading.Lock()
-_PREVIEW_ACTIVE=set()
+SLOTS=threading.BoundedSemaphore(2);BUNDLE_SLOTS=threading.BoundedSemaphore(2)
+FFMPEG_SLOTS=threading.BoundedSemaphore(max(1,int(os.environ.get('H3_FFMPEG_SLOTS','4'))))
+_MEDIA_SF=db_runtime.SingleFlight()
+PREVIEW_WAKE=threading.Event();GCS_SYNC_WAKE=threading.Event()
+_PREVIEW_LOCK=threading.Lock();_PREVIEW_ACTIVE=set()
 
 _BRIEF_STOP=frozenset({
  'a','an','the','in','on','at','of','to','for','with','by','from','into','onto','through','across','over','under',
@@ -220,74 +219,60 @@ def preview_status(data,r,keys=None):
 
 def make_strip(data,r):
  if image_job(r):return None
- dest=strip_path(data,r);tmp=None
+ dest=strip_path(data,r)
  if dest.is_file():return dest
- pv=preview_path(data,r)
- source=pv if pv.is_file() else path(data,r['id'],False)
+ pv=preview_path(data,r);source=pv if pv.is_file() else path(data,r['id'],False)
  if not source.is_file():return None
- try:
+ def _produce(tmp):
   try:dur=float((_probe(source,'format=duration','v:0') or ['0'])[0])
   except Exception:dur=0.0
   if dur<=0:dur=float((r['seconds'] if 'seconds' in r.keys() and r['seconds'] else 5))
-  rate=f'{6.0/max(dur*0.96,0.5):.4f}'
-  vf=f'fps={rate},scale=224:126:force_original_aspect_ratio=decrease,pad=224:126:(ow-iw)/2:(oh-ih)/2:color=0x0d110d,tile=3x2'
-  with tempfile.NamedTemporaryFile(dir=dest.parent,suffix='.part',delete=False) as f:tmp=Path(f.name)
-  subprocess.run(['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),
-   '-frames:v','1','-vf',vf,'-q:v','8','-f','image2','-vcodec','mjpeg',str(tmp)],
-   check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=30)
-  if tmp.stat().st_size<=0:raise ValueError('Empty strip')
-  os.replace(tmp,dest)
-  return dest
- except (OSError,ValueError,subprocess.SubprocessError):
-  return None
- finally:
-  if tmp:tmp.unlink(missing_ok=True)
+  vf=f"fps={6.0/max(dur*0.96,0.5):.4f},scale=224:126:force_original_aspect_ratio=decrease,pad=224:126:(ow-iw)/2:(oh-ih)/2:color=0x0d110d,tile=3x2"
+  with FFMPEG_SLOTS:
+   subprocess.run(['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),
+    '-frames:v','1','-vf',vf,'-q:v','8','-f','image2','-vcodec','mjpeg',str(tmp)],
+    check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=30)
+  return tmp.is_file() and tmp.stat().st_size>0
+ try:return _MEDIA_SF.do(f'strip:{dest.name}',dest,_produce,lock_dir=dest.parent,mode=0o640)
+ except (OSError,ValueError,subprocess.SubprocessError):return None
 
 def make_thumb(data,r,size='sm',fmt='jpg'):
- sz='lg' if size=='lg' else 'sm'
- edge=1080 if sz=='lg' else 560
- qv='5' if sz=='lg' else '6'
+ sz='lg' if size=='lg' else 'sm';edge=1080 if sz=='lg' else 560;qv='5' if sz=='lg' else '6'
  fmt_norm='avif' if fmt=='avif' else ('webp' if fmt=='webp' else 'jpg')
  source=path(data,r['id'],image_job(r))
  if fmt_norm!='jpg' and not source.is_file():
   jpg_fb=thumb_path(data,r,sz,'jpg')
   if jpg_fb.is_file():source=jpg_fb
- dest=thumb_path(data,r,sz,fmt_norm);tmp=None
+ dest=thumb_path(data,r,sz,fmt_norm)
  if dest.is_file():return dest
  if not source.is_file():return None
- try:
-  with tempfile.NamedTemporaryFile(dir=dest.parent,suffix='.part',delete=False) as f:tmp=Path(f.name)
-  vf=f"scale='min(iw,{edge})':'min(ih,{edge})':force_original_aspect_ratio=decrease:force_divisible_by=2"
+ vf=f"scale='min(iw,{edge})':'min(ih,{edge})':force_original_aspect_ratio=decrease:force_divisible_by=2"
+ def _produce(tmp):
   if fmt_norm=='avif':
-   cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),
-    '-frames:v','1','-vf',vf,'-c:v','libsvtav1','-crf','34' if sz=='lg' else '36','-preset','8','-still-picture','1','-f','avif',str(tmp)]
+   cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),'-frames:v','1','-vf',vf,'-c:v','libsvtav1','-crf','34' if sz=='lg' else '36','-preset','8','-still-picture','1','-f','avif',str(tmp)]
   elif fmt_norm=='webp':
-   cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),
-    '-frames:v','1','-vf',vf,'-c:v','libwebp','-quality','75' if sz=='lg' else '64','-compression_level','4','-f','webp',str(tmp)]
+   cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),'-frames:v','1','-vf',vf,'-c:v','libwebp','-quality','75' if sz=='lg' else '64','-compression_level','4','-f','webp',str(tmp)]
   else:
-   cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),
-    '-frames:v','1','-vf',vf,'-q:v',qv,'-f','image2','-vcodec','mjpeg',str(tmp)]
-  subprocess.run(cmd,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=30)
-  if tmp.stat().st_size<=0:raise ValueError('Empty thumb')
-  os.replace(tmp,dest);_chmod_group(dest)
-  return dest
- except (OSError,ValueError,subprocess.SubprocessError):
-  return None
- finally:
-  if tmp:tmp.unlink(missing_ok=True)
+   cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),'-frames:v','1','-vf',vf,'-q:v',qv,'-f','image2','-vcodec','mjpeg',str(tmp)]
+  with FFMPEG_SLOTS:
+   subprocess.run(cmd,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=30)
+  return tmp.is_file() and tmp.stat().st_size>0
+ try:return _MEDIA_SF.do(f'thumb:{dest.name}',dest,_produce,lock_dir=dest.parent,mode=0o640)
+ except (OSError,ValueError,subprocess.SubprocessError):return None
 
-def make_preview(data,r):
+def make_preview(data,r,db=None):
  source=path(data,r['id']);dest=preview_path(data,r);tmp=None
  try:
   if shutil.disk_usage(data).free<3*1024**3+source.stat().st_size:raise OSError('Preview storage low')
   with tempfile.NamedTemporaryFile(dir=dest.parent,suffix='.part',delete=False) as f:tmp=Path(f.name)
-  subprocess.run(['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-threads','4','-i',str(source),
-   '-map','0:v:0','-map','0:a:0?','-map_metadata','-1','-filter_threads','2','-vf',
-   "scale=w='if(gte(iw,ih),min(iw,640),min(iw,360))':h='if(gte(iw,ih),min(ih,360),min(ih,640))':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
-   '-c:v','libx264','-preset','veryfast','-crf','31','-maxrate','380k','-bufsize','760k',
-   '-threads','4','-pix_fmt','yuv420p','-force_key_frames','expr:gte(t,n_forced*2)',
-   '-c:a','aac','-b:a','48k','-movflags','+faststart','-f','mp4',str(tmp)],
-   check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=900)
+  with FFMPEG_SLOTS:
+   subprocess.run(['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-threads','4','-i',str(source),
+    '-map','0:v:0','-map','0:a:0?','-map_metadata','-1','-filter_threads','2','-vf',
+    "scale=w='if(gte(iw,ih),min(iw,640),min(iw,360))':h='if(gte(iw,ih),min(ih,360),min(ih,640))':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+    '-c:v','libx264','-preset','veryfast','-crf','31','-maxrate','380k','-bufsize','760k',
+    '-threads','4','-pix_fmt','yuv420p','-force_key_frames','expr:gte(t,n_forced*2)',
+    '-c:a','aac','-b:a','48k','-movflags','+faststart','-f','mp4',str(tmp)],
+    check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=900)
   with tmp.open('rb') as f:
    if not video_file(f,tmp.stat().st_size):raise ValueError('Invalid preview')
   # Already-small originals should never become larger just for previewing.
@@ -296,10 +281,8 @@ def make_preview(data,r):
   os.replace(tmp,dest);_chmod_group(dest)
   dest.with_suffix('.failed').unlink(missing_ok=True)
   # Pre-warm poster (JPEG + WebP + AVIF) and 6-frame storyboard strip in background so first visitor hits disk cache.
-  make_thumb(data,r,'sm','jpg')
-  make_thumb(data,r,'sm','webp')
-  make_thumb(data,r,'sm','avif')
-  make_strip(data,r)
+  make_thumb(data,r,'sm','jpg');make_thumb(data,r,'sm','webp');make_thumb(data,r,'sm','avif');make_strip(data,r)
+  db_runtime.clear_gcs_synced(data,r['id'],db=db)
   GCS_SYNC_WAKE.set()
  except (OSError,ValueError,subprocess.SubprocessError) as e:
   dest.with_suffix('.failed').touch()
@@ -308,7 +291,7 @@ def make_preview(data,r):
   if tmp:tmp.unlink(missing_ok=True)
 
 def run_preview_once(data,db):
- with db() as c:
+ with db_runtime.ro_ctx(data,db) as c:
   rows=c.execute("SELECT id,media_sha,precision,seconds FROM jobs WHERE state='done' AND media_sha IS NOT NULL AND COALESCE(precision,'quantized')!='image-bf16' ORDER BY created DESC,rowid").fetchall()
  for r in rows:
   if not ready(data,r):continue
@@ -317,7 +300,7 @@ def run_preview_once(data,db):
   with _PREVIEW_LOCK:
    if r['id'] in _PREVIEW_ACTIVE:continue
    _PREVIEW_ACTIVE.add(r['id'])
-  try:make_preview(data,r)
+  try:make_preview(data,r,db=db)
   finally:
    with _PREVIEW_LOCK:_PREVIEW_ACTIVE.discard(r['id'])
   return True
@@ -333,11 +316,12 @@ def run_preview_once(data,db):
    if not thumb_path(data,r,'sm','webp').is_file() and make_thumb(data,r,'sm','webp') is not None:did=True
    if not thumb_path(data,r,'sm','avif').is_file() and make_thumb(data,r,'sm','avif') is not None:did=True
    if not strip_path(data,r).is_file() and make_strip(data,r) is not None:did=True
+   if did:db_runtime.clear_gcs_synced(data,r['id'],db=db);GCS_SYNC_WAKE.set()
   finally:
    with _PREVIEW_LOCK:_PREVIEW_ACTIVE.discard(r['id'])
   if did:return True
  # Backfill sm + lg (JPEG + WebP + AVIF) thumbnails for completed images so lightbox opens never block on ffmpeg.
- with db() as c:
+ with db_runtime.ro_ctx(data,db) as c:
   irows=c.execute("SELECT id,media_sha,precision,seconds FROM jobs WHERE state='done' AND media_sha IS NOT NULL AND precision='image-bf16' ORDER BY created DESC,rowid").fetchall()
  for r in irows:
   if not ready(data,r):continue
@@ -350,6 +334,7 @@ def run_preview_once(data,db):
    for sz in ('sm','lg'):
     for fmt in ('jpg','webp','avif'):
      if not thumb_path(data,r,sz,fmt).is_file() and make_thumb(data,r,sz,fmt) is not None:did=True
+   if did:db_runtime.clear_gcs_synced(data,r['id'],db=db);GCS_SYNC_WAKE.set()
   finally:
    with _PREVIEW_LOCK:_PREVIEW_ACTIVE.discard(r['id'])
   if did:return True
@@ -467,7 +452,7 @@ def put(h,jid,data,db,worker,fail):
     if row['media_sha']!=got:fail(409,'这个任务已经同步了不同内容，请保留 Drive 原件')
    else:
     dst_put=path(data,jid,is_image);os.replace(tmp,dst_put);_chmod_group(dst_put)
-    c.execute('UPDATE jobs SET media_sha=? WHERE id=?',(got,jid))
+    c.execute('UPDATE jobs SET media_sha=?,gcs_synced_at=NULL WHERE id=?',(got,jid))
     PREVIEW_WAKE.set();GCS_SYNC_WAKE.set()
   return h.send(200,{'ok':True,'bytes':n,'sha256':got})
  finally:
@@ -527,7 +512,7 @@ def ensure_local(data,r,keys=None):
 
 def run_gcs_sync_once(data,db,keys=None):
  if not gcs_store.enabled(keys):return False
- with db() as c:
+ with db_runtime.ro_ctx(data,db) as c:
   # 1) Pull H3 GPU direct-to-GCS deliveries once so media_sha, preview, thumb, and strip are generated.
   raw_gcs=c.execute("SELECT id,result,state,precision,seconds,media_sha FROM jobs WHERE state='done' AND media_sha IS NULL AND result LIKE 'gcs://%' ORDER BY created DESC LIMIT 4").fetchall()
  for r in raw_gcs:
@@ -548,9 +533,13 @@ def run_gcs_sync_once(data,db,keys=None):
   except Exception as e:
    dst.unlink(missing_ok=True)
    print('gcs ingest failed job=%s type=%s'%(r['id'],type(e).__name__),flush=True)
- with db() as c:
-  rows=c.execute("SELECT id,media_sha,precision,result,state,seconds FROM jobs WHERE state='done' AND media_sha IS NOT NULL ORDER BY created DESC,rowid").fetchall()
+ cur_key,next_cur,rows=db_runtime.gcs_unsynced_fetch(data,db,limit=20)
+ if not rows:
+  db_runtime.gcs_cursor_set(cur_key,'');return False
+ synced_ids=[]
  for r in rows:
+  next_cur=r['id']
+  if not r['media_sha']:continue
   is_img=image_job(r)
   items=[(path(data,r['id'],is_img),media_object(r['id'],is_img),'image/png' if is_img else 'video/mp4')]
   if not is_img:
@@ -558,16 +547,24 @@ def run_gcs_sync_once(data,db,keys=None):
    st=strip_path(data,r);items.append((st,'previews/'+st.name,'image/jpeg'))
   for sz in ('sm','lg'):
    tb=thumb_path(data,r,sz);items.append((tb,'previews/'+tb.name,'image/jpeg'))
-  for fp,obj,ctype in items:
-   if not fp.is_file() or gcs_ready(data,obj,keys):continue
+  pending=[(fp,obj,ctype) for fp,obj,ctype in items if fp.is_file() and not gcs_ready(data,obj,keys)]
+  if not pending:
+   if any(gcs_ready(data,obj,keys) for _,obj,_ in items):synced_ids.append(r['id'])
+   continue
+  for fp,obj,ctype in pending:
    try:
     gcs_store.upload_file(fp,obj,content_type=ctype,keys=keys)
     _mark_synced(data,obj)
-    return True
    except Exception as e:
+    db_runtime.gcs_mark_synced(db,synced_ids);db_runtime.gcs_cursor_set(cur_key,next_cur)
     print('gcs upload failed obj=%s type=%s'%(obj,type(e).__name__),flush=True)
     return False
- return False
+  synced_ids.append(r['id'])
+  db_runtime.gcs_mark_synced(db,synced_ids);db_runtime.gcs_cursor_set(cur_key,next_cur)
+  return True
+ db_runtime.gcs_mark_synced(db,synced_ids)
+ db_runtime.gcs_cursor_set(cur_key,next_cur if len(rows)==20 else '')
+ return bool(synced_ids) and len(rows)==20
 
 def evict_local_cache(data,db,keys=None,max_bytes=None):
  """Keep local media+previews hot cache bounded when GCS backup is active; never evict unsynced or active-job files."""
@@ -585,7 +582,7 @@ def evict_local_cache(data,db,keys=None,max_bytes=None):
    total+=st.st_size
    files.append((max(st.st_atime,st.st_mtime),st.st_size,f'{sub}/{fp.name}',fp))
  if total<=cap:return 0
- with db() as c:
+ with db_runtime.ro_ctx(data,db) as c:
   active={hashlib.sha256(r['id'].encode()).hexdigest() for r in c.execute("SELECT id FROM jobs WHERE state IN ('planning','queued','running')")}
  target=int(cap*0.9);evicted=0
  for _,sz,obj,fp in sorted(files,key=lambda x:x[0]):
@@ -773,7 +770,9 @@ def serve_thumb(h,jid,data,db,fail,watch_ok=False,size='sm',ver='',keys=None):
    if gcs_ready(data,tb_obj,keys):
     if _serve_gcs(h,tb_obj,keys=keys,cc=cc):return
     gcs_store.download_to(tb_obj,target,keys=keys)
-  if not target.is_file():target=make_thumb(data,r,sz,'jpg')
+  if not target.is_file():
+   target=make_thumb(data,r,sz,'jpg')
+   if target is not None and gcs_store.enabled(keys):db_runtime.clear_gcs_synced(data,jid)
   if target is None:
    if image_job(r):
     target=path(data,jid,True);ctype='image/png'
@@ -806,7 +805,9 @@ def serve_strip(h,jid,data,db,fail,watch_ok=False,ver='',keys=None):
   if gcs_ready(data,st_obj,keys):
    if _serve_gcs(h,st_obj,keys=keys,cc=cc):return
    gcs_store.download_to(st_obj,target,keys=keys)
- if not target.is_file():target=make_strip(data,r)
+ if not target.is_file():
+  target=make_strip(data,r)
+  if target is not None and gcs_store.enabled(keys):db_runtime.clear_gcs_synced(data,jid)
  if target is None:fail(404,'关键帧速览尚未就绪')
  if gcs_store.enabled(keys):GCS_SYNC_WAKE.set()
  if _serve_local_accel(h,data,target,'image/jpeg',etag,cc):return

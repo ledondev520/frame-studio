@@ -4,6 +4,7 @@ import json
 import os
 import re
 
+import fleet
 import media
 
 _DEFAULT_STATE_PAGE_SIZE = 24
@@ -170,7 +171,7 @@ def load_topics_slim(c, visitor, active_topic_id, srv):
     return out, pinned_ids
 
 
-def _fetch_pinned_rows(c, visitor, ids, exclude_ids, srv):
+def _fetch_pinned_rows(c, visitor, ids, exclude_ids, srv, fleet_ctx=None, now_ts=None):
     want = [jid for jid in ids if jid and jid not in exclude_ids][:96]
     if not want:
         return []
@@ -181,10 +182,10 @@ def _fetch_pinned_rows(c, visitor, ids, exclude_ids, srv):
         f'SELECT rowid, * FROM jobs WHERE id IN ({ph}){vis_sql}',
         (*want, *vis_args),
     ).fetchall()
-    return [srv.jobrow(r, c=c, slim=True) for r in rows]
+    return [srv.jobrow(r, c=c, slim=True, fleet_ctx=fleet_ctx, now_ts=now_ts) for r in rows]
 
 
-def state_fingerprint(c, visitor, page_size, active_topic_id, srv):
+def state_fingerprint(c, visitor, page_size, active_topic_id, srv, fleet_ctx=None, now_ts=None):
     if visitor is None:
         jstat = tuple(c.execute(
             """SELECT COUNT(*), COALESCE(MAX(updated),0), COALESCE(SUM(COALESCE(updated,0)),0),
@@ -215,7 +216,7 @@ def state_fingerprint(c, visitor, page_size, active_topic_id, srv):
         (visitor, visitor),
     ).fetchone())
     wr = c.execute('SELECT gpu, seen FROM workers ORDER BY seen DESC LIMIT 1').fetchone()
-    w_stat = srv.worker_status(wr, c)
+    w_stat = srv.worker_status(wr, c, fleet_ctx=fleet_ctx, now_ts=now_ts)
     o_modes = srv.online_modes(c)
     f_stat = srv.flow_state(c, public=bool(visitor))
     fs_mtimes = (_dir_mtime_ns(srv.DATA / 'media'), _dir_mtime_ns(srv.DATA / 'previews'))
@@ -243,6 +244,8 @@ def handle_state(h, qs, cookie_attr, srv):
     page_size = _clamp_int((qs.get('page_size') or [_DEFAULT_STATE_PAGE_SIZE])[0], _DEFAULT_STATE_PAGE_SIZE, 4, _MAX_PAGE_SIZE)
     active_topic = srv.s((qs.get('active_topic') or [''])[0], 80)
     with srv.ro_db() as c:
+        t = srv.now()
+        fleet_ctx = fleet.state_context(c, t)
         try:
             visitor = h.visitor(c)
         except srv.Problem:
@@ -264,17 +267,17 @@ def handle_state(h, qs, cookie_attr, srv):
                     'page_size': page_size,
                     'topics': [],
                     'draft': None,
-                    'worker': srv.worker_status(wr, c),
+                    'worker': srv.worker_status(wr, c, fleet_ctx=fleet_ctx, now_ts=t),
                     'online_modes': srv.online_modes(c),
                     'flow': srv.flow_state(c, public=True),
-                    'now': srv.now(),
+                    'now': t,
                 },
                 hdr={'Set-Cookie': f'h3_vid={tok}; Max-Age=15552000' + cookie_attr},
             )
 
-        active_cnt, fp_etag, w_stat, o_modes, f_stat = state_fingerprint(c, visitor, page_size, active_topic, srv)
+        active_cnt, fp_etag, w_stat, o_modes, f_stat = state_fingerprint(c, visitor, page_size, active_topic, srv, fleet_ctx=fleet_ctx, now_ts=t)
         if active_cnt == 0 and req_etag and req_etag == fp_etag:
-            return h.send(200, {'unchanged': True, 'etag': fp_etag, 'now': srv.now()})
+            return h.send(200, {'unchanged': True, 'etag': fp_etag, 'now': t})
 
         counts, totals, arch_cnt = job_counts(c, visitor)
         vis_where = '' if visitor is None else 'visitor=? AND '
@@ -298,21 +301,21 @@ def handle_state(h, qs, cookie_attr, srv):
                     seen_ids.add(r['id'])
                     extra_rows.append(r)
         # Include freshly failed jobs (last 3 min) so live failure toast triggers without fetching full failed history
-        recent_cut = srv.now() - 180
+        recent_cut = t - 180
         recent_fails = c.execute(
             f"SELECT rowid, * FROM jobs WHERE {vis_where}COALESCE(archived,0)=0 AND state IN ('failed','cancelled') AND updated>=? ORDER BY updated DESC LIMIT 4",
             (*vis_args, recent_cut),
         ).fetchall()
-        recent_fail_list = [srv.jobrow(r, c=c, slim=True) for r in recent_fails if r['id'] not in seen_ids]
+        recent_fail_list = [srv.jobrow(r, c=c, slim=True, fleet_ctx=fleet_ctx, now_ts=t) for r in recent_fails if r['id'] not in seen_ids]
 
         full_ids = {r['id'] for r in (*vrows[:1], *irows[:1])}
         rows = sorted([*vrows, *irows, *extra_rows], key=lambda r: (r['created'] or 0, r['rowid']), reverse=True)
         jlist = [
-            srv.jobrow(r, c=c, slim=not (r['id'] in full_ids or r['state'] in ('planning', 'queued', 'running')))
+            srv.jobrow(r, c=c, slim=not (r['id'] in full_ids or r['state'] in ('planning', 'queued', 'running')), fleet_ctx=fleet_ctx, now_ts=t)
             for r in rows
         ]
         topics_list, pinned_ids = load_topics_slim(c, visitor, active_topic, srv)
-        pinned_jobs = _fetch_pinned_rows(c, visitor, pinned_ids, seen_ids, srv)
+        pinned_jobs = _fetch_pinned_rows(c, visitor, pinned_ids, seen_ids, srv, fleet_ctx=fleet_ctx, now_ts=t)
         dr = c.execute('SELECT data FROM drafts WHERE id=1').fetchone() if visitor is None else None
         out = {
             'role': 'guest' if visitor else 'owner',
@@ -329,7 +332,7 @@ def handle_state(h, qs, cookie_attr, srv):
             'worker': w_stat,
             'online_modes': o_modes,
             'flow': f_stat,
-            'now': srv.now(),
+            'now': t,
         }
     if active_cnt == 0:
         etag = fp_etag
@@ -353,7 +356,9 @@ def handle_jobs_query(h, qs, srv):
             vis_sql = '' if visitor is None else ' AND visitor=?'
             vis_args = () if visitor is None else (visitor,)
             rows = c.execute(f'SELECT rowid, * FROM jobs WHERE id IN ({ph}){vis_sql}', (*jids, *vis_args)).fetchall()
-            return h.send(200, {'jobs': [srv.jobrow(r, c=c, slim=True) for r in rows]})
+            t = srv.now()
+            fctx = fleet.state_context(c, t) if any(r['state'] in ('planning', 'queued', 'running') for r in rows) else None
+            return h.send(200, {'jobs': [srv.jobrow(r, c=c, slim=True, fleet_ctx=fctx, now_ts=t) for r in rows]})
 
         kind = (qs.get('kind') or ['video'])[0]
         if kind not in ('video', 'image', 'all'):
@@ -415,8 +420,10 @@ def handle_jobs_query(h, qs, srv):
             f'SELECT rowid, * FROM jobs WHERE {base_where} AND {flt_clause} ORDER BY created DESC, rowid DESC LIMIT ? OFFSET ?',
             (*base_params, page_size, offset),
         ).fetchall()
+        t = srv.now()
+        fctx = fleet.state_context(c, t) if any(r['state'] in ('planning', 'queued', 'running') for r in rows) else None
         items = [
-            srv.jobrow(r, c=c, slim=not (r['state'] in ('planning', 'queued', 'running')))
+            srv.jobrow(r, c=c, slim=not (r['state'] in ('planning', 'queued', 'running')), fleet_ctx=fctx, now_ts=t)
             for r in rows
         ]
         if flt == 'ready':
@@ -446,5 +453,7 @@ def handle_topic_get(h, tid, srv):
             srv.fail(404, '没有此主题')
         obj = json.loads(r['data'])
         pinned_ids = topic_job_ids(obj)
-        pinned_jobs = _fetch_pinned_rows(c, visitor, pinned_ids, set(), srv)
+        t = srv.now()
+        fctx = fleet.state_context(c, t) if pinned_ids else None
+        pinned_jobs = _fetch_pinned_rows(c, visitor, pinned_ids, set(), srv, fleet_ctx=fctx, now_ts=t)
     return h.send(200, {'topic': obj, 'pinned_jobs': pinned_jobs})

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import shutil
+import socket
 import threading
+import db_runtime
 import gcs_store
 import media
 import refs
@@ -12,6 +14,7 @@ import sampling
 import preparation
 import shot_tasks, fleet, shot_relay, usage_ledger, openai_tools, packager, refine, studio_routes, studio_query, storyboard
 import base64, contextlib, hashlib, hmac, json, os, re, secrets, sqlite3, sys, time, uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,72 +38,17 @@ MAX_IP_TOPICS=360
 def key(n):return (KEYS/n).read_text().strip()
 def now():return int(time.time())
 def pack(x):return json.dumps(x,ensure_ascii=False,separators=(",",":"))
-def _watch_secret():
- p=DATA/"watch.key"
- if not p.is_file():
-  DATA.mkdir(parents=True,exist_ok=True)
-  tmp=p.with_suffix(".tmp");fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
-  try:os.write(fd,secrets.token_bytes(32))
-  finally:os.close(fd)
-  tmp.replace(p)
- return p.read_bytes()
-def watch_token(jid):return hmac.new(_watch_secret(),("watch:"+jid).encode(),hashlib.sha256).hexdigest()[:32]
-def valid_watch(jid,tok):return isinstance(jid,str) and isinstance(tok,str) and bool(re.fullmatch(r"[a-f0-9]{32}",tok)) and hmac.compare_digest(watch_token(jid),tok)
-def _tune_conn(c,ro=False):
- c.execute("PRAGMA busy_timeout=25000")
- c.execute("PRAGMA temp_store=MEMORY")
- c.execute("PRAGMA cache_size=-16000")
- c.execute("PRAGMA mmap_size=67108864")
- if ro:c.execute("PRAGMA query_only=ON")
- else:c.execute("PRAGMA synchronous=NORMAL")
-@contextlib.contextmanager
-def db():
- c=sqlite3.connect(DATA/"studio.sqlite",timeout=25,isolation_level=None);c.row_factory=sqlite3.Row
- _tune_conn(c,ro=False)
- try:
-  c.execute("BEGIN IMMEDIATE");yield c;c.commit()
- except: c.rollback();raise
- finally:c.close()
-_RO_LOCAL=threading.local()
-def _close_ro_cached():
- cached=getattr(_RO_LOCAL,'conn',None)
- if cached is not None:
-  try:cached[1].close()
-  except Exception:pass
-  _RO_LOCAL.conn=None
-@contextlib.contextmanager
-def ro_db():
- dbp=DATA/"studio.sqlite"
- try:st=os.stat(dbp);sig=(str(dbp),st.st_dev,st.st_ino)
- except OSError:sig=(str(dbp),0,0)
- cached=getattr(_RO_LOCAL,'conn',None)
- if cached is not None and cached[0]==sig:
-  c=cached[1]
- else:
-  _close_ro_cached()
-  c=sqlite3.connect(dbp,timeout=25,isolation_level=None);c.row_factory=sqlite3.Row
-  _tune_conn(c,ro=True)
-  if sig[2]:_RO_LOCAL.conn=(sig,c)
- try:
-  try:c.execute("BEGIN")
-  except sqlite3.Error:
-   _close_ro_cached()
-   c=sqlite3.connect(dbp,timeout=25,isolation_level=None);c.row_factory=sqlite3.Row
-   _tune_conn(c,ro=True)
-   if sig[2]:_RO_LOCAL.conn=(sig,c)
-   c.execute("BEGIN")
-  yield c
- finally:
-  try:
-   if c.in_transaction:c.rollback()
-  except sqlite3.Error:
-   _close_ro_cached()
-  if not sig[2]:
-   try:c.close()
-   except Exception:pass
+def _watch_secret():return db_runtime.watch_secret(DATA)
+def watch_token(jid):return db_runtime.watch_token(DATA,jid)
+def valid_watch(jid,tok):return db_runtime.valid_watch(DATA,jid,tok)
+def _db_path():return DATA/"studio.sqlite"
+def db():return db_runtime.rw_db(_db_path(),timeout=25.0)
+_orig_db=db
+def ro_db():return db_runtime.ro_db(_db_path(),timeout=25.0,snapshot=True)
+def _read_db():return ro_db() if db is _orig_db else db()
 def setup():
- DATA.mkdir(parents=True,exist_ok=True);media.initialize(DATA);_watch_secret()
- with sqlite3.connect(DATA/"studio.sqlite") as c:
+ DATA.mkdir(parents=True,exist_ok=True);media.initialize(DATA);_watch_secret();db_runtime.invalidate_path(_db_path())
+ with sqlite3.connect(_db_path()) as c:
   c.execute("PRAGMA journal_mode=WAL");checkpoints.setup(c)
   c.executescript("""CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, request TEXT UNIQUE, prompt TEXT, shots TEXT, seconds INTEGER, state TEXT, progress INTEGER, message TEXT, created INTEGER, updated INTEGER, wid TEXT, gpu TEXT, lease TEXT, deadline INTEGER, tries INTEGER DEFAULT 0, result TEXT);
   CREATE TABLE IF NOT EXISTS worker_modes(id TEXT PRIMARY KEY,precision TEXT NOT NULL);
@@ -131,6 +79,7 @@ def setup():
   cols={r[1] for r in c.execute('PRAGMA table_info(jobs)')}
   if 'total_seconds' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN total_seconds INTEGER')
   if 'queue_at' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN queue_at INTEGER')
+  if 'gcs_synced_at' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN gcs_synced_at REAL')
   if 'archived' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
   for k in ('visitor','parent','brief','media_sha','quality','route','director_model','audio_mode','precision','aspect','renderer','engine','note','frame','refs','slug'):
    if k not in cols:c.execute('ALTER TABLE jobs ADD COLUMN '+k+' TEXT')
@@ -141,6 +90,9 @@ def setup():
   c.execute('CREATE INDEX IF NOT EXISTS jobs_created_desc ON jobs(created DESC)')
   c.execute('CREATE INDEX IF NOT EXISTS jobs_arch_created ON jobs(archived,created DESC)')
   c.execute('CREATE INDEX IF NOT EXISTS jobs_arch_prec_created ON jobs(archived,precision,created DESC)')
+  c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_claim_ready ON jobs(renderer,precision,queue_at,created,id) WHERE state='queued'")
+  c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_h3_queued ON jobs(created,id) WHERE state='queued' AND renderer='h3'")
+  c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_gcs_unsynced ON jobs(id) WHERE state='done' AND gcs_synced_at IS NULL")
   c.execute('PRAGMA synchronous=NORMAL')
   c.execute('ANALYZE')
   # The GPU image path is gone: unfinished image jobs from it are rendered by Flow now.
@@ -149,8 +101,11 @@ def setup():
   refs.purge(DATA,days=refs.RETENTION_DAYS,keep=_active_refs(c))
   checkpoints.purge(c,DATA,days=3)
   c.commit()
+  try:c.execute('PRAGMA optimize')
+  except sqlite3.OperationalError:pass
   try:c.execute('PRAGMA wal_checkpoint(TRUNCATE)')
   except sqlite3.OperationalError:pass
+ db_runtime.invalidate_path(_db_path())
 VIDEO_ENGINES=('auto','flow','api','h3')
 IMAGE_ENGINES=('auto','flow','gemini','openai')
 FLOW_IMAGE_ASPECTS=('1:1','4:3','3:4','16:9','9:16')
@@ -196,7 +151,8 @@ def flow_state(c,public=False):
 def flow_health():
  # Internal only (/api/health): never raises, so it cannot fail a deploy health check.
  try:
-  with sqlite3.connect(f'file:{DATA/"studio.sqlite"}?mode=ro',uri=True,timeout=2) as c:
+  if not _db_path().is_file():return 'unknown'
+  with ro_db() as c:
    r=c.execute('SELECT seen,auth FROM flow_status WHERE id=1').fetchone()
   return 'off' if not r else 'offline' if now()-r[0]>=120 else 'ok' if r[1] else 'signed-out'
  except Exception:return 'unknown'
@@ -253,7 +209,8 @@ def _public_shots(raw_shots,is_image,slim=False):
    d={k:v for k,v in sh.items() if k!='prompt_guides' and (is_image or k!='h3_prompt')}
    out.append(d)
  return out,was_slim
-def jobrow(r,internal=False,c=None,slim=False):
+def jobrow(r,internal=False,c=None,slim=False,fleet_ctx=None,now_ts=None):
+ t=now() if now_ts is None else now_ts
  x={k:r[k] for k in ('id','prompt','seconds','state','progress','message','created','updated','gpu')}
  x['precision']=r['precision'] or 'quantized'
  x['kind']='image' if x['precision']=='image-bf16' else 'video';x['aspect']=r['aspect'] or 'landscape'
@@ -286,10 +243,12 @@ def jobrow(r,internal=False,c=None,slim=False):
   x['download_name']=media.download_name(r)
  if not internal and c is not None and x['renderer']=='h3':
   if r['state'] in ('planning','queued','running'):
-   x['preparation']=preparation.visible(c,now(),x['precision'],r['wid'].partition('/')[0] if r['state']=='running' and r['wid'] else None)
-  x['recovering']=(r['state']=='queued' and (r['tries'] or 0)>0) or (r['state']=='running' and now()-(r['updated'] or now())>fleet.FRESH)
+   dev=r['wid'].partition('/')[0] if r['state']=='running' and r['wid'] else None
+   if fleet_ctx is not None and dev is None:x['preparation']=[p for p in fleet_ctx['prep'] if p['mode']==x['precision']]
+   else:x['preparation']=preparation.visible(c,t,x['precision'],dev)
+  x['recovering']=(r['state']=='queued' and (r['tries'] or 0)>0) or (r['state']=='running' and t-(r['updated'] or t)>fleet.FRESH)
   if r['state']=='running':
-   x['sampling']=sampling.visible(c,r,now())
+   x['sampling']=sampling.visible(c,r,t)
    if x['recovering']:x['message']='任务回报中断，正在检查 GPU；确认失联后自动重新调度'
  if internal:
   x['checkpoint_spec']=checkpoints.spec(r)
@@ -299,13 +258,15 @@ def jobrow(r,internal=False,c=None,slim=False):
   if r['route'] in director.ROUTES:x['prompt']+='。镜头指导：'+director.ROUTES[r['route']]
 
  if c is not None and r['state']=='queued' and x['renderer']=='h3':
-  t=now();x['queue_position']=fleet.queue_position(c,r,t)
-  x['message']=fleet.wait_message(c,r['precision'] or 'quantized',t,r) or x['message']
+  pos=fleet_ctx['positions'].get(r['id'],1) if fleet_ctx is not None else fleet.queue_position(c,r,t)
+  x['queue_position']=pos
+  x['message']=fleet.wait_message(c,r['precision'] or 'quantized',t,r,pos=pos,ctx=fleet_ctx) or x['message']
   if x.get('recovering'):x['message']='GPU 断线，自动恢复中 · '+x['message']
  return x
-def worker_status(wr,c=None):
- out={'online':bool(wr and now()-wr['seen']<100),'gpu':wr['gpu'] if wr else None,'seen':wr['seen'] if wr else None}
- if c is not None:out.update(fleet.cluster_summary(c,now()))
+def worker_status(wr,c=None,fleet_ctx=None,now_ts=None):
+ t=now() if now_ts is None else now_ts
+ out={'online':bool(wr and t-wr['seen']<100),'gpu':wr['gpu'] if wr else None,'seen':wr['seen'] if wr else None}
+ if c is not None:out.update(fleet.cluster_summary(c,t,ctx=fleet_ctx))
  return out
 def load_topics(c,visitor):
  rows=c.execute("SELECT data FROM topics WHERE (? IS NULL AND visitor IS NULL) OR visitor=? ORDER BY updated DESC LIMIT 40",(visitor,visitor)).fetchall()
@@ -418,7 +379,7 @@ def run_slugger():
   slug_wake.wait(20);slug_wake.clear()
 def run_planner(images=False):
  while True:
-  with db() as c:
+  with _read_db() as c:
    with _plan_lock:busy=tuple(_plan_active)
    r=None
    for cand in c.execute("SELECT id,visitor,client_ip,user_id,brief,prompt,seconds,precision,quality,audio_mode,aspect,renderer,engine,frame,refs FROM jobs WHERE state='planning' AND (COALESCE(precision,'quantized')='image-bf16')=? ORDER BY created,rowid LIMIT 16",(images,)):
@@ -458,6 +419,7 @@ def run_planner(images=False):
     with db() as c:
      c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route=?,director_model=?,slug=COALESCE(NULLIF(slug,''),?),aspect=CASE WHEN aspect='auto' AND ? IS NOT NULL THEN ? ELSE aspect END,state='queued',updated=?,message=? WHERE id=? AND state='planning'",(pack(result['shots']),qual,result['route'],result['model'],plan_slug,plan_aspect,plan_aspect,now(),'创作描述已完成，等待 '+wait_target,r['id']))
      usage_ledger.record(c,action='plan_image' if images else 'plan_video',job_id=r['id'],visitor=r['visitor'],client_ip=r['client_ip'],user_id=r['user_id'],elapsed_ms=int((time.monotonic()-start)*1000),ttft_ms=int(first*1000) if first is not None else 0,**u_meta)
+    if r['renderer']=='flow' or images:db_runtime.notify_wake(DATA,'flow')
     if not plan_slug:slug_wake.set()
     print('director model=%s first_s=%s total_s=%.3f shots=%d'%(result['model'],first,time.monotonic()-start,len(result['shots'])),flush=True)
    except Exception as e:
@@ -471,7 +433,7 @@ def run_planner(images=False):
       fb_shots=[{'prompt':r['brief'] or r['prompt'],'h3_prompt':r['prompt'],'width':w,'height':h,'seconds':0}]
       fb_note='提示词扩写遇限流，已直接使用原画面描述生成'
       with db() as c:c.execute("UPDATE jobs SET shots=?,quality='standard',audio_mode='original',route='image',director_model='direct-fallback',state='queued',note=CASE WHEN COALESCE(note,'')='' THEN ? ELSE note||char(10)||? END,updated=?,message=? WHERE id=? AND state='planning'",(pack(fb_shots),fb_note,fb_note,now(),'已直连 '+wait_target+' 生成',r['id']))
-      slug_wake.set()
+      db_runtime.notify_wake(DATA,'flow');slug_wake.set()
      else:
       segs=director.flow_split(r['seconds']) if r['renderer']=='flow' else ([r['seconds']] if r['seconds']<=15 else director.flow_split(r['seconds']))
       fb_shots=[{'prompt':r['prompt'],'h3_prompt':r['prompt'],'seconds':sec} for sec in segs]
@@ -485,6 +447,7 @@ def run_planner(images=False):
       qual='hd' if r['precision']=='bf16' else (r['quality'] or 'hd_fast')
       fb_note='分镜扩写遇限流，已直接使用原创意分段生成'
       with db() as c:c.execute("UPDATE jobs SET shots=?,quality=?,audio_mode=COALESCE(audio_mode,'auto'),route='story',director_model='direct-fallback',state='queued',note=CASE WHEN COALESCE(note,'')='' THEN ? ELSE note||char(10)||? END,updated=?,message=? WHERE id=? AND state='planning'",(pack(fb_shots),qual,fb_note,fb_note,now(),'已直连 '+wait_target+' 生成',r['id']))
+      if r['renderer']=='flow':db_runtime.notify_wake(DATA,'flow')
       slug_wake.set()
      print('director fallback-queued job=%s kind=%s code=%d total_s=%.3f msg=%s'%(r['id'],'image' if images else 'video',code,time.monotonic()-start,msg),flush=True)
     else:
@@ -556,11 +519,26 @@ class Handler(BaseHTTPRequestHandler):
   super().setup()
   try:self.connection.settimeout(65)
   except OSError:pass
+ def handle_one_request(self):
+  st=getattr(self.server,'_stopping',None)
+  if st is not None and st.is_set():self.close_connection=True;return
+  mark=getattr(self.server,'_mark_idle',None)
+  if mark:mark(self.connection,True)
+  try:super().handle_one_request()
+  finally:
+   if mark:mark(self.connection,False)
+ def parse_request(self):
+  mark=getattr(self.server,'_mark_idle',None)
+  if mark:mark(self.connection,False)
+  return super().parse_request()
  def log_message(self,*args):pass
  def send(self,code,obj,ctype='application/json; charset=utf-8',hdr=None):
   blob=obj if isinstance(obj,bytes) else pack(obj).encode()
+  st=getattr(self.server,'_stopping',None)
+  if st is not None and st.is_set():self.close_connection=True
   try:
    self.send_response(code);self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(blob)))
+   if self.close_connection:self.send_header('Connection','close')
    for k,v in {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':_CSP_HEADER,**(hdr or {})}.items():self.send_header(k,v)
    self.end_headers()
    if self.command!='HEAD': self.wfile.write(blob)
@@ -721,12 +699,24 @@ class Handler(BaseHTTPRequestHandler):
    return studio_routes.handle_stitch(self,d,cookie_attr,sys.modules[__name__])
   if p=='/api/refs/from-job' and self.command=='POST':
    return studio_routes.handle_ref_from_job(self,d,cookie_attr,sys.modules[__name__])
+  if p in ('/api/admin/me','/api/admin/usage','/api/admin/usage.csv') and self.command=='GET':
+   with ro_db() as c:
+    self.session(c)
+    if p=='/api/admin/me':return self.send(200,{'ok':True,'role':'owner'})
+    raw_days=(qs.get('days') or ['7'])[0];days=int(raw_days) if raw_days.isdigit() else 7
+    day_q=s((qs.get('day') or [''])[0],20) or None;actor_q=s((qs.get('actor') or [''])[0],120) or None
+    if p=='/api/admin/usage.csv':
+     blob=usage_ledger.export_csv(c,days=days,day=day_q,actor=actor_q)
+     fname=f'yingshi-usage-{day_q or (str(days)+"d" if days else "all")}.csv'
+     return self.send(200,blob,'text/csv; charset=utf-8',{'Content-Disposition':f'attachment; filename="{fname}"'})
+    out={**usage_ledger.summary(c,days=days,day=day_q,actor=actor_q),'flow':flow_state(c,public=False)}
+   return self.send(200,out)
   if studio_routes.handle_auth_admin(self,p,qs,d,cookie_attr,sys.modules[__name__]):
    return
   if p in ('/api/tts','/api/realtime/token','/api/voice/status','/api/interview/turn','/api/cockpit/notes'):
    handled=openai_tools.handle_json_http(self,p,d,db,fail,_throttle,valid_origin,MAX_IP_DIRECTOR,usage_ledger)
    if handled is not None:return handled
-  extra_hdr=None
+  extra_hdr=None;wake_flow=False
   with db() as c:
    watch_cancel=bool(p=='/api/cancel' and self.command=='POST' and valid_watch(s(d.get('id'),100),s(d.get('watch_token'),64) or qtoken))
    watch_ref=bool(p=='/api/refs/from-job' and self.command=='POST' and valid_watch(s(d.get('job_id'),100),s(d.get('watch_token'),64) or qtoken))
@@ -876,7 +866,7 @@ class Handler(BaseHTTPRequestHandler):
       wmsg='分镜已就绪，等待 ' + ('Gemini API' if engine=='api' else 'Flow' if rd=='flow' else 'H3 GPU')
       c.execute("UPDATE jobs SET state='queued',route='story',quality=COALESCE(quality,'hd_fast'),audio_mode=COALESCE(audio_mode,'auto'),shots=?,message=? WHERE id=?",(pack(custom_shots),wmsg,jid))
      r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
-    out={'job':jobrow(r,c=c)};plan_wake.set();slug_wake.set()
+    out={'job':jobrow(r,c=c)};wake_flow=(r['state']=='queued' and r['renderer']=='flow');plan_wake.set();slug_wake.set()
    elif p=='/api/jobs' and self.command=='POST':
     mode=precision(d)
     engine=d.get('engine') or 'auto'
@@ -905,13 +895,14 @@ class Handler(BaseHTTPRequestHandler):
      req_ip=self.headers.get('X-Real-IP') or self.client_address[0]
      job_slug=media.sanitize_slug(s(d.get('slug'),80)) or None
      c.execute("INSERT INTO jobs(id,visitor,client_ip,request,prompt,shots,seconds,state,progress,message,created,updated) VALUES(?,?,?,?,?,?,?,'queued',0,?,?,?)",(jid,visitor,req_ip,req,prompt,pack(shots),sec,'已保存，等待 '+('Gemini API' if engine=='api' else 'Flow' if rd=='flow' else 'GPU'),now(),now()));c.execute('UPDATE jobs SET parent=?,brief=?,quality=?,audio_mode=?,precision=?,renderer=?,engine=?,slug=? WHERE id=?',(parent,brief,quality,audio_mode,mode,rd,engine,job_slug,jid));r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
-    out={'job':jobrow(r,c=c)};slug_wake.set()
+    out={'job':jobrow(r,c=c)};wake_flow=(r['state']=='queued' and r['renderer']=='flow');slug_wake.set()
    elif p=='/api/cancel' and self.command=='POST':
     if not c.execute("UPDATE jobs SET state='cancelled',message='已取消',updated=? WHERE id=? AND state='queued' AND (? IS NULL OR visitor=?)",(now(),s(d.get('id'),100),visitor,visitor)).rowcount:fail(409,'仅可取消仍在队列的任务')
     out={'ok':True}
    elif p=='/api/logout' and self.command=='POST':
     c.execute('DELETE FROM sessions WHERE digest=?',(self.session(c),));out={'ok':True}
    else:fail(404,'无此接口')
+  if wake_flow:db_runtime.notify_wake(DATA,'flow')
   self.send(200,out,hdr=extra_hdr)
  def handle_req(self):
   try:self.dispatch()
@@ -927,6 +918,37 @@ class Handler(BaseHTTPRequestHandler):
 class StudioHTTPServer(ThreadingHTTPServer):
  daemon_threads=True
  request_queue_size=128
+ def __init__(self,*args,**kw):
+  super().__init__(*args,**kw)
+  self._workers=max(1,int(os.environ.get('H3_HTTP_WORKERS','64')))
+  self._pool=ThreadPoolExecutor(max_workers=self._workers,thread_name_prefix='http-w')
+  self._stopping=threading.Event()
+  self._idle_lock=threading.Lock()
+  self._idle_conns=set()
+ def _mark_idle(self,sock,idle):
+  with self._idle_lock:
+   if idle:self._idle_conns.add(sock)
+   else:self._idle_conns.discard(sock)
+ def _close_idle(self):
+  with self._idle_lock:
+   socks=list(self._idle_conns);self._idle_conns.clear()
+  for sock in socks:
+   try:sock.shutdown(socket.SHUT_RDWR)
+   except OSError:pass
+ def process_request(self,request,client_address):
+  pool=self._pool
+  if pool is None or self._stopping.is_set():self.shutdown_request(request);return
+  try:pool.submit(self.process_request_thread,request,client_address)
+  except RuntimeError:self.shutdown_request(request)
+ def shutdown(self):
+  self._stopping.set();self._close_idle();super().shutdown()
+ def server_close(self):
+  self._stopping.set();self._close_idle();super().server_close()
+  pool=getattr(self,'_pool',None)
+  if pool is not None:
+   self._pool=None
+   pool.shutdown(wait=True,cancel_futures=True)
+  db_runtime.close_thread_connections()
 if __name__=='__main__':
  import signal, imgapi
  imgapi.hold_keys()
@@ -938,6 +960,8 @@ if __name__=='__main__':
  threading.Thread(target=run_slugger,daemon=True).start()
  threading.Thread(target=run_maintenance,daemon=True).start()
  srv=StudioHTTPServer(('127.0.0.1',PORT),Handler)
- for sig in (signal.SIGTERM,signal.SIGINT):
-  signal.signal(sig,lambda *_:threading.Thread(target=srv.shutdown,daemon=True).start())
+ _shutting=[False]
+ def _stop(*_):
+  if not _shutting[0]:_shutting[0]=True;threading.Thread(target=srv.shutdown,daemon=True).start()
+ for sig in (signal.SIGTERM,signal.SIGINT):signal.signal(sig,_stop)
  srv.serve_forever();srv.server_close()

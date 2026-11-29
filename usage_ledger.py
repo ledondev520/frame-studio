@@ -209,8 +209,8 @@ def estimate_saved(provider, model, *, input_tokens=0, cached_input_tokens=0, im
     return round((c_in * (in_r - c_in_r)) / 1_000_000.0, 6)
 
 
-def cache_get(c, cache_key, now_ts=None):
-    """Return (parsed_response, est_saved_usd) if an unexpired prompt_cache entry exists."""
+def cache_peek(c, cache_key, now_ts=None):
+    """Read-only lookup: return (parsed_response, est_saved_usd) if an unexpired prompt_cache entry exists."""
     if not cache_key:
         return None
     t = int(time.time() if now_ts is None else now_ts)
@@ -224,8 +224,21 @@ def cache_get(c, cache_key, now_ts=None):
         obj = json.loads(row['response_json'])
     except ValueError:
         return None
-    c.execute('UPDATE prompt_cache SET hits=hits+1 WHERE cache_key=?', (cache_key,))
     return obj, float(row['est_saved_usd'] or 0.0)
+
+
+def cache_hit(c, cache_key):
+    if cache_key:
+        c.execute('UPDATE prompt_cache SET hits=hits+1 WHERE cache_key=?', (cache_key,))
+
+
+def cache_get(c, cache_key, now_ts=None):
+    """Return (parsed_response, est_saved_usd) if an unexpired prompt_cache entry exists."""
+    hit = cache_peek(c, cache_key, now_ts=now_ts)
+    if hit is None:
+        return None
+    cache_hit(c, cache_key)
+    return hit
 
 
 def cache_put(c, cache_key, action, obj, est_saved_usd=0.0, ttl=1200, now_ts=None):
@@ -540,6 +553,20 @@ def export_csv(c, days=7, day=None, actor=None):
             f"{float(r['cost_usd'] or 0.0):.6f}", f"{float(r['saved_usd'] or 0.0):.6f}", r['job_id'] or '',
         ])
     return ('\ufeff' + buf.getvalue()).encode('utf-8')
+
+
+def summary_readonly(db_path, days=7, day=None, actor=None):
+    """Run usage analytics on a read-only WAL connection so admin queries never block writers."""
+    import db_runtime
+    with db_runtime.ro_db(db_path, snapshot=True) as c:
+        return summary(c, days=days, day=day, actor=actor)
+
+
+def export_csv_readonly(db_path, days=7, day=None, actor=None):
+    """Export usage CSV on a read-only WAL connection so large exports never block writers."""
+    import db_runtime
+    with db_runtime.ro_db(db_path, snapshot=True) as c:
+        return export_csv(c, days=days, day=day, actor=actor)
 
 
 def pricing_guide():

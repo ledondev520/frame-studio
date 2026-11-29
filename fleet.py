@@ -79,36 +79,54 @@ def device_compatible_with_pending(c,dev,t):
     open_jobs=list(c.execute("select distinct j.* from jobs j join shot_tasks s on s.job_id=j.id and s.epoch=j.lease where j.state='running' and s.state='open'"))
     return any(_compatible(wr,j) for wr in workers for j in open_jobs)
 
+def queue_positions(c):
+    rows=c.execute("SELECT id,ROW_NUMBER() OVER (PARTITION BY COALESCE(precision,'quantized') ORDER BY created,id) FROM jobs WHERE state='queued' AND "+GPU).fetchall()
+    return {r[0]:r[1] for r in rows}
+
 def queue_position(c,job,t=None):
     if not job or job['state']!='queued':return None
     mode=job['precision'] or 'quantized'
     ids=[r[0] for r in c.execute("SELECT id FROM jobs WHERE state='queued' AND "+GPU+" AND COALESCE(precision,'quantized')=? ORDER BY created,id",(mode,))]
     return (ids.index(job['id'])+1) if job['id'] in ids else 1
 
-def cluster_summary(c,t):
+def state_context(c,t):
     workers=_live_workers(c,t)
-    running=c.execute("SELECT COUNT(*) FROM jobs WHERE "+GPU+" AND state='running'").fetchone()[0]
-    recovering=c.execute("SELECT COUNT(*) FROM jobs WHERE "+GPU+" AND state='running' AND updated<?",(t-FRESH,)).fetchone()[0]
-    queued=c.execute("SELECT COUNT(*) FROM jobs WHERE "+GPU+" AND state IN ('planning','queued')").fetchone()[0]
+    positions=queue_positions(c)
+    busy_ids={r[0] for r in c.execute("SELECT wid FROM jobs WHERE state='running' AND wid IS NOT NULL")}
+    busy_ids.update(r[0] for r in c.execute("SELECT s.helper FROM shot_tasks s JOIN jobs j ON j.id=s.job_id AND j.lease=s.epoch WHERE j.state='running' AND s.state='taken' AND s.deadline>=?",(t,)))
+    signals=list(c.execute('SELECT device,mode,stage FROM pool_signal WHERE until>?',(t,)))
+    return {'workers':workers,'positions':positions,'busy_ids':busy_ids,'signals':signals,'prep':preparation.visible(c,t)}
+
+def cluster_summary(c,t,ctx=None):
+    workers=ctx['workers'] if ctx is not None else _live_workers(c,t)
+    row=c.execute("SELECT SUM(CASE WHEN state='running' THEN 1 ELSE 0 END),SUM(CASE WHEN state='running' AND updated<? THEN 1 ELSE 0 END),SUM(CASE WHEN state IN ('planning','queued') THEN 1 ELSE 0 END) FROM jobs WHERE "+GPU+" AND state IN ('planning','queued','running')",(t-FRESH,)).fetchone()
+    running,recovering,queued=(int(v or 0) for v in row)
     live_devices={device(w) for w in workers}
-    signals=[r for r in c.execute('SELECT device,stage FROM pool_signal WHERE until>?',(t,)) if r['device'] not in live_devices]
+    raw_sig=ctx['signals'] if ctx is not None else c.execute('SELECT device,stage FROM pool_signal WHERE until>?',(t,))
+    signals=[r for r in raw_sig if r['device'] not in live_devices]
     return {'online_count':len(workers),'running_jobs':running,'recovering_jobs':recovering,'queued_jobs':queued,
-            'preparation':preparation.visible(c,t),
+            'preparation':ctx['prep'] if ctx is not None else preparation.visible(c,t),
             'loading_count':sum(r['stage']=='loading' for r in signals),
             'requesting_count':sum(r['stage']=='request' for r in signals),
             'runtime_limit':any(r['stage']=='limit' for r in signals)}
 
-def wait_message(c,mode,t,job=None):
-    labels={r[0] for r in c.execute('select stage from pool_signal where mode=? and until>?',(mode,t))}
-    workers=_live_workers(c,t)
-    pos=queue_position(c,job,t) if job is not None else None
+def wait_message(c,mode,t,job=None,*,pos=None,workers=None,busy_ids=None,labels=None,ctx=None):
+    if ctx is not None:
+        if workers is None:workers=ctx['workers']
+        if busy_ids is None:busy_ids=ctx['busy_ids']
+        if labels is None:labels={r['stage'] for r in ctx['signals'] if r['mode']==mode}
+        if pos is None and job is not None and job['state']=='queued':pos=ctx['positions'].get(job['id'],1)
+    if labels is None:labels={r[0] for r in c.execute('select stage from pool_signal where mode=? and until>?',(mode,t))}
+    if workers is None:workers=_live_workers(c,t)
+    if pos is None and job is not None:pos=queue_position(c,job,t)
     prefix=f'队列第 {pos} 位 · ' if pos else ''
     if 'limit' in labels and 'loading' not in labels:
         return prefix+'Google 当前活动运行时已达上限，等待现有卡空闲或名额释放；任务已保存'
     compat=[w for w in workers.values() if (_compatible(w,job) if job is not None else w['mode']==mode)]
     if compat:
-        busy_ids={r[0] for r in c.execute("SELECT wid FROM jobs WHERE state='running' AND wid IS NOT NULL")}
-        busy_ids.update(r[0] for r in c.execute("SELECT s.helper FROM shot_tasks s JOIN jobs j ON j.id=s.job_id AND j.lease=s.epoch WHERE j.state='running' AND s.state='taken' AND s.deadline>=?",(t,)))
+        if busy_ids is None:
+            busy_ids={r[0] for r in c.execute("SELECT wid FROM jobs WHERE state='running' AND wid IS NOT NULL")}
+            busy_ids.update(r[0] for r in c.execute("SELECT s.helper FROM shot_tasks s JOIN jobs j ON j.id=s.job_id AND j.lease=s.epoch WHERE j.state='running' AND s.state='taken' AND s.deadline>=?",(t,)))
         busy_n=sum(1 for w in compat if w['id'] in busy_ids)
         if busy_n:
             if 'loading' in labels:return f'{prefix}已有 {len(compat)} 张 GPU 在线渲染，新卡也在加载模型，空闲后自动接单'

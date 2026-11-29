@@ -2,24 +2,53 @@
 import base64
 import binascii
 import io
-import json
+import os
 from pathlib import Path
+import threading
+import uuid
 
 import imgapi
 import media
+import stream_opt
 
 MODEL = 'gemini-omni-1.2-flash'
 VERTEX_NAME = 'Vertex AI · Omni 1.2 Flash'
 NAME = 'Gemini API · Omni 1.2 Flash'
+_UPLOAD_SEM = threading.BoundedSemaphore(max(1, int(os.environ.get('H3_VIDEO_UPLOAD_SLOTS', '4'))))
 
 
 def available():
     return bool(imgapi.has_vertex_video() or imgapi.gemini_key())
 
 
+def _has_completed_video_part(meta):
+    if not (isinstance(meta, dict) and meta.get('status') == 'completed'):
+        return False
+    for step in meta.get('steps') or ():
+        if not isinstance(step, dict) or step.get('type') != 'model_output':
+            continue
+        for part in step.get('content') or ():
+            if isinstance(part, dict) and part.get('type') == 'video' and part.get('mime_type') == 'video/mp4':
+                return True
+    return False
+
+
+def _validate_mp4_on_disk(tmp_path):
+    try:
+        sz = tmp_path.stat().st_size
+        if sz <= 0:
+            return False
+        with tmp_path.open('rb') as vf:
+            return bool(media.video_file(vf, sz))
+    except OSError:
+        return False
+
+
 def _extract_mp4(response, out):
+    """Compatibility helper for dict-parsed responses; writes and validates MP4 on disk."""
     if not (response and response.get('status') == 'completed'):
         return False
+    out_p = Path(out)
     for step in response.get('steps', []):
         if step.get('type') != 'model_output':
             continue
@@ -31,7 +60,7 @@ def _extract_mp4(response, out):
             except (ValueError, TypeError, binascii.Error):
                 continue
             if media.video_file(io.BytesIO(data), len(data)):
-                out.write_bytes(data)
+                out_p.write_bytes(data)
                 return True
     return False
 
@@ -49,6 +78,48 @@ def _fail_msg(prefix, resp):
     return f'{prefix}（{detail}）' if detail else f'{prefix}，请核对本次生成记录'
 
 
+def _build_payload(bundle, prompt, seconds, aspect, resolution, has_frame, *, api_key='', base_url=''):
+    """Build zero-copy Interactions JSON body reusing single-encoded image parts (or Gemini File URIs)."""
+    media_b = b''
+    if bundle:
+        if api_key and base_url:
+            media_b, _ = bundle.parts_json_for_key(api_key, base_url, opener=imgapi._open)
+        else:
+            media_b = bundle.inline_json_bytes()
+    text_b = stream_opt.json_dumps_bytes({'type': 'text', 'text': prompt})
+    resp_fmt = stream_opt.json_dumps_bytes({
+        'type': 'video', 'duration': f'{seconds}s', 'aspect_ratio': aspect, 'resolution': resolution,
+    })
+    chunks = [b'{"model":', stream_opt.json_dumps_bytes(MODEL), b',"input":[']
+    if media_b:
+        chunks.extend((media_b, b','))
+    chunks.extend((text_b, b'],"response_format":', resp_fmt))
+    if bundle:
+        task = 'image_to_video' if has_frame else 'reference_to_video'
+        chunks.extend((b',"generation_config":', stream_opt.json_dumps_bytes({'video_config': {'task': task}})))
+    chunks.append(b'}')
+    return stream_opt.ChunkedBytesBody(chunks)
+
+
+def _post_and_stream_mp4(url, headers, payload, out_p):
+    """Single-attempt streaming POST -> O(64 KiB) RAM base64-to-disk decode -> on-disk MP4 box check."""
+    tmp_p = out_p.with_name(f'.{out_p.name}.{uuid.uuid4().hex[:8]}.part')
+    try:
+        with _UPLOAD_SEM:
+            with imgapi.open_post(url, headers, payload, attempts=1, timeout=300) as resp:
+                res = stream_opt.stream_extract_base64_to_file(
+                    resp, tmp_p, field_names=('data', 'bytesBase64Encoded'), prefer_mp4=True,
+                )
+        if res.extracted and _has_completed_video_part(res.meta) and _validate_mp4_on_disk(tmp_p):
+            os.replace(tmp_p, out_p)
+            return True, res.meta
+        return False, res.meta
+    except (OSError, ValueError) as exc:
+        raise imgapi.Failed(imgapi.scrub(type(exc).__name__), retryable=True)
+    finally:
+        tmp_p.unlink(missing_ok=True)
+
+
 def render(prompt, seconds, aspect, resolution, frame, references, out):
     has_vertex = imgapi.has_vertex_video()
     keys = imgapi.rotated_gemini_keys()
@@ -56,17 +127,9 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
         raise imgapi.Unavailable('未配置 Vertex / Gemini 视频 API')
     if len(references) > 6:
         raise imgapi.Unavailable('Vertex / Gemini 视频 API 最多支持 6 张参考图')
-    images = [frame] if frame else references
-    parts = [{'type': 'image', 'mime_type': imgapi.mime(path),
-              'data': base64.b64encode(Path(path).read_bytes()).decode()} for path in images]
-    parts.append({'type': 'text', 'text': prompt})
-    body = {'model': MODEL, 'input': parts,
-            'response_format': {'type': 'video', 'duration': f'{seconds}s',
-                                'aspect_ratio': aspect, 'resolution': resolution}}
-    if images:
-        task = 'image_to_video' if frame else 'reference_to_video'
-        body['generation_config'] = {'video_config': {'task': task}}
-    payload = json.dumps(body).encode()
+    images = [frame] if frame else list(references)
+    bundle = stream_opt.SharedMediaBundle([(p, imgapi.mime(p)) for p in images], style='interactions')
+    out_p = Path(out)
 
     vresp = None
     vertex_fb = ''
@@ -75,13 +138,15 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
         submitted = False
         try:
             tok = imgapi.vertex_access_token()
+            payload = _build_payload(bundle, prompt, seconds, aspect, resolution, bool(frame))
             submitted = True
-            vresp = imgapi.post(
+            ok, vresp = _post_and_stream_mp4(
                 f'{imgapi.VERTEX_BASE}/v1beta1/projects/{proj}/locations/global/interactions',
                 {'Authorization': 'Bearer ' + tok, 'x-goog-user-project': proj},
-                payload, attempts=1, timeout=300,
+                payload,
+                out_p,
             )
-            if _extract_mp4(vresp, out):
+            if ok:
                 return {'provider': 'vertex', 'model': MODEL, 'key_label': 'vertex',
                         'duration_sec': int(seconds), 'renderer_name': VERTEX_NAME}
             if not (keys and isinstance(vresp, dict) and vresp.get('status') in ('failed', 'cancelled')):
@@ -99,10 +164,16 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
         raise imgapi.Failed(_fail_msg('Vertex AI 未交付有效 MP4', vresp))
     response = None
     used_label = 'primary'
+    ok = False
     for idx, (label, key) in enumerate(keys):
         try:
-            response = imgapi.post(imgapi.GEMINI_BASE + '/interactions', {'x-goog-api-key': key},
-                                   payload, attempts=1, timeout=300)
+            payload = _build_payload(
+                bundle, prompt, seconds, aspect, resolution, bool(frame),
+                api_key=key, base_url=imgapi.GEMINI_BASE,
+            )
+            ok, response = _post_and_stream_mp4(
+                imgapi.GEMINI_BASE + '/interactions', {'x-goog-api-key': key}, payload, out_p,
+            )
             used_label = label
             break
         except imgapi.Failed as exc:
@@ -110,7 +181,7 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
             if idx + 1 < len(keys) and exc.code in (401, 403, 429):
                 continue
             raise
-    if _extract_mp4(response, out):
+    if ok:
         out_meta = {'provider': 'gemini', 'model': MODEL, 'key_label': used_label,
                     'duration_sec': int(seconds), 'renderer_name': NAME}
         if vertex_fb:

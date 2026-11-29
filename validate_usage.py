@@ -157,8 +157,8 @@ def run():
                 assert [l for l, _ in imgapi.sticky_gemini_keys()] == ['key2', 'primary']
                 imgapi._gemini_cool.clear()
 
-            # Cancelled 4-way race branch (1 call per key on 4-key pool) records partial SSE usageMetadata as inspire_hedge without inflating inspires count.
-            import io, time as _t
+            # Cancelled staggered hedge branch (4-key pool, 1 stalled primary triggers backup) records partial SSE usageMetadata as inspire_hedge without inflating inspires count.
+            import io, time as _t, stream_opt
             n_idx = [0]
             n_lock = threading.Lock()
             class _FakeResp:
@@ -187,8 +187,8 @@ def run():
                                       'visual_metaphor': f'画面{idx}', 'hook_line': '金句', 'recommended_seconds': 15}, ensure_ascii=False)
                     ev = {'candidates': [{'finishReason': 'STOP', 'content': {'parts': [{'text': raw}]}}],
                           'usageMetadata': {'promptTokenCount': 700, 'candidatesTokenCount': 250, 'thoughtsTokenCount': 1000}}
-                    return _FakeResp([b'data: ' + json.dumps(ev, ensure_ascii=False).encode() + b'\n\n'], delay=0.06)
-                # Loser idx=3 emits partial thought chunk with real usageMetadata before being cancelled.
+                    return _FakeResp([b'data: ' + json.dumps(ev, ensure_ascii=False).encode() + b'\n\n'], delay=0.02 if idx < 2 else 0.16)
+                # Staggered hedge idx=3 emits partial thought chunk with real usageMetadata before being cancelled.
                 ev_t = {'candidates': [{'content': {'parts': [{'text': '思考中', 'thought': True}]}}],
                         'usageMetadata': {'promptTokenCount': 700, 'thoughtsTokenCount': 1200}}
                 line = b'data: ' + json.dumps(ev_t, ensure_ascii=False).encode() + b'\n\n'
@@ -198,7 +198,9 @@ def run():
                 def send_response(self, c): pass
                 def send_header(self, k, v): pass
                 def end_headers(self): pass
+            test_hedger = stream_opt.TTFTAdaptiveHedger(cold_start_sec=0.04, min_delay_sec=0.03, max_delay_sec=0.05, budget_ratio=0.5, initial_tokens=2.0)
             with patch.object(imgapi, 'sticky_gemini_keys', return_value=[('primary', 'k1'), ('key2', 'k2'), ('key3', 'k3'), ('key4', 'k4')]), \
+                 patch.object(inspire_fast, '_NEON_HEDGER', test_hedger), \
                  patch('urllib.request.urlopen', side_effect=_race_open):
                 inspire_fast.stream_inspire(_H(), {'brief': '赛马计费核验', 'aspect': 'portrait', 'lang': 'zh'},
                                             server.KEYS, server.DATA, server.db, server.fail, server.pack, server.Problem,

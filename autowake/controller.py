@@ -10,7 +10,7 @@ from colab_cli.client import Variant,Accelerator
 from colab_cli.state import StateStore,SessionState
 DIR=Path(__file__).resolve().parent
 sys.path.insert(0,str(DIR.parent if (DIR.parent/'fleet.py').exists() else Path('/opt/h3-studio/current')))
-import fleet,shot_relay,preparation,gcs_store
+import db_runtime,fleet,shot_relay,preparation,gcs_store
 DATA=Path(os.environ.get('H3_DATA','/var/lib/h3-studio'));PRIVATE=Path.home()
 DB=DATA/'studio.sqlite';TOKEN=PRIVATE/'.config/colab-cli/token.json'
 CLI='/opt/h3-studio/autowake-venv/bin/colab'
@@ -31,12 +31,12 @@ def evict_orphans(cl):
     try:items=cl.list_assignments()
     except Exception:return 0
     if not isinstance(items,(list,tuple)):return 0
+    claimed=claimed_endpoints()
     candidates=[getattr(x,'endpoint','') for x in items]
-    orphans=[ep for ep in candidates if isinstance(ep,str) and re.fullmatch(r'runtimes/h3-[0-9a-f]{24}',ep) and ep not in claimed_endpoints()]
+    orphans=[ep for ep in candidates if isinstance(ep,str) and re.fullmatch(r'runtimes/h3-[0-9a-f]{24}',ep) and ep not in claimed]
     if not orphans:return 0
     freed=0
     for ep in orphans:
-        if ep in claimed_endpoints():continue
         try:
             cl.unassign(ep);freed+=1
             print('reclaimed orphan runtime',ep,flush=True)
@@ -47,13 +47,10 @@ def evict_orphans(cl):
             c.execute('delete from pool_retry')
             c.execute("delete from pool_signal where stage in ('limit','denied')")
     return freed
-@contextlib.contextmanager
 def database():
-    c=sqlite3.connect(DB,timeout=15,isolation_level=None);c.row_factory=sqlite3.Row
-    try:
-        c.execute('BEGIN IMMEDIATE');yield c;c.commit()
-    except BaseException:c.rollback();raise
-    finally:c.close()
+    return db_runtime.rw_db(DB,timeout=15.0)
+def ro_database():
+    return db_runtime.ro_db(DB,timeout=5.0)
 def creds():
     s=AuthorizedSession(Credentials.from_authorized_user_file(str(TOKEN)))
     s.headers['X-Goog-User-Project']=PROJECT;return s
@@ -97,8 +94,8 @@ def setup(c):
     c.execute('create table if not exists pool_retry(mode text primary key,until integer)')
 def online(c,device,t):
     return bool(c.execute('select 1 from workers where instr(id,?||\'/\')=1 and seen>?',(device,t-fleet.FRESH)).fetchone())
-def deficit(c,device,t):
-    modes=fleet.need(c,t)
+def deficit(c,device,t,raw_needs=None):
+    modes=list(fleet.need(c,t) if raw_needs is None else raw_needs)
     for r in c.execute('select * from pool_boots where device!=? and until>?',(device,t)):
         if r['mode'] in modes and not online(c,r['device'],t):modes.remove(r['mode'])
     return modes
@@ -170,6 +167,9 @@ class Slot:
         # Only the exact endpoint returned for our persisted slot is eligible.
         assert endpoint and self.cache.get('endpoint')==endpoint
         if self.cache.get('external'):return  # User-connected runtimes remain under the user's lifecycle control.
+        with ro_database() as rc:
+            jobs,helps=working(rc,self.device,time.time())
+            if jobs or helps:return
         with database() as c:
             jobs,helps=working(c,self.device,time.time())
             if jobs or helps:return
@@ -187,6 +187,20 @@ class Slot:
         print(self.name,'released runtime',reason,flush=True)
     def step(self):
         t=int(time.time());a=self.cache;owned=a.get('endpoint');mode=a.get('mode','quantized');wid=self.device
+        do_sweep=self.index==0 and time.monotonic()-self.boot_mono>=15 and t-self.last_sweep>=120
+        if not owned and not a.get('pending'):
+            with ro_database() as rc:
+                has_maint=(self.index==0 and (
+                    bool(rc.execute("select 1 from jobs where state='running' and deadline<? limit 1",(t,)).fetchone()) or
+                    bool(rc.execute("select 1 from shot_relay where created<? limit 1",(t-600,)).fetchone())))
+                has_mine=(bool(rc.execute('select 1 from pool_boots where device=? limit 1',(wid,)).fetchone()) or
+                    bool(rc.execute("select 1 from pool_signal where device=? and stage NOT IN ('denied','limit') limit 1",(wid,)).fetchone()))
+                has_demand=bool(rc.execute("select 1 from jobs where "+fleet.GPU+" and state in ('planning','queued','running') limit 1").fetchone())
+            if not has_maint and not has_mine and not has_demand:
+                if TOKEN.exists() and do_sweep:
+                    self.last_sweep=t;evict_orphans(PublicColab(creds()))
+                return
+        early_return=False;playback=None
         with database() as c:
             if self.index==0:
                 fleet.requeue_expired(c,t)
@@ -194,7 +208,7 @@ class Slot:
             live=online(c,wid,t)
             mine,helps=working(c,wid,t)
             raw_needs=fleet.need(c,t)
-            needs=deficit(c,wid,t)
+            needs=deficit(c,wid,t,raw_needs)
             want=choose(c,wid,t,mode if owned or a.get('pending') else None,needs)
             incompatible=bool(owned and live and not mine and not helps and raw_needs and not fleet.device_compatible_with_pending(c,wid,t))
             if incompatible:
@@ -202,29 +216,26 @@ class Slot:
             limited_any=bool(c.execute("select 1 from pool_signal where stage='limit' and until>?",(t,)).fetchone())
             other_demand=bool(needs) or limited_any or incompatible
             prep_failed=bool(c.execute("select 1 from pool_preparation where device=? and stage='failed'",(wid,)).fetchone())
-            if not TOKEN.exists():return
-            if live:
-                c.execute('delete from pool_signal where device=?',(wid,))
-                c.execute('delete from pool_boots where device=?',(wid,))
-            elif not want:
-                c.execute("delete from pool_signal where device=? and stage NOT IN ('denied','limit')",(wid,))
-                c.execute('delete from pool_boots where device=?',(wid,))
-            do_sweep=self.index==0 and time.monotonic()-self.boot_mono>=15 and t-self.last_sweep>=120
-            if not owned and not a.get('pending') and not want:
-                if do_sweep:
-                    self.last_sweep=t;evict_orphans(PublicColab(creds()))
-                return
-            if not owned and not a.get('pending') and a.get('retry',0)>t:
-                if do_sweep:
-                    self.last_sweep=t;evict_orphans(PublicColab(creds()))
-                return
-            if not live and want:
-                c.execute('insert or replace into pool_signal values(?,?,?,?)',(wid,want,'loading' if owned else 'request',t+600))
-                c.execute('insert or replace into pool_boots values(?,?,?)',(wid,want,t+600))
-            playback_win=45 if (not want and other_demand) else 180
-            playback=c.execute("select 1 from jobs where instr(wid,?||'/')=1 and state='done' and media_sha is null and updated>? limit 1",(wid,t-playback_win)).fetchone()
+            if not TOKEN.exists():
+                do_sweep=False;early_return=True
+            else:
+                if live:
+                    c.execute('delete from pool_signal where device=?',(wid,))
+                    c.execute('delete from pool_boots where device=?',(wid,))
+                elif not want:
+                    c.execute("delete from pool_signal where device=? and stage NOT IN ('denied','limit')",(wid,))
+                    c.execute('delete from pool_boots where device=?',(wid,))
+                if not owned and not a.get('pending') and (not want or a.get('retry',0)>t):
+                    early_return=True
+                else:
+                    if not live and want:
+                        c.execute('insert or replace into pool_signal values(?,?,?,?)',(wid,want,'loading' if owned else 'request',t+600))
+                        c.execute('insert or replace into pool_boots values(?,?,?)',(wid,want,t+600))
+                    playback_win=45 if (not want and other_demand) else 180
+                    playback=c.execute("select 1 from jobs where instr(wid,?||'/')=1 and state='done' and media_sha is null and updated>? limit 1",(wid,t-playback_win)).fetchone()
         if do_sweep:
             self.last_sweep=t;evict_orphans(PublicColab(creds()))
+        if early_return:return
         if live and a.get('crashes'):a.pop('crashes',None);self.persist()
         if mine or helps or playback:a['last']=t;self.persist()
         idle_ttl=0 if (not want and other_demand) else (45 if not live else IDLE)
@@ -315,6 +326,7 @@ def main():
     import multiprocessing
     os.umask(0o077);lock=open(PRIVATE/'pool.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     with database() as c:setup(c)
+    db_runtime.close_thread_connections()
     procs=[multiprocessing.Process(target=loop,args=(i,)) for i in range(fleet.MAX_CARDS)]
     for p in procs:p.start()
     try:

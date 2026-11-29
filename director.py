@@ -2,6 +2,7 @@
 import json
 import h3_guidance
 import media
+import stream_opt
 import time
 import threading
 import urllib.error
@@ -84,26 +85,46 @@ class StreamTransientError(Exception):
     def __init__(self, code=503, detail='upstream stream failed'):
         super().__init__(detail); self.code = int(code or 503)
 
-def preview(raw):
-    """Decode only array string values seen so far, including the unfinished last one."""
-    tail=raw.lstrip()
-    if not tail.startswith('['):return []
-    tail=tail[1:].lstrip(); values=[]
-    while tail.startswith('"'):
-        try:
-            text,end=json.JSONDecoder().raw_decode(tail)
-        except ValueError:
-            # Close the unfinished string, dropping an incomplete escape (up to six characters).
-            for n in range(min(6,len(tail)-1)+1):
-                try: text=json.loads(tail[:len(tail)-n]+'"');break
-                except ValueError:continue
-            else:break
-            values.append(text.encode('utf-8','ignore').decode());break
-        values.append(text)
-        tail=tail[end:].lstrip()
-        if not tail.startswith(','):break
-        tail=tail[1:].lstrip()
-    return values
+preview = stream_opt.preview_string_array
+
+
+def _array_strings(val):
+    if not isinstance(val, list):
+        return []
+    out = []
+    for item in val:
+        if not isinstance(item, str):
+            break
+        out.append(item)
+    return out
+
+
+def _reset_chunk_cb(on_chunk):
+    reset_fn = getattr(on_chunk, 'reset', None)
+    if callable(reset_fn):
+        reset_fn()
+
+
+def _make_array_chunk_cb(emit_parts):
+    """Return an O(L) incremental chunk callback feeding emit_parts(list[str])."""
+    parser = stream_opt.IncrementalCardJsonParser(min_delta_bytes=16, small_limit=1024)
+    last = []
+
+    def _on_chunk(chunk):
+        nonlocal last
+        parser.feed(chunk)
+        vals = _array_strings(parser.snapshot())
+        if vals != last and any(vals):
+            emit_parts(vals)
+            last = vals
+
+    def _reset():
+        nonlocal last
+        parser.reset()
+        last = []
+
+    _on_chunk.reset = _reset
+    return _on_chunk
 
 def _inspect_event(event):
     if not isinstance(event, dict):
@@ -129,15 +150,16 @@ def _inspect_event(event):
     text = ''.join(p.get('text', '') for p in parts if isinstance(p, dict) and not p.get('thought'))
     return text, finish
 
-def _stream_sse(resp, emit_raw=None, on_thought=None, usage_out=None, cancel_ev=None):
-    raw=''; last_finish=None; saw_candidates=False
+def _stream_sse(resp, emit_raw=None, on_thought=None, usage_out=None, cancel_ev=None, on_chunk=None):
+    _reset_chunk_cb(on_chunk)
+    chunks=[]; last_finish=None; saw_candidates=False
     for line in resp:
         if cancel_ev is not None and cancel_ev.is_set():
-            return raw
+            return ''.join(chunks)
         if not line.startswith(b'data:'):continue
         line=line[5:].strip()
         if not line or line==b'[DONE]':continue
-        event=json.loads(line)
+        event=stream_opt.json_loads(line)
         if usage_out is not None and isinstance(event.get('usageMetadata'), dict):
             usage_out.clear(); usage_out.update(event['usageMetadata'])
         if event.get('candidates'):
@@ -150,8 +172,10 @@ def _stream_sse(resp, emit_raw=None, on_thought=None, usage_out=None, cancel_ev=
         chunk,finish=_inspect_event(event)
         if finish:last_finish=finish
         if chunk:
-            raw+=chunk
-            if emit_raw:emit_raw(raw)
+            chunks.append(chunk)
+            if on_chunk:on_chunk(chunk)
+            if emit_raw:emit_raw(''.join(chunks))
+    raw=''.join(chunks)
     if cancel_ev is not None and cancel_ev.is_set():
         return raw
     if last_finish=='MAX_TOKENS':raise TruncatedError('MAX_TOKENS')
@@ -175,18 +199,14 @@ def generate(url, key_path, body, emit):
             if not (event.get('candidates') or []) and not text.strip():raise BlockedError('EMPTY_CANDIDATES')
             _set_usage('vertex', model_name, 'vertex', event.get('usageMetadata'))
             return text
-        last=[]; meta={}
-        def on_raw(raw):
-            nonlocal last
-            partial=preview(raw)
-            if partial!=last and any(partial):
-                emit(partial)
-                last=partial
-        out = _stream_sse(r, on_raw, usage_out=meta)
+        meta={}
+        chunk_cb = _make_array_chunk_cb(emit)
+        _reset_chunk_cb(chunk_cb)
+        out = _stream_sse(r, on_chunk=chunk_cb, usage_out=meta)
         _set_usage('vertex', model_name, 'vertex', meta)
         return out
 
-def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought=None, with_thinking=False, location='global', thinking_level='LOW', stream_timeout=60):
+def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought=None, with_thinking=False, location='global', thinking_level='LOW', stream_timeout=60, on_chunk=None):
     host = 'aiplatform.googleapis.com' if location == 'global' else f'{location}-aiplatform.googleapis.com'
     url = f'https://{host}/v1/projects/{proj}/locations/{location}/publishers/google/models/{model_name}:generateContent'
     gcfg = {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}
@@ -196,8 +216,9 @@ def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought
             tcfg['includeThoughts'] = True
         gcfg['thinkingConfig'] = tcfg
     req_body = {**body, 'generationConfig': gcfg}
-    if not on_raw:
+    if not on_raw and not on_chunk:
         return generate(url, key_path, req_body, None)
+    _reset_chunk_cb(on_chunk)
     surl = url.replace(':generateContent', ':streamGenerateContent?alt=sse')
     req = urllib.request.Request(
         surl,
@@ -206,16 +227,17 @@ def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought
     )
     meta = {}
     with urllib.request.urlopen(req, timeout=stream_timeout) as r:
-        out = _stream_sse(r, on_raw, on_thought, usage_out=meta)
+        out = _stream_sse(r, on_raw, on_thought, usage_out=meta, on_chunk=on_chunk)
         _set_usage('vertex', model_name, 'vertex', meta)
         return out
 
-def _call_vertex_fallbacks(keys, body, on_raw=None, on_thought=None, preferred_model=None, thinking_level=None):
+def _call_vertex_fallbacks(keys, body, on_raw=None, on_thought=None, preferred_model=None, thinking_level=None, on_chunk=None):
     # First try the exact same Gemini 4 model on Gemini Developer API (sticky key preserves implicit prefix cache)
     # before downgrading quality to Gemini 3.x fallback models on Vertex.
     if preferred_model:
         try:
-            same = _call_gemini_text(body, on_raw, on_thought, model_name=preferred_model, thinking_level=thinking_level)
+            _reset_chunk_cb(on_chunk)
+            same = _call_gemini_text(body, on_raw, on_thought, model_name=preferred_model, thinking_level=thinking_level, on_chunk=on_chunk)
             if same is not None:
                 return same
         except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
@@ -225,17 +247,20 @@ def _call_vertex_fallbacks(keys, body, on_raw=None, on_thought=None, preferred_m
     if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
         for loc, fb_model, use_thinking in VERTEX_FALLBACKS:
             try:
-                return _call_vertex_model(proj, key_path, fb_model, body, on_raw, on_thought, with_thinking=use_thinking, location=loc, thinking_level=thinking_level or 'LOW')
+                _reset_chunk_cb(on_chunk)
+                return _call_vertex_model(proj, key_path, fb_model, body, on_raw, on_thought, with_thinking=use_thinking, location=loc, thinking_level=thinking_level or 'LOW', on_chunk=on_chunk)
             except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
                 continue
-    return _call_gemini_text(body, on_raw, on_thought)
+    _reset_chunk_cb(on_chunk)
+    return _call_gemini_text(body, on_raw, on_thought, on_chunk=on_chunk)
 
-def _call_gemini_text(body, on_raw=None, on_thought=None, model_name=None, thinking_level=None):
+def _call_gemini_text(body, on_raw=None, on_thought=None, model_name=None, thinking_level=None, on_chunk=None):
     import imgapi
     keys = imgapi.sticky_gemini_keys()
     if not keys: return None
     gmodel = model_name or os.environ.get('H3_INSPIRE_MODEL', 'gemini-3.8-flash')
-    suffix = ':streamGenerateContent?alt=sse' if on_raw else ':generateContent'
+    streaming = bool(on_raw or on_chunk)
+    suffix = ':streamGenerateContent?alt=sse' if streaming else ':generateContent'
     url = f'{imgapi.GEMINI_BASE}/models/{gmodel}{suffix}'
     gcfg = {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}
     if thinking_level:
@@ -244,18 +269,19 @@ def _call_gemini_text(body, on_raw=None, on_thought=None, model_name=None, think
             tcfg['includeThoughts'] = True
         gcfg['thinkingConfig'] = tcfg
     gbody = {**body, 'generationConfig': gcfg}
-    payload = json.dumps(gbody).encode()
+    payload = stream_opt.json_dumps_bytes(gbody)
     last_err = None
     for idx, (label, gkey) in enumerate(keys):
+        if streaming: _reset_chunk_cb(on_chunk)
         req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json', 'x-goog-api-key': gkey})
         try:
             meta = {}
-            with urllib.request.urlopen(req, timeout=60 if on_raw else 120) as r:
-                if on_raw:
-                    out = _stream_sse(r, on_raw, on_thought, usage_out=meta)
+            with urllib.request.urlopen(req, timeout=60 if streaming else 120) as r:
+                if streaming:
+                    out = _stream_sse(r, on_raw, on_thought, usage_out=meta, on_chunk=on_chunk)
                     _set_usage('gemini', gmodel, label, meta)
                     return out
-                event = json.load(r)
+                event = stream_opt.json_loads(r.read())
                 text, finish = _inspect_event(event)
                 if finish == 'MAX_TOKENS': raise TruncatedError('MAX_TOKENS')
                 if not (event.get('candidates') or []) and not text.strip(): raise BlockedError('EMPTY_CANDIDATES')
@@ -338,7 +364,7 @@ FLOW_RULES = (
 def _load_ref_parts(d, data=None, limit=4):
     root = data or d.get('_data')
     if not root: return []
-    import base64, imgapi, refs as refs_mod
+    import imgapi, refs as refs_mod
     ids = [str(d['frame']).strip()[:32]] if d.get('frame') else []
     raw_refs = d.get('refs')
     if isinstance(raw_refs, str) and raw_refs.strip():
@@ -349,8 +375,13 @@ def _load_ref_parts(d, data=None, limit=4):
     parts = []
     for rid in ids[:limit]:
         p = refs_mod.path(root, rid)
-        if p and p.is_file() and len(raw := p.read_bytes()) <= 4 * 1024 * 1024:
-            parts.append({'inlineData': {'mimeType': imgapi.mime(p), 'data': base64.b64encode(raw).decode()}})
+        if p and p.is_file():
+            try:
+                if p.stat().st_size <= 4 * 1024 * 1024:
+                    _, mt, b64, _ = stream_opt.encode_file_cached(p, imgapi.mime(p))
+                    parts.append({'inlineData': {'mimeType': mt, 'data': b64}})
+            except OSError:
+                pass
     return parts
 
 def plan(d, keys, fail, emit=None, data=None):
@@ -417,18 +448,21 @@ def plan(d, keys, fail, emit=None, data=None):
     import imgapi as _imgapi
     prefer_gemini = len(_imgapi.sticky_gemini_keys()) >= 2
     if not _gate.acquire(timeout=90 if d.get('id') else 2):fail(429,'正在编写另一份分镜，请稍后重试。')
+    chunk_cb = _make_array_chunk_cb(partial) if emit else None
     try:
         for attempt in range(2):
             raw=''
             try:
                 if prefer_gemini:
                     try:
-                        raw=_call_gemini_text(body,(lambda r_:partial(preview(r_))) if emit else None,model_name=MODEL,thinking_level='MEDIUM') or ''
+                        _reset_chunk_cb(chunk_cb)
+                        raw=_call_gemini_text(body,model_name=MODEL,thinking_level='MEDIUM',on_chunk=chunk_cb) or ''
                     except (urllib.error.HTTPError,StreamTransientError,TimeoutError,urllib.error.URLError):
                         raw=''
                 for retry in range(3):
                     if raw:break
                     try:
+                        _reset_chunk_cb(chunk_cb)
                         raw=generate(endpoint,keys/'vertex-api-key',body,partial if emit else None)
                         break
                     except urllib.error.HTTPError as e:
@@ -440,7 +474,8 @@ def plan(d, keys, fail, emit=None, data=None):
                         if e.code == 429:
                             _cool_vertex(MODEL, 60)
                             try:
-                                fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None,preferred_model=MODEL,thinking_level='MEDIUM')
+                                _reset_chunk_cb(chunk_cb)
+                                fb=_call_vertex_fallbacks(keys,body,preferred_model=MODEL,thinking_level='MEDIUM',on_chunk=chunk_cb)
                                 if fb is not None:raw=fb;break
                             except Exception:pass
                         if e.code in (429,500,502,503,504) and retry<2:
@@ -449,7 +484,8 @@ def plan(d, keys, fail, emit=None, data=None):
                             time.sleep(max(1,delay));continue
                         if e.code in (429,500,502,503,504):
                             try:
-                                fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None,preferred_model=MODEL,thinking_level='MEDIUM')
+                                _reset_chunk_cb(chunk_cb)
+                                fb=_call_vertex_fallbacks(keys,body,preferred_model=MODEL,thinking_level='MEDIUM',on_chunk=chunk_cb)
                                 if fb is not None:raw=fb;break
                             except Exception:pass
                         fail(503,f'Hydrogen 请求未成功（{e.code}），请稍后重试。')
@@ -458,7 +494,8 @@ def plan(d, keys, fail, emit=None, data=None):
                             time.sleep((3,8)[retry]);continue
                         if e.code in (429,500,502,503,504):
                             try:
-                                fb=_call_vertex_fallbacks(keys,body,(lambda r_:partial(preview(r_))) if emit else None,preferred_model=MODEL,thinking_level='MEDIUM')
+                                _reset_chunk_cb(chunk_cb)
+                                fb=_call_vertex_fallbacks(keys,body,preferred_model=MODEL,thinking_level='MEDIUM',on_chunk=chunk_cb)
                                 if fb is not None:raw=fb;break
                             except Exception:pass
                         fail(503,'Hydrogen 输出流中断，请稍后重试。')
@@ -522,72 +559,10 @@ def plan(d, keys, fail, emit=None, data=None):
     finally:_gate.release()
 
 
-def _close_partial_json(raw):
-    """Best-effort parser for an in-progress JSON object streamed from an LLM."""
-    s = raw.lstrip()
-    if not s or not s.startswith('{'):
-        return None
-    try:
-        return json.loads(s)
-    except ValueError:
-        pass
-    in_str = False
-    esc = False
-    stack = []
-    for ch in s:
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == '\\':
-                esc = True
-            elif ch == '"':
-                in_str = False
-        else:
-            if ch == '"':
-                in_str = True
-            elif ch in '{[':
-                stack.append('}' if ch == '{' else ']')
-            elif ch in '}]' and stack and stack[-1] == ch:
-                stack.pop()
-    base = s
-    if in_str:
-        # Trim incomplete escape sequence (up to \uXXXX = 6 chars) before closing quote.
-        m = re.search(r'\\(?:u[0-9a-fA-F]{0,3})?$', base)
-        if m:
-            base = base[:m.start()]
-        base += '"'
-    closing = ''.join(reversed(stack))
-    candidates = [base + closing]
-    trimmed = base.rstrip()
-    if trimmed.endswith(':'):
-        candidates.append(trimmed + 'null' + closing)
-    if trimmed.endswith(','):
-        candidates.append(trimmed[:-1] + closing)
-    # Handle incomplete object member (e.g., `{"a":1,"b"` or `{"a":1,"b":` or incomplete number/bool)
-    for cut_pat in (
-        r',\s*"(?:[^"\\]|\\.)*"\s*:?\s*$',
-        r',\s*[^,\{\[\]\}]+$',
-        r':\s*$',
-    ):
-        cut = re.sub(cut_pat, '', trimmed)
-        if cut != trimmed:
-            candidates.append(cut + closing)
-    # Also try closing after dropping dangling key inside empty object `{"key"` -> `{}`
-    cut_first = re.sub(r'\{\s*"(?:[^"\\]|\\.)*"\s*:?\s*$', '{', trimmed)
-    if cut_first != trimmed:
-        candidates.append(cut_first + closing)
-    for cand in candidates:
-        try:
-            obj = json.loads(cand)
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            continue
-    return None
+_close_partial_json = stream_opt.close_partial_json
 
 
-def _partial_inspire_snapshot(raw):
-    obj = _close_partial_json(raw)
+def _normalize_inspire_snapshot(obj):
     if not isinstance(obj, dict):
         return None
     dirs = []
@@ -615,7 +590,11 @@ def _partial_inspire_snapshot(raw):
     return snap or None
 
 
-def _call_text_model(keys, body, on_raw=None, on_thought=None):
+def _partial_inspire_snapshot(raw):
+    return _normalize_inspire_snapshot(_close_partial_json(raw))
+
+
+def _call_text_model(keys, body, on_raw=None, on_thought=None, on_chunk=None):
     """Prefer multi-key Gemini Developer API pool (>=2 keys) for Gemini 4 Neon, falling back to Vertex and single-key order."""
     import imgapi
     key_path = Path(keys) / 'vertex-api-key'
@@ -626,44 +605,52 @@ def _call_text_model(keys, body, on_raw=None, on_thought=None):
     # to avoid Vertex 429/timeout cold stalls, keeping Vertex as automatic fallback.
     if len(gkeys) >= 2:
         try:
-            direct = _call_gemini_text(body, on_raw, on_thought, model_name=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
+            _reset_chunk_cb(on_chunk)
+            direct = _call_gemini_text(body, on_raw, on_thought, model_name=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING, on_chunk=on_chunk)
             if direct is not None:
                 return direct
         except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
             pass
     if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
         if _vertex_cooled(INSPIRE_MODEL) and has_gkeys:
-            fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
+            _reset_chunk_cb(on_chunk)
+            fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING, on_chunk=on_chunk)
             if fb is not None:
                 return fb
         try:
-            return _call_vertex_model(proj, key_path, INSPIRE_MODEL, body, on_raw, on_thought, with_thinking=True, thinking_level=INSPIRE_THINKING, stream_timeout=18 if has_gkeys else 60)
+            _reset_chunk_cb(on_chunk)
+            return _call_vertex_model(proj, key_path, INSPIRE_MODEL, body, on_raw, on_thought, with_thinking=True, thinking_level=INSPIRE_THINKING, stream_timeout=18 if has_gkeys else 60, on_chunk=on_chunk)
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 _cool_vertex(INSPIRE_MODEL, 180)
             if e.code in (429, 500, 502, 503, 504):
-                fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
+                _reset_chunk_cb(on_chunk)
+                fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING, on_chunk=on_chunk)
                 if fb is not None:
                     return fb
             raise
         except StreamTransientError as e:
             if e.code in (429, 500, 502, 503, 504):
                 _cool_vertex(INSPIRE_MODEL, 180 if e.code == 429 else 45)
-                fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
+                _reset_chunk_cb(on_chunk)
+                fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING, on_chunk=on_chunk)
                 if fb is not None:
                     return fb
             raise
         except (TimeoutError, urllib.error.URLError):
             _cool_vertex(INSPIRE_MODEL, 180)
-            fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
+            _reset_chunk_cb(on_chunk)
+            fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING, on_chunk=on_chunk)
             if fb is not None:
                 return fb
             raise
     fb = None
     try:
-        fb = _call_gemini_text(body, on_raw, on_thought, model_name=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING)
+        _reset_chunk_cb(on_chunk)
+        fb = _call_gemini_text(body, on_raw, on_thought, model_name=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING, on_chunk=on_chunk)
     except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
-        fb = _call_gemini_text(body, on_raw, on_thought)
+        _reset_chunk_cb(on_chunk)
+        fb = _call_gemini_text(body, on_raw, on_thought, on_chunk=on_chunk)
     if fb is None:
         raise FileNotFoundError('未配置 Vertex 或 Gemini API 密钥，无法使用 AI 灵感扩写')
     return fb
@@ -781,7 +768,6 @@ def inspire(d, keys, fail, data=None, emit=None):
     Accepts topic brief text + optional uploaded product/reference images (refs) + optional parent_angle & steer
     to generate a strategic diagnosis and 3-4 unexpected, actionable creative directions ready for image/video pre-vis.
     """
-    import base64
     import imgapi
     import refs as refs_mod
 
@@ -800,14 +786,12 @@ def inspire(d, keys, fail, data=None, emit=None):
         for rid in ref_ids:
             p = refs_mod.path(data, rid)
             if p and p.is_file():
-                raw_bytes = p.read_bytes()
-                if len(raw_bytes) <= 4 * 1024 * 1024:
-                    image_parts.append({
-                        'inlineData': {
-                            'mimeType': imgapi.mime(p),
-                            'data': base64.b64encode(raw_bytes).decode(),
-                        }
-                    })
+                try:
+                    if p.stat().st_size <= 4 * 1024 * 1024:
+                        _, mt, b64, _ = stream_opt.encode_file_cached(p, imgapi.mime(p))
+                        image_parts.append({'inlineData': {'mimeType': mt, 'data': b64}})
+                except OSError:
+                    pass
     if not brief and not parent and not image_parts:
         fail(400, '参考图无效或已过期，请重新上传参考图或输入文字需求。')
 
@@ -916,24 +900,32 @@ def inspire(d, keys, fail, data=None, emit=None):
                 now_m = time.monotonic()
                 if last_thought_emit < 0 or now_m - last_thought_emit >= 0.12 or sum(len(x) for x in thought_pending) >= 120:
                     flush_thought()
-        def on_raw(cur_raw):
+        parser = stream_opt.IncrementalCardJsonParser(min_delta_bytes=256, growth_ratio=0.05, small_limit=1024, min_interval_sec=0.12)
+        def _reset_inspire_parser():
+            nonlocal last_snap, last_emit
+            parser.reset(); last_snap = None; last_emit = 0.0; thought_pending.clear()
+        def on_chunk(chunk):
             nonlocal last_snap, last_emit
             if thought_pending:
                 flush_thought()
+            parser.feed(chunk)
             now_m = time.monotonic()
             if last_snap is not None and now_m - last_emit < 0.12:
                 return
-            snap = _partial_inspire_snapshot(cur_raw)
+            snap = _normalize_inspire_snapshot(parser.snapshot())
             if snap and snap != last_snap:
                 last_snap = snap
                 last_emit = now_m
                 emit({'type': 'partial', 'data': snap})
+        on_chunk.reset = _reset_inspire_parser
         for retry in range(3):
-            if retry > 0 and emit:
-                thought_pending.clear(); thought_sent = False; last_thought_emit = -1.0
-                emit({'type': 'thought', 'reset': True})
+            if emit:
+                _reset_inspire_parser()
+                if retry > 0:
+                    thought_sent = False; last_thought_emit = -1.0
+                    emit({'type': 'thought', 'reset': True})
             try:
-                raw = _call_text_model(keys, body, on_raw, on_thought) if emit else _call_text_model(keys, body)
+                raw = _call_text_model(keys, body, None, on_thought, on_chunk=on_chunk) if emit else _call_text_model(keys, body)
                 flush_thought()
                 break
             except urllib.error.HTTPError as e:

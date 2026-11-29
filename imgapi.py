@@ -1,9 +1,11 @@
 """Image APIs (OpenAI GPT Image 2.6 -> Vertex AI Nano Banana 2.1 -> Gemini API Nano Banana 2.1) plus shared Vertex OAuth2 helper.
 The same prompt and reference images go to every step. Keys come from the environment or key files, travel only as request headers,
 and are scrubbed from every message that leaves here."""
-import base64, calendar, json, os, re, subprocess, threading, time, urllib.error, urllib.request, uuid
+import base64, calendar, json, os, re, subprocess, threading, time, urllib.error, urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import stream_opt
 
 GEMINI_MODEL = 'gemini-nano-banana-2.1'
 PRO_GEMINI_MODEL = os.environ.get('H3_PRO_IMAGE_MODEL', 'gemini-3-pro-image')
@@ -248,11 +250,18 @@ def _parse_retry_after(headers):
     val = str(headers.get('Retry-After', '')).strip()
     return min(120, int(val)) if val.isdigit() else 0
 
-def post(url, headers, body, ctype='application/json', *, attempts=2, timeout=TIMEOUT):
+def open_post(url, headers, body, ctype='application/json', *, attempts=2, timeout=TIMEOUT):
+    """POST bytes or a streaming file-like body and return the open HTTP response (no redirects, scrubbed errors)."""
+    is_stream = hasattr(body, 'read')
     for attempt in range(attempts):
+        if attempt > 0 and is_stream and hasattr(body, 'reset'):
+            body.reset()
         try:
-            req = urllib.request.Request(url, data=body, headers={'Content-Type': ctype, **headers})
-            return json.load(_open(req, timeout=timeout))
+            hdrs = {'Content-Type': ctype, **headers}
+            if is_stream and not any(k.lower() == 'content-length' for k in hdrs):
+                hdrs['Content-Length'] = str(len(body))
+            req = urllib.request.Request(url, data=body, headers=hdrs)
+            return _open(req, timeout=timeout)
         except urllib.error.HTTPError as e:
             if e.code in (500, 502, 503, 504) and attempt + 1 < attempts: time.sleep(3); continue   # a 429 is a quota verdict (next key), not worth a retry
             try: err = json.loads(e.read()).get('error') or {}
@@ -261,6 +270,13 @@ def post(url, headers, body, ctype='application/json', *, attempts=2, timeout=TI
             ra = _parse_retry_after(e.headers)
             raise Failed(scrub(f'HTTP {e.code} {reason} {err.get("message") or ""}')[:260], e.code, scrub(reason)[:60], retry_after=ra, retryable=(e.code in (429, 500, 502, 503, 504)))   # scrub first, then cut
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            raise Failed(scrub(type(e).__name__), retryable=True)
+
+def post(url, headers, body, ctype='application/json', *, attempts=2, timeout=TIMEOUT):
+    with open_post(url, headers, body, ctype, attempts=attempts, timeout=timeout) as r:
+        try:
+            return stream_opt.json_loads(r.read())
+        except (OSError, ValueError) as e:
             raise Failed(scrub(type(e).__name__), retryable=True)
 
 def vertex_image(prompt, aspect, refs, model=None, image_size=None):
@@ -272,18 +288,25 @@ def vertex_image(prompt, aspect, refs, model=None, image_size=None):
         raise Unavailable('未配置 Vertex 图像 API')
     mod = model or GEMINI_MODEL
     img_cfg = {'aspectRatio': aspect, **({'imageSize': image_size} if image_size else {})}
-    parts = [{'text': prompt}] + [{'inlineData': {'mimeType': mime(p), 'data': base64.b64encode(Path(p).read_bytes()).decode()}} for p in refs]
-    body = {'contents': [{'role': 'user', 'parts': parts}], 'generationConfig': {'responseModalities': ['IMAGE'], 'imageConfig': img_cfg}}
+    bundle = stream_opt.SharedMediaBundle([(p, mime(p)) for p in refs], style='camel')
+    media_b = bundle.inline_json_bytes() if bundle else b''
+    prompt_b = stream_opt.json_dumps_bytes({'text': prompt})
+    gcfg_b = stream_opt.json_dumps_bytes({'responseModalities': ['IMAGE'], 'imageConfig': img_cfg})
+    payload = stream_opt.ChunkedBytesBody([
+        b'{"contents":[{"role":"user","parts":[', prompt_b, (b',' + media_b if media_b else b''),
+        b']}],"generationConfig":', gcfg_b, b'}',
+    ])
+    req_body = payload if bundle else payload.to_bytes()
     url = f'{VERTEX_BASE}/v1/projects/{proj}/locations/global/publishers/google/models/{mod}:generateContent'
     auth_modes = []
     if vkey: auth_modes.append(('api-key', {'X-goog-api-key': vkey}))
     if has_sa: auth_modes.append(('sa', None))
     notes = []
-    payload = json.dumps(body).encode()
     for n, (label, hdrs) in enumerate(auth_modes):
         try:
+            if bundle: payload.reset()
             h = hdrs if hdrs is not None else {'Authorization': 'Bearer ' + vertex_access_token(), 'x-goog-user-project': proj}
-            d = post(url, h, payload)
+            d = post(url, h, req_body)
             for cand in d.get('candidates') or []:
                 for part in (cand.get('content') or {}).get('parts') or []:
                     inline = part.get('inlineData') or part.get('inline_data') or {}
@@ -304,12 +327,18 @@ def vertex_image(prompt, aspect, refs, model=None, image_size=None):
             if n + 1 == len(auth_modes) or not (e.code in (401, 403, 429) or re.search(r'quota|billing|insufficient|resource_exhausted', f'{e.reason} {e}', re.I)):
                 raise Failed('；'.join(notes), code=e.code, reason=e.reason, retry_after=e.retry_after, retryable=e.retryable)
 
-def gemini_once(key, prompt, aspect, refs, key_label='primary', model=None, image_size=None):
+def gemini_once(key, prompt, aspect, refs, key_label='primary', model=None, image_size=None, _media_bundle=None):
     mod = model or GEMINI_MODEL
     img_cfg = {'aspectRatio': aspect, **({'imageSize': image_size} if image_size else {})}
-    parts = [{'text': prompt}] + [{'inline_data': {'mime_type': mime(p), 'data': base64.b64encode(Path(p).read_bytes()).decode()}} for p in refs]
-    body = {'contents': [{'parts': parts}], 'generationConfig': {'responseModalities': ['IMAGE'], 'imageConfig': img_cfg}}
-    d = post(f'{GEMINI_BASE}/models/{mod}:generateContent', {'x-goog-api-key': key}, json.dumps(body).encode())
+    bundle = _media_bundle if _media_bundle is not None else stream_opt.SharedMediaBundle([(p, mime(p)) for p in refs], style='snake')
+    media_b, _ = bundle.parts_json_for_key(key, GEMINI_BASE, opener=_open) if bundle else (b'', False)
+    prompt_b = stream_opt.json_dumps_bytes({'text': prompt})
+    gcfg_b = stream_opt.json_dumps_bytes({'responseModalities': ['IMAGE'], 'imageConfig': img_cfg})
+    payload = stream_opt.ChunkedBytesBody([
+        b'{"contents":[{"parts":[', prompt_b, (b',' + media_b if media_b else b''),
+        b']}],"generationConfig":', gcfg_b, b'}',
+    ])
+    d = post(f'{GEMINI_BASE}/models/{mod}:generateContent', {'x-goog-api-key': key}, payload if bundle else payload.to_bytes())
     for cand in d.get('candidates') or []:
         for part in (cand.get('content') or {}).get('parts') or []:
             inline = part.get('inlineData') or part.get('inline_data') or {}
@@ -329,10 +358,11 @@ def gemini_once(key, prompt, aspect, refs, key_label='primary', model=None, imag
 def gemini(prompt, aspect, refs, model=None, image_size=None):
     keys = rotated_gemini_keys()
     if not keys: raise Unavailable('未配置 GEMINI_API_KEY')
+    bundle = stream_opt.SharedMediaBundle([(p, mime(p)) for p in refs], style='snake')
     notes = []
     for n, (label, key) in enumerate(keys):
         try:
-            return gemini_once(key, prompt, aspect, refs, key_label=label, model=model, image_size=image_size), ('' if label == 'primary' else label), notes
+            return gemini_once(key, prompt, aspect, refs, key_label=label, model=model, image_size=image_size, _media_bundle=bundle), ('' if label == 'primary' else label), notes
         except Failed as e:
             notes.append(f'{label} 失败（{e}）' if len(keys) > 1 else str(e))
             if n + 1 == len(keys) or not (e.code in (401, 403, 429) or re.search(r'quota|billing|insufficient|resource_exhausted', f'{e.reason} {e}', re.I)):
@@ -341,13 +371,11 @@ def gemini(prompt, aspect, refs, model=None, image_size=None):
 def openai_once(key, prompt, aspect, refs, key_label='primary', quality=None):
     fields = {'model': OPENAI_MODEL, 'prompt': prompt, 'size': OPENAI_SIZE.get(aspect, '1024x1024'), 'n': 1, **({'quality': quality} if quality else {})}
     auth = {'Authorization': 'Bearer ' + key}
-    if refs:   # image-to-image: the edits endpoint takes the reference images as files
-        b = uuid.uuid4().hex
-        body = b''.join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields.items())   # form fields are text
-        for p in refs: body += f'--{b}\r\nContent-Disposition: form-data; name="image[]"; filename="{Path(p).name}"\r\nContent-Type: {mime(p)}\r\n\r\n'.encode() + Path(p).read_bytes() + b'\r\n'
-        d = post(OPENAI_BASE + '/images/edits', auth, body + f'--{b}--\r\n'.encode(), f'multipart/form-data; boundary={b}')
+    if refs:   # image-to-image: stream multipart/form-data from disk in 64 KiB chunks with exact Content-Length
+        with stream_opt.StreamingMultipartBody(fields, [('image[]', p, mime(p)) for p in refs]) as mp:
+            d = post(OPENAI_BASE + '/images/edits', auth, mp, mp.content_type)
     else:
-        d = post(OPENAI_BASE + '/images/generations', auth, json.dumps(fields).encode())
+        d = post(OPENAI_BASE + '/images/generations', auth, stream_opt.json_dumps_bytes(fields))
     item = (d.get('data') or [{}])[0]
     if not item.get('b64_json'): raise Failed('没有返回图片')
     u = d.get('usage') if isinstance(d.get('usage'), dict) else {}
