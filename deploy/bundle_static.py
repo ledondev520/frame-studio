@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Release-time static bundler & level-9 gzip pre-compressor for Yingshi H3 Studio.
+"""Release-time static bundler, minifier, and gzip-9 + brotli-11 pre-compressor for Yingshi H3 Studio.
 
 Runs inside an isolated release staging directory during auto-deploy:
-- Concatenates index.html's ordered CSS files -> css/studio.bundle.css
-- Concatenates index.html's ordered deferred JS files -> js/studio.bundle.js
+- Concatenates index.html's ordered CSS files -> css/studio-bundle.css
+- Concatenates index.html's ordered deferred JS files -> js/studio-bundle.js
+- Minifies bundled CSS/JS via esbuild when installed (UTF-8 preserved, global script scope preserved)
+- Verifies bundled JS syntax with `node --check`
 - Rewrites only the staged index.html (source files stay 100% modular in git)
-- Pre-generates .gz sidecars for Nginx `gzip_static on` zero-CPU delivery
+- Pre-generates .gz (level 9) and .br (level 11) sidecars for Nginx zero-CPU delivery
 """
 import gzip
 import os
@@ -19,30 +21,79 @@ CSS_RE = re.compile(r'^\s*<link\s+rel="stylesheet"\s+href="(css/[a-z0-9_-]+\.css
 JS_RE = re.compile(r'^\s*<script\s+src="((?:js/[a-z0-9_-]+|app)\.js)\?v=([^"]+)"\s+defer></script>\s*$')
 
 
-def precompress(root: Path) -> int:
+def _minify_file(path: Path, kind: str) -> bool:
+    esbuild = shutil.which("esbuild")
+    if not esbuild or not path.is_file():
+        return False
+    tmp = path.with_name(path.name + ".min.tmp")
+    cmd = [esbuild, str(path), "--minify", "--charset=utf8", f"--outfile={tmp}"]
+    if kind == "js":
+        cmd.append("--target=es2020")
+    try:
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if tmp.is_file() and tmp.stat().st_size > 0:
+            os.replace(tmp, path)
+            return True
+    finally:
+        tmp.unlink(missing_ok=True)
+    return False
+
+
+def _brotli_compress(raw: bytes) -> bytes | None:
+    try:
+        import brotli  # type: ignore
+
+        return brotli.compress(raw, quality=11)
+    except Exception:
+        pass
+    br_bin = shutil.which("brotli")
+    if not br_bin:
+        return None
+    res = subprocess.run([br_bin, "-q", "11", "-c"], input=raw, capture_output=True)
+    return res.stdout if res.returncode == 0 and res.stdout else None
+
+
+def precompress(root: Path) -> tuple[int, int]:
     targets = []
     for sub in ("css", "js"):
         d = root / sub
         if d.is_dir():
             targets.extend(sorted(d.glob(f"*.{sub}")))
-    for name in ("app.js", "theme.js", "admin.js", "admin.css", "voice.js", "voice.css", "studio-art.svg"):
+    for name in (
+        "index.html",
+        "admin.html",
+        "voice.html",
+        "app.js",
+        "theme.js",
+        "admin.js",
+        "admin.css",
+        "voice.js",
+        "voice.css",
+        "studio-art.svg",
+    ):
         p = root / name
         if p.is_file():
             targets.append(p)
-    count = 0
+    gz_count = 0
+    br_count = 0
     for src in targets:
         raw = src.read_bytes()
         if len(raw) < 256:
             continue
-        gz_data = gzip.compress(raw, compresslevel=9, mtime=0)
-        if len(gz_data) >= len(raw):
-            continue
-        gz_path = src.with_name(src.name + ".gz")
-        gz_path.write_bytes(gz_data)
         st = src.stat()
-        os.utime(gz_path, (st.st_atime, st.st_mtime))
-        count += 1
-    return count
+        gz_data = gzip.compress(raw, compresslevel=9, mtime=0)
+        if len(gz_data) < len(raw):
+            gz_path = src.with_name(src.name + ".gz")
+            gz_path.write_bytes(gz_data)
+            os.utime(gz_path, (st.st_atime, st.st_mtime))
+            gz_count += 1
+        br_data = _brotli_compress(raw)
+        if br_data and len(br_data) < len(raw):
+            br_path = src.with_name(src.name + ".br")
+            br_path.write_bytes(br_data)
+            os.utime(br_path, (st.st_atime, st.st_mtime))
+            br_count += 1
+    return gz_count, br_count
 
 
 def bundle(root: Path) -> None:
@@ -74,9 +125,12 @@ def bundle(root: Path) -> None:
             continue
         out_lines.append(line)
 
+    css_min = False
     if len(css_files) >= 2:
         css_parts = [f"/* === {rel} === */\n{(root / rel).read_text(encoding='utf-8')}\n" for rel in css_files]
-        (root / "css" / "studio-bundle.css").write_text("".join(css_parts), encoding="utf-8")
+        css_out = root / "css" / "studio-bundle.css"
+        css_out.write_text("".join(css_parts), encoding="utf-8")
+        css_min = _minify_file(css_out, "css")
         out_lines = [
             f'  <link rel="stylesheet" href="css/studio-bundle.css?v={css_ver}">\n' if l == "__CSS_BUNDLE_SLOT__\n" else l
             for l in out_lines
@@ -84,10 +138,12 @@ def bundle(root: Path) -> None:
     else:
         out_lines = [l for l in out_lines if l != "__CSS_BUNDLE_SLOT__\n"]
 
+    js_min = False
     if len(js_files) >= 2:
         js_parts = [f"/* === {rel} === */\n{(root / rel).read_text(encoding='utf-8')}\n;\n" for rel in js_files]
         js_out = root / "js" / "studio-bundle.js"
         js_out.write_text("".join(js_parts), encoding="utf-8")
+        js_min = _minify_file(js_out, "js")
         if shutil.which("node"):
             subprocess.run(["node", "--check", str(js_out)], check=True)
         out_lines = [
@@ -97,11 +153,22 @@ def bundle(root: Path) -> None:
     else:
         out_lines = [l for l in out_lines if l != "__JS_BUNDLE_SLOT__\n"]
 
+    for extra_js in ("theme.js", "admin.js", "voice.js"):
+        ep = root / extra_js
+        if ep.is_file():
+            _minify_file(ep, "js")
+            if shutil.which("node"):
+                subprocess.run(["node", "--check", str(ep)], check=True)
+    for extra_css in ("admin.css", "voice.css"):
+        ep = root / extra_css
+        if ep.is_file():
+            _minify_file(ep, "css")
+
     if len(css_files) >= 2 or len(js_files) >= 2:
         idx_path.write_text("".join(out_lines), encoding="utf-8")
 
-    gz_n = precompress(root)
-    print(f"[h3-bundle] css={len(css_files)}->1 js={len(js_files)}->1 gz_files={gz_n}")
+    gz_n, br_n = precompress(root)
+    print(f"[h3-bundle] css={len(css_files)}->1(min={int(css_min)}) js={len(js_files)}->1(min={int(js_min)}) gz={gz_n} br={br_n}")
 
 
 if __name__ == "__main__":

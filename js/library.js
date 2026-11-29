@@ -209,14 +209,13 @@ function setWorkKind(next, persist = true) {
 }
 
 function updateWorkSwitch(videoJobs, imageJobs) {
+  const hasCnt = typeof serverPaged !== 'undefined' && serverPaged && jobCounts;
   const vFailed = videoJobs.filter(j => isFailedState(j.state)).length;
   const iFailed = imageJobs.filter(j => isFailedState(j.state)).length;
-  const vValid = videoJobs.length - vFailed;
-  const iValid = imageJobs.length - iFailed;
-  const vTotal = Math.max(vValid, (Number(jobTotals?.video) || 0) - vFailed);
-  const iTotal = Math.max(iValid, (Number(jobTotals?.image) || 0) - iFailed);
-  const vActive = videoJobs.filter(j => isActiveState(j.state)).length;
-  const iActive = imageJobs.filter(j => isActiveState(j.state)).length;
+  const vTotal = hasCnt ? (Number(jobCounts.video?.all) || 0) : Math.max(videoJobs.length - vFailed, (Number(jobTotals?.video) || 0) - vFailed);
+  const iTotal = hasCnt ? (Number(jobCounts.image?.all) || 0) : Math.max(imageJobs.length - iFailed, (Number(jobTotals?.image) || 0) - iFailed);
+  const vActive = hasCnt ? (Number(jobCounts.video?.active) || 0) : videoJobs.filter(j => isActiveState(j.state)).length;
+  const iActive = hasCnt ? (Number(jobCounts.image?.active) || 0) : imageJobs.filter(j => isActiveState(j.state)).length;
 
   $('videoKindCount').textContent = String(vTotal);
   $('imageKindCount').textContent = String(iTotal);
@@ -244,11 +243,11 @@ function updateWorkSwitch(videoJobs, imageJobs) {
   lib.setAttribute('aria-labelledby', workKind === 'image' ? 'kindImageTab' : 'kindVideoTab');
 }
 
-function updateFilterTabs(kindJobs) {
+function updateFilterTabs(kindJobs, countsOverride = null) {
   const curFilter = filters[workKind] || 'all';
-  const totalCount = kindJobs.length;
-  const activeCount = kindJobs.filter(j => isActiveState(j.state)).length;
-  const doneCount = kindJobs.filter(j => j.state === 'done').length;
+  const totalCount = countsOverride ? (Number(countsOverride.all) || 0) : kindJobs.length;
+  const activeCount = countsOverride ? (Number(countsOverride.active) || 0) : kindJobs.filter(j => isActiveState(j.state)).length;
+  const doneCount = countsOverride ? (Number(countsOverride.done) || 0) : kindJobs.filter(j => j.state === 'done').length;
   for (const btn of $('tabs').children) {
     const f = btn.dataset.filter;
     btn.setAttribute('aria-pressed', String(f === curFilter));
@@ -278,11 +277,10 @@ function buildPageItems(page, totalPages) {
 
 function goToPage(nextPage) {
   pages[workKind] = Math.max(1, Number(nextPage) || 1);
-  renderJobs();
+  if (typeof onLibraryViewChanged === 'function') onLibraryViewChanged();
+  else renderJobs();
   const anchor = $('workLibrary');
-  if (anchor && anchor.getBoundingClientRect().top < 0) {
-    anchor.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }
+  if (anchor && anchor.getBoundingClientRect().top < 0) anchor.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
@@ -761,86 +759,53 @@ function buildJobCard(j) {
   return card;
 }
 
-function renderFailedDrawer(failedList) {
-  const wrap = $('failedWrap');
-  if (!wrap) return;
-  const curFilter = filters[workKind] || 'all';
-  if (curFilter !== 'all' || !failedList.length) { wrap.dataset.failSig = ''; wrap.replaceChildren(); return; }
-  if (typeof shouldSkipFailedDrawer === 'function' && shouldSkipFailedDrawer(wrap, failedList)) return;
-  wrap.replaceChildren();
-
-  const details = document.createElement('details');
-  details.className = 'failedFold';
-  details.open = openFailedSections.has(workKind);
-
-  const summary = document.createElement('summary');
-  summary.className = 'failedSummary';
-  const sumLeft = tx('span', L(`未完成 / 失败记录 (${failedList.length})`, `Incomplete / Failed (${failedList.length})`));
-  const sumRight = tx('span', '', 'foldToggleText');
-  const paintFoldLabel = () => {
-    sumRight.replaceChildren(
-      document.createTextNode(details.open ? L('收起', 'Hide') : L('展开', 'Show')),
-      svgIcon('chevronDown', 13, 'foldChevron')
-    );
-  };
-  paintFoldLabel();
-  summary.append(sumLeft, sumRight);
-  details.append(summary);
-
-  const kindSnapshot = workKind;
-  details.ontoggle = () => {
-    if (details.open) openFailedSections.add(kindSnapshot);
-    else openFailedSections.delete(kindSnapshot);
-    paintFoldLabel();
-  };
-
-  const fGrid = tx('div', '', 'jobGrid failedGrid');
-  for (const j of failedList) fGrid.append(buildJobCard(j));
-  details.append(fGrid);
-  wrap.append(details);
-}
-
 function renderJobs() {
   const c = $('jobs');
-
   const videoJobs = jobs.filter(j => jobKind(j) === 'video');
   const imageJobs = jobs.filter(j => jobKind(j) === 'image');
   updateWorkSwitch(videoJobs, imageJobs);
   if (typeof syncStitchEntryBtn === 'function') syncStitchEntryBtn(videoJobs);
 
   const isImageView = workKind === 'image';
+  const curFilter = filters[workKind] || 'all';
+  const pagedOn = typeof serverPaged !== 'undefined' && serverPaged;
+  if (pagedOn && typeof needsRemoteLibraryView === 'function' && needsRemoteLibraryView()) {
+    renderRemoteJobsView(c, isImageView, curFilter);
+    return;
+  }
+
   const kindJobs = isImageView ? imageJobs : videoJobs;
   const filteredKind = typeof matchesJobQuery === 'function' && jobSearchQuery.trim() ? kindJobs.filter(matchesJobQuery) : kindJobs;
   const activeDone = filteredKind.filter(j => !isFailedState(j.state));
   const failedList = filteredKind.filter(j => isFailedState(j.state));
-  updateFilterTabs(activeDone);
+  const baseCounts = pagedOn && jobCounts ? jobCounts[workKind] : null;
+  updateFilterTabs(activeDone, baseCounts);
 
-  const curFilter = filters[workKind] || 'all';
-  const seen = activeDone.filter(j =>
-    curFilter === 'all' ||
-    (curFilter === 'active' ? isActiveState(j.state) : j.state === 'done')
-  );
-
-  renderFailedDrawer(failedList);
-
-  if (!seen.length) {
-    c.replaceChildren();
-    renderPager(0, 1, 1, 0, 0);
-    c.append(tx('div', emptyLibraryText(isImageView, curFilter), 'empty'));
-    return;
+  const seen = activeDone.filter(j => curFilter === 'all' || (curFilter === 'active' ? isActiveState(j.state) : j.state === 'done'));
+  if (pagedOn) {
+    const failTotal = Number(baseCounts?.failed) || 0;
+    const fReady = failedDrawerState.key === failedDrawerKey() ? failedDrawerState.jobs : [];
+    renderFailedDrawer(fReady, failTotal, failedDrawerState.loading);
+  } else {
+    renderFailedDrawer(failedList);
   }
 
-  const totalPages = Math.max(1, Math.ceil(seen.length / PAGE_SIZE));
+  const totalItems = baseCounts ? Math.max(seen.length, Number(baseCounts.all) || 0) : seen.length;
+  if (!seen.length) {
+    c.replaceChildren(tx('div', emptyLibraryText(isImageView, curFilter), 'empty'));
+    renderPager(0, 1, 1, 0, 0);
+    return;
+  }
+  const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
   const page = Math.min(Math.max(1, pages[workKind] || 1), totalPages);
   pages[workKind] = page;
   const startIdx = (page - 1) * PAGE_SIZE;
   const pageItems = seen.slice(startIdx, startIdx + PAGE_SIZE);
-
   if (typeof patchJobsInPlace !== 'function' || !patchJobsInPlace(c, pageItems)) {
     c.replaceChildren();
     for (const j of pageItems) c.append(buildJobCard(j));
   }
-  renderPager(seen.length, page, totalPages, startIdx, pageItems.length);
+  renderPager(totalItems, page, totalPages, startIdx, pageItems.length);
 }
 
 async function recoverGuestJobs(current) {
@@ -895,7 +860,10 @@ function notifyNewlyFailedJobs(nextJobs, silent = false) {
 async function refresh(first = false) {
   try {
     const useEtag = Boolean(!first && !focusJobId && logged && lastStateEtag);
-    const d = await api(useEtag ? ('state?etag=' + encodeURIComponent(lastStateEtag)) : 'state');
+    const sp = new URLSearchParams({ page_size: String(PAGE_SIZE) });
+    if (activeTopicId) sp.set('active_topic', activeTopicId);
+    if (useEtag) sp.set('etag', lastStateEtag);
+    const d = await api('state?' + sp.toString());
     if (Number.isFinite(d.now)) serverClockOffset = d.now - Math.floor(Date.now() / 1000);
     if (d.etag) lastStateEtag = d.etag;
     if (d.unchanged) return;
@@ -903,12 +871,17 @@ async function refresh(first = false) {
     showRole(d.role || 'guest');
     const owner = role === 'owner';
     jobTotals = d.job_totals || null;
+    if (typeof serverPaged !== 'undefined') {
+      serverPaged = Boolean(d.paged);
+      jobCounts = d.job_counts || null;
+    }
     if (typeof archivedCount !== 'undefined') { archivedCount = Number(d.archived_count) || 0; if (typeof syncArchiveEntryBtn === 'function') syncArchiveEntryBtn(); }
     rememberJobs(d.jobs || []);
     jobs = owner ? (d.jobs || []) : await recoverGuestJobs(d.jobs || []);
     if (typeof applyHydratedShots === 'function') applyHydratedShots(jobs);
-    rememberJobs(jobs);
-    notifyNewlyFailedJobs(jobs, first);
+    if (typeof cacheJobs === 'function') { cacheJobs(jobs); cacheJobs(d.pinned_jobs); cacheJobs(d.recent_failed); }
+    rememberJobs([...jobs, ...(d.pinned_jobs || [])]);
+    notifyNewlyFailedJobs([...jobs, ...(d.recent_failed || [])], first);
 
     const w = d.worker || {};
     onlineModes = d.online_modes || null;
@@ -920,19 +893,21 @@ async function refresh(first = false) {
     $('preparation').hidden = !w.preparation?.length;
 
     if (focusJobId) {
-      const target = jobs.find(j => j.id === focusJobId);
+      const targetId = focusJobId;
+      const target = findJobById(targetId);
       focusJobId = '';
       if (target) {
         warmPreview(target);
         const k = jobKind(target);
         setWorkKind(k, true);
         filters[k] = 'all';
-        if (isFailedState(target.state)) {
-          openFailedSections.add(k);
-        } else {
+        if (isFailedState(target.state)) openFailedSections.add(k);
+        else {
           const idx = jobs.filter(j => jobKind(j) === k && !isFailedState(j.state)).findIndex(j => j.id === target.id);
           pages[k] = idx >= 0 ? Math.floor(idx / PAGE_SIZE) + 1 : 1;
         }
+      } else if (typeof focusRemoteJob === 'function') {
+        focusRemoteJob(targetId);
       }
     }
 
@@ -975,9 +950,13 @@ async function refresh(first = false) {
 
     renderExploreStage(true);
     renderTopicTray();
+    if (!first && typeof invalidateRemoteLibrary === 'function') {
+      invalidateRemoteLibrary();
+      if ((typeof needsRemoteLibraryView === 'function' && needsRemoteLibraryView()) || openFailedSections.has(workKind)) onLibraryViewChanged(true);
+    }
     renderJobs();
     if (previewJob) {
-      const current = jobs.find(j => j.id === previewJob);
+      const current = findJobById(previewJob);
       if (current) renderPreview(current);
     }
     if (first) $('submit').disabled = false;

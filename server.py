@@ -10,7 +10,7 @@ import director
 import image_director
 import sampling
 import preparation
-import shot_tasks, fleet, shot_relay, usage_ledger, openai_tools, packager, refine, studio_routes
+import shot_tasks, fleet, shot_relay, usage_ledger, openai_tools, packager, refine, studio_routes, studio_query
 import base64, contextlib, hashlib, hmac, json, os, re, secrets, sqlite3, sys, time, uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -606,34 +606,12 @@ class Handler(BaseHTTPRequestHandler):
   cookie_path='/' if at_root else f'{PREFIX}/'
   cookie_attr=f'; Path={cookie_path}; HttpOnly; SameSite=Strict'+('; Secure' if ORIGIN.startswith('https:') else '')
   if p=='/api/state' and self.command=='GET':
-   _maybe_cleanup_ro()
-   with ro_db() as c:
-    try: visitor=self.visitor(c)
-    except Problem:
-     tok=secrets.token_hex(32);wr=c.execute('SELECT gpu,seen FROM workers ORDER BY seen DESC LIMIT 1').fetchone()
-     return self.send(200,{'role':'guest','jobs':[],'topics':[],'draft':None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c,public=True),'now':now()},hdr={'Set-Cookie':f'h3_vid={tok}; Max-Age=15552000'+cookie_attr})
-    dr=c.execute('SELECT data FROM drafts WHERE id=1').fetchone();wr=c.execute('SELECT gpu,seen FROM workers ORDER BY seen DESC LIMIT 1').fetchone()
-    if visitor is None:
-     img_cnt=c.execute("SELECT COUNT(*) FROM jobs WHERE COALESCE(archived,0)=0 AND precision='image-bf16'").fetchone()[0]
-     all_cnt=c.execute("SELECT COUNT(*) FROM jobs WHERE COALESCE(archived,0)=0").fetchone()[0]
-     arch_cnt=c.execute("SELECT COUNT(*) FROM jobs WHERE COALESCE(archived,0)=1").fetchone()[0]
-     totals={'video':all_cnt-img_cnt,'image':img_cnt}
-     vrows=c.execute("SELECT rowid,* FROM jobs WHERE COALESCE(archived,0)=0 AND (precision IS NULL OR precision!='image-bf16') ORDER BY created DESC,rowid DESC LIMIT 200").fetchall()
-     irows=c.execute("SELECT rowid,* FROM jobs WHERE COALESCE(archived,0)=0 AND precision='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200").fetchall()
-    else:
-     tot_row=c.execute("SELECT COUNT(*),COALESCE(SUM(CASE WHEN precision='image-bf16' THEN 1 ELSE 0 END),0) FROM jobs WHERE visitor=? AND COALESCE(archived,0)=0",(visitor,)).fetchone()
-     arch_cnt=c.execute("SELECT COUNT(*) FROM jobs WHERE visitor=? AND COALESCE(archived,0)=1",(visitor,)).fetchone()[0]
-     totals={'video':tot_row[0]-tot_row[1],'image':tot_row[1]}
-     vrows=c.execute("SELECT rowid,* FROM jobs WHERE visitor=? AND COALESCE(archived,0)=0 AND (precision IS NULL OR precision!='image-bf16') ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,)).fetchall()
-     irows=c.execute("SELECT rowid,* FROM jobs WHERE visitor=? AND COALESCE(archived,0)=0 AND precision='image-bf16' ORDER BY created DESC,rowid DESC LIMIT 200",(visitor,)).fetchall()
-    full_ids={r['id'] for r in (*vrows[:1],*irows[:1])}
-    rows=sorted([*vrows,*irows],key=lambda r:(r['created'] or 0,r['rowid']),reverse=True)
-    jlist=[jobrow(r,c=c,slim=not (r['id'] in full_ids or r['state'] in ('planning','queued','running'))) for r in rows]
-    out={'role':'guest' if visitor else 'owner','jobs':jlist,'job_totals':totals,'archived_count':arch_cnt,'topics':load_topics(c,visitor),'draft':json.loads(dr['data']) if dr and not visitor else None,'worker':worker_status(wr,c),'online_modes':online_modes(c),'flow':flow_state(c,public=bool(visitor)),'now':now()}
-   etag=hashlib.sha256(pack({k:v for k,v in out.items() if k!='now'}).encode()).hexdigest()[:20]
-   req_etag=s(qs.get('etag',[''])[0],40)
-   out={'unchanged':True,'etag':etag,'now':out['now']} if (req_etag and req_etag==etag) else {**out,'etag':etag}
-   return self.send(200,out)
+   return studio_query.handle_state(self,qs,cookie_attr,sys.modules[__name__])
+  if p=='/api/jobs' and self.command=='GET':
+   return studio_query.handle_jobs_query(self,qs,sys.modules[__name__])
+  mt=re.fullmatch(r'/api/topics/([A-Za-z0-9_-]{4,80})',p)
+  if mt and self.command=='GET':
+   return studio_query.handle_topic_get(self,mt[1],sys.modules[__name__])
   if p=='/api/jobs/archived' and self.command=='GET':
    with ro_db() as c:
     visitor=self.visitor(c)

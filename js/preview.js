@@ -528,7 +528,10 @@ function collectPreviewList(targetJob) {
     }
   } else if (typeof jobs !== 'undefined' && Array.isArray(jobs)) {
     const curKind = typeof workKind !== 'undefined' ? workKind : jobKind(targetJob);
-    for (const item of jobs) {
+    const srcList = (typeof needsRemoteLibraryView === 'function' && needsRemoteLibraryView() && Array.isArray(remoteView?.jobs) && remoteView.jobs.length)
+      ? remoteView.jobs
+      : jobs;
+    for (const item of srcList) {
       if (jobKind(item) === curKind) pushJob(item);
     }
   }

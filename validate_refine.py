@@ -332,11 +332,71 @@ def run():
             conn_acc.close()
             want_accel = "/_h3_local/media/" + media.path(root, "clipA", False).name
             assert resp_acc.status == 200 and resp_acc.getheader("X-Accel-Redirect") == want_accel and body_acc == b"", (resp_acc.status, resp_acc.getheader("X-Accel-Redirect"), want_accel, len(body_acc))
+
+            # 8. Backend pagination, GET /api/jobs, slim topics + GET /api/topics/<id>, and <1ms fast ETag (clean73)
+            with server.db() as c:
+                # Settle expjob1 so active_cnt=0 and fast f1- ETag path activates
+                c.execute("UPDATE jobs SET state='failed', message='测试失败记录', updated=? WHERE id='expjob1'", (t - 400,))
+                for idx_p in range(4):
+                    c.execute(
+                        "INSERT INTO jobs(id,visitor,brief,prompt,seconds,total_seconds,state,progress,shots,aspect,renderer,engine,gpu,quality,precision,media_sha,created,updated) VALUES(?,?,?,?,10,10,'done',100,'[]','landscape','flow','auto','Flow','hd_fast','quantized',?,?,?)",
+                        (f"pgvid{idx_p}", vis_a, f"分页视频样本 {idx_p} 霓虹雨夜", f"分页视频样本 {idx_p} 霓虹雨夜", mp4_sha, t + 100 + idx_p, t + 100 + idx_p),
+                    )
+                    (root / "media" / (media.path(root, f"pgvid{idx_p}", False).name)).write_bytes((root / "media" / media.path(root, "clipA", False).name).read_bytes())
+                # Two topics: newer active topic links older job `old_id_hex`; older topic should return as _stub
+                t_old = {"id": "topic-old-stub", "title": "旧方案", "brief": "很长的旧方案背景" * 30, "directions": [{"id": "d_old", "title": "老方向", "imageJobs": [{"id": "newimg1", "token": ""}]}], "updatedAt": 1700000001000}
+                t_new = {"id": "topic-cur-full", "title": "当前方案", "brief": "当前激活主题", "directions": [{"id": "d_cur", "title": "当前方向", "videoJobs": [{"id": old_id_hex, "token": ""}]}], "updatedAt": 1700000002000}
+                c.execute("INSERT INTO topics(id,visitor,title,data,updated) VALUES(?,?,?,?,?)", (t_old["id"], vis_a, t_old["title"], json.dumps(t_old, ensure_ascii=False), t_old["updatedAt"]))
+                c.execute("INSERT INTO topics(id,visitor,title,data,updated) VALUES(?,?,?,?,?)", (t_new["id"], vis_a, t_new["title"], json.dumps(t_new, ensure_ascii=False), t_new["updatedAt"]))
+
+            code_p1, raw_p1 = req(port, "GET", "/api/state?page_size=4", headers=hdr_a)
+            assert code_p1 == 200, (code_p1, raw_p1)
+            p1 = json.loads(raw_p1)
+            assert p1["paged"] is True and p1["page_size"] == 4, p1
+            p1_vids = [x for x in p1["jobs"] if x["kind"] == "video"]
+            assert len(p1_vids) == 4, len(p1_vids)
+            assert p1["job_counts"]["video"]["all"] >= 7 and p1["job_counts"]["video"]["failed"] >= 1, p1["job_counts"]
+            assert p1["etag"].startswith("f1-"), p1["etag"]
+            # Active topic is full; non-active topic is a slim stub with _dir_count and _cover_job; pinned_jobs includes old_id_hex
+            t_by_id = {x["id"]: x for x in p1["topics"]}
+            assert not t_by_id["topic-cur-full"].get("_stub") and len(t_by_id["topic-cur-full"]["directions"]) == 1
+            assert t_by_id["topic-old-stub"].get("_stub") is True and t_by_id["topic-old-stub"]["_dir_count"] == 1 and t_by_id["topic-old-stub"]["directions"] == [] and t_by_id["topic-old-stub"].get("_cover_job", {}).get("id") == "newimg1", t_by_id["topic-old-stub"]
+            assert any(x["id"] == old_id_hex for x in p1["pinned_jobs"]), p1["pinned_jobs"]
+
+            # Fast f1- ETag hit returns unchanged=True; DB mutation immediately busts ETag
+            code_hit, raw_hit = req(port, "GET", f"/api/state?page_size=4&etag={p1['etag']}", headers=hdr_a)
+            assert code_hit == 200 and json.loads(raw_hit).get("unchanged") is True, raw_hit
+            req(port, "POST", "/api/jobs/archive", {"id": "pgvid0", "archived": True}, hdr_a)
+            code_bust, raw_bust = req(port, "GET", f"/api/state?page_size=4&etag={p1['etag']}", headers=hdr_a)
+            bust_obj = json.loads(raw_bust)
+            assert code_bust == 200 and not bust_obj.get("unchanged") and bust_obj["etag"] != p1["etag"], bust_obj
+            req(port, "POST", "/api/jobs/archive", {"id": "pgvid0", "archived": False}, hdr_a)
+
+            # GET /api/jobs pagination, search, failed filter, ready filter, and visitor isolation
+            code_j1, raw_j1 = req(port, "GET", "/api/jobs?kind=video&filter=all&page=1&page_size=3", headers=hdr_a)
+            code_j2, raw_j2 = req(port, "GET", "/api/jobs?kind=video&filter=all&page=2&page_size=3", headers=hdr_a)
+            j1_obj, j2_obj = json.loads(raw_j1), json.loads(raw_j2)
+            assert code_j1 == 200 and code_j2 == 200 and len(j1_obj["jobs"]) == 3 and len(j2_obj["jobs"]) == 3
+            assert not ({x["id"] for x in j1_obj["jobs"]} & {x["id"] for x in j2_obj["jobs"]}), "pages must be disjoint"
+            code_jq, raw_jq = req(port, "GET", "/api/jobs?kind=video&filter=all&q=%E9%9C%93%E8%99%B9%E9%9B%A8%E5%A4%9C&page=1&page_size=8", headers=hdr_a)
+            jq_obj = json.loads(raw_jq)
+            assert code_jq == 200 and jq_obj["total"] == 4 and len(jq_obj["jobs"]) == 4, jq_obj
+            code_jf, raw_jf = req(port, "GET", "/api/jobs?kind=video&filter=failed&page=1&page_size=8", headers=hdr_a)
+            assert code_jf == 200 and any(x["id"] == "expjob1" for x in json.loads(raw_jf)["jobs"]), raw_jf
+            code_jb, raw_jb = req(port, "GET", "/api/jobs?kind=video&filter=all&page=1&page_size=8", headers=hdr_b)
+            assert code_jb == 200 and json.loads(raw_jb)["total"] == 0, raw_jb
+
+            # GET /api/topics/<id> hydrates stub + pinned_jobs and enforces isolation
+            code_th, raw_th = req(port, "GET", "/api/topics/topic-old-stub", headers=hdr_a)
+            th_obj = json.loads(raw_th)
+            assert code_th == 200 and len(th_obj["topic"]["directions"]) == 1 and any(x["id"] == "newimg1" for x in th_obj["pinned_jobs"]), th_obj
+            code_tb, _ = req(port, "GET", "/api/topics/topic-old-stub", headers=hdr_b)
+            assert code_tb == 404, code_tb
         finally:
             srv.shutdown()
             srv.server_close()
 
-    # 8. Release static bundler & level-9 gzip pre-compressor check (in isolated temp copy)
+    # 9. Release static bundler, minifier, and gzip-9 + brotli-11 pre-compressor check (in isolated temp copy)
     import deploy.bundle_static as bundle_static
     with tempfile.TemporaryDirectory(prefix="feimu-bundle-") as btd:
         broot = Path(btd)
@@ -351,9 +411,12 @@ def run():
         bundle_static.bundle(broot)
         b_idx = (broot / "index.html").read_text(encoding="utf-8")
         assert "css/studio-bundle.css?v=" in b_idx and "js/studio-bundle.js?v=" in b_idx, "bundled index.html"
-        assert (broot / "css" / "studio-bundle.css.gz").is_file() and (broot / "js" / "studio-bundle.js.gz").is_file()
+        assert (broot / "css" / "studio-bundle.css.gz").is_file() and (broot / "js" / "studio-bundle.js.gz").is_file() and (broot / "index.html.gz").is_file()
+        if shutil.which("brotli"):
+            assert (broot / "js" / "studio-bundle.js.br").is_file() and (broot / "css" / "studio-bundle.css.br").is_file() and (broot / "index.html.br").is_file()
+            assert (broot / "js" / "studio-bundle.js.br").stat().st_size < (broot / "js" / "studio-bundle.js.gz").stat().st_size
 
-    print("PASS validate_refine: universal 2K/4K GPU upscale, prewarm, last-frame grab, lossless stitch, Route A remaster, isolation, clean71+72")
+    print("PASS validate_refine: universal 2K/4K GPU upscale, prewarm, last-frame grab, lossless stitch, Route A remaster, isolation, clean71+72+73")
 
 
 if __name__ == "__main__":

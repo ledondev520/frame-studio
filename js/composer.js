@@ -45,6 +45,7 @@ function topicDisplayTitle(t) {
 }
 
 function topicCoverSrc(t) {
+  if (t._stub && t._cover_job?.id) return thumbUrl(t._cover_job, 'sm');
   for (const d of t.directions || []) {
     for (const ref of d.imageJobs || []) {
       const j = findJobById(ref.id);
@@ -118,8 +119,8 @@ function renderTopicTray() {
     };
     top.append(del);
 
-    const dirN = t.directions?.length || 0;
-    const mediaN = (t.directions || []).reduce((acc, d) => acc + (d.imageJobs?.length || 0) + (d.videoJobs?.length || 0), 0);
+    const dirN = t._stub ? (t._dir_count || 0) : (t.directions?.length || 0);
+    const mediaN = t._stub ? (t._media_count || 0) : (t.directions || []).reduce((acc, d) => acc + (d.imageJobs?.length || 0) + (d.videoJobs?.length || 0), 0);
     const refN = t.refs?.length || 0;
     const subParts = [];
     if (dirN) subParts.push(L(`${dirN} 个方向`, `${dirN} ${dirN === 1 ? 'angle' : 'angles'}`));
@@ -135,6 +136,7 @@ function renderTopicTray() {
 
 function syncActiveTopicFromDom() {
   const t = currentTopic();
+  if (t._stub) return;
   const val = $('prompt').value;
   if (studioMode === 'direct') {
     t.directPrompt = val;
@@ -154,6 +156,7 @@ function syncActiveTopicFromDom() {
 
 function loadTopicIntoDom(t) {
   activeTopicId = t.id;
+  if (t._stub && typeof hydrateTopic === 'function') hydrateTopic(t);
   creationKind = t.kind === 'image' ? 'image' : 'video';
   imageAspect = VALID_ASPECTS.includes(t.aspect) ? t.aspect : 'auto';
   videoQuality = ['hd_fast', 'hd', 'fast'].includes(t.quality) ? t.quality : 'hd_fast';
@@ -612,12 +615,14 @@ function mergeServerTopics(serverList) {
 
   for (const raw of serverList) {
     const st = newTopic(raw);
-    syncedTopicSigs.set(st.id, topicSyncSig(st));
+    if (!st._stub) syncedTopicSigs.set(st.id, topicSyncSig(st));
     const lt = localById.get(st.id);
     if (!lt) {
       merged.set(st.id, st);
       changedList = true;
-    } else if ((st.updatedAt || 0) > (lt.updatedAt || 0)) {
+    } else if (st._stub && !lt._stub && (lt.updatedAt || 0) >= (st.updatedAt || 0)) {
+      merged.set(lt.id, lt);
+    } else if ((!st._stub && lt._stub) || (st.updatedAt || 0) > (lt.updatedAt || 0)) {
       const thumbById = new Map((lt.refs || []).map(r => [r.id, r.thumb]));
       st.refs = (st.refs || []).map(r => ({ id: r.id, thumb: r.thumb || thumbById.get(r.id) || '' }));
       merged.set(st.id, st);
@@ -661,7 +666,7 @@ function save(doneLabel = 'saved') {
       await TopicStore.persist({ activeId: cur.id, topics });
       localWrite('draft', draftData);
       let synced = false;
-      if (topicHasContent(cur)) {
+      if (!cur._stub && topicHasContent(cur)) {
         const sig = topicSyncSig(cur);
         if (syncedTopicSigs.get(cur.id) === sig) {
           synced = true;

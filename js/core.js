@@ -651,7 +651,7 @@ function newDirection(d = {}) {
 
 function newTopic(d = {}) {
   const prefs = readPrefs();
-  return {
+  const base = {
     id: d.id || ('topic-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6)),
     title: String(d.title || '').trim().slice(0, 60),
     brief: String(d.brief ?? d.prompt ?? '').slice(0, 8000),
@@ -670,6 +670,13 @@ function newTopic(d = {}) {
     directions: Array.isArray(d.directions) ? d.directions.slice(0, 48).map(newDirection) : [],
     updatedAt: Number(d.updatedAt) || Date.now()
   };
+  if (d._stub) {
+    base._stub = true;
+    base._dir_count = Number(d._dir_count) || 0;
+    base._media_count = Number(d._media_count) || 0;
+    if (d._cover_job && d._cover_job.id) base._cover_job = d._cover_job;
+  }
+  return base;
 }
 
 function currentTopic() {
@@ -752,7 +759,8 @@ function forgetJobToken(id) {
 }
 
 function findJobById(id) {
-  return id ? (jobs.find(x => x.id === id) || null) : null;
+  if (!id) return null;
+  return jobs.find(x => x.id === id) || (typeof findCachedJobById === 'function' ? findCachedJobById(id) : null) || null;
 }
 
 function isMobileViewport() {

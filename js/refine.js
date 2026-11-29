@@ -358,7 +358,8 @@ let stitchSubmitting = false;
 function syncStitchEntryBtn(videoJobs) {
   const btn = $('openStitchBtn');
   if (!btn) return;
-  const readyCount = (videoJobs || []).filter(j => j.state === 'done' && j.media_ready).length;
+  const localReady = (videoJobs || []).filter(j => j.state === 'done' && j.media_ready).length;
+  const readyCount = Math.max(localReady, Number(typeof jobCounts !== 'undefined' ? jobCounts?.video?.ready : 0) || 0);
   const show = workKind === 'video' && readyCount >= 2;
   btn.hidden = !show;
   if (!show) return;
@@ -411,8 +412,11 @@ function closeStitchModal() {
 let stitchPresetTitle = '';
 
 function openStitchModal(preselectIds = null, presetTitle = '') {
-  const readyVideos = jobs.filter(j => jobKind(j) === 'video' && j.state === 'done' && j.media_ready);
-  if (readyVideos.length < 2) return;
+  const readyVideos = typeof getReadyJobsList === 'function'
+    ? getReadyJobsList('video')
+    : jobs.filter(j => jobKind(j) === 'video' && j.state === 'done' && j.media_ready);
+  const serverReady = Number(typeof jobCounts !== 'undefined' ? jobCounts?.video?.ready : 0) || 0;
+  if (Math.max(readyVideos.length, serverReady) < 2) return;
   const readySet = new Set(readyVideos.map(j => j.id));
   if (Array.isArray(preselectIds) && preselectIds.length >= 2) {
     stitchSelected = preselectIds.filter((id, i, arr) => readySet.has(id) && arr.indexOf(id) === i).slice(0, 12);
@@ -424,6 +428,7 @@ function openStitchModal(preselectIds = null, presetTitle = '') {
   const modal = ensureStitchModal();
   modal.hidden = false;
   renderStitchModal();
+  if (typeof ensureReadyJobs === 'function') ensureReadyJobs('video', 48, renderStitchModal);
   modal.focus();
 }
 
@@ -434,7 +439,9 @@ function renderStitchModal() {
   const body = $('stitchBody');
   body.replaceChildren();
 
-  const readyVideos = jobs.filter(j => jobKind(j) === 'video' && j.state === 'done' && j.media_ready);
+  const readyVideos = typeof getReadyJobsList === 'function'
+    ? getReadyJobsList('video')
+    : jobs.filter(j => jobKind(j) === 'video' && j.state === 'done' && j.media_ready);
   const byId = new Map(readyVideos.map(j => [j.id, j]));
   stitchSelected = stitchSelected.filter(id => byId.has(id));
 
@@ -617,10 +624,11 @@ async function hydrateJobShots(j) {
     const r = await api('creation/' + encodeURIComponent(j.id) + qs);
     if (r?.job?.shots) {
       hydratedShotsMap.set(j.id, r.job.shots);
-      const live = jobs.find(x => x.id === j.id);
-      if (live) {
-        live.shots = r.job.shots;
-        live.shots_slim = false;
+      for (const hit of [jobs.find(x => x.id === j.id), typeof findCachedJobById === 'function' ? findCachedJobById(j.id) : null]) {
+        if (hit) {
+          hit.shots = r.job.shots;
+          hit.shots_slim = false;
+        }
       }
       j.shots = r.job.shots;
       j.shots_slim = false;
@@ -664,8 +672,8 @@ function jobCardStructSig(j) {
   ].join('\x1f');
 }
 
-function shouldSkipFailedDrawer(wrap, failedList) {
-  const fSig = [workKind, lang, jobSearchQuery, ...failedList.map(jobCardStructSig)].join('\x1e');
+function shouldSkipFailedDrawer(wrap, failedList, failTotal = failedList.length, loadingFailed = false) {
+  const fSig = [workKind, lang, jobSearchQuery, failTotal, loadingFailed ? 1 : 0, openFailedSections.has(workKind) ? 1 : 0, ...failedList.map(jobCardStructSig)].join('\x1e');
   if (wrap.dataset.failSig === fSig && wrap.firstElementChild) return true;
   wrap.dataset.failSig = fSig;
   return false;
@@ -701,15 +709,17 @@ function initJobSearch() {
     if (isOpen && !inp.value.trim()) setOpen(false);
     else setOpen(true);
   };
+  const triggerSearch = () => {
+    pages[workKind] = 1;
+    if (typeof onLibraryViewChanged === 'function') onLibraryViewChanged();
+    else if (typeof renderJobs === 'function') renderJobs();
+  };
   let timer = 0;
   inp.oninput = () => {
     jobSearchQuery = inp.value;
     clr.hidden = !inp.value;
     clearTimeout(timer);
-    timer = setTimeout(() => {
-      pages[workKind] = 1;
-      if (typeof renderJobs === 'function') renderJobs();
-    }, 90);
+    timer = setTimeout(triggerSearch, typeof serverPaged !== 'undefined' && serverPaged ? 160 : 90);
   };
   inp.onkeydown = e => {
     if (e.key === 'Escape') {
@@ -717,16 +727,14 @@ function initJobSearch() {
       jobSearchQuery = '';
       inp.value = '';
       setOpen(false);
-      pages[workKind] = 1;
-      if (typeof renderJobs === 'function') renderJobs();
+      triggerSearch();
     }
   };
   clr.onclick = () => {
     jobSearchQuery = '';
     inp.value = '';
     clr.hidden = true;
-    pages[workKind] = 1;
-    if (typeof renderJobs === 'function') renderJobs();
+    triggerSearch();
     inp.focus();
   };
 }
@@ -789,12 +797,25 @@ async function archiveJob(j, archived = true) {
     lastStateEtag = '';
     if (archived) {
       jobs = jobs.filter(x => x.id !== j.id);
+      if (typeof evictCachedJob === 'function') evictCachedJob(j.id);
+      if (typeof invalidateRemoteLibrary === 'function') invalidateRemoteLibrary();
+      const k = jobKind(j);
+      if (typeof jobCounts !== 'undefined' && jobCounts?.[k]) {
+        if (isFailedState(j.state)) jobCounts[k].failed = Math.max(0, (jobCounts[k].failed || 0) - 1);
+        else {
+          jobCounts[k].all = Math.max(0, (jobCounts[k].all || 0) - 1);
+          if (j.state === 'done') jobCounts[k].done = Math.max(0, (jobCounts[k].done || 0) - 1);
+        }
+      }
       archivedCount = Math.max(0, archivedCount + 1);
       syncArchiveEntryBtn();
-      renderJobs();
+      if (typeof onLibraryViewChanged === 'function') onLibraryViewChanged(true);
+      else renderJobs();
       showUndoToast(L('已归档隐藏', 'Archived'), () => archiveJob(j, false));
+      refresh(false);
     } else {
       archivedCount = Math.max(0, archivedCount - 1);
+      if (typeof invalidateRemoteLibrary === 'function') invalidateRemoteLibrary();
       syncArchiveEntryBtn();
       if (typeof showFloatToast === 'function') showFloatToast(L('已恢复到作品库', 'Restored to library'), 2600);
       await refresh(false);

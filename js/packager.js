@@ -394,6 +394,15 @@ function openPackagerModal(sourceJob, focusPackId = '', dirCtx = null) {
   }
   modal.hidden = false;
   renderPackagerModal(sourceJob);
+  if (typeof ensureReadyJobs === 'function' && jobKind(sourceJob) !== 'image') {
+    const refreshPackForm = () => {
+      const b = $('packBody');
+      if (b && !packagerActiveId) b.dataset.renderedFor = '';
+      renderPackagerModal(findJobById(packagerModalSourceId));
+    };
+    ensureReadyJobs('image', 24, refreshPackForm);
+    ensureReadyJobs('video', 24, refreshPackForm);
+  }
   if (hasActivePackJobs()) ensurePackListTicker();
   modal.focus();
 }
@@ -696,7 +705,9 @@ function renderPackagerForm(body, sourceJob) {
   const extraChecks = [];
   if (!isImgSource) {
     const defaultOutro = pickDefaultOutroImage(sourceJob, packagerModalDir);
-    const doneImages = jobs.filter(x => jobKind(x) === 'image' && x.state === 'done' && x.media_ready);
+    const doneImages = typeof getReadyJobsList === 'function'
+      ? getReadyJobsList('image')
+      : jobs.filter(x => jobKind(x) === 'image' && x.state === 'done' && x.media_ready);
     const rOut = tx('div', '', 'packGrid2');
     const oField = tx('div', '', 'packField');
     oField.append(tx('label', L('尾版图', 'Outro Image')));
@@ -724,7 +735,10 @@ function renderPackagerForm(body, sourceJob) {
     rOut.append(oField, otField);
     advBody.append(rOut);
 
-    const otherVideos = jobs.filter(x => jobKind(x) === 'video' && x.id !== sourceJob.id && x.state === 'done' && x.media_ready).slice(0, 12);
+    const otherVideos = (typeof getReadyJobsList === 'function'
+      ? getReadyJobsList('video')
+      : jobs.filter(x => jobKind(x) === 'video' && x.state === 'done' && x.media_ready)
+    ).filter(x => x.id !== sourceJob.id).slice(0, 12);
     if (otherVideos.length) {
       const mField = tx('div', '', 'packField');
       mField.append(tx('label', L('串剪更多视频（最多 4 段）', 'Stitch Clips (up to 4)')));

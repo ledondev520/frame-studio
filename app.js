@@ -168,7 +168,8 @@ document.querySelectorAll('[name=creationKind]').forEach(el => {
       sessionBoardJobId = '';
       renderShots(planningOfKind);
     }
-    renderJobs();
+    if (typeof onLibraryViewChanged === 'function') onLibraryViewChanged();
+    else renderJobs();
     changed();
   };
 });
@@ -245,7 +246,8 @@ $('workSwitch').onclick = e => {
   const next = b.dataset.workKind;
   if (next === workKind) return;
   setWorkKind(next, true);
-  renderJobs();
+  if (typeof onLibraryViewChanged === 'function') onLibraryViewChanged();
+  else renderJobs();
 };
 
 $('workSwitch').onkeydown = e => {
@@ -253,7 +255,8 @@ $('workSwitch').onkeydown = e => {
   e.preventDefault();
   const next = workKind === 'video' ? 'image' : 'video';
   setWorkKind(next, true);
-  renderJobs();
+  if (typeof onLibraryViewChanged === 'function') onLibraryViewChanged();
+  else renderJobs();
   $(next === 'image' ? 'kindImageTab' : 'kindVideoTab').focus();
 };
 
@@ -264,7 +267,8 @@ $('tabs').onclick = e => {
   if (filters[workKind] === next) return;
   filters[workKind] = next;
   pages[workKind] = 1;
-  renderJobs();
+  if (typeof onLibraryViewChanged === 'function') onLibraryViewChanged();
+  else renderJobs();
 };
 
 if ($('exploreBtn')) {
