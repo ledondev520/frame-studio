@@ -47,7 +47,13 @@ def run():
    saved,h=req('media/'+job['id'],cookie=cookie);assert saved==png and h['Content-Type']=='image/png'
    assert req('media/'+job['id']+'?token='+j['watch_token'])[0]==png
    assert req('creation/'+j['id'],cookie=cookie)[0]['job']['media_ready']
-   assert not server.media.run_preview_once(server.DATA,server.db), 'PNG must not enter video transcoding'
+   with server.db() as c:
+    irow=c.execute('SELECT id,media_sha,precision,seconds FROM jobs WHERE id=?',(j['id'],)).fetchone()
+   server.media.run_preview_once(server.DATA,server.db)
+   assert not server.media.preview_path(server.DATA,irow).exists(), 'PNG must not enter video transcoding'
+   assert not server.media.preview_path(server.DATA,irow).with_suffix('.failed').exists(), 'PNG must not enter video transcoding'
+   assert not server.media.strip_path(server.DATA,irow).exists(), 'PNG must not create video strip'
+   assert server.media.preview_status(server.DATA,irow) is None, 'PNG must not report video preview status'
    req('preview/'+job['id'],cookie=cookie,status=409)
    downloaded,head=req('media/'+job['id']+'?download=1',cookie=cookie)
    assert downloaded==png and '.png' in head['Content-Disposition']

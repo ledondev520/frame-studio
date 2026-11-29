@@ -73,10 +73,12 @@ def test_unit_tools():
     try:
         openai_tools.OPENER = FakeOpener()
         imgapi._held.clear()
+        from datetime import datetime, timedelta, timezone
+        now_cn = datetime.now(timezone(timedelta(hours=8)))
         os.environ['H3_OPENAI_API_KEY'] = 'sk-fail-first'
         os.environ['H3_OPENAI_API_KEY_2'] = 'sk-backup-ok-1234567890'
-        os.environ['H3_OPENAI_API_KEY_RESET_DAY'] = '27'
-        os.environ['H3_OPENAI_API_KEY_2_RESET_DAY'] = '6'
+        os.environ['H3_OPENAI_API_KEY_RESET_DAY'] = str((now_cn + timedelta(days=1)).day)
+        os.environ['H3_OPENAI_API_KEY_2_RESET_DAY'] = str((now_cn + timedelta(days=15)).day)
 
         mp3, u = openai_tools.tts('测试旁白', style='commercial', voice='nova')
         assert mp3 == b'ID3FAKE_MP3_BYTES' and u['model'] == openai_tools.TTS_MODEL

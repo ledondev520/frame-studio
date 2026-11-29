@@ -21,7 +21,6 @@ os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 os.environ["TQDM_DISABLE"] = "1"
 
 MODEL_DIR = Path("/content/feimu-refine-models")
-MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
 MODEL_CATALOG = {
     "span_2x": {
@@ -56,6 +55,7 @@ def write_status(path, **fields):
 
 
 def ensure_deps(status_path, base_meta):
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
     marker = MODEL_DIR / ".deps_v1"
     if marker.is_file():
         return
@@ -74,6 +74,7 @@ def ensure_deps(status_path, base_meta):
 
 
 def ensure_model(key, status_path, base_meta):
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
     spec = MODEL_CATALOG.get(key) or MODEL_CATALOG["span_2x"]
     dst = MODEL_DIR / spec["filename"]
     if dst.is_file() and dst.stat().st_size >= 100_000:
