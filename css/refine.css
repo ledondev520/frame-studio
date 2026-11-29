@@ -436,14 +436,17 @@ html[data-theme="dark"] .refineErr { color: #f87171; }
 #workLibrary[data-batch="1"] .job {
   cursor: pointer;
 }
-.job.isBatchPicked {
+#workLibrary[data-batch="1"] .drWatchInfo {
+  padding-right: 28px;
+}
+#workLibrary[data-batch="1"] .job.isBatchPicked {
   border-color: var(--accent);
   box-shadow: 0 0 0 1.5px var(--accent-soft);
 }
-.job.isBatchPicked .batchCheckBtn {
+#workLibrary[data-batch="1"] .job.isBatchPicked .batchCheckBtn {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--accent-ink);
 }
 .batchActionBar {
   position: fixed;
