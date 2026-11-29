@@ -442,7 +442,7 @@ def run():
             r_av_fb = conn_75.getresponse(); b_av_fb = r_av_fb.read()
             assert r_av_fb.status == 200 and r_av_fb.getheader("Content-Type") == "image/webp" and "max-age=60" in (r_av_fb.getheader("Cache-Control") or "") and b_av_fb[:4] == b"RIFF"
             # Pre-bake AVIF in background helper (when ffmpeg has libsvtav1) and verify direct + X-Accel-Redirect serving
-            av_file = media.make_thumb(data, row_a, "sm", "avif")
+            av_file = media.make_thumb(root, row_a, "sm", "avif")
             if av_file is not None:
                 assert av_file.is_file() and av_file.stat().st_size > 100
                 conn_75.request("GET", f"/api/thumb/clipA?size=sm&v={sha_a[:12]}", headers={**hdr_a, "Accept": "image/avif,image/webp"})
