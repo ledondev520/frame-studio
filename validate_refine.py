@@ -108,7 +108,7 @@ def run():
         refine_gpu_service.DB = root / "studio.sqlite"
 
         sample_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128
-        sample_png = make_valid_png(32, 48)
+        sample_png = make_valid_png(96, 128)
         mp4_sha = hashlib.sha256(sample_mp4).hexdigest()
         png_sha = hashlib.sha256(sample_png).hexdigest()
         t = server.now()
