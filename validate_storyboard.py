@@ -416,6 +416,40 @@ def test_http_and_sqlite_flow():
             v_plan = json.loads(raw)
             assert st == 200 and v_plan['failed_count'] == 1 and v_plan['ready_count'] == 1, v_plan
             assert [t['shot_id'] for t in v_plan['tasks']] == ['SHOT-001'], v_plan
+
+            # 13. Incremental streaming JSON extractor + NDJSON /api/storyboard/plan + Flow-first end_frame ordering
+            partial_json = '{"director_statement":"Hard chiaroscuro craft.","shots":[{"title":"S1","seconds":4},{"title":"S2","seco'
+            st_p, sh_p = storyboard._extract_partial_plan(partial_json)
+            assert st_p == 'Hard chiaroscuro craft.' and len(sh_p) == 1 and sh_p[0]['title'] == 'S1', (st_p, sh_p)
+
+            # Verify Flow-first end_frame ordering in _plan_auto_produce (puts first_last BEFORE first_frame!)
+            fake_sb = {
+                'shots': [
+                    {'id': 'SHOT-001', 'seconds': 4, 'gen_mode': 'first_frame', 'motion_prompt': 'm1', 'frames': [{'role': 'first', 'active': 1, 'ref_id': r1}]},
+                    {'id': 'SHOT-002', 'seconds': 4, 'gen_mode': 'first_last', 'motion_prompt': 'm2', 'end_keyframe_prompt': 'end', 'frames': [{'role': 'first', 'active': 1, 'ref_id': r1}, {'role': 'last', 'active': 1, 'ref_id': r2}]},
+                ],
+            }
+            ordered = storyboard._plan_auto_produce(fake_sb, 'videos', [], '9:16', 'auto', 'zh')
+            assert [t['shot_id'] for t in ordered['tasks']] == ['SHOT-002', 'SHOT-001'], ordered['tasks']
+
+            # Verify NDJSON streaming response on POST /api/storyboard/plan
+            orig_call2 = inspire_fast._call_fast_json
+            inspire_fast._call_fast_json = fake_fast_json
+            try:
+                conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+                conn.request(
+                    'POST', '/api/storyboard/plan',
+                    body=json.dumps({'topic_id': 'topic-test-01', 'direction_id': 'dir-ndjson-01', 'brief': 'Perfume', 'direction': {'title': 'Stream'}}).encode(),
+                    headers={'Content-Type': 'application/json', 'Accept': 'application/x-ndjson', 'Origin': server.PUBLIC_ORIGIN, 'Cookie': cookie},
+                )
+                resp = conn.getresponse()
+                nd_raw = resp.read().decode('utf-8')
+                conn.close()
+                evs = [json.loads(ln) for ln in nd_raw.splitlines() if ln.strip()]
+                assert resp.status == 200 and 'ndjson' in (resp.getheader('Content-Type') or ''), (resp.status, nd_raw)
+                assert any(e.get('type') == 'status' for e in evs) and any(e.get('type') == 'done' and len(e['storyboard']['shots']) == 2 for e in evs), evs
+            finally:
+                inspire_fast._call_fast_json = orig_call2
         finally:
             httpd.shutdown()
             httpd.server_close()

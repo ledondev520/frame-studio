@@ -681,7 +681,7 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
                 only = " AND ((COALESCE(precision,'quantized')!='image-bf16' AND COALESCE(engine,'auto') IN ('auto','flow')) OR (precision='image-bf16' AND (engine='flow' OR (COALESCE(engine,'auto')='auto' AND COALESCE(quality,'') IN ('refine_pro','refine_upscale')))))"
             else:
                 only = " AND COALESCE(engine,'auto') IN ('auto','flow')"
-        order = "COALESCE(archived,0) ASC," + ("COALESCE(precision,'quantized')='image-bf16' ASC,COALESCE(queue_at,created),id" if (flow_only and FLOW_VIDEO_ONLY) else "precision='image-bf16' DESC,COALESCE(queue_at,created),id")
+        order = "COALESCE(archived,0) ASC," + ("CASE WHEN shots LIKE '%\"end_frame\"%' THEN 0 ELSE 1 END,COALESCE(precision,'quantized')='image-bf16' ASC,COALESCE(queue_at,created),id" if (flow_only and FLOW_VIDEO_ONLY) else "precision='image-bf16' DESC,COALESCE(queue_at,created),id")
         rows = c.execute("SELECT * FROM jobs WHERE state='queued' AND renderer='flow'" + only + " ORDER BY " + order + " LIMIT 16").fetchall()
         r = None
         for cand in rows:

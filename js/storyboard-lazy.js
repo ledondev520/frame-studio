@@ -38,7 +38,8 @@ const sbState = {
   animPlaying: false,
   animTimer: null,
   bibleOpen: false,
-  bibleBusy: false
+  bibleBusy: false,
+  pipe: null
 };
 
 function _ingestSbJobs(res) {
@@ -133,34 +134,56 @@ async function _planStoryboardNow(template = 'auto', steer = '', seq = sbState.l
   if (!dir) return;
   sbState.loadError = '';
   sbState.loading = true;
-  sbState.busyMsg = L('AI 导演正在自动拆解商业节拍、镜头语法与音画轨…', 'AI director planning beats, camera craft & audio cues…');
+  sbState.busyMsg = L('AI 导演正在流式拆解商业节拍、镜头语法与音画轨…', 'AI director streaming beats, camera craft & audio cues…');
   _renderStoryboardDrawer();
   try {
     if (!topic.bible && typeof autoExtractTopicBible === 'function') {
       await autoExtractTopicBible(topic);
     }
     if (seq !== sbState.loadSeq || !sbState.open || sbState.dir?.id !== dir.id) return;
-    const res = await api('storyboard/plan', {
+    const reqBody = {
       topic_id: topic.id,
       direction_id: dir.id,
       brief: topic.brief || '',
       style: topic.styleAnchor || '',
       bible: topic.bible || null,
       direction: {
-        tag: dir.tag,
-        title: dir.title,
-        why_unexpected: dir.why_unexpected,
-        visual_metaphor: dir.visual_metaphor,
-        hook_line: dir.hook_line,
-        recommended_seconds: dir.recommended_seconds
+        tag: dir.tag, title: dir.title, why_unexpected: dir.why_unexpected,
+        visual_metaphor: dir.visual_metaphor, hook_line: dir.hook_line, recommended_seconds: dir.recommended_seconds
       },
       template,
       aspect: _sbAspect(),
       refs: _sbRefIds().slice(0, 4),
       steer,
       lang
-    });
-    if (seq !== sbState.loadSeq || !sbState.open || sbState.dir?.id !== dir.id) return;
+    };
+    const isCurrent = () => seq === sbState.loadSeq && sbState.open && sbState.dir?.id === dir.id;
+    const res = typeof _planStoryboardStream === 'function'
+      ? await _planStoryboardStream(reqBody, ev => {
+          if (!isCurrent()) return;
+          if (ev.type === 'statement') {
+            sbState.sb = {
+              id: '', topic_id: topic.id, direction_id: dir.id, template: ev.template || template,
+              total_seconds: 0, aspect: _sbAspect(), title: dir.title,
+              director_statement: ev.director_statement || '', shots: [], lint: { ok: true, issues: [] }
+            };
+            _renderStoryboardDrawer();
+          } else if (ev.type === 'shot' && ev.shot) {
+            if (!sbState.sb) {
+              sbState.sb = {
+                id: '', topic_id: topic.id, direction_id: dir.id, template: ev.template || template,
+                total_seconds: 0, aspect: _sbAspect(), title: dir.title,
+                director_statement: '', shots: [], lint: { ok: true, issues: [] }
+              };
+            }
+            sbState.sb.shots.push(ev.shot);
+            sbState.sb.total_seconds = sbState.sb.shots.reduce((a, b) => a + (Number(b.seconds) || 0), 0);
+            sbState.busyMsg = L(`已流式规划 ${sbState.sb.shots.length} 镜，继续拆解中…`, `Streamed ${sbState.sb.shots.length} shots…`);
+            _renderStoryboardDrawer();
+          }
+        })
+      : await api('storyboard/plan', reqBody);
+    if (!isCurrent()) return;
     if (res?.storyboard) {
       _ingestSbJobs(res);
       sbState.sb = res.storyboard;
@@ -225,23 +248,26 @@ async function _generateShotFrame(shot, role = 'first') {
   }
 }
 
-async function _resolveFrameRef(frameRec) {
+async function _resolveFrameRef(frameRec, dirIdOverride = '') {
   if (!frameRec) return '';
   if (frameRec.ref_id) return frameRec.ref_id;
   if (!frameRec.job_id) return '';
   const j = findJobById(frameRec.job_id);
   if (!j || j.state !== 'done' || !j.media_ready) return '';
   const tok = j.watch_token || jobToken(j.id);
+  const targetDirId = dirIdOverride || sbState.dir?.id || '';
+  if (!targetDirId) return '';
   try {
     const res = await api('refs/from-job', { job_id: j.id, ...(tok ? { watch_token: tok } : {}) });
     if (res?.id) {
       await api('storyboard/frame', {
-        direction_id: sbState.dir.id,
+        direction_id: targetDirId,
         shot_id: frameRec.shot_id,
         role: frameRec.role,
         frame_id: frameRec.id,
         ref_id: res.id
       });
+      frameRec.ref_id = res.id;
       return res.id;
     }
   } catch {}
@@ -302,63 +328,7 @@ function intSec(v) {
 }
 
 async function _runAutoProduce(stage) {
-  const dir = sbState.dir;
-  const sb = sbState.sb;
-  if (!dir || !sb) return;
-  sbState.busyMsg = stage === 'keyframes'
-    ? L('AI 正在并行提交全部缺失/过期关键帧…', 'Submitting missing/stale keyframes in parallel…')
-    : L('AI 正在自动绑定首尾帧并提交全序列视频…', 'Binding frames & submitting sequence videos…');
-  _renderStoryboardDrawer();
-  try {
-    if (stage === 'videos') {
-      for (const sh of sb.shots || []) {
-        await _resolveFrameRef(_activeFrame(sh, 'first'));
-        if (sh.gen_mode === 'first_last') await _resolveFrameRef(_activeFrame(sh, 'last'));
-      }
-      const refetched = await api(`storyboard/${encodeURIComponent(dir.id)}`);
-      if (refetched?.storyboard) sbState.sb = refetched.storyboard;
-    }
-    const plan = await api('storyboard/auto-produce', {
-      direction_id: dir.id,
-      stage,
-      aspect: _sbAspect(),
-      engine: stage === 'keyframes' ? imageEngine : videoEngine,
-      refs: _sbRefIds(),
-      bible: currentTopic()?.bible || null,
-      lang
-    });
-    const tasks = plan?.tasks || [];
-    if (!tasks.length) {
-      showFormMsg(
-        stage === 'keyframes' ? L('全部关键帧已是最新锁定状态。', 'All keyframes are already fresh.') : L('全部镜头视频均已生成。', 'All shot videos are already ready.'),
-        3000
-      );
-      return;
-    }
-    let launched = 0;
-    for (const t of tasks) {
-      const sh = (sbState.sb?.shots || []).find(s => s.id === t.shot_id);
-      if (!sh) continue;
-      if (stage === 'videos' && launched > 0) await new Promise(r => setTimeout(r, 1200));
-      if (stage === 'keyframes') await _generateShotFrame(sh, t.frame_role || 'first');
-      else await _generateShotVideo(sh);
-      launched++;
-    }
-    const retried = Number(plan?.failed_count || 0);
-    const tail = retried > 0 ? L(`（含 ${retried} 项失败自动补拍）`, ` (incl. ${retried} auto-retried)`) : '';
-    showFormMsg(
-      stage === 'keyframes'
-        ? L(`已并行提交 ${launched} 张关键帧静帧${tail}。`, `Submitted ${launched} keyframes${tail}.`)
-        : L(`已提交 ${launched} 镜视频渲染${tail}。`, `Submitted ${launched} shot videos${tail}.`),
-      4500
-    );
-    await refresh();
-  } catch (e) {
-    showFormMsg(formatUserError(e, '批量派发失败，请重试。', 'Batch dispatch failed.'), 5000);
-  } finally {
-    sbState.busyMsg = '';
-    _renderStoryboardDrawer();
-  }
+  if (typeof _runAutoProduceSmart === 'function') return await _runAutoProduceSmart(stage);
 }
 
 function _animMediaForShot(sh) {
@@ -400,7 +370,6 @@ function _renderAnimaticPanel() {
     v.autoplay = true;
     v.muted = false;
     v.playsInline = true;
-    v.controls = true;
     const p = v.play();
     if (p && typeof p.catch === 'function') {
       p.catch(() => { v.muted = true; v.play().catch(() => {}); });
@@ -714,10 +683,14 @@ function _renderStoryboardDrawer() {
     _renderStoryboardDrawer();
   };
 
-  const vidBtn = tx('button', '', 'sbChip');
+  const pipeOn = Boolean(sbState.pipe?.active && sbState.pipe?.dirId === dir?.id);
+  const vidBtn = tx('button', '', 'sbChip' + (pipeOn ? ' isActive' : ''));
   vidBtn.type = 'button';
-  vidBtn.disabled = !sb || sbState.loading || Boolean(sbState.busyMsg);
-  vidBtn.append(svgIcon('film', 13), tx('span', L('出成片', 'Render')));
+  vidBtn.disabled = !sb || sbState.loading || (!pipeOn && Boolean(sbState.busyMsg));
+  vidBtn.title = pipeOn
+    ? L('停止自动流水线（已提交任务不受影响）', 'Stop auto-pipeline')
+    : L('一键流水线：并发静帧 -> 逐镜就绪即开渲(2 Flow + API溢出) -> 自动无损拼片', 'One-click overlapped pipeline: keyframes -> videos -> auto-stitch');
+  vidBtn.append(svgIcon(pipeOn ? 'x' : 'film', 13), tx('span', pipeOn ? L('停止', 'Stop') : L('出成片', 'Render')));
   vidBtn.onclick = () => _runAutoProduce('videos');
 
   const otioBtn = tx('button', '', 'sbChip');

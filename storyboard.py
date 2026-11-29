@@ -3,12 +3,17 @@
 Keeps heavy director/storyboard logic cleanly isolated from server.py / director.py / inspire_fast.py
 while reusing the existing Gemini multi-key pool, usage_ledger, and SQLite database.
 """
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import re
+import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 import director
+import imgapi
 import inspire_fast
 import prompt_compiler as pc
 
@@ -170,6 +175,131 @@ def polish_expanded_prompts(out, d):
     return out
 
 
+def _extract_partial_plan(raw):
+    """Incrementally extract completed director_statement and shot dicts from streaming JSON text."""
+    s = str(raw or '')
+    dec = json.JSONDecoder()
+    stmt = ''
+    ms = re.search(r'"director_statement"\s*:\s*', s)
+    if ms:
+        try:
+            val, _ = dec.raw_decode(s, ms.end())
+            if isinstance(val, str):
+                stmt = val.strip()[:600]
+        except Exception:
+            pass
+    shots = []
+    ma = re.search(r'"shots"\s*:\s*\[', s)
+    if ma:
+        pos = ma.end()
+        n = len(s)
+        while pos < n:
+            while pos < n and s[pos] in ' \t\r\n,':
+                pos += 1
+            if pos >= n or s[pos] == ']':
+                break
+            try:
+                obj, nxt = dec.raw_decode(s, pos)
+            except Exception:
+                break
+            if isinstance(obj, dict):
+                shots.append(obj)
+            pos = nxt
+    return stmt, shots
+
+
+def _gemini_stream_plan(keys, body, model='gemini-4-neon', thinking='MEDIUM', on_partial=None, timeout=55, hedge_delay=7.0):
+    """Stream storyboard JSON over Gemini SSE with staggered 2-key tail hedging (zero thinking downgrade)."""
+    gkeys = imgapi.sticky_gemini_keys()
+    if not gkeys:
+        return _gemini_json_call(keys, body, model=model, thinking=thinking, timeout=timeout, hedge=True)
+    if len(gkeys) >= 2:
+        off = inspire_fast._next_rot(len(gkeys))
+        gkeys = gkeys[off:] + gkeys[:off]
+    gcfg = {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}
+    if thinking:
+        gcfg['thinkingConfig'] = {'thinkingLevel': thinking}
+    payload = json.dumps({**body, 'generationConfig': gcfg}).encode()
+    t0 = time.monotonic()
+    cancel_ev = threading.Event()
+    first_json_ev = threading.Event()
+    state_lock = threading.Lock()
+    active_slot = [None]
+    open_resps = []
+
+    def _run_slot(slot_idx, label, gkey, wait_hedge=False):
+        if wait_hedge:
+            if first_json_ev.wait(timeout=hedge_delay) or cancel_ev.is_set():
+                return None, None
+        if cancel_ev.is_set():
+            return None, None
+        url = f'{imgapi.GEMINI_BASE}/models/{model}:streamGenerateContent?alt=sse'
+        req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json', 'x-goog-api-key': gkey})
+        meta = {}
+        def _on_raw(raw):
+            if cancel_ev.is_set():
+                return
+            if raw and raw.strip():
+                first_json_ev.set()
+            if not on_partial:
+                return
+            with state_lock:
+                if active_slot[0] is None:
+                    active_slot[0] = slot_idx
+                if active_slot[0] != slot_idx:
+                    return
+            on_partial(raw)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                with state_lock:
+                    if cancel_ev.is_set():
+                        return None, None
+                    open_resps.append(r)
+                raw = director._stream_sse(r, _on_raw, usage_out=meta, cancel_ev=cancel_ev)
+            if cancel_ev.is_set() or not raw:
+                return None, None
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                return None, None
+            in_tok = int(meta.get('promptTokenCount') or 0)
+            cached_tok = min(in_tok, max(0, int(meta.get('cachedContentTokenCount') or 0)))
+            out_tok = int(meta.get('candidatesTokenCount') or 0) + int(meta.get('thoughtsTokenCount') or 0)
+            usage = {
+                'provider': 'gemini', 'model': model, 'key_label': label,
+                'input_tokens': in_tok, 'cached_input_tokens': cached_tok, 'output_tokens': out_tok,
+                'elapsed_ms': max(1, int((time.monotonic() - t0) * 1000)),
+            }
+            return parsed, usage
+        except urllib.error.HTTPError as e:
+            if not cancel_ev.is_set() and e.code in (401, 403, 429, 500, 502, 503, 504):
+                imgapi.cool_gemini_key(label, 300 if e.code in (401, 403) else (60 if e.code == 429 else 20))
+            return None, None
+        except Exception:
+            if not cancel_ev.is_set():
+                imgapi.cool_gemini_key(label, 20)
+            return None, None
+
+    cand_keys = gkeys[:2]
+    pool = ThreadPoolExecutor(max_workers=len(cand_keys))
+    try:
+        futs = [pool.submit(_run_slot, i, lbl, gk, i == 1) for i, (lbl, gk) in enumerate(cand_keys)]
+        for fut in as_completed(futs):
+            parsed, usage = fut.result()
+            if parsed is not None:
+                cancel_ev.set()
+                first_json_ev.set()
+                with state_lock:
+                    to_close = list(open_resps)
+                    open_resps.clear()
+                inspire_fast._close_responses_async(to_close)
+                return parsed, usage
+    finally:
+        cancel_ev.set()
+        first_json_ev.set()
+        pool.shutdown(wait=False)
+    return _gemini_json_call(keys, body, model=model, thinking=thinking, timeout=timeout, hedge=True)
+
+
 def _gemini_json_call(keys, body, model='gemini-4-neon', thinking='MEDIUM', timeout=45, hedge=False):
     """Run structured JSON generation through the existing Gemini key pool (never OpenAI)."""
     raw, usage = inspire_fast._call_fast_json(
@@ -325,7 +455,7 @@ def _normalize_shot(raw, idx, bible, has_refs=False, lang='zh', existing_id=None
     return norm
 
 
-def plan_storyboard(d, keys, data_dir, fail):
+def plan_storyboard(d, keys, data_dir, fail, on_event=None):
     """Autonomously break a creative direction into a production-ready multi-shot storyboard."""
     direction = d.get('direction') if isinstance(d.get('direction'), dict) else {}
     brief = str(d.get('brief') or direction.get('visual_metaphor') or direction.get('title') or '').strip()[:6000]
@@ -424,7 +554,22 @@ def plan_storyboard(d, keys, data_dir, fail):
             },
         },
     }
-    parsed, usage = _gemini_json_call(keys, body, model='gemini-4-neon', thinking='MEDIUM', timeout=50, hedge=False)
+    if on_event is not None:
+        emitted_stmt = ['']
+        emitted_n = [0]
+        def _on_raw_partial(raw):
+            stmt, raw_shots = _extract_partial_plan(raw)
+            if stmt and stmt != emitted_stmt[0]:
+                emitted_stmt[0] = stmt
+                on_event({'type': 'statement', 'director_statement': stmt, 'template': tpl_key})
+            while emitted_n[0] < len(raw_shots) and emitted_n[0] < MAX_SHOTS:
+                idx = emitted_n[0]
+                norm = _normalize_shot(raw_shots[idx], idx, bible, has_refs=bool(refs_list), lang=lang)
+                emitted_n[0] += 1
+                on_event({'type': 'shot', 'index': idx, 'shot': norm, 'template': tpl_key})
+        parsed, usage = _gemini_stream_plan(keys, body, model='gemini-4-neon', thinking='MEDIUM', on_partial=_on_raw_partial, timeout=55)
+    else:
+        parsed, usage = _gemini_json_call(keys, body, model='gemini-4-neon', thinking='MEDIUM', timeout=50, hedge=True)
     if not isinstance(parsed, dict) or not isinstance(parsed.get('shots'), list) or not parsed['shots']:
         fail(502, 'AI 分镜拆解失败，请重试')
 
@@ -652,6 +797,9 @@ def _plan_auto_produce(sb, stage, topic_refs, aspect, engine, lang, job_states=N
                 'input_hash': sh.get('input_hash') or '',
                 'slug': sid.lower(),
             })
+    if stage == 'videos' and engine != 'h3':
+        # Prioritize first_last (end_frame) shots first so Flow's 2 slots grab bridged shots while single-frame shots overflow to Vertex API.
+        tasks.sort(key=lambda t: 0 if (t.get('shot') or {}).get('end_frame') else 1)
     est_credits = sum(director.flow_credits(t.get('seconds') or 5) for t in tasks if t['kind'] == 'video')
     return {
         'stage': stage,

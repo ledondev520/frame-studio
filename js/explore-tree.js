@@ -12,26 +12,35 @@ let _storyboardLazyPromise = null;
 const steerLensDrafts = new Map();
 
 function loadStoryboardLazy() {
-  if (typeof _openStoryboardDrawerImpl === 'function') return Promise.resolve();
+  if (typeof _openStoryboardDrawerImpl === 'function' && typeof _runAutoProduceSmart === 'function') return Promise.resolve();
   if (_storyboardLazyPromise) return _storyboardLazyPromise;
   _storyboardLazyPromise = new Promise((resolve, reject) => {
     let cssDone = Boolean(document.querySelector('link[href^="css/storyboard.css"]'));
     let jsDone = typeof _openStoryboardDrawerImpl === 'function';
-    const check = () => { if (cssDone && jsDone) resolve(); };
+    let pipeDone = typeof _runAutoProduceSmart === 'function';
+    const check = () => { if (cssDone && jsDone && pipeDone) resolve(); };
     if (!cssDone) {
       const l = document.createElement('link');
       l.rel = 'stylesheet';
-      l.href = 'css/storyboard.css?v=clean79c';
+      l.href = 'css/storyboard.css?v=clean80';
       l.onload = l.onerror = () => { cssDone = true; check(); };
       document.head.append(l);
     }
     if (!jsDone) {
       const s = document.createElement('script');
-      s.src = 'js/storyboard-lazy.js?v=clean79c';
+      s.src = 'js/storyboard-lazy.js?v=clean80';
       s.async = true;
       s.onload = () => { jsDone = true; check(); };
       s.onerror = () => { _storyboardLazyPromise = null; reject(new Error('Failed to load storyboard chunk')); };
       document.head.append(s);
+    }
+    if (!pipeDone) {
+      const sp = document.createElement('script');
+      sp.src = 'js/storyboard-pipeline.js?v=clean80';
+      sp.async = true;
+      sp.onload = () => { pipeDone = true; check(); };
+      sp.onerror = () => { _storyboardLazyPromise = null; reject(new Error('Failed to load storyboard pipeline')); };
+      document.head.append(sp);
     }
     check();
   });

@@ -273,42 +273,79 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
             raw_refs = d.get('refs') if isinstance(d.get('refs'), list) else []
             if any(not srv._ref_allowed(c, srv.s(x, 32), visitor) for x in raw_refs[:4] if srv.s(x, 32)):
                 srv.fail(400, '参考图无效或已过期，请重新上传')
-        planned = sb.plan_storyboard(d, srv.KEYS, srv.DATA, srv.fail)
-        u = planned.pop('usage', None)
-        aspect = srv.s(d.get('aspect'), 16) or '16:9'
-        direction = d.get('direction') if isinstance(d.get('direction'), dict) else {}
-        sb_id = 'sb-' + uuid.uuid4().hex[:16]
-        payload = {
-            'title': str(direction.get('title') or '').strip()[:80],
-            'template': planned['template'],
-            'aspect': aspect,
-            'director_statement': planned['director_statement'],
-            'shots': planned['shots'],
-        }
-        now_ms = int(time.time() * 1000)
-        with srv.db() as c:
-            old = _find_sb_row(c, dir_id, visitor)
-            if old:
-                sb_id = old['id']
-                c.execute(
-                    'UPDATE storyboards SET topic_id=?,template=?,total_seconds=?,aspect=?,data=?,bible_hash=?,updated=? WHERE id=?',
-                    (topic_id, planned['template'], planned['total_seconds'], aspect, srv.pack(payload), planned['bible_hash'], now_ms, sb_id),
-                )
-            else:
-                c.execute(
-                    'INSERT INTO storyboards(id,topic_id,direction_id,visitor,template,total_seconds,aspect,data,bible_hash,updated) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                    (sb_id, topic_id, dir_id, visitor, planned['template'], planned['total_seconds'], aspect, srv.pack(payload), planned['bible_hash'], now_ms),
-                )
-            if u:
-                try:
-                    usage_ledger.record(c, action='storyboard_plan', visitor=visitor, client_ip=req_ip, **u)
-                except Exception:
-                    pass
-            row = c.execute('SELECT * FROM storyboards WHERE id=?', (sb_id,)).fetchone()
-            bible_eff = d.get('bible') if isinstance(d.get('bible'), dict) else _topic_bible(c, topic_id, visitor)
-            bundle = sb._load_sb_bundle(c, row, bible=bible_eff)
-            jobs = _hydrate_sb_jobs(c, [bundle], visitor, srv)
-        return h.send(200, {'storyboard': bundle, 'jobs': jobs}, hdr=extra_hdr)
+        wants_stream = 'application/x-ndjson' in (h.headers.get('Accept') or '').lower()
+        stream_started = False
+
+        def _emit_ndjson(obj):
+            nonlocal stream_started
+            if not stream_started:
+                h.send_response(200)
+                h.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+                h.send_header('Cache-Control', 'no-store')
+                h.send_header('X-Accel-Buffering', 'no')
+                h.send_header('X-Content-Type-Options', 'nosniff')
+                h.send_header('Connection', 'close')
+                if extra_hdr:
+                    for hk, hv in extra_hdr.items():
+                        h.send_header(hk, hv)
+                h.end_headers()
+                stream_started = True
+                h.close_connection = True
+            h.wfile.write((srv.pack(obj) + '\n').encode('utf-8'))
+            h.wfile.flush()
+
+        try:
+            if wants_stream:
+                _emit_ndjson({'type': 'status', 'message': 'AI 导演正在流式拆解商业节拍与镜头语法…'})
+            planned = sb.plan_storyboard(d, srv.KEYS, srv.DATA, srv.fail, on_event=(_emit_ndjson if wants_stream else None))
+            u = planned.pop('usage', None)
+            aspect = srv.s(d.get('aspect'), 16) or '16:9'
+            direction = d.get('direction') if isinstance(d.get('direction'), dict) else {}
+            sb_id = 'sb-' + uuid.uuid4().hex[:16]
+            payload = {
+                'title': str(direction.get('title') or '').strip()[:80],
+                'template': planned['template'],
+                'aspect': aspect,
+                'director_statement': planned['director_statement'],
+                'shots': planned['shots'],
+            }
+            now_ms = int(time.time() * 1000)
+            with srv.db() as c:
+                old = _find_sb_row(c, dir_id, visitor)
+                if old:
+                    sb_id = old['id']
+                    c.execute(
+                        'UPDATE storyboards SET topic_id=?,template=?,total_seconds=?,aspect=?,data=?,bible_hash=?,updated=? WHERE id=?',
+                        (topic_id, planned['template'], planned['total_seconds'], aspect, srv.pack(payload), planned['bible_hash'], now_ms, sb_id),
+                    )
+                else:
+                    c.execute(
+                        'INSERT INTO storyboards(id,topic_id,direction_id,visitor,template,total_seconds,aspect,data,bible_hash,updated) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                        (sb_id, topic_id, dir_id, visitor, planned['template'], planned['total_seconds'], aspect, srv.pack(payload), planned['bible_hash'], now_ms),
+                    )
+                if u:
+                    try:
+                        usage_ledger.record(c, action='storyboard_plan', visitor=visitor, client_ip=req_ip, **u)
+                    except Exception:
+                        pass
+                row = c.execute('SELECT * FROM storyboards WHERE id=?', (sb_id,)).fetchone()
+                bible_eff = d.get('bible') if isinstance(d.get('bible'), dict) else _topic_bible(c, topic_id, visitor)
+                bundle = sb._load_sb_bundle(c, row, bible=bible_eff)
+                jobs = _hydrate_sb_jobs(c, [bundle], visitor, srv)
+            if wants_stream:
+                _emit_ndjson({'type': 'done', 'storyboard': bundle, 'jobs': jobs})
+                return
+            return h.send(200, {'storyboard': bundle, 'jobs': jobs}, hdr=extra_hdr)
+        except srv.Problem as exc:
+            if stream_started:
+                _emit_ndjson({'type': 'error', 'error': exc.message})
+                return
+            raise
+        except Exception:
+            if stream_started:
+                _emit_ndjson({'type': 'error', 'error': 'AI 分镜拆解失败，请重试'})
+                return
+            raise
 
     if p == '/api/storyboard/save':
         dir_id = srv.s(d.get('direction_id'), 80)
