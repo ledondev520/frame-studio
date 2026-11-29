@@ -517,6 +517,7 @@ def _prompt_cache_key(action,d,data=None):
 class Handler(BaseHTTPRequestHandler):
  server_version="H3Studio"
  protocol_version="HTTP/1.1"
+ disable_nagle_algorithm=True
  def setup(self):
   super().setup()
   try:self.connection.settimeout(65)

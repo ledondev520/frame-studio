@@ -234,7 +234,7 @@ def make_thumb(data,r,size='sm',fmt='jpg'):
   vf=f"scale='min(iw,{edge})':'min(ih,{edge})':force_original_aspect_ratio=decrease:force_divisible_by=2"
   if is_webp:
    cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),
-    '-frames:v','1','-vf',vf,'-c:v','libwebp','-quality','80' if sz=='lg' else '74','-compression_level','4','-f','webp',str(tmp)]
+    '-frames:v','1','-vf',vf,'-c:v','libwebp','-quality','75' if sz=='lg' else '64','-compression_level','4','-f','webp',str(tmp)]
   else:
    cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),
     '-frames:v','1','-vf',vf,'-q:v',qv,'-f','image2','-vcodec','mjpeg',str(tmp)]
