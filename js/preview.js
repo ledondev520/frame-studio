@@ -59,6 +59,7 @@ function stripUrl(j) {
 }
 
 const PREVIEW_CACHE_MAX_BYTES = 1.5 * 1024 * 1024;
+const STREAM_DIRECT_BYTES = 360 * 1024;
 const IMAGE_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 const PreviewCache = (() => {
   const NAME = 'yingshi-preview-v2';
@@ -144,16 +145,46 @@ function warmPreview(j) {
   warmingPreviews.set(j.id, p);
 }
 
+function warmImagePreview(j) {
+  if (!j || jobKind(j) !== 'image' || j.state !== 'done' || !j.media_ready) return;
+  const conn = navigator.connection;
+  if (conn && (conn.saveData || /^(?:slow-2g|2g)$/.test(conn.effectiveType || ''))) return;
+  const key = 'img:' + j.id;
+  if (warmingPreviews.has(key)) return;
+  const p = (async () => {
+    try {
+      if (await PreviewCache.get(j, 'image')) return;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10000);
+      try {
+        const res = await fetch(thumbUrl(j, 'lg'), { credentials: 'same-origin', signal: ctrl.signal });
+        if (!res.ok) return;
+        const blob = await res.blob();
+        if (blob.size > 0 && blob.size <= IMAGE_CACHE_MAX_BYTES) {
+          await PreviewCache.put(j, blob, 'image');
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {} finally {
+      warmingPreviews.delete(key);
+    }
+  })();
+  warmingPreviews.set(key, p);
+}
+
 function bindHoverWarm(el, j) {
-  if (!el || !j || jobKind(j) !== 'video') return;
+  if (!el || !j || j.state !== 'done' || !j.media_ready) return;
+  const isImg = jobKind(j) === 'image';
+  const warmFn = () => (isImg ? warmImagePreview(j) : warmPreview(j));
   let t = 0;
   el.addEventListener('pointerenter', e => {
     if (e.pointerType !== 'mouse') return;
     clearTimeout(t);
-    t = setTimeout(() => warmPreview(j), 150);
+    t = setTimeout(warmFn, isImg ? 110 : 150);
   });
   el.addEventListener('pointerleave', () => clearTimeout(t));
-  el.addEventListener('touchstart', () => warmPreview(j), { passive: true });
+  el.addEventListener('touchstart', warmFn, { passive: true });
 }
 
 let _idlePrewarmTimer = 0;
@@ -334,8 +365,14 @@ function renderPreview(j, forceReload = false) {
     frame.replaceChildren(img);
     (async () => {
       if (!forceReload) {
-        const cached = await PreviewCache.get(j, 'image');
+        let cached = await PreviewCache.get(j, 'image');
         if (gen !== previewLoadGen || previewJob !== j.id) return;
+        const imgWarmKey = 'img:' + j.id;
+        if (!cached && warmingPreviews.has(imgWarmKey)) {
+          await warmingPreviews.get(imgWarmKey);
+          if (gen !== previewLoadGen || previewJob !== j.id) return;
+          cached = await PreviewCache.get(j, 'image');
+        }
         if (cached) {
           const blobUrl = URL.createObjectURL(cached);
           previewBlobUrl = blobUrl;
@@ -470,7 +507,7 @@ function renderPreview(j, forceReload = false) {
       const res = await fetch(pUrl, { credentials: 'same-origin', signal: ctrl.signal });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const total = Number(res.headers.get('Content-Length') || 0);
-      if (total > PREVIEW_CACHE_MAX_BYTES || !res.body) {
+      if (total > STREAM_DIRECT_BYTES || !res.body) {
         clearInterval(stallGuard);
         try { ctrl.abort(); } catch {}
         attachVideo(pUrl, '', false, true);
@@ -585,6 +622,27 @@ function syncPreviewNav() {
   }
 }
 
+let _adjPrefetchTimer = 0;
+function prefetchAdjacentPreview(dir = 1) {
+  clearTimeout(_adjPrefetchTimer);
+  if (previewList.length <= 1 || previewIdx < 0) return;
+  const conn = navigator.connection;
+  if (conn && (conn.saveData || /^(?:slow-2g|2g)$/.test(conn.effectiveType || ''))) return;
+  const order = dir < 0 ? [previewIdx - 1, previewIdx + 1] : [previewIdx + 1, previewIdx - 1];
+  const targets = order.map(i => previewList[i]).filter(Boolean);
+  if (!targets.length) return;
+  _adjPrefetchTimer = setTimeout(() => {
+    if (!isPreviewOpen()) return;
+    targets.forEach((item, idx) => {
+      setTimeout(() => {
+        if (!isPreviewOpen()) return;
+        if (jobKind(item) === 'image') warmImagePreview(item);
+        else warmPreview(item);
+      }, idx * 220);
+    });
+  }, 120);
+}
+
 function stepPreview(delta) {
   if (!isPreviewOpen() || previewList.length <= 1) return;
   const nextIdx = previewIdx + delta;
@@ -596,9 +654,11 @@ function stepPreview(delta) {
   delete $('frame').dataset.preview;
   syncPreviewNav();
   renderPreview(nextJob);
+  prefetchAdjacentPreview(delta < 0 ? -1 : 1);
 }
 
 function closePreview() {
+  clearTimeout(_adjPrefetchTimer);
   const dlg = $('preview');
   if (!dlg || dlg.hidden) return;
   if (isFullscreenActive()) {
@@ -635,4 +695,5 @@ function openPreview(j, explicitList = null) {
   if (document.activeElement === $('closePreview')) $('closePreview').blur();
   dlg.focus({ preventScroll: true });
   renderPreview(j);
+  prefetchAdjacentPreview(1);
 }

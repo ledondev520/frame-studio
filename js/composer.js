@@ -274,28 +274,48 @@ function paintRefs() {
   }));
 }
 
+function canvasHasTransparency(img) {
+  try {
+    const pv = document.createElement('canvas');
+    pv.width = 64;
+    pv.height = 64;
+    const pctx = pv.getContext('2d', { willReadFrequently: true });
+    if (!pctx) return false;
+    pctx.drawImage(img, 0, 0, 64, 64);
+    const d = pctx.getImageData(0, 0, 64, 64).data;
+    for (let i = 3; i < d.length; i += 4) {
+      if (d[i] < 250) return true;
+    }
+  } catch {}
+  return false;
+}
+
 function prepareUploadFile(file) {
-  // Keep <=4MB originals untouched; shrink larger phone photos to 2560px JPEG for fast mobile upload, falling back to raw file up to 32MB.
-  if (!file || file.size <= 4 * 1024 * 1024) return Promise.resolve(file);
+  // Keep <=550KB originals untouched; compress larger opaque PNG/JPEG refs to <=2048px JPEG q=0.92 for ~5x faster upload.
+  if (!file || file.size <= 550 * 1024) return Promise.resolve(file);
+  const isPng = file.type === 'image/png' || /\.png$/i.test(file.name || '');
   return new Promise(resolve => {
     const img = new Image();
     const url = URL.createObjectURL(file);
     const done = out => {
       URL.revokeObjectURL(url);
-      resolve(out && out.size > 0 && out.size < file.size ? out : file);
+      resolve(out && out.size > 0 && out.size < file.size * 0.9 ? out : file);
     };
     img.onload = () => {
       try {
         const w = img.naturalWidth || 1;
         const h = img.naturalHeight || 1;
-        const scale = Math.min(1, 2560 / Math.max(w, h));
+        const scale = Math.min(1, 2048 / Math.max(w, h));
+        const hasAlpha = isPng && canvasHasTransparency(img);
+        if (hasAlpha && scale >= 1) return done(file);
         const cv = document.createElement('canvas');
         cv.width = Math.max(1, Math.round(w * scale));
         cv.height = Math.max(1, Math.round(h * scale));
         const ctx = cv.getContext('2d');
         if (!ctx) return done(file);
         ctx.drawImage(img, 0, 0, cv.width, cv.height);
-        cv.toBlob(blob => done(blob || file), 'image/jpeg', 0.9);
+        if (hasAlpha) cv.toBlob(blob => done(blob || file), 'image/png');
+        else cv.toBlob(blob => done(blob || file), 'image/jpeg', 0.92);
       } catch {
         done(file);
       }
@@ -337,26 +357,49 @@ async function addRefs(files) {
   try {
     const maxN = 7;
     const maxBytes = 32 * 1024 * 1024;
-    for (let i = 0; i < validFiles.length; i++) {
-      const f = validFiles[i];
-      if (topic.refs.length >= maxN) throw new Error(L('单个主题最多 7 张参考图', 'Up to 7 reference images per project'));
+    const slots = maxN - topic.refs.length;
+    if (slots <= 0) throw new Error(L('单个主题最多 7 张参考图', 'Up to 7 reference images per project'));
+    const batch = validFiles.slice(0, slots);
+    for (const f of batch) {
       if (f.size > maxBytes) throw new Error(L('单张图片需小于 32 MB', 'Each image must be under 32 MB'));
+    }
+    const results = new Array(batch.length);
+    let doneCount = 0;
+    let nextIdx = 0;
+    const reportProg = () => {
       showFormMsg(
-        validFiles.length > 1
-          ? L(`上传中（${i + 1}/${validFiles.length}）…`, `Uploading (${i + 1}/${validFiles.length})…`)
+        batch.length > 1
+          ? L(`上传中（${Math.min(doneCount + 1, batch.length)}/${batch.length}）…`, `Uploading (${Math.min(doneCount + 1, batch.length)}/${batch.length})…`)
           : L('上传中…', 'Uploading…'),
         15000
       );
-      const [payload, thumb] = await Promise.all([
-        prepareUploadFile(f),
-        makeThumbDataUrl(f, 240)
-      ]);
-      // Materialize bytes into memory so iOS Photos Picker temp file handles cannot vanish mid-upload or on retry.
-      const bytes = await payload.arrayBuffer();
-      const data = await uploadRefBytes(bytes);
-      topic.refs.push({ id: data.id, thumb });
+    };
+    reportProg();
+    const workers = Array.from({ length: Math.min(3, batch.length) }, async () => {
+      while (nextIdx < batch.length) {
+        const idx = nextIdx++;
+        const f = batch[idx];
+        const [payload, thumb] = await Promise.all([
+          prepareUploadFile(f),
+          makeThumbDataUrl(f, 240)
+        ]);
+        // Materialize bytes into memory so iOS Photos Picker temp file handles cannot vanish mid-upload or on retry.
+        const bytes = await payload.arrayBuffer();
+        const data = await uploadRefBytes(bytes);
+        results[idx] = { id: data.id, thumb };
+        doneCount++;
+        if (doneCount < batch.length) reportProg();
+      }
+    });
+    await Promise.all(workers);
+    for (const item of results) {
+      if (item) topic.refs.push(item);
     }
-    showFormMsg('', 0);
+    if (validFiles.length > slots) {
+      showFormMsg(L('单个主题最多 7 张参考图，已添加前 ' + slots + ' 张', `Up to 7 refs per project; added first ${slots}`), 4000);
+    } else {
+      showFormMsg('', 0);
+    }
     changed();
   } catch (e) {
     showFormMsg(formatUserError(e, '上传失败，请重试。', 'Upload failed. Please retry.'), 5000);
@@ -374,9 +417,9 @@ async function addRefFromJob(j) {
     const tok = j.watch_token || jobToken(j.id);
     const [data, thumb] = await Promise.all([
       api('refs/from-job', { job_id: j.id, ...(tok ? { watch_token: tok } : {}) }),
-      makeThumbDataUrl(mediaUrl(j), 240)
+      makeThumbDataUrl(thumbUrl(j, 'sm'), 240)
     ]);
-    topic.refs.push({ id: data.id, thumb: thumb || mediaUrl(j) });
+    topic.refs.push({ id: data.id, thumb: thumb || thumbUrl(j, 'sm') });
     paintRefs();
     paintMode();
     renderTopicTray();
@@ -571,13 +614,23 @@ async function watchJob(j, fromDirectSubmit = false) {
   if (fromDirectSubmit) sessionBoardJobId = j.id;
   rememberJobs([j]);
   renderShots(j);
+  let lastCrEtag = '';
   while (['planning', 'queued', 'running'].includes(j.state) && ticket === watchToken) {
-    await new Promise(r => setTimeout(r, j.state === 'planning' ? 650 : 4000));
+    const waitMs = j.state === 'planning' ? 650 : (jobKind(j) === 'image' ? 1500 : 2500);
+    await new Promise(r => setTimeout(r, waitMs));
     if (ticket !== watchToken) return;
     const tok = j.watch_token || jobToken(j.id);
+    const qp = [];
+    if (tok) qp.push('token=' + encodeURIComponent(tok));
+    if (lastCrEtag) qp.push('etag=' + encodeURIComponent(lastCrEtag));
     try {
-      j = (await api('creation/' + encodeURIComponent(j.id) + (tok ? '?token=' + encodeURIComponent(tok) : ''))).job;
-      rememberJobs([j]);
+      const resp = await api('creation/' + encodeURIComponent(j.id) + (qp.length ? '?' + qp.join('&') : ''));
+      if (resp.etag) lastCrEtag = resp.etag;
+      if (resp.unchanged) continue;
+      if (resp.job) {
+        j = resp.job;
+        rememberJobs([j]);
+      }
     } catch {
       continue;
     }

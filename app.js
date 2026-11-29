@@ -499,7 +499,7 @@ document.addEventListener('visibilitychange', () => {
   });
 })();
 
-/* Tactile spring sliding pill thumbs for segmented controls (CSS-var driven, zero DOM mutation) */
+/* Tactile spring sliding pill thumbs for segmented controls (batched read -> write, zero forced reflow) */
 (() => {
   const TRACKS = ['#studioModeSwitch', '#kindSeg', '#refUse', '#imageCanvas', '#durationStops', '#workSwitch', '#tabs', '#exploreViewSwitch'];
   const WRAPPERS = ['#desk', '#imageCanvasWrap', '#videoDuration', '#workLibrary', '#exploreStage'];
@@ -507,30 +507,61 @@ document.addEventListener('visibilitychange', () => {
     el.querySelector('[aria-selected="true"], [aria-pressed="true"]') ||
     el.querySelector('label:has(:checked)');
 
-  function syncTrack(el, instant) {
-    if (!el || el.hidden || !el.offsetWidth) {
-      if (el) el._thumbVisible = false;
+  function measureTrack(el, instant) {
+    if (!el) return null;
+    if (el.hidden || !el.offsetWidth) return { el, kind: 'hide' };
+    const active = getActive(el);
+    if (!active || !active.offsetWidth) return { el, kind: 'zero' };
+    const justRevealed = !el._thumbVisible || !el.classList.contains('hasSlideThumb');
+    return {
+      el,
+      kind: 'show',
+      snap: Boolean(instant || justRevealed),
+      w: el.clientWidth,
+      ax: active.offsetLeft,
+      aw: active.offsetWidth
+    };
+  }
+
+  let clearSnapRaf = 0;
+  const snappedEls = new Set();
+  function scheduleSnapClear() {
+    if (clearSnapRaf || !snappedEls.size) return;
+    clearSnapRaf = requestAnimationFrame(() => {
+      clearSnapRaf = 0;
+      for (const el of snappedEls) el.classList.remove('isThumbInstant');
+      snappedEls.clear();
+    });
+  }
+
+  function applyTrack(m) {
+    if (!m) return;
+    const { el } = m;
+    if (m.kind === 'hide') {
+      el._thumbVisible = false;
       return;
     }
-    const active = getActive(el);
-    if (!active || !active.offsetWidth) {
+    if (m.kind === 'zero') {
       el.style.setProperty('--thumb-o', '0');
       el._thumbVisible = false;
       return;
     }
-    const justRevealed = !el._thumbVisible || !el.classList.contains('hasSlideThumb');
-    const shouldSnap = Boolean(instant || justRevealed);
     el._thumbVisible = true;
-    el._thumbW = el.clientWidth;
-    if (shouldSnap) el.classList.add('isThumbInstant');
-    el.style.setProperty('--thumb-x', `${active.offsetLeft}px`);
-    el.style.setProperty('--thumb-w', `${active.offsetWidth}px`);
+    el._thumbW = m.w;
+    if (m.snap) {
+      el.classList.add('isThumbInstant');
+      snappedEls.add(el);
+    }
+    el.style.setProperty('--thumb-x', `${m.ax}px`);
+    el.style.setProperty('--thumb-w', `${m.aw}px`);
     el.style.setProperty('--thumb-o', '1');
     el.classList.add('hasSlideThumb');
-    if (shouldSnap) {
-      el.getBoundingClientRect();
-      el.classList.remove('isThumbInstant');
-    }
+  }
+
+  function syncTrack(el, instant) {
+    const m = measureTrack(el, instant);
+    applyTrack(m);
+    scheduleSnapClear();
   }
 
   let rafId = 0;
@@ -542,17 +573,29 @@ document.addEventListener('visibilitychange', () => {
       const snap = pendingInstant;
       rafId = 0;
       pendingInstant = false;
-      for (const sel of TRACKS) syncTrack(document.querySelector(sel), snap);
+      const plans = [];
+      for (const sel of TRACKS) {
+        const m = measureTrack(document.querySelector(sel), snap);
+        if (m) plans.push(m);
+      }
+      for (const m of plans) applyTrack(m);
+      scheduleSnapClear();
     });
   }
 
   const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(entries => {
+    const plans = [];
     for (const entry of entries) {
       const el = entry.target;
       const w = el.clientWidth;
       if (!w) { el._thumbVisible = false; continue; }
-      if (!el._thumbVisible || el._thumbW !== w) syncTrack(el, true);
+      if (!el._thumbVisible || el._thumbW !== w) {
+        const m = measureTrack(el, true);
+        if (m) plans.push(m);
+      }
     }
+    for (const m of plans) applyTrack(m);
+    scheduleSnapClear();
   }) : null;
 
   const mo = new MutationObserver(() => syncAll(false));
@@ -584,10 +627,12 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
   }, { once: true });
 }
 window.addEventListener('load', () => {
-  if (typeof loadModalsLazy !== 'function') return;
-  const warmModals = () => { loadModalsLazy().catch(() => {}); };
+  const warmLazy = () => {
+    if (typeof loadModalsLazy === 'function') loadModalsLazy().catch(() => {});
+    if (typeof loadExploreSheetLazy === 'function') loadExploreSheetLazy().catch(() => {});
+  };
   setTimeout(() => {
-    if (typeof requestIdleCallback === 'function') requestIdleCallback(warmModals, { timeout: 5000 });
-    else warmModals();
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(warmLazy, { timeout: 5000 });
+    else warmLazy();
   }, 2500);
 }, { once: true });

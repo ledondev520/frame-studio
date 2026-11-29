@@ -162,6 +162,10 @@ def finish_job(jid, lease, is_img, tmp_file, gcs_uri, target_res, meta, elapsed_
     dest = media.path(DATA, jid, is_img)
     dest.parent.mkdir(parents=True, exist_ok=True)
     os.replace(tmp_file, dest)
+    try:
+        os.chmod(dest, 0o640)
+    except OSError:
+        pass
     if gcs_uri:
         media._mark_synced(DATA, media.media_object(jid, is_img))
 
@@ -197,6 +201,7 @@ def finish_job(jid, lease, is_img, tmp_file, gcs_uri, target_res, meta, elapsed_
             )
         except Exception:
             pass
+    media.signal_preview_wake(DATA)
     return True
 
 

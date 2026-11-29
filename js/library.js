@@ -491,7 +491,7 @@ function buildJobCard(j, cardIdx = 99) {
     };
     thumbBtn.append(im);
     thumbBtn.onclick = () => openPreview(j);
-    if (!isImage) bindHoverWarm(thumbBtn, j);
+    bindHoverWarm(thumbBtn, j);
   } else {
     thumbBtn.append(svgIcon(isImage ? 'image' : 'film', 18));
     thumbBtn.disabled = true;

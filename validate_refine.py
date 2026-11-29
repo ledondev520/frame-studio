@@ -451,17 +451,43 @@ def run():
                 conn_75.request("GET", f"/api/thumb/clipA?size=sm&v={sha_a[:12]}", headers={**hdr_a, "Accept": "image/avif", "X-H3-Accel-Local": "1"})
                 r_av_acc = conn_75.getresponse(); b_av_acc = r_av_acc.read()
                 assert r_av_acc.status == 200 and r_av_acc.getheader("Content-Type") == "image/avif" and (r_av_acc.getheader("X-Accel-Redirect") or "").endswith("-thumb-sm.avif") and r_av_acc.getheader("Vary") == "Accept" and b_av_acc == b""
-            # SW & Manifest & lazy modals chunk routes (clean75+76)
+            # SW & Manifest & lazy chunks routes (clean75-77)
             conn_75.request("GET", "/sw.js")
             r_sw = conn_75.getresponse(); b_sw = r_sw.read()
             assert r_sw.status == 200 and "javascript" in (r_sw.getheader("Content-Type") or "") and r_sw.getheader("Cache-Control") == "no-cache" and b"feimu-shell-" in b_sw
-            conn_75.request("GET", "/manifest.json?v=clean76")
+            conn_75.request("GET", "/manifest.json?v=clean77")
             r_mf = conn_75.getresponse(); b_mf = r_mf.read()
             mf_obj = json.loads(b_mf)
             assert r_mf.status == 200 and "manifest+json" in (r_mf.getheader("Content-Type") or "") and "immutable" in (r_mf.getheader("Cache-Control") or "") and mf_obj.get("short_name") == "飞幕"
-            conn_75.request("GET", "/js/modals-lazy.js?v=clean76")
+            conn_75.request("GET", "/js/modals-lazy.js?v=clean77")
             r_ml = conn_75.getresponse(); b_ml = r_ml.read()
             assert r_ml.status == 200 and "javascript" in (r_ml.getheader("Content-Type") or "") and "immutable" in (r_ml.getheader("Cache-Control") or "") and b"_openRefineModalImpl" in b_ml and b"_exportPitchHtmlImpl" in b_ml
+            conn_75.request("GET", "/js/explore-sheet.js?v=clean77")
+            r_es = conn_75.getresponse(); b_es = r_es.read()
+            assert r_es.status == 200 and "javascript" in (r_es.getheader("Content-Type") or "") and "immutable" in (r_es.getheader("Cache-Control") or "") and b"renderContactSheet" in b_es
+            conn_75.request("GET", "/css/sheet.css?v=clean77")
+            r_cs = conn_75.getresponse(); b_cs = r_cs.read()
+            assert r_cs.status == 200 and "text/css" in (r_cs.getheader("Content-Type") or "") and "immutable" in (r_cs.getheader("Cache-Control") or "") and b"csPlate" in b_cs
+            # clean77: GET /api/creation/<id> fast ETag + unchanged short-circuit
+            code_ce1, raw_ce1 = req(port, "GET", f"/api/creation/{old_id_hex}", headers=hdr_a)
+            ce1 = json.loads(raw_ce1)
+            assert code_ce1 == 200 and ce1.get("etag", "").startswith("j1-") and ce1.get("job", {}).get("id") == old_id_hex, ce1
+            code_ce2, raw_ce2 = req(port, "GET", f"/api/creation/{old_id_hex}?etag={ce1['etag']}", headers=hdr_a)
+            ce2 = json.loads(raw_ce2)
+            assert code_ce2 == 200 and ce2.get("unchanged") is True and ce2.get("etag") == ce1["etag"], ce2
+            # clean77: cross-process wake signal + image sm/lg AVIF+WebP background backfill
+            media.signal_preview_wake(root)
+            assert (root / "previews" / ".wake").is_file()
+            with server.ro_db() as c_im:
+                row_img = c_im.execute("SELECT id,media_sha,precision,seconds FROM jobs WHERE id='img1'").fetchone()
+            for _ in range(16):
+                if media.thumb_path(root, row_img, "lg", "webp").is_file():
+                    break
+                if not media.run_preview_once(root, server.db):
+                    break
+            assert media.thumb_path(root, row_img, "sm", "webp").is_file() and media.thumb_path(root, row_img, "lg", "webp").is_file(), "image sm+lg webp must be backfilled"
+            if av_file is not None:
+                assert media.thumb_path(root, row_img, "lg", "avif").is_file(), "image lg avif must be backfilled"
             conn_75.close()
             # ro_db() thread-local pool reuses same connection on same DB inode and stays read-only
             with server.ro_db() as c_p1:
@@ -473,7 +499,7 @@ def run():
             srv.shutdown()
             srv.server_close()
 
-    # 11. Release static bundler, minifier, inline theme.js + CSP hash, lazy chunk, and gzip-9 + brotli-11 check
+    # 11. Release static bundler, minifier, inline theme.js + CSP hash, lazy chunks, and gzip-9 + brotli-11 check
     import base64 as _b64
     import shutil
     import deploy.bundle_static as bundle_static
@@ -490,17 +516,18 @@ def run():
         bundle_static.bundle(broot)
         b_idx = (broot / "index.html").read_text(encoding="utf-8")
         assert "css/studio-bundle.css?v=" in b_idx and "js/studio-bundle.js?v=" in b_idx, "bundled index.html"
+        assert "css/sheet.css" not in b_idx and "js/explore-sheet.js" not in b_idx, "sheet assets must stay lazy-loaded"
         assert 'src="theme.js' not in b_idx and "<script>" in b_idx, "theme.js must be inlined into bundled index.html"
         csp_hash = (broot / ".csp-theme-sha256").read_text(encoding="utf-8").strip()
         inlined_js = b_idx.split("<script>", 1)[1].split("</script>", 1)[0]
         expected_hash = "'sha256-" + _b64.b64encode(hashlib.sha256(inlined_js.encode("utf-8")).digest()).decode("ascii") + "'"
         assert csp_hash == expected_hash, (csp_hash, expected_hash)
-        assert (broot / "css" / "studio-bundle.css.gz").is_file() and (broot / "js" / "studio-bundle.js.gz").is_file() and (broot / "js" / "modals-lazy.js.gz").is_file() and (broot / "index.html.gz").is_file() and (broot / "sw.js.gz").is_file() and (broot / "manifest.json.gz").is_file()
+        assert (broot / "css" / "studio-bundle.css.gz").is_file() and (broot / "js" / "studio-bundle.js.gz").is_file() and (broot / "js" / "modals-lazy.js.gz").is_file() and (broot / "js" / "explore-sheet.js.gz").is_file() and (broot / "css" / "sheet.css.gz").is_file() and (broot / "index.html.gz").is_file() and (broot / "sw.js.gz").is_file() and (broot / "manifest.json.gz").is_file()
         if shutil.which("brotli"):
-            assert (broot / "js" / "studio-bundle.js.br").is_file() and (broot / "js" / "modals-lazy.js.br").is_file() and (broot / "css" / "studio-bundle.css.br").is_file() and (broot / "index.html.br").is_file() and (broot / "sw.js.br").is_file()
+            assert (broot / "js" / "studio-bundle.js.br").is_file() and (broot / "js" / "modals-lazy.js.br").is_file() and (broot / "js" / "explore-sheet.js.br").is_file() and (broot / "css" / "studio-bundle.css.br").is_file() and (broot / "css" / "sheet.css.br").is_file() and (broot / "index.html.br").is_file() and (broot / "sw.js.br").is_file()
             assert (broot / "js" / "studio-bundle.js.br").stat().st_size < (broot / "js" / "studio-bundle.js.gz").stat().st_size
 
-    print("PASS validate_refine: universal 2K/4K GPU upscale, prewarm, last-frame grab, lossless stitch, Route A remaster, isolation, clean71-76")
+    print("PASS validate_refine: universal 2K/4K GPU upscale, prewarm, last-frame grab, lossless stitch, Route A remaster, isolation, clean71-77")
 
 
 if __name__ == "__main__":

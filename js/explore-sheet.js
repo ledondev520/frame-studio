@@ -1,13 +1,6 @@
 'use strict';
 
-// ---------- Phase 3: Contact Sheet View + Desktop Inspector / Mobile Bottom Sheet ----------
-let exploreView = localRead('explore-view', 'cards') === 'sheet' ? 'sheet' : 'cards';
-let sheetFilter = 'all';
-let sheetSelectedDirId = '';
-let sheetInspMediaIdx = 0;
-let sheetInspectorOpen = !window.matchMedia('(max-width: 1080px)').matches;
-let lastSheetSig = '';
-
+// ---------- Phase 3: Contact Sheet View + Desktop Inspector / Mobile Bottom Sheet (lazy chunk, clean77) ----------
 function isSheetNarrow() {
   return window.matchMedia('(max-width: 1080px)').matches;
 }
@@ -33,23 +26,6 @@ function syncContactInspectorShell() {
 function closeContactInspector() {
   sheetInspectorOpen = false;
   syncContactInspectorShell();
-}
-
-function setExploreView(next, persist = true) {
-  const normalized = next === 'sheet' ? 'sheet' : 'cards';
-  exploreView = normalized;
-  if (persist) localWrite('explore-view', exploreView);
-  const sw = $('exploreViewSwitch');
-  if (sw) {
-    for (const b of sw.querySelectorAll('[data-explore-view]')) {
-      b.setAttribute('aria-selected', String(b.dataset.exploreView === exploreView));
-    }
-  }
-  if (exploreView === 'sheet') {
-    sheetInspectorOpen = !isSheetNarrow();
-  }
-  lastSheetSig = '';
-  renderExploreStage(false);
 }
 
 function collectDirMedia(dir) {

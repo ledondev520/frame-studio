@@ -424,8 +424,11 @@ def finish(job, tmp, sha, image=False, note='', by='Google Flow', name=None):
     with server.db() as c:
         if not c.execute("UPDATE jobs SET state='done',progress=100,message=?,gpu=COALESCE(?,gpu),media_sha=?,deadline=NULL,updated=?,note=CASE WHEN ?='' THEN note ELSE COALESCE(note||char(10),'')||? END WHERE id=? AND lease=? AND state='running'",
                          (f'已完成（{by}）', name, sha, t, note, note, job['id'], job['lease'])).rowcount: raise LeaseLost()
-        os.replace(tmp, media.path(server.DATA, job['id'], image))
-        if not image: media.PREVIEW_WAKE.set()
+        dst = media.path(server.DATA, job['id'], image)
+        os.replace(tmp, dst)
+        try: os.chmod(dst, 0o640)
+        except OSError: pass
+        media.signal_preview_wake(server.DATA)
 
 def sha_of(f):
     f.seek(0); return hashlib.file_digest(f, 'sha256').hexdigest()

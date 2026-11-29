@@ -269,7 +269,7 @@ def make_thumb(data,r,size='sm',fmt='jpg'):
     '-frames:v','1','-vf',vf,'-q:v',qv,'-f','image2','-vcodec','mjpeg',str(tmp)]
   subprocess.run(cmd,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=30)
   if tmp.stat().st_size<=0:raise ValueError('Empty thumb')
-  os.replace(tmp,dest)
+  os.replace(tmp,dest);_chmod_group(dest)
   return dest
  except (OSError,ValueError,subprocess.SubprocessError):
   return None
@@ -293,7 +293,7 @@ def make_preview(data,r):
   # Already-small originals should never become larger just for previewing.
   if tmp.stat().st_size>=source.stat().st_size:shutil.copyfile(source,tmp)
   with tmp.open('rb') as f:os.fsync(f.fileno())
-  os.replace(tmp,dest)
+  os.replace(tmp,dest);_chmod_group(dest)
   dest.with_suffix('.failed').unlink(missing_ok=True)
   # Pre-warm poster (JPEG + WebP + AVIF) and 6-frame storyboard strip in background so first visitor hits disk cache.
   make_thumb(data,r,'sm','jpg')
@@ -336,31 +336,48 @@ def run_preview_once(data,db):
   finally:
    with _PREVIEW_LOCK:_PREVIEW_ACTIVE.discard(r['id'])
   if did:return True
- # Backfill WebP + AVIF thumbnails for completed images as well.
+ # Backfill sm + lg (JPEG + WebP + AVIF) thumbnails for completed images so lightbox opens never block on ffmpeg.
  with db() as c:
   irows=c.execute("SELECT id,media_sha,precision,seconds FROM jobs WHERE state='done' AND media_sha IS NOT NULL AND precision='image-bf16' ORDER BY created DESC,rowid").fetchall()
  for r in irows:
   if not ready(data,r):continue
-  if thumb_path(data,r,'sm','avif').is_file() and thumb_path(data,r,'sm','webp').is_file():continue
+  if all(thumb_path(data,r,sz,fmt).is_file() for sz in ('sm','lg') for fmt in ('webp','avif')):continue
   with _PREVIEW_LOCK:
    if r['id'] in _PREVIEW_ACTIVE:continue
    _PREVIEW_ACTIVE.add(r['id'])
   try:
    did=False
-   if not thumb_path(data,r,'sm','jpg').is_file() and make_thumb(data,r,'sm','jpg') is not None:did=True
-   if not thumb_path(data,r,'sm','webp').is_file() and make_thumb(data,r,'sm','webp') is not None:did=True
-   if not thumb_path(data,r,'sm','avif').is_file() and make_thumb(data,r,'sm','avif') is not None:did=True
+   for sz in ('sm','lg'):
+    for fmt in ('jpg','webp','avif'):
+     if not thumb_path(data,r,sz,fmt).is_file() and make_thumb(data,r,sz,fmt) is not None:did=True
   finally:
    with _PREVIEW_LOCK:_PREVIEW_ACTIVE.discard(r['id'])
   if did:return True
  return False
 
+def _chmod_group(p):
+ try:os.chmod(p,0o640)
+ except OSError:pass
+
+def signal_preview_wake(data):
+ PREVIEW_WAKE.set()
+ try:
+  wf=data/'previews'/'.wake';wf.parent.mkdir(mode=0o710,exist_ok=True);wf.write_text(str(time.time_ns())+'\n')
+ except OSError:pass
+
 def run_previews(data,db):
+ wf=data/'previews'/'.wake';last_wake_ns=0
  while True:
   try:
    if run_preview_once(data,db):continue
   except Exception as e:print('preview queue failed:',type(e).__name__,flush=True)
-  PREVIEW_WAKE.wait(5);PREVIEW_WAKE.clear()
+  last_sweep=time.monotonic()
+  while True:
+   if PREVIEW_WAKE.wait(0.5):PREVIEW_WAKE.clear();break
+   try:w_ns=wf.stat().st_mtime_ns
+   except OSError:w_ns=0
+   if w_ns and w_ns!=last_wake_ns:last_wake_ns=w_ns;break
+   if time.monotonic()-last_sweep>=10.0:break
 def pending(c,data):
  return [{'id':r['id'],'seconds':r['seconds'],'drive_id':driveid(r)} for r in c.execute("SELECT id,seconds,result,state,media_sha,precision FROM jobs WHERE state='done' AND COALESCE(precision,'quantized')!='image-bf16' ORDER BY created DESC") if driveid(r) and not ready(data,r)][:80]
 def boxes(f,start,end):
@@ -449,10 +466,9 @@ def put(h,jid,data,db,worker,fail):
    if ready(data,row):
     if row['media_sha']!=got:fail(409,'这个任务已经同步了不同内容，请保留 Drive 原件')
    else:
-    os.replace(tmp,path(data,jid,is_image))
+    dst_put=path(data,jid,is_image);os.replace(tmp,dst_put);_chmod_group(dst_put)
     c.execute('UPDATE jobs SET media_sha=? WHERE id=?',(got,jid))
-    if not is_image:PREVIEW_WAKE.set()
-    GCS_SYNC_WAKE.set()
+    PREVIEW_WAKE.set();GCS_SYNC_WAKE.set()
   return h.send(200,{'ok':True,'bytes':n,'sha256':got})
  finally:
   if tmp:tmp.unlink(missing_ok=True)
@@ -527,7 +543,7 @@ def run_gcs_sync_once(data,db,keys=None):
    with db() as c:
     c.execute("UPDATE jobs SET media_sha=? WHERE id=? AND media_sha IS NULL",(sha,r['id']))
    _mark_synced(data,obj)
-   if not is_img:PREVIEW_WAKE.set()
+   PREVIEW_WAKE.set()
    return True
   except Exception as e:
    dst.unlink(missing_ok=True)

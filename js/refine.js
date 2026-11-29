@@ -12,7 +12,7 @@ function loadModalsLazy() {
   if (_modalsLazyPromise) return _modalsLazyPromise;
   _modalsLazyPromise = new Promise((resolve, reject) => {
     const s = document.createElement('script');
-    s.src = 'js/modals-lazy.js?v=clean76';
+    s.src = 'js/modals-lazy.js?v=clean77';
     s.async = true;
     s.onload = () => resolve();
     s.onerror = () => {

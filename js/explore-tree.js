@@ -1,5 +1,66 @@
 'use strict';
 
+// ---------- Contact Sheet View State & Lazy Chunk Loader (clean77) ----------
+let exploreView = localRead('explore-view', 'cards') === 'sheet' ? 'sheet' : 'cards';
+let sheetFilter = 'all';
+let sheetSelectedDirId = '';
+let sheetInspMediaIdx = 0;
+let sheetInspectorOpen = !window.matchMedia('(max-width: 1080px)').matches;
+let lastSheetSig = '';
+let _sheetLazyPromise = null;
+
+function loadExploreSheetLazy() {
+  if (typeof renderContactSheet === 'function') return Promise.resolve();
+  if (_sheetLazyPromise) return _sheetLazyPromise;
+  _sheetLazyPromise = new Promise((resolve, reject) => {
+    let cssDone = Boolean(document.querySelector('link[href^="css/sheet.css"]'));
+    let jsDone = typeof renderContactSheet === 'function';
+    const check = () => { if (cssDone && jsDone) resolve(); };
+    if (!cssDone) {
+      const l = document.createElement('link');
+      l.rel = 'stylesheet';
+      l.href = 'css/sheet.css?v=clean77';
+      l.onload = l.onerror = () => { cssDone = true; check(); };
+      document.head.append(l);
+    }
+    if (!jsDone) {
+      const s = document.createElement('script');
+      s.src = 'js/explore-sheet.js?v=clean77';
+      s.async = true;
+      s.onload = () => { jsDone = true; check(); };
+      s.onerror = () => {
+        _sheetLazyPromise = null;
+        reject(new Error('Failed to load sheet chunk'));
+      };
+      document.head.append(s);
+    }
+    check();
+  });
+  return _sheetLazyPromise;
+}
+
+function setExploreView(next, persist = true) {
+  const normalized = next === 'sheet' ? 'sheet' : 'cards';
+  exploreView = normalized;
+  if (persist) localWrite('explore-view', exploreView);
+  const sw = $('exploreViewSwitch');
+  if (sw) {
+    for (const b of sw.querySelectorAll('[data-explore-view]')) {
+      b.setAttribute('aria-selected', String(b.dataset.exploreView === exploreView));
+    }
+  }
+  if (exploreView === 'sheet') {
+    sheetInspectorOpen = !window.matchMedia('(max-width: 1080px)').matches;
+    if (typeof renderContactSheet !== 'function') {
+      loadExploreSheetLazy().then(() => {
+        if (exploreView === 'sheet') renderExploreStage(false);
+      }).catch(() => {});
+    }
+  }
+  lastSheetSig = '';
+  renderExploreStage(false);
+}
+
 // ---------- Creative Exploration Branching Tree & Cards ----------
 function makeTileKey(kind, refId, j, extra = '') {
   return `${lang}:${kind}:${refId}:${j ? `${j.state}:${j.media_ready ? 1 : 0}:${j.progress || 0}:${j.gpu || ''}:${j.message || ''}` : 'sync'}:${extra}`;
@@ -54,6 +115,7 @@ function buildDirectionMedia(dir, prevMedia = null) {
       };
       btn.append(im);
       btn.onclick = () => openPreview(j);
+      if (typeof bindHoverWarm === 'function') bindHoverWarm(btn, j);
 
       const foot = tx('div', '', 'mediaTileFoot');
       foot.append(modelBadgeEl(j.gpu, 'micro', L('概念帧', 'Concept')));
@@ -506,14 +568,15 @@ function buildAngleCard(dir, childCount) {
         {
           label: L('在选片墙精修此方向', 'Inspect in Contact Sheet'),
           icon: 'grid',
-          onSelect: () => {
+          onSelect: async () => {
             if (typeof setExploreView === 'function') {
               sheetSelectedDirId = dir.id;
               sheetInspMediaIdx = 0;
               setExploreView('sheet', true);
               sheetInspectorOpen = true;
               lastSheetSig = '';
-              renderContactSheet(false);
+              try { await loadExploreSheetLazy(); } catch {}
+              if (typeof renderContactSheet === 'function') renderContactSheet(false);
             }
           }
         },
@@ -724,9 +787,14 @@ function renderExploreStage(fromPoll = false) {
   const starredN = topic.directions.filter(d => d.starred).length;
   paintExportPitchBtns(starredN);
 
-  if (typeof exploreView !== 'undefined' && exploreView === 'sheet' && hasDirs && !streamTasks.size && typeof renderContactSheet === 'function') {
-    renderContactSheet(fromPoll);
-    return;
+  if (typeof exploreView !== 'undefined' && exploreView === 'sheet' && hasDirs && !streamTasks.size) {
+    if (typeof renderContactSheet === 'function') {
+      renderContactSheet(fromPoll);
+      return;
+    }
+    loadExploreSheetLazy().then(() => {
+      if (exploreView === 'sheet') renderExploreStage(false);
+    }).catch(() => {});
   }
   if ($('contactSheetStage')) $('contactSheetStage').hidden = true;
   tree.hidden = false;

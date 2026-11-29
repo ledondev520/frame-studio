@@ -694,11 +694,18 @@ class Handler(BaseHTTPRequestHandler):
   if mc and self.command=='GET':
    _maybe_cleanup_ro()
    watch_creation=valid_watch(mc[1],qtoken)
+   req_cetag=s((qs.get('etag') or [''])[0],48)
    with ro_db() as c:
     visitor=None if watch_creation else self.visitor(c)
     r=c.execute('SELECT * FROM jobs WHERE id=?',(mc[1],)).fetchone()
     if not r or (not watch_creation and visitor and r['visitor']!=visitor):fail(404,'没有此任务')
-    out={'job':jobrow(r,c=c)}
+    cr_ready=media.ready(DATA,r,KEYS)
+    cr_prev=media.preview_status(DATA,r,KEYS)
+    cr_sig=(r['state'],r['progress'],r['updated'],r['media_sha'],r['message'],r['note'],r['gpu'],cr_ready,cr_prev,len(r['shots'] or ''))
+    cr_etag='j1-'+hashlib.sha256(pack(cr_sig).encode()).hexdigest()[:16]
+    if req_cetag and req_cetag==cr_etag:
+     return self.send(200,{'unchanged':True,'etag':cr_etag})
+    out={'job':jobrow(r,c=c),'etag':cr_etag}
    return self.send(200,out)
   if p=='/api/refine' and self.command=='POST':
    return studio_routes.handle_refine(self,d,cookie_attr,sys.modules[__name__])

@@ -182,6 +182,8 @@ html[data-theme="light"] .tabs.hasSlideThumb::before {
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 190px;
   transition: border-color .16s ease;
 }
 .job:hover { border-color: var(--line-strong); }
