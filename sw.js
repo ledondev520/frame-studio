@@ -6,8 +6,8 @@
  */
 'use strict';
 
-const SHELL_CACHE = 'feimu-shell-clean75';
-const THUMB_CACHE = 'feimu-thumb-v1';
+const SHELL_CACHE = 'feimu-shell-clean75b';
+const THUMB_CACHE = 'feimu-thumb-v2';
 const THUMB_MAX = 120;
 
 const STATIC_RE = /^(?:css\/[a-z0-9_-]+\.css|js\/[a-z0-9_-]+\.js|(?:app|theme)\.js|logo\.png|studio-art\.svg|manifest\.json)$/;
@@ -59,7 +59,7 @@ self.addEventListener('activate', event => {
     const names = await caches.keys();
     await Promise.all(
       names
-        .filter(n => n.startsWith('feimu-shell-') && n !== SHELL_CACHE)
+        .filter(n => (n.startsWith('feimu-shell-') && n !== SHELL_CACHE) || (n.startsWith('feimu-thumb-') && n !== THUMB_CACHE))
         .map(n => caches.delete(n))
     );
     await self.clients.claim();

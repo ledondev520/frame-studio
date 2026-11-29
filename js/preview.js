@@ -44,7 +44,7 @@ function mediaUrl(j, preview = false, bust = 0) {
 
 function thumbUrl(j, size = 'sm') {
   const tok = j.watch_token || jobToken(j.id);
-  const q = ['size=' + (size === 'lg' ? 'lg' : 'sm')];
+  const q = ['size=' + (size === 'lg' ? 'lg' : 'sm'), 'f=2'];
   if (j.media_ver) q.push('v=' + encodeURIComponent(j.media_ver));
   if (tok) q.push('token=' + encodeURIComponent(tok));
   return 'api/thumb/' + encodeURIComponent(j.id) + '?' + q.join('&');
@@ -67,7 +67,7 @@ const PreviewCache = (() => {
   const mem = new Map();
   function keyFor(j, kind = 'video') {
     const path = kind === 'image'
-      ? 'api/thumb/' + encodeURIComponent(j.id) + '?size=lg&v=' + encodeURIComponent(j.media_ver || 'v2')
+      ? 'api/thumb/' + encodeURIComponent(j.id) + '?size=lg&f=2&v=' + encodeURIComponent(j.media_ver || 'v2')
       : 'api/preview/' + encodeURIComponent(j.id) + '?v=' + encodeURIComponent(j.media_ver || 'v2');
     return new URL(path, location.href).href;
   }
