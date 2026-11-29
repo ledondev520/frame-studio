@@ -115,6 +115,17 @@ def wait_dispatched(received, expected_len, timeout=3.0):
     assert len(received) >= expected_len, f'async dispatch timeout ({len(received)} < {expected_len})'
 
 
+def wait_remote_id(db, jid, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with db() as c:
+            row = c.execute('SELECT remote_id FROM pack_jobs WHERE id=?', (jid,)).fetchone()
+        if row and row['remote_id']:
+            return row['remote_id']
+        time.sleep(0.01)
+    raise AssertionError(f'remote_id not saved for {jid}')
+
+
 def run():
     with tempfile.TemporaryDirectory(prefix='feimu-pkg-test-') as td:
         td_path = Path(td)
@@ -207,7 +218,7 @@ def run():
             assert len(received[-1]['video_urls']) == 2
 
             # 3) Background syncer updates SQLite without blocking /api/packager/list
-            time.sleep(0.05)
+            wait_remote_id(server.db, pj['id'])
             packager.sync_active_once(server.db, keys_dir)
             code, _, raw = req(port, 'GET', '/api/packager/list', headers={'Cookie': f'h3_vid={vis_a_tok}'})
             assert code == 200
@@ -256,6 +267,7 @@ def run():
             admin_pj = json.loads(raw)['job']
             wait_dispatched(received, 2)
             assert received[-1]['save_to_drive'] is True and received[-1]['ledger'] is True
+            wait_remote_id(server.db, admin_pj['id'])
             packager.sync_active_once(server.db, keys_dir)
             code, _, raw = req(port, 'GET', f'/api/packager/job/{admin_pj["id"]}', headers={'Cookie': f'h3_sid={admin_tok}'})
             assert json.loads(raw)['job']['drive_link'].startswith('https://drive.google.com/')
