@@ -26,6 +26,82 @@ const failedDrawerState = {
 
 let jobsQuerySeq = 0;
 let failedQuerySeq = 0;
+const pageCache = new Map();
+const prefetchInFlight = new Set();
+let idlePrefetchTimer = 0;
+const PAGE_CACHE_TTL_MS = 30000;
+const SNAP_KEY = 'state-snap-v1';
+
+let batchSelectMode = false;
+const selectedBatchIds = new Set();
+
+function pageQueryKey(kind, flt, pg, q) {
+  return `${kind}|${flt}|${pg}|${q}`;
+}
+
+function saveStateSnapshot(d) {
+  if (!d || d.unchanged || d.role !== 'owner' || !Array.isArray(d.jobs)) return;
+  try {
+    const slimJob = j => ({
+      id: j.id,
+      kind: j.kind,
+      precision: j.precision,
+      state: j.state,
+      progress: j.progress,
+      message: j.message,
+      created: j.created,
+      updated: j.updated,
+      seconds: j.seconds,
+      total_seconds: j.total_seconds,
+      aspect: j.aspect,
+      quality: j.quality,
+      renderer: j.renderer,
+      gpu: j.gpu,
+      brief: (j.brief || j.prompt || '').slice(0, 420),
+      note: (j.note || '').slice(0, 200),
+      parent: j.parent || '',
+      frame: Boolean(j.frame),
+      refs: Number(j.refs) || 0,
+      media_ready: Boolean(j.media_ready),
+      media_ver: j.media_ver || '',
+      preview_status: j.preview_status || null,
+      watch_token: j.watch_token || '',
+      can_upscale: Boolean(j.can_upscale),
+      refine_mode: j.refine_mode || '',
+      refine_res: j.refine_res || '',
+      shots: Array.isArray(j.shots) ? j.shots.map(sh => ({ seconds: sh.seconds || 0, width: sh.width, height: sh.height })) : [],
+      shots_slim: Boolean(j.shots?.length)
+    });
+    localWrite(SNAP_KEY, {
+      ts: Date.now(),
+      role: d.role,
+      paged: Boolean(d.paged),
+      job_counts: d.job_counts || null,
+      job_totals: d.job_totals || null,
+      archived_count: Number(d.archived_count) || 0,
+      jobs: d.jobs.slice(0, 20).map(slimJob),
+      pinned_jobs: (d.pinned_jobs || []).slice(0, 16).map(slimJob)
+    });
+  } catch {}
+}
+
+function hydrateFromSnapshot() {
+  const snap = localRead(SNAP_KEY, null);
+  if (!snap || snap.role !== 'owner' || !Array.isArray(snap.jobs) || !snap.jobs.length) return false;
+  if (Date.now() - (Number(snap.ts) || 0) > 24 * 3600 * 1000) return false;
+  showRole(snap.role);
+  serverPaged = Boolean(snap.paged);
+  jobCounts = snap.job_counts || null;
+  jobTotals = snap.job_totals || null;
+  if (typeof archivedCount !== 'undefined') {
+    archivedCount = Number(snap.archived_count) || 0;
+    if (typeof syncArchiveEntryBtn === 'function') syncArchiveEntryBtn();
+  }
+  jobs = snap.jobs;
+  cacheJobs(jobs);
+  cacheJobs(snap.pinned_jobs);
+  return true;
+}
 
 function cacheJobs(list) {
   if (!Array.isArray(list)) return;
@@ -87,12 +163,67 @@ function invalidateRemoteLibrary() {
   failedDrawerState.key = '';
   readyPoolFetchedAt.video = 0;
   readyPoolFetchedAt.image = 0;
+  pageCache.clear();
+}
+
+function prefetchJobsPage(targetPage) {
+  if (!serverPaged) return;
+  const pg = Math.max(2, Number(targetPage) || 2);
+  const kindSnap = workKind;
+  const flt = filters[kindSnap] || 'all';
+  const q = (typeof jobSearchQuery === 'string' ? jobSearchQuery : '').trim();
+  const key = pageQueryKey(kindSnap, flt, pg, q);
+  const hit = pageCache.get(key);
+  if ((hit && Date.now() - hit.ts < PAGE_CACHE_TTL_MS) || prefetchInFlight.has(key)) return;
+  prefetchInFlight.add(key);
+  const params = new URLSearchParams({ kind: kindSnap, filter: flt, page: String(pg), page_size: String(PAGE_SIZE) });
+  if (q) params.set('q', q);
+  api('jobs?' + params.toString()).then(r => {
+    if (!r || !Array.isArray(r.jobs)) return;
+    cacheJobs(r.jobs);
+    rememberJobs(r.jobs);
+    pageCache.set(key, { ts: Date.now(), data: r });
+    if (pageCache.size > 8) pageCache.delete(pageCache.keys().next().value);
+  }).catch(() => {}).finally(() => prefetchInFlight.delete(key));
+}
+
+function bindPagePrefetch(el, targetPage) {
+  if (!el || !targetPage || targetPage < 2) return;
+  const go = () => prefetchJobsPage(targetPage);
+  el.addEventListener('pointerenter', go, { passive: true });
+  el.addEventListener('focus', go, { passive: true });
+  el.addEventListener('touchstart', go, { passive: true });
+}
+
+function scheduleNextPagePrefetch(targetPage) {
+  if (!serverPaged || targetPage < 2) return;
+  clearTimeout(idlePrefetchTimer);
+  idlePrefetchTimer = setTimeout(() => {
+    if (!document.hidden) prefetchJobsPage(targetPage);
+  }, 550);
 }
 
 async function fetchJobsPage(force = false) {
   if (!serverPaged || !needsRemoteLibraryView()) return;
   const key = currentLibraryQueryKey();
   if (!force && remoteView.key === key && !remoteView.loading) return;
+  const cached = !force ? pageCache.get(key) : null;
+  if (cached && Date.now() - cached.ts < PAGE_CACHE_TTL_MS) {
+    const r = cached.data;
+    const list = Array.isArray(r?.jobs) ? r.jobs : [];
+    cacheJobs(list);
+    remoteView.key = key;
+    remoteView.jobs = list;
+    remoteView.total = Number(r?.total) || 0;
+    remoteView.page = Number(r?.page) || 1;
+    remoteView.totalPages = Math.max(1, Number(r?.total_pages) || 1);
+    remoteView.counts = r?.counts || null;
+    remoteView.loading = false;
+    pages[workKind] = remoteView.page;
+    if (typeof renderJobs === 'function') renderJobs();
+    if (remoteView.page < remoteView.totalPages) scheduleNextPagePrefetch(remoteView.page + 1);
+    return;
+  }
   const seq = ++jobsQuerySeq;
   const kindSnap = workKind;
   const flt = filters[kindSnap] || 'all';
@@ -114,6 +245,8 @@ async function fetchJobsPage(force = false) {
     const list = Array.isArray(r?.jobs) ? r.jobs : [];
     cacheJobs(list);
     rememberJobs(list);
+    pageCache.set(key, { ts: Date.now(), data: r });
+    if (pageCache.size > 8) pageCache.delete(pageCache.keys().next().value);
     remoteView.jobs = list;
     remoteView.total = Number(r?.total) || 0;
     remoteView.page = Number(r?.page) || 1;
@@ -122,6 +255,7 @@ async function fetchJobsPage(force = false) {
     remoteView.loading = false;
     pages[kindSnap] = remoteView.page;
     if (typeof renderJobs === 'function') renderJobs();
+    if (remoteView.page < remoteView.totalPages) scheduleNextPagePrefetch(remoteView.page + 1);
   } catch {
     if (seq !== jobsQuerySeq) return;
     remoteView.loading = false;
@@ -285,7 +419,7 @@ function renderRemoteJobsView(c, isImageView, curFilter) {
   const startIdx = (page - 1) * PAGE_SIZE;
   if (typeof patchJobsInPlace !== 'function' || !patchJobsInPlace(c, pageItems)) {
     c.replaceChildren();
-    for (const j of pageItems) c.append(buildJobCard(j));
+    pageItems.forEach((j, idx) => c.append(buildJobCard(j, idx)));
   }
   renderPager(remoteView.total || pageItems.length, page, remoteView.totalPages || 1, startIdx, pageItems.length);
 }
@@ -328,4 +462,144 @@ function renderFailedDrawer(failedList, failedTotalOverride = null, loadingFaile
   else for (const j of failedList) fGrid.append(buildJobCard(j));
   details.append(fGrid);
   wrap.append(details);
+}
+
+// ---------- Minimalist Multi-Select Batch Mode (clean74) ----------
+function initBatchSelect() {
+  const btn = $('batchModeBtn');
+  if (!btn) return;
+  btn.replaceChildren(svgIcon('checkSquare', 14));
+  btn.onclick = () => toggleBatchMode();
+}
+
+function toggleBatchMode(force) {
+  batchSelectMode = typeof force === 'boolean' ? force : !batchSelectMode;
+  if (!batchSelectMode) selectedBatchIds.clear();
+  const lib = $('workLibrary');
+  if (lib) lib.dataset.batch = batchSelectMode ? '1' : '0';
+  const btn = $('batchModeBtn');
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(batchSelectMode));
+    btn.classList.toggle('isActive', batchSelectMode);
+  }
+  for (const el of document.querySelectorAll('#workLibrary .job')) {
+    const picked = batchSelectMode && selectedBatchIds.has(el.dataset.jobId);
+    el.classList.toggle('isBatchPicked', picked);
+    const cb = el.querySelector(':scope > .batchCheckBtn');
+    if (cb) cb.setAttribute('aria-pressed', String(picked));
+  }
+  renderBatchBar();
+}
+
+function toggleBatchItem(j, cardEl) {
+  if (!j?.id || isActiveState(j.state)) return;
+  if (selectedBatchIds.has(j.id)) selectedBatchIds.delete(j.id);
+  else if (selectedBatchIds.size < 40) selectedBatchIds.add(j.id);
+  const picked = selectedBatchIds.has(j.id);
+  if (cardEl) {
+    cardEl.classList.toggle('isBatchPicked', picked);
+    const cb = cardEl.querySelector(':scope > .batchCheckBtn');
+    if (cb) cb.setAttribute('aria-pressed', String(picked));
+  }
+  renderBatchBar();
+}
+
+function decorateCardForBatch(card, j) {
+  if (!card || !j || isActiveState(j.state)) return;
+  const picked = batchSelectMode && selectedBatchIds.has(j.id);
+  if (picked) card.classList.add('isBatchPicked');
+  const cb = tx('button', '', 'batchCheckBtn');
+  cb.type = 'button';
+  cb.setAttribute('aria-label', L('选择此作品', 'Select item'));
+  cb.setAttribute('aria-pressed', String(picked));
+  cb.append(svgIcon('check', 12));
+  cb.onclick = e => {
+    e.stopPropagation();
+    if (!batchSelectMode) toggleBatchMode(true);
+    toggleBatchItem(j, card);
+  };
+  card.prepend(cb);
+  card.addEventListener('click', e => {
+    if (!batchSelectMode) return;
+    if (e.target.closest('button, a, summary, input')) return;
+    e.preventDefault();
+    toggleBatchItem(j, card);
+  });
+}
+
+async function runBatchArchive(ids, archived = true) {
+  if (!ids.length) return;
+  const tokens = {};
+  for (const id of ids) {
+    const jj = findJobById(id);
+    const tok = jj?.watch_token || jobToken(id);
+    if (tok) tokens[id] = tok;
+  }
+  try {
+    const res = await api('jobs/archive-batch', { ids, archived, tokens });
+    const doneIds = Array.isArray(res?.ids) ? res.ids : ids;
+    lastStateEtag = '';
+    invalidateRemoteLibrary();
+    if (archived) {
+      const doneSet = new Set(doneIds);
+      jobs = jobs.filter(x => !doneSet.has(x.id));
+      for (const id of doneIds) evictCachedJob(id);
+      toggleBatchMode(false);
+      archivedCount = Math.max(0, (archivedCount || 0) + doneIds.length);
+      if (typeof syncArchiveEntryBtn === 'function') syncArchiveEntryBtn();
+      onLibraryViewChanged(true);
+      if (typeof showUndoToast === 'function') {
+        showUndoToast(L(`已归档 ${doneIds.length} 项`, `Archived ${doneIds.length} items`), () => runBatchArchive(doneIds, false));
+      }
+      refresh(false);
+    } else {
+      archivedCount = Math.max(0, (archivedCount || 0) - doneIds.length);
+      if (typeof syncArchiveEntryBtn === 'function') syncArchiveEntryBtn();
+      if (typeof showFloatToast === 'function') showFloatToast(L(`已恢复 ${doneIds.length} 项`, `Restored ${doneIds.length} items`), 2600);
+      await refresh(false);
+    }
+  } catch (e) {
+    showJobsMsg(formatUserError(e, '批量归档失败，请重试。', 'Batch archive failed. Please retry.'));
+  }
+}
+
+function renderBatchBar() {
+  let bar = $('batchActionBar');
+  const ids = [...selectedBatchIds];
+  if (!batchSelectMode || !ids.length) {
+    if (bar) bar.hidden = true;
+    return;
+  }
+  if (!bar) {
+    bar = tx('div', '', 'batchActionBar');
+    bar.id = 'batchActionBar';
+    bar.setAttribute('role', 'region');
+    bar.setAttribute('aria-label', L('批量操作', 'Batch actions'));
+    document.body.append(bar);
+  }
+  const readyVidIds = ids.filter(id => {
+    const jj = findJobById(id);
+    return jj && jobKind(jj) === 'video' && jj.state === 'done' && jj.media_ready;
+  });
+  bar.replaceChildren();
+  bar.append(tx('span', L(`已选 ${ids.length}`, `${ids.length} selected`), 'batchCount'));
+  if (readyVidIds.length >= 2 && typeof openStitchModal === 'function') {
+    const stBtn = iconBtn('film', L(`拼片(${readyVidIds.length})`, `Stitch (${readyVidIds.length})`), 'actBtn actPrimary', 14);
+    stBtn.onclick = () => {
+      const picked = readyVidIds.slice(0, 12);
+      toggleBatchMode(false);
+      openStitchModal(picked);
+    };
+    bar.append(stBtn);
+  }
+  const arBtn = iconBtn('archive', L('归档', 'Archive'), 'actBtn', 14);
+  arBtn.onclick = () => runBatchArchive(ids, true);
+  const clrBtn = tx('button', '', 'iconCloseBtn');
+  clrBtn.type = 'button';
+  clrBtn.title = L('退出多选', 'Exit batch select');
+  clrBtn.setAttribute('aria-label', clrBtn.title);
+  clrBtn.append(svgIcon('x', 15));
+  clrBtn.onclick = () => toggleBatchMode(false);
+  bar.append(arBtn, clrBtn);
+  bar.hidden = false;
 }

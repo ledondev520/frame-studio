@@ -280,11 +280,11 @@ def handle_state(h, qs, cookie_attr, srv):
         vis_where = '' if visitor is None else 'visitor=? AND '
         vis_args = () if visitor is None else (visitor,)
         vrows = c.execute(
-            f"SELECT rowid, * FROM jobs WHERE {vis_where}COALESCE(archived,0)=0 AND (precision IS NULL OR precision!='image-bf16') AND state NOT IN ('failed','cancelled') ORDER BY created DESC, rowid DESC LIMIT ?",
+            f"SELECT rowid, * FROM jobs WHERE {vis_where}archived=0 AND (precision IS NULL OR precision!='image-bf16') AND state NOT IN ('failed','cancelled') ORDER BY created DESC, rowid DESC LIMIT ?",
             (*vis_args, page_size),
         ).fetchall()
         irows = c.execute(
-            f"SELECT rowid, * FROM jobs WHERE {vis_where}COALESCE(archived,0)=0 AND precision='image-bf16' AND state NOT IN ('failed','cancelled') ORDER BY created DESC, rowid DESC LIMIT ?",
+            f"SELECT rowid, * FROM jobs WHERE {vis_where}archived=0 AND precision='image-bf16' AND state NOT IN ('failed','cancelled') ORDER BY created DESC, rowid DESC LIMIT ?",
             (*vis_args, page_size),
         ).fetchall()
         seen_ids = {r['id'] for r in (*vrows, *irows)}

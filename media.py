@@ -177,9 +177,10 @@ def ready(data,r,keys=None):
  return path(data,r['id'],image_job(r)).is_file() or gcs_ready(data,media_object(r['id'],image_job(r)),keys) or bool(gcs_uri(r) and gcs_store.enabled(keys))
 def preview_path(data,r):
  return data/'previews'/(hashlib.sha256(r['id'].encode()).hexdigest()+'-'+r['media_sha']+'-v2.mp4')
-def thumb_path(data,r,size='sm'):
+def thumb_path(data,r,size='sm',fmt='jpg'):
  sz='lg' if size=='lg' else 'sm'
- return data/'previews'/(hashlib.sha256(r['id'].encode()).hexdigest()+'-'+r['media_sha']+'-thumb-'+sz+'.jpg')
+ ext='webp' if fmt=='webp' else 'jpg'
+ return data/'previews'/(hashlib.sha256(r['id'].encode()).hexdigest()+'-'+r['media_sha']+'-thumb-'+sz+'.'+ext)
 def strip_path(data,r):
  return data/'previews'/(hashlib.sha256(r['id'].encode()).hexdigest()+'-'+r['media_sha']+'-strip-v1.jpg')
 def _cache_hdr(ver,sha,fallback):
@@ -216,18 +217,28 @@ def make_strip(data,r):
  finally:
   if tmp:tmp.unlink(missing_ok=True)
 
-def make_thumb(data,r,size='sm'):
+def make_thumb(data,r,size='sm',fmt='jpg'):
  sz='lg' if size=='lg' else 'sm'
  edge=1080 if sz=='lg' else 560
  qv='5' if sz=='lg' else '6'
- source=path(data,r['id'],image_job(r));dest=thumb_path(data,r,sz);tmp=None
+ is_webp=(fmt=='webp')
+ source=path(data,r['id'],image_job(r))
+ if is_webp and not source.is_file():
+  jpg_fb=thumb_path(data,r,sz,'jpg')
+  if jpg_fb.is_file():source=jpg_fb
+ dest=thumb_path(data,r,sz,'webp' if is_webp else 'jpg');tmp=None
  if dest.is_file():return dest
+ if not source.is_file():return None
  try:
   with tempfile.NamedTemporaryFile(dir=dest.parent,suffix='.part',delete=False) as f:tmp=Path(f.name)
   vf=f"scale='min(iw,{edge})':'min(ih,{edge})':force_original_aspect_ratio=decrease:force_divisible_by=2"
-  subprocess.run(['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),
-   '-frames:v','1','-vf',vf,'-q:v',qv,'-f','image2','-vcodec','mjpeg',str(tmp)],
-   check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=30)
+  if is_webp:
+   cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),
+    '-frames:v','1','-vf',vf,'-c:v','libwebp','-quality','80' if sz=='lg' else '74','-compression_level','4','-f','webp',str(tmp)]
+  else:
+   cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),
+    '-frames:v','1','-vf',vf,'-q:v',qv,'-f','image2','-vcodec','mjpeg',str(tmp)]
+  subprocess.run(cmd,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=30)
   if tmp.stat().st_size<=0:raise ValueError('Empty thumb')
   os.replace(tmp,dest)
   return dest
@@ -255,8 +266,9 @@ def make_preview(data,r):
   with tmp.open('rb') as f:os.fsync(f.fileno())
   os.replace(tmp,dest)
   dest.with_suffix('.failed').unlink(missing_ok=True)
-  # Pre-warm poster and 6-frame storyboard strip in background so first visitor hits disk cache.
-  make_thumb(data,r,'sm')
+  # Pre-warm poster (JPEG + WebP) and 6-frame storyboard strip in background so first visitor hits disk cache.
+  make_thumb(data,r,'sm','jpg')
+  make_thumb(data,r,'sm','webp')
   make_strip(data,r)
   GCS_SYNC_WAKE.set()
  except (OSError,ValueError,subprocess.SubprocessError) as e:
@@ -580,7 +592,7 @@ def serve_bundle(h,jids,tokens,data,db,fail,valid_watch,keys=None):
   if tmp:tmp.unlink(missing_ok=True)
   BUNDLE_SLOTS.release()
 
-def _serve_local_accel(h,data,target,ctype,etag,cc,download_name=None):
+def _serve_local_accel(h,data,target,ctype,etag,cc,download_name=None,vary=None):
  if h.headers.get('X-H3-Accel-Local')!='1':return False
  try:
   rp=target.resolve()
@@ -597,6 +609,7 @@ def _serve_local_accel(h,data,target,ctype,etag,cc,download_name=None):
  h.send_response(200)
  h.send_header('X-Accel-Redirect','/_h3_local/'+rel)
  h.send_header('Content-Type',ctype);h.send_header('ETag',etag);h.send_header('Cache-Control',cc)
+ if vary:h.send_header('Vary',vary)
  h.send_header('Accept-Ranges','bytes');h.send_header('X-Content-Type-Options','nosniff');h.send_header('Cross-Origin-Resource-Policy','same-origin')
  if download_name:h.send_header('Content-Disposition',f'attachment; filename="{download_name}"')
  h.send_header('Content-Length','0')
@@ -664,34 +677,41 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False,ver='',
 
 def serve_thumb(h,jid,data,db,fail,watch_ok=False,size='sm',ver='',keys=None):
  sz='lg' if size=='lg' else 'sm'
+ want_webp='image/webp' in (h.headers.get('Accept') or '').lower()
  with db() as c:
   visitor=None if watch_ok else h.visitor(c)
   r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
   if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r,keys) or not r['media_sha']:fail(404,'缩略图尚未就绪')
-  etag='"'+r['media_sha']+'-thumb-'+sz+'"'
+  etag='"'+r['media_sha']+'-thumb-'+sz+('-webp' if want_webp else '')+'"'
   cc=_cache_hdr(ver,r['media_sha'],'private, max-age=86400')
  if _etag_match(h.headers.get('If-None-Match'),etag):
-  h.send_response(304);h.send_header('ETag',etag);h.send_header('Cache-Control',cc);h.end_headers()
+  h.send_response(304);h.send_header('ETag',etag);h.send_header('Cache-Control',cc);h.send_header('Vary','Accept');h.end_headers()
   return
- target=thumb_path(data,r,sz)
- if not target.is_file() and gcs_store.enabled(keys):
-  tb_obj='previews/'+target.name
-  if gcs_ready(data,tb_obj,keys):
-   if _serve_gcs(h,tb_obj,keys=keys,cc=cc):return
-   gcs_store.download_to(tb_obj,target,keys=keys)
- if not target.is_file():target=make_thumb(data,r,sz)
- ctype='image/jpeg'
+ target=None;ctype='image/jpeg'
+ if want_webp:
+  wp=thumb_path(data,r,sz,'webp')
+  if not wp.is_file():wp=make_thumb(data,r,sz,'webp')
+  if wp is not None and wp.is_file():target=wp;ctype='image/webp'
  if target is None:
-  if image_job(r):
-   target=path(data,jid,True);ctype='image/png'
-  else:
-   fail(404,'封面尚未就绪')
+  etag='"'+r['media_sha']+'-thumb-'+sz+'"'
+  target=thumb_path(data,r,sz,'jpg')
+  if not target.is_file() and gcs_store.enabled(keys):
+   tb_obj='previews/'+target.name
+   if gcs_ready(data,tb_obj,keys):
+    if _serve_gcs(h,tb_obj,keys=keys,cc=cc):return
+    gcs_store.download_to(tb_obj,target,keys=keys)
+  if not target.is_file():target=make_thumb(data,r,sz,'jpg')
+  if target is None:
+   if image_job(r):
+    target=path(data,jid,True);ctype='image/png'
+   else:
+    fail(404,'封面尚未就绪')
  if gcs_store.enabled(keys):GCS_SYNC_WAKE.set()
- if _serve_local_accel(h,data,target,ctype,etag,cc):return
+ if _serve_local_accel(h,data,target,ctype,etag,cc,vary='Accept'):return
  blob=target.read_bytes()
  h.send_response(200)
  h.send_header('Content-Type',ctype);h.send_header('Content-Length',str(len(blob)));h.send_header('ETag',etag)
- h.send_header('Cache-Control',cc);h.send_header('X-Content-Type-Options','nosniff');h.send_header('Cross-Origin-Resource-Policy','same-origin')
+ h.send_header('Cache-Control',cc);h.send_header('Vary','Accept');h.send_header('X-Content-Type-Options','nosniff');h.send_header('Cross-Origin-Resource-Policy','same-origin')
  h.end_headers()
  if h.command!='HEAD':
   try:h.wfile.write(blob)

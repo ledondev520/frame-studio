@@ -46,10 +46,17 @@ def _watch_secret():
  return p.read_bytes()
 def watch_token(jid):return hmac.new(_watch_secret(),("watch:"+jid).encode(),hashlib.sha256).hexdigest()[:32]
 def valid_watch(jid,tok):return isinstance(jid,str) and isinstance(tok,str) and bool(re.fullmatch(r"[a-f0-9]{32}",tok)) and hmac.compare_digest(watch_token(jid),tok)
+def _tune_conn(c,ro=False):
+ c.execute("PRAGMA busy_timeout=25000")
+ c.execute("PRAGMA temp_store=MEMORY")
+ c.execute("PRAGMA cache_size=-16000")
+ c.execute("PRAGMA mmap_size=67108864")
+ if ro:c.execute("PRAGMA query_only=ON")
+ else:c.execute("PRAGMA synchronous=NORMAL")
 @contextlib.contextmanager
 def db():
  c=sqlite3.connect(DATA/"studio.sqlite",timeout=25,isolation_level=None);c.row_factory=sqlite3.Row
- c.execute("PRAGMA busy_timeout=25000")
+ _tune_conn(c,ro=False)
  try:
   c.execute("BEGIN IMMEDIATE");yield c;c.commit()
  except: c.rollback();raise
@@ -57,8 +64,7 @@ def db():
 @contextlib.contextmanager
 def ro_db():
  c=sqlite3.connect(DATA/"studio.sqlite",timeout=25,isolation_level=None);c.row_factory=sqlite3.Row
- c.execute("PRAGMA busy_timeout=25000")
- c.execute("PRAGMA query_only=ON")
+ _tune_conn(c,ro=True)
  try:
   c.execute("BEGIN");yield c
  finally:
@@ -106,11 +112,17 @@ def setup():
   c.execute('CREATE INDEX IF NOT EXISTS jobs_renderer_state_created ON jobs(renderer,state,created)')
   c.execute('CREATE INDEX IF NOT EXISTS jobs_created_desc ON jobs(created DESC)')
   c.execute('CREATE INDEX IF NOT EXISTS jobs_arch_created ON jobs(archived,created DESC)')
+  c.execute('CREATE INDEX IF NOT EXISTS jobs_arch_prec_created ON jobs(archived,precision,created DESC)')
+  c.execute('PRAGMA synchronous=NORMAL')
+  c.execute('ANALYZE')
   # The GPU image path is gone: unfinished image jobs from it are rendered by Flow now.
   c.execute("UPDATE jobs SET renderer='flow' WHERE precision='image-bf16' AND renderer IS NULL AND state IN ('planning','queued','running')")
   c.row_factory=sqlite3.Row
   refs.purge(DATA,days=refs.RETENTION_DAYS,keep=_active_refs(c))
   checkpoints.purge(c,DATA,days=3)
+  c.commit()
+  try:c.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+  except sqlite3.OperationalError:pass
 VIDEO_ENGINES=('auto','flow','api','h3')
 IMAGE_ENGINES=('auto','flow','gemini','openai')
 FLOW_IMAGE_ASPECTS=('1:1','4:3','3:4','16:9','9:16')
@@ -335,6 +347,9 @@ def run_maintenance():
    with db() as c:
     _purged[0]=now()
     purge_expired(c)
+   with sqlite3.connect(DATA/"studio.sqlite",timeout=10,isolation_level=None) as wc:
+    wc.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    wc.execute("PRAGMA optimize")
   except Exception as e:
    print('maintenance failed:',type(e).__name__,flush=True)
 plan_wake=threading.Event()
@@ -501,13 +516,21 @@ def _prompt_cache_key(action,d,data=None):
  return hashlib.sha256(json.dumps(key_obj,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode('utf-8')).hexdigest()
 class Handler(BaseHTTPRequestHandler):
  server_version="H3Studio"
+ protocol_version="HTTP/1.1"
+ def setup(self):
+  super().setup()
+  try:self.connection.settimeout(65)
+  except OSError:pass
  def log_message(self,*args):pass
  def send(self,code,obj,ctype='application/json; charset=utf-8',hdr=None):
   blob=obj if isinstance(obj,bytes) else pack(obj).encode()
-  self.send_response(code);self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(blob)))
-  for k,v in {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://storage.googleapis.com; connect-src 'self' https://storage.googleapis.com; media-src 'self' blob: https://storage.googleapis.com; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",**(hdr or {})}.items():self.send_header(k,v)
-  self.end_headers()
-  if self.command!='HEAD': self.wfile.write(blob)
+  try:
+   self.send_response(code);self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(blob)))
+   for k,v in {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://storage.googleapis.com; connect-src 'self' https://storage.googleapis.com; media-src 'self' blob: https://storage.googleapis.com; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",**(hdr or {})}.items():self.send_header(k,v)
+   self.end_headers()
+   if self.command!='HEAD': self.wfile.write(blob)
+  except (BrokenPipeError,ConnectionResetError,TimeoutError,OSError):
+   self.close_connection=True
  def admin_bearer(self):
   auth=self.headers.get('Authorization','')
   if not auth.startswith('Bearer ') or not 16<=len(auth)<=300:return False
@@ -634,6 +657,8 @@ class Handler(BaseHTTPRequestHandler):
    return self.send(200,out)
   if p=='/api/jobs/archive' and self.command=='POST':
    return studio_routes.handle_job_archive(self,d,sys.modules[__name__])
+  if p=='/api/jobs/archive-batch' and self.command=='POST':
+   return studio_routes.handle_job_archive_batch(self,d,sys.modules[__name__])
   mc=re.fullmatch(r'/api/creation/([a-f0-9]{32})',p)
   if mc and self.command=='GET':
    _maybe_cleanup_ro()
@@ -844,7 +869,7 @@ class Handler(BaseHTTPRequestHandler):
     print(f'api {e.code} {self.command} {self.path.split("?",1)[0]} {str(e)[:100]}',flush=True)
    self.send(e.code,{'error':str(e)})
   except (ValueError,TypeError,UnicodeError):self.send(400,{'error':'请求内容有误'})
-  except (ConnectionResetError,BrokenPipeError):pass
+  except (ConnectionResetError,BrokenPipeError,TimeoutError):self.close_connection=True
   except Exception as e:
    print('request failed:',type(e).__name__,flush=True);self.send(500,{'error':'暂时无法处理'})
  do_GET=do_POST=do_HEAD=do_PUT=handle_req

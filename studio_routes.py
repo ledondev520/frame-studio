@@ -747,3 +747,40 @@ def handle_job_archive(h, d, srv):
             srv.fail(409, '进行中的任务无法归档')
         c.execute('UPDATE jobs SET archived=?, updated=? WHERE id=?', (archived, srv.now(), jid))
     return h.send(200, {'ok': True, 'id': jid, 'archived': bool(archived)})
+
+
+def handle_job_archive_batch(h, d, srv):
+    """Soft-archive or restore up to 40 finished/failed jobs in one transaction (never deletes files)."""
+    raw_ids = d.get('ids')
+    if not isinstance(raw_ids, list) or not 1 <= len(raw_ids) <= 40:
+        srv.fail(400, '请选择 1 至 40 项作品')
+    jids = list(dict.fromkeys(srv.s(x, 100) for x in raw_ids if srv.s(x, 100)))
+    if not jids:
+        srv.fail(400, '请选择有效作品')
+    archived = 1 if d.get('archived', True) else 0
+    tok_map = d.get('tokens') if isinstance(d.get('tokens'), dict) else {}
+    t = srv.now()
+    changed, skipped = [], []
+    with srv.db() as c:
+        try:
+            visitor = h.visitor(c)
+        except srv.Problem:
+            visitor = '__unauth__'
+        for jid in jids:
+            wtok = srv.s(tok_map.get(jid), 64)
+            watch_ok = srv.valid_watch(jid, wtok)
+            if visitor == '__unauth__' and not watch_ok:
+                skipped.append(jid)
+                continue
+            r = c.execute('SELECT id, visitor, state FROM jobs WHERE id=?', (jid,)).fetchone()
+            if not r or (not watch_ok and visitor is not None and r['visitor'] != visitor):
+                skipped.append(jid)
+                continue
+            if archived and r['state'] in ('planning', 'queued', 'running'):
+                skipped.append(jid)
+                continue
+            c.execute('UPDATE jobs SET archived=?, updated=? WHERE id=?', (archived, t, jid))
+            changed.append(jid)
+    if not changed:
+        srv.fail(409, '所选作品均不可归档或无权操作')
+    return h.send(200, {'ok': True, 'ids': changed, 'skipped': skipped, 'archived': bool(archived)})

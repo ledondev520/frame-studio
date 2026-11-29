@@ -16,4 +16,18 @@ try {
   var rawL = localStorage.getItem('frame-room:lang');
   var l = rawL ? JSON.parse(rawL) : (/^zh\b/i.test(navigator.language || '') ? 'zh' : (navigator.language ? 'en' : 'zh'));
   if (l === 'en') document.documentElement.lang = 'en';
+  if (typeof fetch === 'function' && (!location.hash || location.hash.indexOf('activate=') < 0)) {
+    var at = '';
+    try {
+      var stRaw = localStorage.getItem('frame-room:topics');
+      if (stRaw) at = (JSON.parse(stRaw) || {}).activeId || '';
+    } catch (e2) {}
+    var su = 'api/state?page_size=8' + (at ? '&active_topic=' + encodeURIComponent(at) : '');
+    window.__h3EarlyState = {
+      activeTopic: at,
+      p: fetch(su, { credentials: 'same-origin', cache: 'no-store' }).then(function (r) {
+        return r.ok ? r.json() : null;
+      }).catch(function () { return null; })
+    };
+  }
 } catch (e) {}

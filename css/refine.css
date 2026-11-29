@@ -395,3 +395,79 @@ html[data-theme="dark"] .refineErr { color: #f87171; }
   .stitchGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stitchTitleInp { font-size: 16px; }
 }
+
+/* Minimalist Multi-Select Batch Mode (clean74) */
+.batchModeToggle {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+}
+.batchModeToggle.isActive {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.batchModeToggle.isActive .uiIcon {
+  stroke-width: 2.1;
+}
+.job {
+  position: relative;
+}
+.batchCheckBtn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 2;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1.5px solid var(--line-strong);
+  background: var(--panel);
+  color: transparent;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color .15s ease, border-color .15s ease, color .15s ease;
+}
+#workLibrary[data-batch="1"] .batchCheckBtn {
+  display: inline-flex;
+}
+#workLibrary[data-batch="1"] .job {
+  cursor: pointer;
+}
+.job.isBatchPicked {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--accent-soft);
+}
+.job.isBatchPicked .batchCheckBtn {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.batchActionBar {
+  position: fixed;
+  left: 50%;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 95;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .18);
+  max-width: calc(100vw - 24px);
+}
+.batchActionBar[hidden] {
+  display: none;
+}
+.batchCount {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  padding: 0 4px;
+  white-space: nowrap;
+}

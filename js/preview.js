@@ -153,6 +153,7 @@ function bindHoverWarm(el, j) {
     t = setTimeout(() => warmPreview(j), 150);
   });
   el.addEventListener('pointerleave', () => clearTimeout(t));
+  el.addEventListener('touchstart', () => warmPreview(j), { passive: true });
 }
 
 function playPreview(v, readyMsg = '') {

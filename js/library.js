@@ -315,6 +315,7 @@ function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
     tNext.disabled = page >= totalPages;
     tNext.setAttribute('aria-label', L('下一页', 'Next page'));
     tNext.onclick = () => goToPage(page + 1);
+    if (page < totalPages && typeof bindPagePrefetch === 'function') bindPagePrefetch(tNext, page + 1);
     topPager.append(tPrev, tText, tNext);
   }
 
@@ -351,7 +352,10 @@ function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
       b.type = 'button';
       b.setAttribute('aria-label', L(`第 ${item} 页`, `Page ${item}`));
       if (item === page) b.setAttribute('aria-current', 'page');
-      else b.onclick = () => goToPage(item);
+      else {
+        b.onclick = () => goToPage(item);
+        if (typeof bindPagePrefetch === 'function') bindPagePrefetch(b, item);
+      }
       controls.append(b);
     }
   }
@@ -362,6 +366,7 @@ function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
   next.setAttribute('aria-label', L('下一页', 'Next page'));
   next.title = L('下一页', 'Next page');
   next.onclick = () => goToPage(page + 1);
+  if (page < totalPages && typeof bindPagePrefetch === 'function') bindPagePrefetch(next, page + 1);
   controls.append(next);
 }
 
@@ -458,7 +463,7 @@ function fillComposerFromJob(j) {
   $('prompt').focus();
 }
 
-function buildJobCard(j) {
+function buildJobCard(j, cardIdx = 99) {
   const isImage = jobKind(j) === 'image';
   const failed = isFailedState(j.state);
   const expanded = openShotJobs.has(j.id);
@@ -474,7 +479,8 @@ function buildJobCard(j) {
   if (j.state === 'done' && j.media_ready) {
     const im = document.createElement('img');
     im.src = thumbUrl(j, 'sm');
-    im.loading = 'lazy';
+    im.loading = cardIdx < 4 ? 'eager' : 'lazy';
+    if (cardIdx < 4) im.fetchPriority = 'high';
     im.decoding = 'async';
     im.alt = '';
     im.onerror = () => {
@@ -756,6 +762,7 @@ function buildJobCard(j) {
   }
 
   if (actions.childElementCount) card.append(actions);
+  if (typeof decorateCardForBatch === 'function') decorateCardForBatch(card, j);
   return card;
 }
 
@@ -803,9 +810,10 @@ function renderJobs() {
   const pageItems = seen.slice(startIdx, startIdx + PAGE_SIZE);
   if (typeof patchJobsInPlace !== 'function' || !patchJobsInPlace(c, pageItems)) {
     c.replaceChildren();
-    for (const j of pageItems) c.append(buildJobCard(j));
+    pageItems.forEach((j, idx) => c.append(buildJobCard(j, idx)));
   }
   renderPager(totalItems, page, totalPages, startIdx, pageItems.length);
+  if (pagedOn && totalPages > 1 && typeof scheduleNextPagePrefetch === 'function') scheduleNextPagePrefetch(2);
 }
 
 async function recoverGuestJobs(current) {
@@ -860,13 +868,24 @@ function notifyNewlyFailedJobs(nextJobs, silent = false) {
 async function refresh(first = false) {
   try {
     const useEtag = Boolean(!first && !focusJobId && logged && lastStateEtag);
-    const sp = new URLSearchParams({ page_size: String(PAGE_SIZE) });
-    if (activeTopicId) sp.set('active_topic', activeTopicId);
-    if (useEtag) sp.set('etag', lastStateEtag);
-    const d = await api('state?' + sp.toString());
+    let d = null;
+    if (first && !useEtag && window.__h3EarlyState) {
+      const early = window.__h3EarlyState;
+      window.__h3EarlyState = null;
+      if (!activeTopicId || early.activeTopic === activeTopicId) {
+        try { d = await early.p; } catch {}
+      }
+    }
+    if (!d) {
+      const sp = new URLSearchParams({ page_size: String(PAGE_SIZE) });
+      if (activeTopicId) sp.set('active_topic', activeTopicId);
+      if (useEtag) sp.set('etag', lastStateEtag);
+      d = await api('state?' + sp.toString());
+    }
     if (Number.isFinite(d.now)) serverClockOffset = d.now - Math.floor(Date.now() / 1000);
     if (d.etag) lastStateEtag = d.etag;
     if (d.unchanged) return;
+    if (typeof saveStateSnapshot === 'function') saveStateSnapshot(d);
     const prev = role;
     showRole(d.role || 'guest');
     const owner = role === 'owner';

@@ -102,6 +102,11 @@ document.addEventListener('keydown', e => {
     closeRefineModal();
     return;
   }
+  if (typeof batchSelectMode !== 'undefined' && batchSelectMode && typeof toggleBatchMode === 'function') {
+    e.preventDefault();
+    toggleBatchMode(false);
+    return;
+  }
   if (trayOpen) {
     trayOpen = false;
     renderTopicTray();
@@ -384,6 +389,7 @@ async function boot() {
   applyTheme(theme, false);
   applyStaticI18n();
   if (typeof initJobSearch === 'function') initJobSearch();
+  if (typeof initBatchSelect === 'function') initBatchSelect();
   const prefs = readPrefs();
   creationKind = prefs.kind;
   imageAspect = prefs.aspect;
@@ -403,13 +409,14 @@ async function boot() {
     activeTopicId = stored.activeId && topics.some(t => t.id === stored.activeId) ? stored.activeId : topics[0].id;
     loadTopicIntoDom(currentTopic(), true);
   }
+  const hash = new URLSearchParams(location.hash.slice(1));
+  const token = hash.get('activate');
+  const shared = hash.get('job');
+  if (!token && typeof hydrateFromSnapshot === 'function') hydrateFromSnapshot();
   setStudioMode(studioMode, false);
   if (typeof setExploreView === 'function') setExploreView(exploreView, false);
   renderTopicTray();
   renderJobs();
-  const hash = new URLSearchParams(location.hash.slice(1));
-  const token = hash.get('activate');
-  const shared = hash.get('job');
   if (token || shared) history.replaceState(null, '', location.pathname + location.search);
   if (token) {
     try {

@@ -38,6 +38,7 @@ const ICON_PATHS = {
   maximize: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M15 4H20V9M20 4L14 10M9 20H4V15M4 20L10 14"/></g>',
   search: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><circle cx="11" cy="11" r="6.5"/><path d="M16 16L20.5 20.5"/></g>',
   archive: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><rect x="3.5" y="4.5" width="17" height="4" rx="1"/><path d="M5.5 8.5V18A1.5 1.5 0 0 0 7 19.5H17A1.5 1.5 0 0 0 18.5 18V8.5M10 12.5H14"/></g>',
+  checkSquare: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><rect x="4" y="4" width="16" height="16" rx="3.5"/><path d="M8.5 12.2L11 14.7L15.8 9.5"/></g>',
   alert: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M12 4L21 19.5H3L12 4Z"/><path d="M12 10V13.8"/><circle cx="12" cy="16.8" r=".7" fill="currentColor" stroke="none"/></g>'
 };
 

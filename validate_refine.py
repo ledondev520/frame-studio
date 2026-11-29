@@ -392,11 +392,50 @@ def run():
             assert code_th == 200 and len(th_obj["topic"]["directions"]) == 1 and any(x["id"] == "img1" for x in th_obj["pinned_jobs"]), th_obj
             code_tb, _ = req(port, "GET", "/api/topics/topic-old-stub", headers=hdr_b)
             assert code_tb == 404, code_tb
+
+            # 9. clean74: HTTP/1.1 keep-alive reuse, SQLite WAL tuning/ANALYZE, WebP thumbs + X-Accel-Redirect, batch archive/restore
+            assert server.Handler.protocol_version == "HTTP/1.1"
+            conn_ka = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn_ka.request("GET", "/api/health")
+            r_ka1 = conn_ka.getresponse(); r_ka1.read()
+            conn_ka.request("GET", "/api/health")
+            r_ka2 = conn_ka.getresponse(); r_ka2.read()
+            conn_ka.close()
+            assert r_ka1.status == 200 and r_ka2.status == 200 and r_ka1.version == 11 and r_ka2.version == 11
+
+            with server.db() as c_t:
+                assert c_t.execute("PRAGMA synchronous").fetchone()[0] == 1
+                assert c_t.execute("PRAGMA temp_store").fetchone()[0] == 2
+                idx_set = {r[0] for r in c_t.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+                assert "jobs_arch_prec_created" in idx_set, idx_set
+
+            # WebP thumbnail negotiation + Vary: Accept + X-Accel-Redirect zero-copy
+            conn_tb = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            conn_tb.request("GET", "/api/thumb/clipA?size=sm", headers={**hdr_a, "Accept": "image/jpeg"})
+            r_jpg = conn_tb.getresponse(); b_jpg = r_jpg.read()
+            conn_tb.request("GET", "/api/thumb/clipA?size=sm", headers={**hdr_a, "Accept": "image/webp,image/*"})
+            r_webp = conn_tb.getresponse(); b_webp = r_webp.read()
+            conn_tb.request("GET", "/api/thumb/clipA?size=sm", headers={**hdr_a, "Accept": "image/webp", "X-H3-Accel-Local": "1"})
+            r_wacc = conn_tb.getresponse(); b_wacc = r_wacc.read()
+            conn_tb.close()
+            assert r_jpg.status == 200 and r_jpg.getheader("Content-Type") == "image/jpeg" and b_jpg[:2] == b"\xff\xd8"
+            assert r_webp.status == 200 and r_webp.getheader("Content-Type") == "image/webp" and r_webp.getheader("Vary") == "Accept" and b_webp[:4] == b"RIFF" and b_webp[8:12] == b"WEBP", (r_webp.status, r_webp.getheader("Content-Type"), b_webp[:12])
+            assert r_wacc.status == 200 and r_wacc.getheader("Content-Type") == "image/webp" and (r_wacc.getheader("X-Accel-Redirect") or "").endswith("-thumb-sm.webp") and r_wacc.getheader("Vary") == "Accept" and b_wacc == b""
+
+            # Batch soft archive & restore (visitor isolation + atomic restore)
+            code_ba_b, _ = req(port, "POST", "/api/jobs/archive-batch", {"ids": ["pgvid0", "pgvid1"], "archived": True}, hdr_b)
+            assert code_ba_b == 409, code_ba_b
+            code_ba1, raw_ba1 = req(port, "POST", "/api/jobs/archive-batch", {"ids": ["pgvid0", "pgvid1"], "archived": True}, hdr_a)
+            ba1 = json.loads(raw_ba1)
+            assert code_ba1 == 200 and set(ba1["ids"]) == {"pgvid0", "pgvid1"} and ba1["archived"] is True, ba1
+            code_ba0, raw_ba0 = req(port, "POST", "/api/jobs/archive-batch", {"ids": ["pgvid0", "pgvid1"], "archived": False}, hdr_a)
+            ba0 = json.loads(raw_ba0)
+            assert code_ba0 == 200 and set(ba0["ids"]) == {"pgvid0", "pgvid1"} and ba0["archived"] is False, ba0
         finally:
             srv.shutdown()
             srv.server_close()
 
-    # 9. Release static bundler, minifier, and gzip-9 + brotli-11 pre-compressor check (in isolated temp copy)
+    # 10. Release static bundler, minifier, and gzip-9 + brotli-11 pre-compressor check (in isolated temp copy)
     import shutil
     import deploy.bundle_static as bundle_static
     with tempfile.TemporaryDirectory(prefix="feimu-bundle-") as btd:
