@@ -427,7 +427,7 @@ def extract_bible(d, keys, data_dir, fail):
     return {'bible': bible, 'style_anchor': pc.derive_style_anchor(bible, _normalized=True), 'usage': usage}
 
 
-def _normalize_shot(raw, idx, bible, has_refs=False, lang='zh', existing_id=None, include_vo=None, _normalized_bible=False):
+def _normalize_shot(raw, idx, bible, has_refs=False, lang='zh', existing_id=None, include_vo=None, _normalized_bible=False, snap_segment=False):
     sh = raw if isinstance(raw, dict) else {}
     sid = str(existing_id or sh.get('id') or f'SHOT-{idx + 1:03d}').strip()[:24]
     if not re.fullmatch(r'[A-Za-z0-9_-]{3,24}', sid):
@@ -436,10 +436,14 @@ def _normalize_shot(raw, idx, bible, has_refs=False, lang='zh', existing_id=None
     if gen_mode not in ('t2v', 'first_frame', 'first_last', 'ref_multi'):
         gen_mode = 'first_frame'
     try:
-        sec = int(round(float(sh.get('seconds') or 5)))
+        sec = int(round(float(sh.get('seconds') or 10)))
     except Exception:
-        sec = 5
-    sec = max(3, min(10 if gen_mode == 'first_last' else 15, sec))
+        sec = 10
+    if snap_segment:
+        # Enforce 10s / 15s cinematic scene segments (10s max for first_last bridging, never choppy 3-4s shards).
+        sec = 10 if (gen_mode == 'first_last' or sec <= 12) else 15
+    else:
+        sec = max(3, min(10 if gen_mode == 'first_last' else 15, sec))
 
     def _pick(tbl, val, fallback):
         v = str(val or '').strip()
@@ -519,19 +523,19 @@ def plan_storyboard(d, keys, data_dir, fail, on_event=None):
         brief + ' ' + str(direction.get('title') or ''), req_sec, style
     )
     tpl = pc.COMMERCIAL_TEMPLATES[tpl_key]
-    target_sec = req_sec if 10 <= req_sec <= 90 else tpl['total_seconds']
+    target_sec = req_sec if 10 <= req_sec <= 180 else tpl['total_seconds']
     refs_list = [str(x).strip()[:32] for x in (d.get('refs') if isinstance(d.get('refs'), list) else [])[:4] if str(x).strip()]
     img_parts = director._load_ref_parts({'refs': refs_list}, data_dir) if data_dir and refs_list else []
     bible = pc.normalize_bible(d.get('bible')) if isinstance(d.get('bible'), dict) else pc.normalize_bible({'location_time': style})
     min_n, max_n = tpl['target_shots']
 
     sys_prompt = (
-        '你是顶级商业广告制作房的导演兼摄影指导（DP）。将给定的创意方向拆解成可直接生图、生视频并交付客户的专业多镜分镜表。\n'
-        f'当前商业片型模板：{tpl["label_zh"]}（目标总长约 {target_sec} 秒，镜头数 {min_n}-{max_n} 镜）。节拍要求：{tpl["guidance"]}\n'
+        '你是顶级商业广告制作房的导演兼摄影指导（DP）。将给定的创意方向拆解成可直接生图、生视频并交付客户的专业多段成片分镜表。\n'
+        f'当前商业片型模板：{tpl["label_zh"]}（目标总长约 {target_sec} 秒，段落数 {min_n}-{max_n} 段）。节拍要求：{tpl["guidance"]}\n'
         '硬性工业纪律：\n'
-        '1. 每镜时长 3-10 秒（总和贴近目标总长），严格遵守【1 镜 = 1 核心微动作 + 1 个清晰主运镜】，严禁堆砌冲突运镜。\n'
-        '2. 相邻切镜遵守 30 度法则与轴线连贯（景别或角度明显拉开），明确 transition_out 转场动机。\n'
-        '3. 末镜必须是清晰 Packshot 产品落版（>=3 秒），留出品牌与文字负空间。\n'
+        '1. 【严格使用 10 秒或 15 秒完整段落组合，严禁拆成 3-5 秒碎镜！】每段 seconds 只能填 10 或 15（总和贴近目标总长：优先用 10s 段落以兼顾首尾帧桥接与更低积分成本；需要一气呵成情绪/长镜头段落用 15s，且 15s 段落的 gen_mode 必须为 first_frame，禁止 first_last）。每段内部写出清晰的起承转合微节拍（如 0-3s 起幅 -> 3-7s 推进 -> 7-10s 落幅），保证长片流畅不生硬。\n'
+        '2. 相邻段落遵守 30 度法则与轴线连贯（景别或角度明显拉开），明确 transition_out 衔接动机，结尾画面为下一段留出自然过渡空间。\n'
+        '3. 末段结尾必须平稳落到清晰 Packshot 产品落版（至少留 3-5 秒静态稳幅与品牌文字负空间）。\n'
         '4. 每镜 VO 旁白字数严格 <= 镜长×3.8 字，留出 15% 呼吸气口；同时给出具体物理 Foley 音效(sfx)与配乐提示(bgm)。'
         + (' 当前为【带台词版】，audio.mode 设为 same_pass。\n' if include_vo else ' 当前为【无台词版（默认）】：视频生成画面严禁念旁白/对白（audio.mode 固定为 separate），audio.vo 仅留简短后期配音参考稿，sfx 与 bgm 必须给出连贯、克制的真实物理拟音与氛围底噪。\n')
         + '5. gen_mode 自动择优：常规镜头用 first_frame（先锁首帧静帧并行出片）；仅在需要精确起止形态变化/转场咬合的 1-2 个关键镜用 first_last 并同时写 end_keyframe_prompt；纯多图元素直出用 ref_multi。\n'
@@ -592,7 +596,7 @@ def plan_storyboard(d, keys, data_dir, fail, on_event=None):
         'systemInstruction': {'parts': [{'text': sys_prompt}]},
         'contents': [{'role': 'user', 'parts': [*img_parts, {'text': json.dumps(ctx, ensure_ascii=False)}]}],
         'generationConfig': {
-            'maxOutputTokens': 8192,
+            'maxOutputTokens': 12288 if max_n > 6 else 8192,
             'temperature': 0.65,
             'responseMimeType': 'application/json',
             'responseSchema': {
@@ -626,17 +630,17 @@ def plan_storyboard(d, keys, data_dir, fail, on_event=None):
                 item = raw_shots[idx]
                 emitted_n[0] += 1
                 if isinstance(item, dict):
-                    norm = _normalize_shot(item, idx, bible, has_refs=bool(refs_list), lang=lang, include_vo=include_vo, _normalized_bible=True)
+                    norm = _normalize_shot(item, idx, bible, has_refs=bool(refs_list), lang=lang, include_vo=include_vo, _normalized_bible=True, snap_segment=True)
                     on_event({'type': 'shot', 'index': idx, 'shot': norm, 'template': tpl_key})
 
-        parsed, usage = _gemini_stream_plan(keys, body, model='gemini-4-neon', thinking='MEDIUM', on_chunk=_on_plan_chunk, timeout=55)
+        parsed, usage = _gemini_stream_plan(keys, body, model='gemini-4-neon', thinking='MEDIUM', on_chunk=_on_plan_chunk, timeout=(65 if max_n > 6 else 55))
     else:
-        parsed, usage = _gemini_json_call(keys, body, model='gemini-4-neon', thinking='MEDIUM', timeout=50, hedge=True)
+        parsed, usage = _gemini_json_call(keys, body, model='gemini-4-neon', thinking='MEDIUM', timeout=(60 if max_n > 6 else 50), hedge=True)
     if not isinstance(parsed, dict) or not isinstance(parsed.get('shots'), list) or not parsed['shots']:
         fail(502, 'AI 分镜拆解失败，请重试')
 
     shots = [
-        _normalize_shot(raw, i, bible, has_refs=bool(refs_list), lang=lang, include_vo=include_vo, _normalized_bible=True)
+        _normalize_shot(raw, i, bible, has_refs=bool(refs_list), lang=lang, include_vo=include_vo, _normalized_bible=True, snap_segment=True)
         for i, raw in enumerate(parsed['shots'][:MAX_SHOTS])
     ]
     lint = pc.lint_storyboard(shots, bible, template=tpl_key)
@@ -739,7 +743,7 @@ def _build_sb_bundle(row, frames_by_shot, notes_by_shot, bible=None, cur_bhash=N
         s['stale'] = s['first_stale'] or s['last_stale'] or s['video_stale']
         enriched.append(s)
 
-    tpl = row['template'] or data.get('template') or '30s_tvc'
+    tpl = row['template'] or data.get('template') or '60s_brand'
     lint = pc.lint_storyboard(enriched, bible, template=tpl)
     return {
         'id': sb_id,

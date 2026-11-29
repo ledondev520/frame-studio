@@ -99,48 +99,70 @@ REF_ROLES = ('product', 'identity', 'location', 'plate', 'prop', 'frame', 'look'
 
 COMMERCIAL_TEMPLATES = {
     '15s_hook': {
-        'label_zh': '15s 社媒强钩子',
-        'label_en': '15s Social Hook',
+        'label_zh': '15s 单段大片',
+        'label_en': '15s Single-Take',
         'total_seconds': 15,
-        'target_shots': (3, 5),
-        'beats': ('hook', 'hero', 'proof', 'packshot'),
-        'max_zh_vo': 60,
-        'max_en_vo': 40,
+        'target_shots': (1, 1),
+        'beats': ('hook_to_packshot',),
+        'max_zh_vo': 55,
+        'max_en_vo': 35,
         'packshot_min': 3,
-        'guidance': '0-3s visual pattern-interrupt hook -> 3-7s hero intervention -> 7-11s macro sensory proof -> 11-15s crisp hero packshot with CTA space.',
+        'guidance': 'Keep 15s as ONE unbroken 15s cinematic segment (1x15s, NEVER chop into 3-4s shards): 0-4s visual hook -> 4-11s hero action & sensory climax -> 11-15s camera pull-out settling into clean hero packshot with CTA negative space.',
     },
     '30s_tvc': {
-        'label_zh': '30s 标准商业 TVC',
-        'label_en': '30s Commercial TVC',
+        'label_zh': '30s 商业短片',
+        'label_en': '30s Commercial',
         'total_seconds': 30,
-        'target_shots': (5, 7),
-        'beats': ('hook', 'tension', 'hero', 'proof', 'emotion', 'packshot'),
-        'max_zh_vo': 120,
-        'max_en_vo': 75,
-        'packshot_min': 4,
-        'guidance': '0-5s establishing + tension -> 5-10s escalation -> 10-18s hero reveal & mechanism proof -> 18-25s sensory/lifestyle payoff -> 25-30s clean packshot.',
+        'target_shots': (2, 3),
+        'beats': ('hook', 'hero_proof', 'packshot'),
+        'max_zh_vo': 110,
+        'max_en_vo': 70,
+        'packshot_min': 5,
+        'guidance': 'Compose 30s strictly from 10s and 15s full-scene segments (default 3x10s or 2x15s, NEVER 3-4s micro-clips): Segment 1 (0-10s) establishing + hook -> Segment 2 (10-20s) hero reveal & tactile proof -> Segment 3 (20-30s) sensory payoff landing smoothly on clean brand packshot.',
     },
     '60s_brand': {
-        'label_zh': '60s 品牌形象大片',
-        'label_en': '60s Brand Hero Film',
+        'label_zh': '60s 商业成片',
+        'label_en': '60s Hero Film',
         'total_seconds': 60,
-        'target_shots': (8, 10),
-        'beats': ('establish', 'hook', 'tension', 'turn', 'hero', 'proof', 'climax', 'breathe', 'packshot'),
+        'target_shots': (4, 6),
+        'beats': ('establish', 'tension', 'hero', 'proof', 'emotion', 'packshot'),
         'max_zh_vo': 210,
-        'max_en_vo': 145,
-        'packshot_min': 4,
-        'guidance': '0-10s atmospheric world-building -> 10-24s emotional tension -> 24-42s visual metaphor climax & hero integration -> 42-54s quiet human resonance -> 54-60s dignified brand endframe.',
+        'max_en_vo': 140,
+        'packshot_min': 5,
+        'guidance': 'Compose 60s strictly from 10s and 15s full-scene segments (default 6x10s or 3x10s+2x15s, NEVER 3-4s micro-clips): 0-10s world-building & pattern-interrupt hook -> 10-20s tension escalation -> 20-35s hero reveal & mechanism proof -> 35-50s sensory/lifestyle payoff -> 50-60s dignified hero packshot with negative space.',
+    },
+    '90s_story': {
+        'label_zh': '90s 叙事长片',
+        'label_en': '90s Story Film',
+        'total_seconds': 90,
+        'target_shots': (6, 9),
+        'beats': ('establish', 'hook', 'immersion', 'tension', 'turn', 'hero', 'proof', 'payoff', 'packshot'),
+        'max_zh_vo': 310,
+        'max_en_vo': 200,
+        'packshot_min': 5,
+        'guidance': 'Compose 90s strictly from 10s and 15s full-scene segments (6-9 segments, e.g. 9x10s or 6x10s+2x15s, NEVER 3-4s micro-clips): 0-15s atmospheric opening -> 15-35s problem immersion & tension -> 35-60s hero breakthrough & tactile proof -> 60-80s emotional payoff -> 80-90s architectural brand packshot.',
+    },
+    '120s_film': {
+        'label_zh': '120s 品牌微电影',
+        'label_en': '120s Brand Film',
+        'total_seconds': 120,
+        'target_shots': (8, 12),
+        'beats': ('establish', 'hook', 'world', 'tension', 'conflict', 'turn', 'hero', 'proof', 'climax', 'breathe', 'payoff', 'packshot'),
+        'max_zh_vo': 400,
+        'max_en_vo': 260,
+        'packshot_min': 5,
+        'guidance': 'Compose 120s (2-minute film) strictly from 10s and 15s full-scene segments (8-12 segments, e.g. 12x10s or 6x10s+4x15s, NEVER 3-4s micro-clips): Act I (0-30s) world & dramatic hook -> Act II (30-80s) escalation, hero proof & emotional turn -> Act III (80-110s) resonant climax -> Epilogue (110-120s) iconic brand packshot.',
     },
     '30s_tabletop': {
-        'label_zh': '30s 奢品/桌面静物',
+        'label_zh': '30s 奢品静物',
         'label_en': '30s Luxury Tabletop',
         'total_seconds': 30,
-        'target_shots': (5, 7),
-        'beats': ('silhouette', 'macro_texture', 'sensory_motion', 'hero_reveal', 'packshot'),
+        'target_shots': (2, 3),
+        'beats': ('silhouette', 'sensory_motion', 'packshot'),
         'max_zh_vo': 45,
         'max_en_vo': 25,
         'packshot_min': 5,
-        'guidance': '0-3s backlit silhouette mystery -> 3-9s 100mm macro material craft -> 9-16s high-speed liquid/mechanical precision -> 16-24s sculptural 45-degree orbit reveal -> 24-30s locked architectural packshot with hyper-real Foley.',
+        'guidance': 'Compose 30s luxury tabletop strictly from 3x10s full-motion segments (NEVER 3-4s micro-clips): 0-10s backlit silhouette mystery into macro material craft -> 10-20s high-speed liquid/mechanical climax -> 20-30s sculptural orbit settling into locked architectural packshot with hyper-real Foley.',
     },
 }
 
@@ -510,9 +532,9 @@ def compile_video_prompt(shot, bible=None, mode='t2v', engine='flow', lang='zh',
     return compiled[:7800]
 
 
-def lint_storyboard(shots, bible=None, template='30s_tvc'):
+def lint_storyboard(shots, bible=None, template='60s_brand'):
     """Run zero-LLM deterministic continuity, pacing, VO budget, and model-constraint checks."""
-    tpl = COMMERCIAL_TEMPLATES.get(template) or COMMERCIAL_TEMPLATES['30s_tvc']
+    tpl = COMMERCIAL_TEMPLATES.get(template) or COMMERCIAL_TEMPLATES['60s_brand']
     issues = []
     total_sec = 0
     total_vo_zh = 0
@@ -610,20 +632,31 @@ def lint_storyboard(shots, bible=None, template='30s_tvc'):
 
 
 def detect_template(brief='', total_seconds=0, style=''):
-    """Autonomously infer the optimal commercial pacing template from natural language & duration."""
+    """Autonomously infer the optimal commercial pacing template (default 60s long-form 10s/15s segments)."""
     txt = f'{brief} {style}'.lower()
-    if re.search(r'静物|桌面|香水|腕表|手表|珠宝|烈酒|威士忌|精华|面霜|瓶身|tabletop|luxury|perfume|watch|macro|bottle', txt):
-        if not total_seconds or 20 <= total_seconds <= 40:
+    if total_seconds:
+        if total_seconds <= 18:
+            return '15s_hook'
+        if total_seconds >= 105:
+            return '120s_film'
+        if total_seconds >= 75:
+            return '90s_story'
+        if total_seconds >= 45:
+            return '60s_brand'
+        if re.search(r'静物|桌面|香水|腕表|手表|珠宝|烈酒|威士忌|精华|面霜|瓶身|tabletop|luxury|perfume|watch|macro|bottle', txt):
             return '30s_tabletop'
-    if total_seconds and total_seconds <= 18:
-        return '15s_hook'
-    if total_seconds and total_seconds >= 48:
-        return '60s_brand'
+        return '30s_tvc'
+    if re.search(r'120\s*[秒s]|2\s*分钟|两分钟|微电影|2\s*min', txt):
+        return '120s_film'
+    if re.search(r'90\s*[秒s]|1\s*分半|一分半', txt):
+        return '90s_story'
     if re.search(r'15\s*[秒s]|抖音|小红书|reels|tiktok|信息流|强钩子|短平快', txt):
         return '15s_hook'
-    if re.search(r'60\s*[秒s]|1\s*分钟|品牌大片|形象片|微电影|brand\s*film|hero\s*film', txt):
-        return '60s_brand'
-    return '30s_tvc'
+    if re.search(r'30\s*[秒s]', txt):
+        if re.search(r'静物|桌面|香水|腕表|手表|珠宝|烈酒|威士忌|精华|面霜|瓶身|tabletop|luxury|perfume|watch|macro|bottle', txt):
+            return '30s_tabletop'
+        return '30s_tvc'
+    return '60s_brand'
 
 
 def infer_branch_lens(steer='', parent=None):

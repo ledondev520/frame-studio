@@ -322,19 +322,31 @@ async function _runAutoProduceSmart(stage) {
     while (!pipe.stop) {
       const curShots = shotsNow();
       const vids = curShots.map(s => s.video_job_id).filter(Boolean);
-      if (vids.length < 2) break;
+      if (!vids.length) break;
       const polled = await Promise.all(vids.map(_pollOneJobFresh));
       if (pipe.stop) return;
       const doneCount = polled.filter(j => j && j.state === 'done' && j.media_ready).length;
       const failCount = polled.filter(j => j && (j.state === 'failed' || j.state === 'cancelled')).length;
       const banner = L(
-        `视频并发渲染中：已完成 ${doneCount}/${totalShots} 镜${failCount ? `（${failCount} 镜失败）` : '，全部完成自动无损拼片'}…`,
-        `Rendering videos: ${doneCount}/${totalShots} done${failCount ? ` (${failCount} failed)` : ' — auto-stitch on completion'}…`
+        `视频并发渲染中：已完成 ${doneCount}/${totalShots} 段${failCount ? `（${failCount} 段失败）` : (totalShots >= 2 ? '，全部完成自动无损拼片' : '…')}`,
+        `Rendering videos: ${doneCount}/${totalShots} done${failCount ? ` (${failCount} failed)` : (totalShots >= 2 ? ' — auto-stitch on completion' : '…')}`
       );
       if (banner !== lastBanner) { lastBanner = banner; setStatus(banner); }
       if (doneCount + failCount >= vids.length) {
-        if (doneCount === totalShots && totalShots >= 2) {
-          setStatus(L(`全部 ${totalShots} 镜已完成，正在无损直拼完整成片…`, `All ${totalShots} shots ready — lossless stitching…`));
+        if (doneCount === totalShots && totalShots === 1) {
+          const sj = polled[0];
+          if (sj && sj.state === 'done' && sj.media_ready) {
+            _cacheOneJob(sj);
+            dir.videoJobs = Array.isArray(dir.videoJobs) ? dir.videoJobs : [];
+            if (!dir.videoJobs.some(x => (x?.id || x) === sj.id)) {
+              dir.videoJobs.unshift({ id: sj.id, token: sj.watch_token || '' });
+            }
+            changed();
+            showFormMsg(L('单段成片已渲染完成！', 'Single-take film rendered!'), 4500);
+            await refresh();
+          }
+        } else if (doneCount === totalShots && totalShots >= 2) {
+          setStatus(L(`全部 ${totalShots} 段已完成，正在无损直拼完整成片…`, `All ${totalShots} segments ready — lossless stitching…`));
           const stRes = await api('stitch', { job_ids: vids, title: sbState.sb?.title || dir.title, transition: 'smooth_audio' });
           let sj = stRes?.job;
           for (let k = 0; k < 30 && sj && isActiveState(sj.state) && !pipe.stop; k++) {
@@ -348,11 +360,11 @@ async function _runAutoProduceSmart(stage) {
               dir.videoJobs.unshift({ id: sj.id, token: sj.watch_token || '' });
             }
             changed();
-            showFormMsg(L(`全片 ${totalShots} 镜渲染完成，已自动无损直拼为完整成片！`, `All ${totalShots} shots rendered & losslessly stitched!`), 5500);
+            showFormMsg(L(`全片 ${totalShots} 段渲染完成，已自动无损直拼为完整成片！`, `All ${totalShots} segments rendered & losslessly stitched!`), 5500);
             await refresh();
           }
         } else if (failCount > 0) {
-          showFormMsg(L(`渲染结束：${doneCount}/${totalShots} 镜成功，${failCount} 镜失败，可点「出成片」一键补拍失败镜。`, `Done: ${doneCount}/${totalShots} succeeded, ${failCount} failed — click Render to retry failed shots.`), 5500);
+          showFormMsg(L(`渲染结束：${doneCount}/${totalShots} 段成功，${failCount} 段失败，可点「出成片」一键补拍失败段。`, `Done: ${doneCount}/${totalShots} succeeded, ${failCount} failed — click Render to retry failed segments.`), 5500);
           await refresh();
         }
         break;

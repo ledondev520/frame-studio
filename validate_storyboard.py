@@ -111,9 +111,17 @@ def test_prompt_compiler():
     assert 'vo_overflow' in codes, codes
     assert 'missing_packshot' in codes, codes
 
-    # 6. Autonomous natural-language routing
+    # 6. Autonomous natural-language routing (default 60s_brand + 30/90/120s long-form 10s/15s segments)
+    assert pc.detect_template('高端茶饮品牌商业广告') == '60s_brand'
     assert pc.detect_template('高端香水玻璃瓶微距静物大片', 30) == '30s_tabletop'
     assert pc.detect_template('抖音15秒强钩子信息流', 15) == '15s_hook'
+    assert pc.detect_template('90秒品牌故事短片') == '90s_story'
+    assert pc.detect_template('两分钟品牌微电影') == '120s_film'
+    assert pc.detect_template('任意需求', 90) == '90s_story'
+    assert pc.detect_template('任意需求', 120) == '120s_film'
+    assert storyboard._normalize_shot({'seconds': 4, 'gen_mode': 'first_frame'}, 0, {}, snap_segment=True)['seconds'] == 10
+    assert storyboard._normalize_shot({'seconds': 14, 'gen_mode': 'first_frame'}, 0, {}, snap_segment=True)['seconds'] == 15
+    assert storyboard._normalize_shot({'seconds': 15, 'gen_mode': 'first_last'}, 0, {}, snap_segment=True)['seconds'] == 10
     assert pc.infer_branch_lens('把布光调成暗调胶片质感') == 'visual'
     assert pc.infer_branch_lens('换探针微距机位穿行') == 'camera'
     assert pc.infer_branch_lens('帮我拆镜做成完整分镜表') == 'storyboard'
@@ -371,7 +379,16 @@ def test_http_and_sqlite_flow():
                     'topic_id': 'topic-test-01', 'direction_id': 'dir-ai-plan-01',
                     'brief': 'Perfume luxury spot', 'refs': [r1], 'direction': {'title': 'Noir'},
                 }, cookie=cookie)
-                assert st == 200 and len(json.loads(raw)['storyboard']['shots']) == 2, (st, raw)
+                plan_sb = json.loads(raw)['storyboard']
+                assert st == 200 and len(plan_sb['shots']) == 2, (st, raw)
+                assert plan_sb['template'] == '60s_brand', plan_sb['template']
+                assert all(s['seconds'] in (10, 15) for s in plan_sb['shots']), [s['seconds'] for s in plan_sb['shots']]
+
+                st, raw, _ = req('POST', '/api/storyboard/save', {
+                    'topic_id': 'topic-test-01', 'direction_id': 'dir-120s-test', 'title': 'Two Minute Film',
+                    'template': '120s_film', 'aspect': '16:9', 'shots': [{**shots_in[1], 'seconds': 15}],
+                }, cookie=cookie)
+                assert st == 200 and json.loads(raw)['storyboard']['template'] == '120s_film', (st, raw)
 
                 st, raw, _ = req('POST', '/api/storyboard/revise', {
                     'direction_id': 'dir-ai-plan-01', 'shot_id': 'SHOT-001', 'feedback': 'Brighter rim light',

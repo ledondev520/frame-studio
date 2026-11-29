@@ -28,7 +28,7 @@ function loadStoryboardLazy() {
     }
     if (!jsDone) {
       const s = document.createElement('script');
-      s.src = 'js/storyboard-lazy.js?v=clean81';
+      s.src = 'js/storyboard-lazy.js?v=clean82';
       s.async = true;
       s.onload = () => { jsDone = true; check(); };
       s.onerror = () => { _storyboardLazyPromise = null; reject(new Error('Failed to load storyboard chunk')); };
@@ -36,7 +36,7 @@ function loadStoryboardLazy() {
     }
     if (!pipeDone) {
       const sp = document.createElement('script');
-      sp.src = 'js/storyboard-pipeline.js?v=clean81';
+      sp.src = 'js/storyboard-pipeline.js?v=clean82';
       sp.async = true;
       sp.onload = () => { pipeDone = true; check(); };
       sp.onerror = () => { _storyboardLazyPromise = null; reject(new Error('Failed to load storyboard pipeline')); };

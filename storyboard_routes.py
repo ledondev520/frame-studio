@@ -401,9 +401,9 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
             )
             for i, sh in enumerate(raw_shots)
         ]
-        tpl = str(d.get('template') or '30s_tvc')
+        tpl = str(d.get('template') or '60s_brand')
         if tpl not in pc.COMMERCIAL_TEMPLATES:
-            tpl = '30s_tvc'
+            tpl = '60s_brand'
         aspect = srv.s(d.get('aspect'), 16) or '16:9'
         payload = {
             'title': srv.s(d.get('title'), 80),

@@ -4,10 +4,11 @@
 const SB_OPTS = {
   templates: [
     ['auto', 'AI 自动', 'Auto'],
-    ['15s_hook', '15s 钩子', '15s Hook'],
-    ['30s_tvc', '30s TVC', '30s TVC'],
-    ['60s_brand', '60s 品牌', '60s Brand'],
-    ['30s_tabletop', '30s 静物', '30s Tabletop']
+    ['30s_tvc', '30s', '30s'],
+    ['60s_brand', '60s', '60s'],
+    ['90s_story', '90s', '90s'],
+    ['120s_film', '120s', '120s'],
+    ['15s_hook', '15s 单段', '15s']
   ],
   sizes: ['EWS', 'WS', 'FS', 'MFS', 'MS', 'MCU', 'CU', 'ECU', 'Insert', 'POV', 'OTS', 'Two-Shot', 'Tabletop-3/4', 'Silhouette-Reveal', 'Flat-Lay', 'Packshot'],
   angles: ['Eye-Level', 'Low-Angle', 'High-Angle', 'Overhead', 'Dutch', 'Worms-Eye'],
@@ -111,7 +112,7 @@ async function _persistStoryboard(shotsOverride = null) {
     topic_id: topic.id,
     direction_id: dir.id,
     title: sb.title || dir.title,
-    template: sb.template || '30s_tvc',
+    template: sb.template || '60s_brand',
     aspect: _sbAspect(),
     director_statement: sb.director_statement || '',
     include_vo: Boolean(sb.include_vo),
@@ -558,16 +559,15 @@ function _renderShotCard(shot, idx) {
     const edit = tx('div', '', 'sbEditWrap');
     const bar = tx('div', '', 'sbSelectBar');
     const commit = async () => { await _persistStoryboard(); _renderStoryboardDrawer(); };
-  const secOpts = shot.gen_mode === 'first_last'
-      ? ['3', '4', '5', '6', '7', '8', '9', '10']
-      : ['3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15'];
+    const secOpts = shot.gen_mode === 'first_last' ? ['10'] : ['10', '15'];
+    if (shot.seconds && !secOpts.includes(String(shot.seconds))) secOpts.unshift(String(shot.seconds));
     bar.append(
       _makeSelect(SB_OPTS.sizes, shot.shot_size, v => { shot.shot_size = v; commit(); }),
       _makeSelect(SB_OPTS.angles, shot.angle, v => { shot.angle = v; commit(); }),
       _makeSelect(SB_OPTS.lenses, shot.lens, v => { shot.lens = v; commit(); }),
       _makeSelect(SB_OPTS.moves, shot.camera_move, v => { shot.camera_move = v; commit(); }),
       _makeSelect(SB_OPTS.lights, shot.lighting, v => { shot.lighting = v; commit(); }),
-      _makeSelect(SB_OPTS.modes, shot.gen_mode, v => { shot.gen_mode = v; commit(); }),
+      _makeSelect(SB_OPTS.modes, shot.gen_mode, v => { shot.gen_mode = v; if (v === 'first_last' && shot.seconds > 10) shot.seconds = 10; commit(); }),
       _makeSelect(secOpts, String(shot.seconds), v => { shot.seconds = Number(v); commit(); })
     );
     edit.append(bar);
@@ -660,7 +660,8 @@ function _renderStoryboardDrawer() {
   const tb = tx('div', '', 'sbToolbar');
   const tpls = tx('div', '', 'sbPillRow');
   for (const [k, zh, en] of SB_OPTS.templates) {
-    const b = tx('button', L(zh, en), 'sbChip' + ((sb?.template || 'auto') === k ? ' isActive' : ''));
+    const isAct = (sb?.template || 'auto') === k || (k === '30s_tvc' && sb?.template === '30s_tabletop');
+    const b = tx('button', L(zh, en), 'sbChip' + (isAct ? ' isActive' : ''));
     b.type = 'button';
     b.disabled = sbState.loading || Boolean(sbState.busyMsg);
     b.onclick = () => _planStoryboardNow(k);
