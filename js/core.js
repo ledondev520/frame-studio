@@ -39,7 +39,16 @@ const ICON_PATHS = {
   search: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><circle cx="11" cy="11" r="6.5"/><path d="M16 16L20.5 20.5"/></g>',
   archive: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><rect x="3.5" y="4.5" width="17" height="4" rx="1"/><path d="M5.5 8.5V18A1.5 1.5 0 0 0 7 19.5H17A1.5 1.5 0 0 0 18.5 18V8.5M10 12.5H14"/></g>',
   checkSquare: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><rect x="4" y="4" width="16" height="16" rx="3.5"/><path d="M8.5 12.2L11 14.7L15.8 9.5"/></g>',
-  alert: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M12 4L21 19.5H3L12 4Z"/><path d="M12 10V13.8"/><circle cx="12" cy="16.8" r=".7" fill="currentColor" stroke="none"/></g>'
+  alert: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M12 4L21 19.5H3L12 4Z"/><path d="M12 10V13.8"/><circle cx="12" cy="16.8" r=".7" fill="currentColor" stroke="none"/></g>',
+  clapper: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><rect x="3.5" y="9" width="17" height="11" rx="2"/><path d="M3.5 9L20.5 5.5L19.8 3.2L3 6.7L3.5 9Z"/><path d="M8 5.7L10 7.7M13.5 4.5L15.5 6.5"/></g>',
+  palette: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M12 3.5A8.5 8.5 0 1 0 12 20.5C13.4 20.5 14 19.6 14 18.6C14 17.8 13.7 17.2 14.2 16.7C14.7 16.2 15.5 16.2 16.5 16.2H18A2.5 2.5 0 0 0 20.5 13.7C20.5 8 16.7 3.5 12 3.5Z"/><circle cx="8.2" cy="10" r=".8" fill="currentColor"/><circle cx="12" cy="7.8" r=".8" fill="currentColor"/><circle cx="15.8" cy="10" r=".8" fill="currentColor"/></g>',
+  camera: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M4 8.5A2 2 0 0 1 6 6.5H8.5L10 4.5H14L15.5 6.5H18A2 2 0 0 1 20 8.5V17.5A2 2 0 0 1 18 19.5H6A2 2 0 0 1 4 17.5V8.5Z"/><circle cx="12" cy="13" r="3.2"/></g>',
+  sun: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><circle cx="12" cy="12" r="4"/><path d="M12 3V5M12 19V21M3 12H5M19 12H21M5.6 5.6L7 7M17 17L18.4 18.4M18.4 5.6L17 7M7 17L5.6 18.4"/></g>',
+  pulse: '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M3 12H7L9.5 6L13.5 18L16.5 12H21"/>',
+  layers: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M12 4L3.5 8.5L12 13L20.5 8.5L12 4Z"/><path d="M3.5 12.5L12 17L20.5 12.5"/><path d="M3.5 16.5L12 21L20.5 16.5"/></g>',
+  note: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M4 6A2 2 0 0 1 6 4H18A2 2 0 0 1 20 6V15A2 2 0 0 1 18 17H9L5 20V17H6A2 2 0 0 1 4 15V6Z"/><path d="M8 9H16M8 12.5H13"/></g>',
+  timeline: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><rect x="3.5" y="5" width="7" height="4" rx="1"/><rect x="12.5" y="5" width="8" height="4" rx="1"/><rect x="6.5" y="11" width="11" height="4" rx="1"/><rect x="3.5" y="17" width="17" height="2.5" rx="1"/></g>',
+  pause: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7"><path d="M8.5 5.5V18.5"/><path d="M15.5 5.5V18.5"/></g>'
 };
 
 const MODEL_ICON_SVGS = {
@@ -643,6 +652,8 @@ function newDirection(d = {}) {
     image_prompt: String(d.image_prompt || '').trim().slice(0, 3000),
     video_prompt: String(d.video_prompt || '').trim().slice(0, 3000),
     starred: Boolean(d.starred),
+    branchLens: String(d.branchLens || '').slice(0, 16),
+    hasStoryboard: Boolean(d.hasStoryboard),
     imageJobs: Array.isArray(d.imageJobs)
       ? d.imageJobs.filter(x => x?.id).slice(-8).map(x => ({ id: String(x.id), token: String(x.token || '') }))
       : [],
@@ -661,6 +672,7 @@ function newTopic(d = {}) {
     directPrompt: String(d.directPrompt || '').slice(0, 8000),
     diagnosis: String(d.diagnosis || '').trim().slice(0, 500),
     styleAnchor: String(d.styleAnchor ?? d.style ?? '').trim().slice(0, 1200),
+    bible: (d.bible && typeof d.bible === 'object') ? d.bible : null,
     kind: d.kind === 'image' || d.kind === 'video' ? d.kind : prefs.kind,
     videoEngine: 'auto',
     imageEngine: 'auto',

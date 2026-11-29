@@ -32,6 +32,10 @@ def section(slug,filename,heading,cap):
 def full_doc(slug,filename):
     return (ROOT/slug/filename).read_text().strip()
 
+def ref_guidance(cap=2200):
+    p=ROOT/BASE/'references'/'ref-en.txt'
+    return p.read_text().strip()[:cap] if p.is_file() else ''
+
 def guidance(brief):
     # Score the latest revision ahead of earlier context, while still retaining the
     # original style when a follow-up simply says "shorten the second shot".

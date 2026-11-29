@@ -118,13 +118,13 @@ def bundle(root: Path) -> None:
         return
 
     # Minify standalone scripts and lazy chunks first so theme.js is ready for inlining.
-    for extra_js in ("theme.js", "sw.js", "admin.js", "voice.js", "js/modals-lazy.js", "js/explore-sheet.js"):
+    for extra_js in ("theme.js", "sw.js", "admin.js", "voice.js", "js/modals-lazy.js", "js/explore-sheet.js", "js/storyboard-lazy.js", "js/pitch-deck-lazy.js"):
         ep = root / extra_js
         if ep.is_file():
             _minify_file(ep, "js")
             if shutil.which("node"):
                 subprocess.run(["node", "--check", str(ep)], check=True)
-    for extra_css in ("admin.css", "voice.css", "css/sheet.css"):
+    for extra_css in ("admin.css", "voice.css", "css/sheet.css", "css/storyboard.css"):
         ep = root / extra_css
         if ep.is_file():
             _minify_file(ep, "css")

@@ -120,8 +120,25 @@ function paintExportPitchBtns(starredN, busy = false) {
   }
 }
 
+let _pitchDeckLazyPromise = null;
+function loadPitchDeckLazy() {
+  if (typeof _exportDirectorPitchDeckImpl === 'function') return Promise.resolve();
+  if (_pitchDeckLazyPromise) return _pitchDeckLazyPromise;
+  _pitchDeckLazyPromise = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'js/pitch-deck-lazy.js?v=clean79';
+    s.async = true;
+    s.onload = () => resolve();
+    s.onerror = () => { _pitchDeckLazyPromise = null; reject(new Error('Failed to load pitch deck chunk')); };
+    document.head.append(s);
+  });
+  return _pitchDeckLazyPromise;
+}
+
 async function exportPitchHtml() {
   try {
+    await loadPitchDeckLazy();
+    if (typeof _exportDirectorPitchDeckImpl === 'function') return await _exportDirectorPitchDeckImpl();
     await loadModalsLazy();
     if (typeof _exportPitchHtmlImpl === 'function') return await _exportPitchHtmlImpl();
   } catch {

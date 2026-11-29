@@ -298,12 +298,13 @@ def handle_inspire(h, p, d, srv):
             vis_log = visitor if visitor else None
             if visitor is not None:
                 srv._throttle(c, 'inspire', req_ip, srv.MAX_IP_DIRECTOR * 3, '本小时操作较多，请稍后再试。')
-        import inspire_fast
+        import inspire_fast, storyboard
         if p == '/api/inspire/safe-rewrite':
             out, u = inspire_fast.safe_rewrite(d, srv.KEYS, srv.fail)
             act = 'inspire_safe_rewrite'
         else:
             out, u = inspire_fast.expand_prompts(d, srv.KEYS, srv.fail, data=srv.DATA)
+            out = storyboard.polish_expanded_prompts(out, d)
             act = 'inspire_prompts'
         if u:
             try:
@@ -326,6 +327,8 @@ def handle_inspire(h, p, d, srv):
         if any(not srv._ref_allowed(c, srv.s(x, 32), None if visitor is None else visitor) for x in raw_refs[:4] if srv.s(x, 32)):
             srv.fail(400, '参考图无效或已过期，请重新上传')
     vis_log = None if visitor in (None, '__anon__') else visitor
+    import storyboard
+    storyboard.enrich_inspire_payload(d)
     ck = srv._prompt_cache_key('inspire', d, srv.DATA)
     hit = None
     if ck:

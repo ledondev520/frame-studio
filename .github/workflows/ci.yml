@@ -61,6 +61,7 @@ jobs:
           python3 validate_packager.py
           python3 validate_refine.py
           python3 validate_openai_tools.py
+          python3 validate_storyboard.py
           python3 - <<'PY'
           import pathlib
           def box(t, b): return (len(b) + 8).to_bytes(4, 'big') + t + b

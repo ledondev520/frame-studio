@@ -10,7 +10,7 @@ import director
 import image_director
 import sampling
 import preparation
-import shot_tasks, fleet, shot_relay, usage_ledger, openai_tools, packager, refine, studio_routes, studio_query
+import shot_tasks, fleet, shot_relay, usage_ledger, openai_tools, packager, refine, studio_routes, studio_query, storyboard
 import base64, contextlib, hashlib, hmac, json, os, re, secrets, sqlite3, sys, time, uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -127,7 +127,7 @@ def setup():
   c.execute(sampling.TABLE)
   c.execute(preparation.TABLE)
   c.execute(shot_tasks.TABLE)
-  fleet.setup(c);shot_relay.setup(c);usage_ledger.setup(c);packager.setup(c)
+  fleet.setup(c);shot_relay.setup(c);usage_ledger.setup(c);packager.setup(c);storyboard.setup(c)
   cols={r[1] for r in c.execute('PRAGMA table_info(jobs)')}
   if 'total_seconds' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN total_seconds INTEGER')
   if 'queue_at' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN queue_at INTEGER')
@@ -213,7 +213,7 @@ def flow_fallback(c):
  why=flow_reason(c);t=now()
  if why and not video_api_online(c):
   n='%s，已自动改用 H3 GPU 生成'%why
-  c.execute("UPDATE jobs SET renderer='h3',tries=0,gpu=NULL,message=?,note=COALESCE(note||char(10),'')||?,updated=? WHERE state='queued' AND renderer='flow' AND COALESCE(engine,'auto')='auto' AND COALESCE(precision,'quantized')!='image-bf16' AND frame IS NULL AND refs IS NULL AND NOT EXISTS (SELECT 1 FROM video_api_attempts a WHERE a.job=jobs.id) AND updated<?",(n,n,t,t-FLOW_WAIT))
+  c.execute("UPDATE jobs SET renderer='h3',tries=0,gpu=NULL,message=?,note=COALESCE(note||char(10),'')||?,updated=? WHERE state='queued' AND renderer='flow' AND COALESCE(engine,'auto')='auto' AND COALESCE(precision,'quantized')!='image-bf16' AND frame IS NULL AND refs IS NULL AND COALESCE(shots,'') NOT LIKE '%\"frame\":%' AND COALESCE(shots,'') NOT LIKE '%\"end_frame\":%' AND COALESCE(shots,'') NOT LIKE '%\"refs\":%' AND NOT EXISTS (SELECT 1 FROM video_api_attempts a WHERE a.job=jobs.id) AND updated<?",(n,n,t,t-FLOW_WAIT))
 def pick_renderer(c,kind,visitor,parent,engine='auto'):
  # Default is 'auto' (video: Flow -> Gemini API -> H3 GPU; image: Flow -> Gemini API -> OpenAI).
  # Users can also explicitly choose an engine without logging in.
@@ -241,7 +241,7 @@ def pick_renderer(c,kind,visitor,parent,engine='auto'):
   if not fs['video_api']:fail(503,'Gemini 视频 API 当前不可用，可改选「自动」、Flow 或 H3 GPU。')
   return 'flow'
  return 'flow' if (fs['online'] or fs['video_api']) else 'h3'
-_SLIM_SHOT_KEYS=('seconds','width','height','cut','frame','refs','refine_source','target_res','source_job')
+_SLIM_SHOT_KEYS=('seconds','width','height','cut','frame','end_frame','refs','refine_source','target_res','source_job')
 def _public_shots(raw_shots,is_image,slim=False):
  out=[];was_slim=False
  for sh in raw_shots:
@@ -335,8 +335,10 @@ def _active_refs(c):
     if isinstance(item,str):keep.add(item)
     elif isinstance(item,dict):
      if item.get('frame'):keep.add(item['frame'])
+     if item.get('end_frame'):keep.add(item['end_frame'])
      for x in (item.get('refs') or []):
       if isinstance(x,str):keep.add(x)
+ keep.update(storyboard.active_refs(c))
  return keep
 def _bind_ref(c,rid,visitor):
  if rid:c.execute('INSERT INTO ref_owners(id,visitor,created) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET visitor=excluded.visitor,created=excluded.created',(rid,visitor,now()))
@@ -355,7 +357,7 @@ def _needs_cleanup(c):
  t=now()
  if t-_purged[0]>600:return True
  if c.execute("SELECT 1 FROM jobs WHERE state='running' AND deadline<? LIMIT 1",(t,)).fetchone():return True
- if c.execute("SELECT 1 FROM jobs WHERE state='queued' AND renderer='flow' AND COALESCE(engine,'auto')='auto' AND COALESCE(precision,'quantized')!='image-bf16' AND frame IS NULL AND refs IS NULL AND updated<? LIMIT 1",(t-FLOW_WAIT,)).fetchone():
+ if c.execute("SELECT 1 FROM jobs WHERE state='queued' AND renderer='flow' AND COALESCE(engine,'auto')='auto' AND COALESCE(precision,'quantized')!='image-bf16' AND frame IS NULL AND refs IS NULL AND COALESCE(shots,'') NOT LIKE '%\"frame\":%' AND COALESCE(shots,'') NOT LIKE '%\"end_frame\":%' AND COALESCE(shots,'') NOT LIKE '%\"refs\":%' AND updated<? LIMIT 1",(t-FLOW_WAIT,)).fetchone():
   if flow_reason(c) and not video_api_online(c):return True
  return False
 def _maybe_cleanup_ro():
@@ -526,6 +528,8 @@ def _prompt_cache_key(action,d,data=None):
    'aspect':str(d.get('aspect') or 'auto').strip().lower(),
    'style':str(d.get('style') or '').strip(),
    'steer':str(d.get('steer') or '').strip(),
+   'branch_lens':str(d.get('branch_lens') or 'auto').strip().lower(),
+   'bible':str(d.get('_bible_summary') or '').strip(),
    'lang':'en' if str(d.get('lang') or '').strip().lower().startswith('en') else 'zh',
    'parent':{k:str(parent.get(k) or '').strip() for k in ('title','why_unexpected','visual_metaphor','hook_line')} if parent else None,
    'refs':ref_digests,
@@ -670,6 +674,8 @@ class Handler(BaseHTTPRequestHandler):
   at_root=self.headers.get('X-Studio-Root')=='1' or self.headers.get('Origin')==PUBLIC_ORIGIN
   cookie_path='/' if at_root else f'{PREFIX}/'
   cookie_attr=f'; Path={cookie_path}; HttpOnly; SameSite=Strict'+('; Secure' if ORIGIN.startswith('https:') else '')
+  if p.startswith('/api/storyboard'):
+   return storyboard.handle_http(self,p,qs,d,cookie_attr,sys.modules[__name__])
   if p=='/api/state' and self.command=='GET':
    return studio_query.handle_state(self,qs,cookie_attr,sys.modules[__name__])
   if p=='/api/jobs' and self.command=='GET':
@@ -798,10 +804,14 @@ class Handler(BaseHTTPRequestHandler):
       if s(item.get('h3_prompt'),40000):sh['h3_prompt']=s(item.get('h3_prompt'),40000)
       if custom_shots and item.get('cut') is True:sh['cut']=True
       sf=s(item.get('frame'),32) or None
-      sr=[s(x,32) for x in item['refs'][:9]] if isinstance(item.get('refs'),list) else []
+      ef=s(item.get('end_frame'),32) or None
+      sr=[v for x in item['refs'][:9] if (v:=s(x,32))] if isinstance(item.get('refs'),list) else []
+      if ef and not sf:fail(400,'尾帧图必须配合首帧图一起使用')
+      if ef and ss>10:fail(400,'首尾帧桥接镜头单镜最长 10 秒')
       if sf and sr:fail(400,'单镜首帧图与参考图不能同时使用')
-      if len(sr)>7 or not all(_ref_allowed(c,x,visitor) for x in [sf,*sr] if x):fail(400,'分镜参考图无效或已过期，请重新上传')
+      if len(sr)>7 or not all(_ref_allowed(c,x,visitor) for x in [sf,ef,*sr] if x):fail(400,'分镜参考图无效或已过期，请重新上传')
       if sf:sh['frame']=sf
+      if ef:sh['end_frame']=ef
       if sr:sh['refs']=sr
       custom_shots.append(sh)
      sec=sum(x['seconds'] for x in custom_shots)
@@ -822,12 +832,14 @@ class Handler(BaseHTTPRequestHandler):
      if visitor:
       _throttle(c,'public',self.headers.get('X-Real-IP') or self.client_address[0],MAX_IP_SUBMISSIONS,'本小时提交较多，请稍后再试。')
       if c.execute("SELECT COUNT(*) FROM jobs WHERE visitor=? AND state IN ('planning','queued','running')",(visitor,)).fetchone()[0]>=MAX_VISITOR_PENDING:fail(429,f'已有 {MAX_VISITOR_PENDING} 个任务等待或生成，请等任务完成后再提交。')
-     frame=s(d.get('frame'),32) or None;rl=[s(x,32) for x in d['refs'][:9]] if isinstance(d.get('refs'),list) else []
+     frame=s(d.get('frame'),32) or None;rl=[v for x in d['refs'][:9] if (v:=s(x,32))] if isinstance(d.get('refs'),list) else []
      if frame or rl:
       if parent:fail(400,'续拍暂不支持参考图')
       if frame and (kind=='image' or rl):fail(400,'首帧图只用于视频，且不能与参考图同时使用')
       if len(rl)>(7 if (kind=='video' or engine=='flow') else 4) or not all(_ref_allowed(c,x,visitor) for x in [frame,*rl] if x):fail(400,'参考图无效或已过期，请重新上传')
-     has_shot_refs=bool(custom_shots and any(sh.get('frame') or sh.get('refs') for sh in custom_shots))
+     has_shot_refs=bool(custom_shots and any(sh.get('frame') or sh.get('end_frame') or sh.get('refs') for sh in custom_shots))
+     has_end_frame=bool(custom_shots and any(sh.get('end_frame') for sh in custom_shots))
+     if kind=='video' and engine=='api' and has_end_frame:fail(400,'首尾帧桥接需要 Google Flow 服务，请改选「自动」或 Flow。')
      if kind=='video' and engine=='h3' and (frame or rl or has_shot_refs):fail(400,'参考图不支持 H3 GPU，请改选「自动」、Flow 或 Gemini API。')
      rd=pick_renderer(c,kind,visitor,parent,engine)
      fs=flow_state(c)
@@ -856,6 +868,7 @@ class Handler(BaseHTTPRequestHandler):
       img_shot={'prompt':brief,'h3_prompt':brief,'seconds':0,**({'model':img_mod} if img_mod in FLOW_IMAGE_MODELS else {})}
       c.execute("UPDATE jobs SET state='queued',route='image',aspect=?,shots=?,message=? WHERE id=?",(eff_asp,pack([img_shot]),wmsg,jid))
      elif custom_shots:
+      if frame and custom_shots[0].get('refs'):fail(400,'单镜首帧图与参考图不能同时使用')
       if frame and not custom_shots[0].get('frame'):custom_shots[0]['frame']=frame
       if rl:
        for sh in custom_shots:

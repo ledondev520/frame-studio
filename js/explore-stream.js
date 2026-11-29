@@ -314,7 +314,53 @@ function stopAllStreams() {
   }
 }
 
-async function exploreDirections(parentDir = null, steerText = '') {
+const _bibleAutoTasks = new Map();
+function autoExtractTopicBible(topic, force = false) {
+  if (!topic || (!force && topic.bible)) return Promise.resolve(topic?.bible || null);
+  const brief = (topic.brief || '').trim();
+  const style = (topic.styleAnchor || '').trim();
+  const refIds = (topic.refs || []).map(r => r.id).filter(Boolean).slice(0, 4);
+  if (!brief && !style && !refIds.length) return Promise.resolve(null);
+  if (_bibleAutoTasks.has(topic.id)) return _bibleAutoTasks.get(topic.id);
+  const task = api('storyboard/bible', { brief, style, refs: refIds, lang }).then(res => {
+    if (res?.bible && typeof res.bible === 'object') {
+      topic.bible = res.bible;
+      if (!topic.styleAnchor && res.style_anchor) {
+        topic.styleAnchor = res.style_anchor;
+        if ($('styleAnchorInput') && document.activeElement !== $('styleAnchorInput')) {
+          $('styleAnchorInput').value = topic.styleAnchor;
+        }
+      }
+      changed();
+      if (typeof paintBibleChip === 'function') paintBibleChip(topic);
+      return topic.bible;
+    }
+    return null;
+  }).catch(() => null).finally(() => { _bibleAutoTasks.delete(topic.id); });
+  _bibleAutoTasks.set(topic.id, task);
+  return task;
+}
+
+function directionLineage(topic, dir) {
+  const map = new Map((topic?.directions || []).map(x => [x.id, x]));
+  const chain = [];
+  let cur = dir;
+  let guard = 0;
+  while (cur && guard++ < 6) {
+    if (cur.title) chain.unshift(cur.title);
+    cur = cur.parentId ? map.get(cur.parentId) : null;
+  }
+  return chain;
+}
+
+async function exploreDirections(parentDir = null, steerText = '', branchLens = 'auto') {
+  const cleanSteer = String(steerText || '').trim();
+  if (parentDir && branchLens === 'auto' && /拆镜|分镜|镜头表|shot\s*list|storyboard|完整片子/i.test(cleanSteer)) {
+    if (typeof openStoryboardDrawer === 'function') {
+      openStoryboardDrawer(parentDir, { steer: cleanSteer, forceReplan: true });
+      return;
+    }
+  }
   const taskKey = parentDir ? parentDir.id : 'root';
   if (streamTasks.has(taskKey)) return;
   if (studioMode !== 'pitch') setStudioMode('pitch');
@@ -396,7 +442,10 @@ async function exploreDirections(parentDir = null, steerText = '') {
       style: ($('styleAnchorInput')?.value || topic.styleAnchor || '').trim(),
       refs: branchRefs.slice(0, 4),
       existing_titles: existingTitles,
-      ...(steerText ? { steer: steerText.trim() } : {}),
+      ...(topic.bible ? { bible: topic.bible } : {}),
+      ...(parentDir && branchLens && branchLens !== 'auto' ? { branch_lens: branchLens } : {}),
+      ...(parentDir ? { lineage: directionLineage(topic, parentDir) } : {}),
+      ...(cleanSteer ? { steer: cleanSteer } : {}),
       ...(parentDir ? {
         parent_angle: {
           title: parentDir.title,
@@ -474,6 +523,7 @@ async function exploreDirections(parentDir = null, steerText = '') {
     for (const d of created) {
       if (!d.image_prompt || !d.video_prompt) ensureDirectionPrompts(d, topic);
     }
+    if (!parentDir && !topic.bible) autoExtractTopicBible(topic);
     showFormMsg(
       parentDir
         ? L(`已延展 ${created.length} 个子方向。`, `Expanded ${created.length} sub-angles.`)
@@ -590,6 +640,7 @@ function ensureDirectionPrompts(dir, topic = currentTopic()) {
       const res = await api('inspire/prompts', {
         brief: topic?.brief || '',
         style_anchor: ($('styleAnchorInput')?.value || topic?.styleAnchor || '').trim(),
+        ...(topic?.bible ? { bible: topic.bible } : {}),
         lang,
         aspect: imageAspect,
         refs: (topic?.refs || []).map(r => r.id).filter(Boolean).slice(0, 4),
@@ -655,7 +706,16 @@ async function generateDirectionImage(dir, opts = {}) {
           'Strict subject & character consistency: faithfully preserve the exact face, age, hair, outfit, and core identity from the reference image(s). '
         )
       : '';
-    const fullPrompt = combineWithStyle(topic.styleAnchor, idLock + basePrompt).slice(0, 8000);
+    let fullPrompt = combineWithStyle(topic.styleAnchor, idLock + basePrompt).slice(0, 8000);
+    if (topic.bible && !opts.fromSafeRewrite) {
+      try {
+        const comp = await api('storyboard/compile', {
+          kind: 'image', engine: imageEngine, lang, has_refs: refIds.length > 0, bible: topic.bible,
+          shot: { keyframe_prompt: basePrompt, visual_metaphor: dir.visual_metaphor }
+        });
+        if (comp?.prompt) fullPrompt = String(comp.prompt).slice(0, 8000);
+      } catch {}
+    }
     const aspect = imageAspect !== 'auto'
       ? imageAspect
       : (inferAspectFromStyle(topic.styleAnchor + ' ' + basePrompt) || 'auto');
@@ -780,7 +840,19 @@ async function generateDirectionVideo(dir, specificImgJob = null, opts = {}) {
           )
         : '';
     const withVoice = attachHookLine(idLock + basePrompt, dir.hook_line);
-    const fullPrompt = combineWithStyle(topic.styleAnchor, withVoice).slice(0, 8000);
+    let fullPrompt = combineWithStyle(topic.styleAnchor, withVoice).slice(0, 8000);
+    let compiledH3 = '';
+    if (topic.bible && !opts.fromSafeRewrite) {
+      try {
+        const compMode = useCombinedRefs ? 'ref_multi' : (frameId ? 'first_frame' : (useTopicRefs ? 'ref_multi' : 't2v'));
+        const comp = await api('storyboard/compile', {
+          kind: 'video', engine: videoEngine, mode: compMode, lang, bible: topic.bible,
+          shot: { motion_prompt: basePrompt, hook_line: dir.hook_line, seconds: sec, gen_mode: compMode }
+        });
+        if (comp?.prompt) fullPrompt = String(comp.prompt).slice(0, 8000);
+        if (comp?.h3_prompt) compiledH3 = String(comp.h3_prompt).slice(0, 8000);
+      } catch {}
+    }
     const vidAspect = (imageAspect === 'landscape' || imageAspect === 'portrait')
       ? imageAspect
       : (() => {
@@ -799,6 +871,7 @@ async function generateDirectionVideo(dir, specificImgJob = null, opts = {}) {
       shots: [{
         seconds: sec,
         prompt: fullPrompt,
+        ...(compiledH3 ? { h3_prompt: compiledH3 } : {}),
         ...(mode === 'combined'
           ? { refs: [...topicRefIds.slice(0, 5), frameId] }
           : mode === 'frame' && frameId

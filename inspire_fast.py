@@ -218,8 +218,9 @@ def fast_preview(d, keys, image_parts=None):
         + ('\nWrite all values in concise commercial English.' if lang == 'en' else '\n全部使用简体中文。')
     )
     ctx = {'项目原始需求': brief or '(基于附图与父方向继续延展)', '画幅策略': _aspect_instruction(req_aspect)}
-    if style:
-        ctx['已有视觉基调'] = style
+    if style: ctx['已有视觉基调'] = style
+    if d.get('_bible_summary'): ctx['视觉圣经硬锁'] = str(d['_bible_summary'])[:900]
+    if d.get('_lineage_text'): ctx['创意演进谱系'] = str(d['_lineage_text'])[:400]
     if parent:
         ctx['正在延展的父方向'] = {k: str(parent.get(k) or '')[:300] for k in ('title', 'why_unexpected', 'visual_metaphor', 'hook_line')}
     if steer:
@@ -487,8 +488,9 @@ def _stream_single_direction(slot_idx, arch_zh, arch_en, arch_desc, d, keys, ima
         '画幅要求': _aspect_instruction(req_aspect),
         '你的专属破局切口': f'{arch_zh}：{arch_desc}',
     }
-    if style:
-        ctx['已有视觉基调'] = style
+    if style: ctx['已有视觉基调'] = style
+    if d.get('_bible_summary'): ctx['视觉圣经硬锁'] = str(d['_bible_summary'])[:900]
+    if d.get('_lineage_text'): ctx['创意演进谱系'] = str(d['_lineage_text'])[:400]
     if parent:
         ctx['正在延展的父方向（严禁复读原标题，按你的专属切口深挖新维度）'] = {
             k: str(parent.get(k) or '')[:300] for k in ('title', 'why_unexpected', 'visual_metaphor', 'hook_line')
@@ -679,7 +681,9 @@ def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, 
             except ValueError:
                 env_race = default_race
             race_n = max(TARGET_WINNERS, min(len(_ROOT_ARCHETYPES), env_race))
-            archetypes = list(_BRANCH_ARCHETYPES if isinstance(d.get('parent_angle'), dict) else _ROOT_ARCHETYPES)
+            import storyboard as _sb
+            lens_arch = _sb.lens_archetypes(d.get('branch_lens')) if isinstance(d.get('parent_angle'), dict) else None
+            archetypes = list(lens_arch or (_BRANCH_ARCHETYPES if isinstance(d.get('parent_angle'), dict) else _ROOT_ARCHETYPES))
             rot = _next_rot(len(archetypes))
             archetypes = (archetypes[rot:] + archetypes[:rot])[:race_n]
 

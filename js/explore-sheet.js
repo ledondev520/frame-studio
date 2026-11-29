@@ -324,7 +324,13 @@ function renderContactInspector(topic, dir, idxNum) {
   vidBtn.type = 'button';
   vidBtn.disabled = vidBusy;
   vidBtn.onclick = () => generateDirectionVideo(dir, m.readyImg || null);
-  acts.append(imgBtn, vidBtn);
+  const sbBtn = iconBtn('clapper', L('分镜', 'Board'), 'actBtn', 13);
+  sbBtn.title = L('打开专业多镜分镜工作台', 'Open multi-shot storyboard');
+  sbBtn.onclick = () => {
+    if (isSheetNarrow()) closeContactInspector();
+    if (typeof openStoryboardDrawer === 'function') openStoryboardDrawer(dir);
+  };
+  acts.append(imgBtn, vidBtn, sbBtn);
   insp.append(acts);
 
   const foot = tx('div', '', 'csInspFoot');

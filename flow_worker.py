@@ -202,13 +202,16 @@ def envelope(out):
     e = d.get('error') if isinstance(d, dict) and isinstance(d.get('error'), dict) else d
     return e if isinstance(e, dict) else {}
 
-def clip_args(sec, aspect, out, cap, frame=None, refs=(), profile=None):
-    """t2v by default; i2v from a first frame; r2v from reference images ('ingredients', up to 7). A frame wins over refs."""
+def clip_args(sec, aspect, out, cap, frame=None, refs=(), profile=None, end_frame=None):
+    """t2v by default; i2v from a first frame (+ optional end_frame <=10s); r2v from reference images (up to 7)."""
     a = ['video', 'i2v' if frame else 'r2v' if refs else 't2v']
-    if frame: a += ['--initial-frame', str(frame)]
+    if frame:
+        a += ['--initial-frame', str(frame)]
+        if end_frame: a += ['--end-frame', str(end_frame)]
     else:
         for r in refs: a += ['--ref', str(r)]
-    return a + ['--model', MODEL, '--duration', str(clip_len(sec)), '--resolution', RESOLUTION, '--aspect', aspect, '--max-credits', str(cap), '--out-dir', str(out.parent), '--out-file', str(out), '--json', '--profile', profile or PROFILE]
+    dur = min(clip_len(sec), 10) if (frame and end_frame) else clip_len(sec)
+    return a + ['--model', MODEL, '--duration', str(dur), '--resolution', RESOLUTION, '--aspect', aspect, '--max-credits', str(cap), '--out-dir', str(out.parent), '--out-file', str(out), '--json', '--profile', profile or PROFILE]
 
 def image_args(aspect, out, refs=(), profile=None, model=None):
     """t2i from text; i2i when reference images are given (each --ref is a local path, uploaded by gflow)."""
@@ -307,6 +310,7 @@ def _record_usage(job, **kw):
 def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home=None, force_api=False, overflow_reason=''):
     eng = job_engine(job)
     if frame is None and shot.get('frame'): frame = ref_files([shot['frame']])[0]
+    end_frame = ref_files([shot['end_frame']])[0] if (frame and shot.get('end_frame')) else None
     references = [] if frame else ref_files(shot.get('refs'))
     def call_api(flow_why='', parallel_note=''):
         with server.db() as c:
@@ -380,8 +384,8 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
             if eng == 'auto' and videoapi.available(): raise FlowUnavailable('Flow 未登录')
             if eng == 'flow': raise FlowUnavailable('Flow 未登录')
         t_flow = time.monotonic()
-        render(job, clip_args(shot['seconds'], aspect, out, CAP, frame, references, profile=profile) + ['--', shot['prompt']], out, '视频生成', profile=profile, home=home)
-        sec_billed = clip_len(shot['seconds'])
+        render(job, clip_args(shot['seconds'], aspect, out, CAP, frame, references, profile=profile, end_frame=end_frame) + ['--', shot['prompt']], out, '视频生成', profile=profile, home=home)
+        sec_billed = min(clip_len(shot['seconds']), 10) if (frame and end_frame) else clip_len(shot['seconds'])
         _record_usage(job, action='render_video', provider='flow', model=MODEL, key_label=profile or PROFILE,
                       duration_sec=sec_billed, flow_credits=director.flow_credits(sec_billed),
                       elapsed_ms=int((time.monotonic() - t_flow) * 1000))
@@ -390,7 +394,7 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
         if exc.auth_lost and not profile: set_auth(False, str(exc))
         if eng != 'auto' or isinstance(exc, ClipDeliveryError) or not exc.pre_charge:
             raise
-        if job['parent'] or not videoapi.available():
+        if job['parent'] or end_frame or not videoapi.available():
             raise
         call_api(str(exc))
 
@@ -633,7 +637,7 @@ def _video_refs_ok_for_api(job):
     rl = json.loads(job['refs'] or '[]')
     if len(rl) > 6: return False
     for sh in json.loads(job['shots'] or '[]'):
-        if isinstance(sh, dict) and len(sh.get('refs') or []) > 6:
+        if isinstance(sh, dict) and (len(sh.get('refs') or []) > 6 or sh.get('end_frame')):
             return False
     return True
 
