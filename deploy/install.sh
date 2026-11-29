@@ -11,7 +11,7 @@ fi
 BASE_DIR="${H3_BASE_DIR:-/opt/h3-studio}"
 CURRENT_LINK="${H3_CURRENT_LINK:-$BASE_DIR/current}"
 KEYS_DIR="${STUDIO_KEYS:-/etc/h3-studio}"
-REPO_URL="${H3_REPO_URL:-https://github.com/ledondev520/yingshi-studio.git}"
+REPO_URL="${H3_REPO_URL:-https://github.com/ledondev520/frame-studio.git}"
 STUDIO_UNIT="${H3_STUDIO_UNIT:-h3-studio.service}"
 
 mkdir -p "$BASE_DIR" "$KEYS_DIR"

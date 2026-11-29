@@ -451,20 +451,30 @@ def run():
                 conn_75.request("GET", f"/api/thumb/clipA?size=sm&v={sha_a[:12]}", headers={**hdr_a, "Accept": "image/avif", "X-H3-Accel-Local": "1"})
                 r_av_acc = conn_75.getresponse(); b_av_acc = r_av_acc.read()
                 assert r_av_acc.status == 200 and r_av_acc.getheader("Content-Type") == "image/avif" and (r_av_acc.getheader("X-Accel-Redirect") or "").endswith("-thumb-sm.avif") and r_av_acc.getheader("Vary") == "Accept" and b_av_acc == b""
-            # SW & Manifest routes
+            # SW & Manifest & lazy modals chunk routes (clean75+76)
             conn_75.request("GET", "/sw.js")
             r_sw = conn_75.getresponse(); b_sw = r_sw.read()
             assert r_sw.status == 200 and "javascript" in (r_sw.getheader("Content-Type") or "") and r_sw.getheader("Cache-Control") == "no-cache" and b"feimu-shell-" in b_sw
-            conn_75.request("GET", "/manifest.json?v=clean75")
+            conn_75.request("GET", "/manifest.json?v=clean76")
             r_mf = conn_75.getresponse(); b_mf = r_mf.read()
             mf_obj = json.loads(b_mf)
             assert r_mf.status == 200 and "manifest+json" in (r_mf.getheader("Content-Type") or "") and "immutable" in (r_mf.getheader("Cache-Control") or "") and mf_obj.get("short_name") == "飞幕"
+            conn_75.request("GET", "/js/modals-lazy.js?v=clean76")
+            r_ml = conn_75.getresponse(); b_ml = r_ml.read()
+            assert r_ml.status == 200 and "javascript" in (r_ml.getheader("Content-Type") or "") and "immutable" in (r_ml.getheader("Cache-Control") or "") and b"_openRefineModalImpl" in b_ml and b"_exportPitchHtmlImpl" in b_ml
             conn_75.close()
+            # ro_db() thread-local pool reuses same connection on same DB inode and stays read-only
+            with server.ro_db() as c_p1:
+                id1 = id(c_p1)
+                assert c_p1.execute("PRAGMA query_only").fetchone()[0] == 1
+            with server.ro_db() as c_p2:
+                assert id(c_p2) == id1, "ro_db should reuse thread-local connection"
         finally:
             srv.shutdown()
             srv.server_close()
 
-    # 11. Release static bundler, minifier, and gzip-9 + brotli-11 pre-compressor check (in isolated temp copy)
+    # 11. Release static bundler, minifier, inline theme.js + CSP hash, lazy chunk, and gzip-9 + brotli-11 check
+    import base64 as _b64
     import shutil
     import deploy.bundle_static as bundle_static
     with tempfile.TemporaryDirectory(prefix="feimu-bundle-") as btd:
@@ -480,12 +490,17 @@ def run():
         bundle_static.bundle(broot)
         b_idx = (broot / "index.html").read_text(encoding="utf-8")
         assert "css/studio-bundle.css?v=" in b_idx and "js/studio-bundle.js?v=" in b_idx, "bundled index.html"
-        assert (broot / "css" / "studio-bundle.css.gz").is_file() and (broot / "js" / "studio-bundle.js.gz").is_file() and (broot / "index.html.gz").is_file() and (broot / "sw.js.gz").is_file() and (broot / "manifest.json.gz").is_file()
+        assert 'src="theme.js' not in b_idx and "<script>" in b_idx, "theme.js must be inlined into bundled index.html"
+        csp_hash = (broot / ".csp-theme-sha256").read_text(encoding="utf-8").strip()
+        inlined_js = b_idx.split("<script>", 1)[1].split("</script>", 1)[0]
+        expected_hash = "'sha256-" + _b64.b64encode(hashlib.sha256(inlined_js.encode("utf-8")).digest()).decode("ascii") + "'"
+        assert csp_hash == expected_hash, (csp_hash, expected_hash)
+        assert (broot / "css" / "studio-bundle.css.gz").is_file() and (broot / "js" / "studio-bundle.js.gz").is_file() and (broot / "js" / "modals-lazy.js.gz").is_file() and (broot / "index.html.gz").is_file() and (broot / "sw.js.gz").is_file() and (broot / "manifest.json.gz").is_file()
         if shutil.which("brotli"):
-            assert (broot / "js" / "studio-bundle.js.br").is_file() and (broot / "css" / "studio-bundle.css.br").is_file() and (broot / "index.html.br").is_file() and (broot / "sw.js.br").is_file()
+            assert (broot / "js" / "studio-bundle.js.br").is_file() and (broot / "js" / "modals-lazy.js.br").is_file() and (broot / "css" / "studio-bundle.css.br").is_file() and (broot / "index.html.br").is_file() and (broot / "sw.js.br").is_file()
             assert (broot / "js" / "studio-bundle.js.br").stat().st_size < (broot / "js" / "studio-bundle.js.gz").stat().st_size
 
-    print("PASS validate_refine: universal 2K/4K GPU upscale, prewarm, last-frame grab, lossless stitch, Route A remaster, isolation, clean71+72+73+74+75")
+    print("PASS validate_refine: universal 2K/4K GPU upscale, prewarm, last-frame grab, lossless stitch, Route A remaster, isolation, clean71-76")
 
 
 if __name__ == "__main__":

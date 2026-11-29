@@ -40,8 +40,8 @@
 Web 服务仅依赖 Python 3.10+ 标准库；生成缩略图、预览与拼片需安装 `ffmpeg` / `ffprobe`（建议包含 `libx264`、`libwebp`、`libsvtav1`、`aac`）。
 
 ```bash
-git clone https://github.com/ledondev520/yingshi-studio.git
-cd yingshi-studio
+git clone https://github.com/ledondev520/frame-studio.git
+cd frame-studio
 
 mkdir -p data/secrets
 python3 - <<'PY'

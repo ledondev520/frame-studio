@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Release-time static bundler, minifier, and gzip-9 + brotli-11 pre-compressor for Yingshi H3 Studio.
+"""Release-time static bundler, minifier, inline-theme emitter, and gzip-9 + brotli-11 pre-compressor.
 
 Runs inside an isolated release staging directory during auto-deploy:
 - Concatenates index.html's ordered CSS files -> css/studio-bundle.css
 - Concatenates index.html's ordered deferred JS files -> js/studio-bundle.js
-- Minifies bundled CSS/JS via esbuild when installed (UTF-8 preserved, global script scope preserved)
-- Verifies bundled JS syntax with `node --check`
-- Rewrites only the staged index.html (source files stay 100% modular in git)
+- Minifies bundled CSS/JS, standalone scripts, and lazy chunks (js/modals-lazy.js) via esbuild
+- Inlines minified theme.js directly into staged index.html (eliminates 1 blocking cold-load RTT)
+  and writes exact CSP sha256 token to .csp-theme-sha256 (zero 'unsafe-inline')
+- Compacts staged index.html whitespace/comments while preserving inline <script> byte-for-byte
+- Verifies JS syntax with `node --check`
 - Pre-generates .gz (level 9) and .br (level 11) sidecars for Nginx zero-CPU delivery
 """
+import base64
 import gzip
+import hashlib
 import os
 import re
 import shutil
@@ -19,6 +23,8 @@ from pathlib import Path
 
 CSS_RE = re.compile(r'^\s*<link\s+rel="stylesheet"\s+href="(css/[a-z0-9_-]+\.css)\?v=([^"]+)">\s*$')
 JS_RE = re.compile(r'^\s*<script\s+src="((?:js/[a-z0-9_-]+|app)\.js)\?v=([^"]+)"\s+defer></script>\s*$')
+THEME_RE = re.compile(r'^\s*<script\s+src="theme\.js(?:\?v=[^"]+)?"></script>\s*$')
+HTML_COMMENT_RE = re.compile(r'<!--[\s\S]*?-->')
 
 
 def _minify_file(path: Path, kind: str) -> bool:
@@ -37,6 +43,14 @@ def _minify_file(path: Path, kind: str) -> bool:
     finally:
         tmp.unlink(missing_ok=True)
     return False
+
+
+def _compact_html_line(line: str) -> str:
+    s = line.strip()
+    if not s:
+        return ""
+    s = HTML_COMMENT_RE.sub("", s).strip()
+    return (s + "\n") if s else ""
 
 
 def _brotli_compress(raw: bytes) -> bytes | None:
@@ -102,13 +116,37 @@ def bundle(root: Path) -> None:
     idx_path = root / "index.html"
     if not idx_path.is_file():
         return
+
+    # Minify standalone scripts and lazy chunks first so theme.js is ready for inlining.
+    for extra_js in ("theme.js", "sw.js", "admin.js", "voice.js", "js/modals-lazy.js"):
+        ep = root / extra_js
+        if ep.is_file():
+            _minify_file(ep, "js")
+            if shutil.which("node"):
+                subprocess.run(["node", "--check", str(ep)], check=True)
+    for extra_css in ("admin.css", "voice.css"):
+        ep = root / extra_css
+        if ep.is_file():
+            _minify_file(ep, "css")
+
+    theme_inline = ""
+    theme_path = root / "theme.js"
+    if theme_path.is_file():
+        raw_theme = theme_path.read_text(encoding="utf-8").strip()
+        if raw_theme and "</script" not in raw_theme.lower():
+            theme_inline = raw_theme
+
     lines = idx_path.read_text(encoding="utf-8").splitlines(keepends=True)
     css_files, js_files = [], []
     css_ver = js_ver = ""
     out_lines = []
-    css_inserted = js_inserted = False
+    css_inserted = js_inserted = theme_inlined = False
 
     for line in lines:
+        if theme_inline and not theme_inlined and THEME_RE.match(line):
+            out_lines.append("__THEME_INLINE_SLOT__\n")
+            theme_inlined = True
+            continue
         mc = CSS_RE.match(line)
         if mc:
             css_files.append(mc.group(1))
@@ -125,7 +163,7 @@ def bundle(root: Path) -> None:
                 out_lines.append("__JS_BUNDLE_SLOT__\n")
                 js_inserted = True
             continue
-        out_lines.append(line)
+        out_lines.append(_compact_html_line(line))
 
     css_min = False
     if len(css_files) >= 2:
@@ -134,7 +172,7 @@ def bundle(root: Path) -> None:
         css_out.write_text("".join(css_parts), encoding="utf-8")
         css_min = _minify_file(css_out, "css")
         out_lines = [
-            f'  <link rel="stylesheet" href="css/studio-bundle.css?v={css_ver}">\n' if l == "__CSS_BUNDLE_SLOT__\n" else l
+            f'<link rel="stylesheet" href="css/studio-bundle.css?v={css_ver}">\n' if l == "__CSS_BUNDLE_SLOT__\n" else l
             for l in out_lines
         ]
     else:
@@ -149,28 +187,25 @@ def bundle(root: Path) -> None:
         if shutil.which("node"):
             subprocess.run(["node", "--check", str(js_out)], check=True)
         out_lines = [
-            f'  <script src="js/studio-bundle.js?v={js_ver}" defer></script>\n' if l == "__JS_BUNDLE_SLOT__\n" else l
+            f'<script src="js/studio-bundle.js?v={js_ver}" defer></script>\n' if l == "__JS_BUNDLE_SLOT__\n" else l
             for l in out_lines
         ]
     else:
         out_lines = [l for l in out_lines if l != "__JS_BUNDLE_SLOT__\n"]
 
-    for extra_js in ("theme.js", "sw.js", "admin.js", "voice.js"):
-        ep = root / extra_js
-        if ep.is_file():
-            _minify_file(ep, "js")
-            if shutil.which("node"):
-                subprocess.run(["node", "--check", str(ep)], check=True)
-    for extra_css in ("admin.css", "voice.css"):
-        ep = root / extra_css
-        if ep.is_file():
-            _minify_file(ep, "css")
+    if theme_inlined:
+        sha = base64.b64encode(hashlib.sha256(theme_inline.encode("utf-8")).digest()).decode("ascii")
+        (root / ".csp-theme-sha256").write_text(f"'sha256-{sha}'\n", encoding="utf-8")
+        out_lines = [
+            f"<script>{theme_inline}</script>\n" if l == "__THEME_INLINE_SLOT__\n" else l
+            for l in out_lines
+        ]
 
-    if len(css_files) >= 2 or len(js_files) >= 2:
+    if len(css_files) >= 2 or len(js_files) >= 2 or theme_inlined:
         idx_path.write_text("".join(out_lines), encoding="utf-8")
 
     gz_n, br_n = precompress(root)
-    print(f"[h3-bundle] css={len(css_files)}->1(min={int(css_min)}) js={len(js_files)}->1(min={int(js_min)}) gz={gz_n} br={br_n}")
+    print(f"[h3-bundle] css={len(css_files)}->1(min={int(css_min)}) js={len(js_files)}->1(min={int(js_min)}) theme_inline={int(theme_inlined)} gz={gz_n} br={br_n}")
 
 
 if __name__ == "__main__":

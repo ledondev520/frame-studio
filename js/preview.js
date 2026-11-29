@@ -156,6 +156,26 @@ function bindHoverWarm(el, j) {
   el.addEventListener('touchstart', () => warmPreview(j), { passive: true });
 }
 
+let _idlePrewarmTimer = 0;
+let _idlePrewarmKey = '';
+function scheduleTopPreviewPrewarm(pageItems) {
+  const conn = navigator.connection;
+  if (conn && (conn.saveData || /^(?:slow-2g|2g)$/.test(conn.effectiveType || ''))) return;
+  const picks = (pageItems || [])
+    .filter(j => j && jobKind(j) === 'video' && j.state === 'done' && j.media_ready && j.preview_status === 'ready' && (j.total_seconds || j.seconds || 0) <= 45)
+    .slice(0, 2);
+  if (!picks.length) return;
+  const sig = picks.map(j => j.id).join(',');
+  if (sig === _idlePrewarmKey) return;
+  _idlePrewarmKey = sig;
+  clearTimeout(_idlePrewarmTimer);
+  _idlePrewarmTimer = setTimeout(() => {
+    const run = () => picks.forEach((j, idx) => setTimeout(() => warmPreview(j), idx * 350));
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 4000 });
+    else run();
+  }, 1800);
+}
+
 function playPreview(v, readyMsg = '') {
   v.play().catch(e => {
     if (!$('frame').contains(v)) return;

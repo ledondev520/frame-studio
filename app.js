@@ -583,3 +583,11 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
     navigator.serviceWorker.register('sw.js', { scope: './', updateViaCache: 'none' }).catch(() => {});
   }, { once: true });
 }
+window.addEventListener('load', () => {
+  if (typeof loadModalsLazy !== 'function') return;
+  const warmModals = () => { loadModalsLazy().catch(() => {}); };
+  setTimeout(() => {
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(warmModals, { timeout: 5000 });
+    else warmModals();
+  }, 2500);
+}, { once: true });

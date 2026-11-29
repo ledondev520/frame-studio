@@ -814,6 +814,7 @@ function renderJobs() {
   }
   renderPager(totalItems, page, totalPages, startIdx, pageItems.length);
   if (pagedOn && totalPages > 1 && typeof scheduleNextPagePrefetch === 'function') scheduleNextPagePrefetch(2);
+  if (page === 1 && !isImageView && typeof scheduleTopPreviewPrewarm === 'function') scheduleTopPreviewPrewarm(pageItems);
 }
 
 async function recoverGuestJobs(current) {

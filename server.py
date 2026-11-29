@@ -61,15 +61,43 @@ def db():
   c.execute("BEGIN IMMEDIATE");yield c;c.commit()
  except: c.rollback();raise
  finally:c.close()
+_RO_LOCAL=threading.local()
+def _close_ro_cached():
+ cached=getattr(_RO_LOCAL,'conn',None)
+ if cached is not None:
+  try:cached[1].close()
+  except Exception:pass
+  _RO_LOCAL.conn=None
 @contextlib.contextmanager
 def ro_db():
- c=sqlite3.connect(DATA/"studio.sqlite",timeout=25,isolation_level=None);c.row_factory=sqlite3.Row
- _tune_conn(c,ro=True)
+ dbp=DATA/"studio.sqlite"
+ try:st=os.stat(dbp);sig=(str(dbp),st.st_dev,st.st_ino)
+ except OSError:sig=(str(dbp),0,0)
+ cached=getattr(_RO_LOCAL,'conn',None)
+ if cached is not None and cached[0]==sig:
+  c=cached[1]
+ else:
+  _close_ro_cached()
+  c=sqlite3.connect(dbp,timeout=25,isolation_level=None);c.row_factory=sqlite3.Row
+  _tune_conn(c,ro=True)
+  if sig[2]:_RO_LOCAL.conn=(sig,c)
  try:
-  c.execute("BEGIN");yield c
+  try:c.execute("BEGIN")
+  except sqlite3.Error:
+   _close_ro_cached()
+   c=sqlite3.connect(dbp,timeout=25,isolation_level=None);c.row_factory=sqlite3.Row
+   _tune_conn(c,ro=True)
+   if sig[2]:_RO_LOCAL.conn=(sig,c)
+   c.execute("BEGIN")
+  yield c
  finally:
-  if c.in_transaction:c.rollback()
-  c.close()
+  try:
+   if c.in_transaction:c.rollback()
+  except sqlite3.Error:
+   _close_ro_cached()
+  if not sig[2]:
+   try:c.close()
+   except Exception:pass
 def setup():
  DATA.mkdir(parents=True,exist_ok=True);media.initialize(DATA);_watch_secret()
  with sqlite3.connect(DATA/"studio.sqlite") as c:
@@ -514,6 +542,8 @@ def _prompt_cache_key(action,d,data=None):
  else:
   return None
  return hashlib.sha256(json.dumps(key_obj,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode('utf-8')).hexdigest()
+_CSP_EXTRA=(' '+((ROOT/'.csp-theme-sha256').read_text().strip())) if (ROOT/'.csp-theme-sha256').is_file() else ''
+_CSP_HEADER=f"default-src 'self'; script-src 'self'{_CSP_EXTRA}; style-src 'self'; img-src 'self' data: blob: https://storage.googleapis.com; connect-src 'self' https://storage.googleapis.com; media-src 'self' blob: https://storage.googleapis.com; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 class Handler(BaseHTTPRequestHandler):
  server_version="H3Studio"
  protocol_version="HTTP/1.1"
@@ -527,7 +557,7 @@ class Handler(BaseHTTPRequestHandler):
   blob=obj if isinstance(obj,bytes) else pack(obj).encode()
   try:
    self.send_response(code);self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(blob)))
-   for k,v in {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://storage.googleapis.com; connect-src 'self' https://storage.googleapis.com; media-src 'self' blob: https://storage.googleapis.com; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",**(hdr or {})}.items():self.send_header(k,v)
+   for k,v in {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':_CSP_HEADER,**(hdr or {})}.items():self.send_header(k,v)
    self.end_headers()
    if self.command!='HEAD': self.wfile.write(blob)
   except (BrokenPipeError,ConnectionResetError,TimeoutError,OSError):
