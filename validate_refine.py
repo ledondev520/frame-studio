@@ -335,8 +335,8 @@ def run():
 
             # 8. Backend pagination, GET /api/jobs, slim topics + GET /api/topics/<id>, and <1ms fast ETag (clean73)
             with server.db() as c:
-                # Settle expjob1 so active_cnt=0 and fast f1- ETag path activates
-                c.execute("UPDATE jobs SET state='failed', message='测试失败记录', updated=? WHERE id='expjob1'", (t - 400,))
+                # Settle all active jobs so active_cnt=0 and fast f1- ETag path activates cleanly
+                c.execute("UPDATE jobs SET state='failed', message='测试失败记录', updated=? WHERE state IN ('planning','queued','running')", (t - 400,))
                 for idx_p in range(4):
                     c.execute(
                         "INSERT INTO jobs(id,visitor,brief,prompt,seconds,total_seconds,state,progress,shots,aspect,renderer,engine,gpu,quality,precision,media_sha,created,updated) VALUES(?,?,?,?,10,10,'done',100,'[]','landscape','flow','auto','Flow','hd_fast','quantized',?,?,?)",
