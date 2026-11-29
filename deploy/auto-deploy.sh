@@ -177,14 +177,16 @@ PY
 sync_nginx_csp() {
   local stage="$1"
   local hash_file="$stage/.csp-theme-sha256"
-  local csp_snippet="/etc/nginx/snippets/h3-index-csp.conf"
-  if [ ! -f "$hash_file" ] || [ ! -d "/etc/nginx/snippets" ]; then
+  local csp_snippet="${H3_NGINX_CSP_SNIPPET:-/etc/nginx/snippets/h3-index-csp.conf}"
+  local csp_dir
+  csp_dir="$(dirname "$csp_snippet")"
+  if [ ! -f "$hash_file" ] || [ ! -d "$csp_dir" ] || [ ! -w "$csp_dir" ]; then
     return 0
   fi
   local sha_tok
   sha_tok="$(tr -d '\r\n' < "$hash_file")"
   local tmp_csp
-  tmp_csp="$(mktemp /etc/nginx/snippets/.h3-index-csp.XXXXXX)"
+  tmp_csp="$(mktemp "$csp_dir/.h3-index-csp.XXXXXX")"
   printf 'add_header Content-Security-Policy "default-src '\''self'\''; script-src '\''self'\'' %s; style-src '\''self'\''; img-src '\''self'\'' data: blob: https://storage.googleapis.com; connect-src '\''self'\'' https://storage.googleapis.com; media-src '\''self'\'' blob: https://storage.googleapis.com; frame-src '\''none'\''; frame-ancestors '\''none'\''; base-uri '\''none'\''; form-action '\''self'\''" always;\n' "$sha_tok" > "$tmp_csp"
   chmod 644 "$tmp_csp"
   if [ ! -f "$csp_snippet" ] || ! cmp -s "$tmp_csp" "$csp_snippet"; then

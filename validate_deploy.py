@@ -122,6 +122,8 @@ def test_atomic_autodeploy_and_rollback():
         )
         mock_ctl.chmod(0o755)
 
+        nginx_snippets = tmp / 'nginx-snippets'
+        nginx_snippets.mkdir()
         env = {
             **os.environ,
             'H3_BASE_DIR': str(base),
@@ -132,6 +134,7 @@ def test_atomic_autodeploy_and_rollback():
             'H3_HEALTH_URL': f'http://127.0.0.1:{port}/api/health',
             'H3_DEPLOY_LOCK': str(tmp / 'deploy.lock'),
             'H3_SYSTEMCTL': str(mock_ctl),
+            'H3_NGINX_CSP_SNIPPET': str(nginx_snippets / 'h3-index-csp.conf'),
             'H3_PLANNING_DRAIN_SECONDS': '2',
         }
         try:
@@ -139,6 +142,7 @@ def test_atomic_autodeploy_and_rollback():
             subprocess.run(['bash', str(ROOT / 'deploy' / 'auto-deploy.sh')], env=env, check=True)
             assert (keys / 'gcp-project').read_text().strip() == 'prod-vertex-999'
             assert (keys / 'colab-project').read_text().strip() == 'prod-colab-888'
+            assert 'sha256-' in (nginx_snippets / 'h3-index-csp.conf').read_text()
             assert (base / 'current').is_symlink()
             assert (base / 'current').resolve() == (base / 'releases' / sha1).resolve()
             assert 'restart h3-studio.service' in ctl_log.read_text()
