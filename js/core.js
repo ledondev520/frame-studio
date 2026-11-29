@@ -48,7 +48,9 @@ const ICON_PATHS = {
   layers: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M12 4L3.5 8.5L12 13L20.5 8.5L12 4Z"/><path d="M3.5 12.5L12 17L20.5 12.5"/><path d="M3.5 16.5L12 21L20.5 16.5"/></g>',
   note: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M4 6A2 2 0 0 1 6 4H18A2 2 0 0 1 20 6V15A2 2 0 0 1 18 17H9L5 20V17H6A2 2 0 0 1 4 15V6Z"/><path d="M8 9H16M8 12.5H13"/></g>',
   timeline: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><rect x="3.5" y="5" width="7" height="4" rx="1"/><rect x="12.5" y="5" width="8" height="4" rx="1"/><rect x="6.5" y="11" width="11" height="4" rx="1"/><rect x="3.5" y="17" width="17" height="2.5" rx="1"/></g>',
-  pause: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7"><path d="M8.5 5.5V18.5"/><path d="M15.5 5.5V18.5"/></g>'
+  pause: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7"><path d="M8.5 5.5V18.5"/><path d="M15.5 5.5V18.5"/></g>',
+  mic: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7"><rect x="9" y="3.5" width="6" height="10.5" rx="3"/><path d="M5.5 11.5A6.5 6.5 0 0 0 18.5 11.5"/><path d="M12 18V21M9 21H15"/></g>',
+  micOff: '<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M9 9.5V11A3 3 0 0 0 14.1 13.1"/><path d="M15 9.8V6.5A3 3 0 0 0 9.4 5"/><path d="M5.5 11.5A6.5 6.5 0 0 0 16.5 16.2"/><path d="M12 18V21M9 21H15M4 4L20 20"/></g>'
 };
 
 const MODEL_ICON_SVGS = {
@@ -246,6 +248,7 @@ const videoEngine = 'auto';
 const imageEngine = 'auto';
 const VALID_ASPECTS = ['auto', 'landscape', 'portrait', 'square'];
 let imageAspect = 'auto';
+let includeVo = localRead('include-vo', '0') === '1';
 let videoQuality = 'hd_fast';
 let onlineModes = null;
 let flowInfo = null;

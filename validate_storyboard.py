@@ -91,6 +91,14 @@ def test_prompt_compiler():
     assert '<d>[Chinese] 一触即启，秩序归位。</d>' in h3_p, h3_p
     assert 'overall_soundscape:' in h3_p and 'non_diegetic_music:' in h3_p, h3_p
 
+    # 4b. Default No-VO mode (audio.mode='separate' or omitted) MUST forbid spoken VO & keep Foley only
+    shot_novo = {**shot, 'audio': {'vo': '仅供后期配音稿', 'sfx': 'crisp metallic click', 'bgm': 'deep cello swell'}}
+    veo_novo = pc.compile_video_prompt(shot_novo, b1, mode='first_frame', engine='flow', lang='zh')
+    assert 'No spoken voiceover' in veo_novo and 'Voiceover spoken naturally' not in veo_novo, veo_novo
+    assert 'SFX: crisp metallic click' in veo_novo, veo_novo
+    h3_novo = pc.compile_video_prompt(shot_novo, b1, mode='first_frame', engine='h3', lang='zh')
+    assert '<d>' not in h3_novo and 'No spoken dialogue' in h3_novo, h3_novo
+
     # 5. Deterministic Continuity & Commercial QC Linter
     bad_shots = [
         {**shot, 'seconds': 12, 'gen_mode': 'first_last'},
@@ -448,8 +456,26 @@ def test_http_and_sqlite_flow():
                 evs = [json.loads(ln) for ln in nd_raw.splitlines() if ln.strip()]
                 assert resp.status == 200 and 'ndjson' in (resp.getheader('Content-Type') or ''), (resp.status, nd_raw)
                 assert any(e.get('type') == 'status' for e in evs) and any(e.get('type') == 'done' and len(e['storyboard']['shots']) == 2 for e in evs), evs
+                done_sb = next(e['storyboard'] for e in evs if e.get('type') == 'done')
+                assert done_sb['include_vo'] is False and all(s['audio']['mode'] == 'separate' for s in done_sb['shots']), done_sb
             finally:
                 inspire_fast._call_fast_json = orig_call2
+
+            # 14. Verify smooth-audio lossless-video stitch (60ms audio micro-fade + -1dB limiter, -c:v copy)
+            import shutil as _sh, subprocess as _sp
+            if _sh.which('ffmpeg') and _sh.which('ffprobe'):
+                c1, c2, cout = Path(td) / 'c1.mp4', Path(td) / 'c2.mp4', Path(td) / 'cout.mp4'
+                for cp in (c1, c2):
+                    _sp.run([
+                        'ffmpeg', '-y', '-loglevel', 'error',
+                        '-f', 'lavfi', '-i', 'color=c=black:s=320x240:d=1.2:r=24',
+                        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.2',
+                        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', str(cp),
+                    ], check=True)
+                sinfo = sb_exp.stitch_smooth_audio([c1, c2], cout)
+                assert sinfo['mode'] == 'smooth_audio_copy' and cout.is_file(), sinfo
+                qc_s = sb_exp.run_media_qc(cout)
+                assert qc_s['checked'] and qc_s['passed'], qc_s
         finally:
             httpd.shutdown()
             httpd.server_close()

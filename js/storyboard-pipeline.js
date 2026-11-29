@@ -335,7 +335,7 @@ async function _runAutoProduceSmart(stage) {
       if (doneCount + failCount >= vids.length) {
         if (doneCount === totalShots && totalShots >= 2) {
           setStatus(L(`全部 ${totalShots} 镜已完成，正在无损直拼完整成片…`, `All ${totalShots} shots ready — lossless stitching…`));
-          const stRes = await api('stitch', { job_ids: vids, title: sbState.sb?.title || dir.title, transition: 'none' });
+          const stRes = await api('stitch', { job_ids: vids, title: sbState.sb?.title || dir.title, transition: 'smooth_audio' });
           let sj = stRes?.job;
           for (let k = 0; k < 30 && sj && isActiveState(sj.state) && !pipe.stop; k++) {
             await new Promise(r => setTimeout(r, 800));

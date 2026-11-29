@@ -13,23 +13,23 @@
   <script src="theme.js?v=clean79"></script>
   <link rel="stylesheet" href="css/base.css?v=clean79">
   <link rel="stylesheet" href="css/controls.css?v=clean79">
-  <link rel="stylesheet" href="css/composer.css?v=clean79">
+  <link rel="stylesheet" href="css/composer.css?v=clean81">
   <link rel="stylesheet" href="css/explore.css?v=clean79">
   <link rel="stylesheet" href="css/library.css?v=clean79">
   <link rel="stylesheet" href="css/overlays.css?v=clean79">
   <link rel="stylesheet" href="css/refine.css?v=clean79">
-  <script src="js/core.js?v=clean79" defer></script>
+  <script src="js/core.js?v=clean81" defer></script>
   <script src="js/ui-chrome.js?v=clean79" defer></script>
   <script src="js/status.js?v=clean79" defer></script>
-  <script src="js/composer.js?v=clean79" defer></script>
-  <script src="js/explore-stream.js?v=clean79" defer></script>
-  <script src="js/explore-tree.js?v=clean80" defer></script>
+  <script src="js/composer.js?v=clean81" defer></script>
+  <script src="js/explore-stream.js?v=clean81" defer></script>
+  <script src="js/explore-tree.js?v=clean81" defer></script>
   <script src="js/export.js?v=clean79" defer></script>
   <script src="js/refine.js?v=clean79" defer></script>
   <script src="js/pager.js?v=clean79" defer></script>
   <script src="js/library.js?v=clean79" defer></script>
   <script src="js/preview.js?v=clean79" defer></script>
-  <script src="app.js?v=clean79" defer></script>
+  <script src="app.js?v=clean81" defer></script>
 </head>
 <body>
   <header class="top">
@@ -261,6 +261,11 @@
               </div>
               <span id="aspectHint" class="aspectHint"></span>
             </div>
+
+            <button id="voToggle" type="button" class="voToggleBtn" aria-pressed="false" title="默认无台词版（纯画面与物理拟音，方便后期配音）；点击开启模型自带语音台词">
+              <span id="voToggleIcon" class="voToggleIcon" aria-hidden="true"></span>
+              <span id="voToggleLabel">无台词</span>
+            </button>
 
             <div id="videoDuration" class="durDock">
               <div id="durationStops" class="durPills" role="group" aria-label="成片时长">

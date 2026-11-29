@@ -400,7 +400,7 @@ def compile_video_prompt(shot, bible=None, mode='t2v', engine='flow', lang='zh')
     vo = _clean_vo(aud.get('vo') or sh.get('hook_line'))
     sfx = str(aud.get('sfx') or '').strip()
     bgm = str(aud.get('bgm') or b.get('audio_bed') or '').strip()
-    aud_mode = str(aud.get('mode') or 'same_pass').strip().lower()
+    aud_mode = str(aud.get('mode') or 'separate').strip().lower()
 
     size_desc = _lookup(SHOT_SIZES, sh.get('shot_size'), 1)
     angle_desc = _lookup(CAMERA_ANGLES, sh.get('angle'), 1)
@@ -438,6 +438,8 @@ def compile_video_prompt(shot, bible=None, mode='t2v', engine='flow', lang='zh')
             off_screen = aud.get('off_screen', True)
             lip_note = ' (off-screen voiceover, subject lips remain completely closed)' if off_screen else ''
             vis_bits.append(f'({spk}) speaks naturally{lip_note}: <d>{lang_tag}{vo}</d>')
+        else:
+            vis_bits.append('No spoken dialogue or voiceover; keep subject lips closed.')
         vis_line = ' '.join(x.strip() for x in vis_bits if x and x.strip())
         align = (
             'For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n'
@@ -489,10 +491,12 @@ def compile_video_prompt(shot, bible=None, mode='t2v', engine='flow', lang='zh')
     if rules:
         segs.append(rules)
 
-    # Native audio cues with subtitle-burn prevention.
+    # Native audio cues with subtitle-burn prevention & clean no-VO default for post TTS.
     audio_bits = []
     if vo and aud_mode == 'same_pass':
         audio_bits.append(f'Voiceover spoken naturally without on-screen captions: {vo}')
+    else:
+        audio_bits.append('No spoken voiceover, no narration, no dialogue; keep subject lips closed and focus purely on natural physical Foley SFX and subtle ambient room tone.')
     if sfx:
         audio_bits.append(f'SFX: {sfx}')
     if bgm:

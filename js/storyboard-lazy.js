@@ -114,6 +114,7 @@ async function _persistStoryboard(shotsOverride = null) {
     template: sb.template || '30s_tvc',
     aspect: _sbAspect(),
     director_statement: sb.director_statement || '',
+    include_vo: Boolean(sb.include_vo),
     bible: topic.bible || null,
     has_refs: _sbRefIds().length > 0,
     lang,
@@ -152,6 +153,7 @@ async function _planStoryboardNow(template = 'auto', steer = '', seq = sbState.l
         visual_metaphor: dir.visual_metaphor, hook_line: dir.hook_line, recommended_seconds: dir.recommended_seconds
       },
       template,
+      include_vo: Boolean(topic?.includeVo ?? (typeof includeVo !== 'undefined' && includeVo)),
       aspect: _sbAspect(),
       refs: _sbRefIds().slice(0, 4),
       steer,
@@ -711,7 +713,24 @@ function _renderStoryboardDrawer() {
   deckBtn.append(svgIcon('download', 13), tx('span', L('提案册', 'Deck')));
   deckBtn.onclick = () => { if (typeof exportPitchHtml === 'function') exportPitchHtml(); };
 
-  actions.append(kfBtn, animBtn, vidBtn, otioBtn, deckBtn);
+  const voOn = Boolean(sb?.include_vo);
+  const voBtn = tx('button', '', 'sbChip' + (voOn ? ' isActive' : ''));
+  voBtn.type = 'button';
+  voBtn.disabled = !sb || sbState.loading || Boolean(sbState.busyMsg);
+  voBtn.title = voOn
+    ? L('当前带台词：视频模型直接朗读旁白（点击切为无台词版）', 'VO ON: spoken in video (click for clean No-VO)')
+    : L('当前无台词版：纯画面与物理拟音，方便后期配 TTS（点击开启带台词）', 'No-VO default: clean Foley for post TTS (click to enable VO)');
+  voBtn.append(svgIcon(voOn ? 'mic' : 'micOff', 13), tx('span', voOn ? L('带台词', 'VO') : L('无台词', 'No VO')));
+  voBtn.onclick = async () => {
+    if (!sb) return;
+    sb.include_vo = !voOn;
+    (sb.shots || []).forEach(s => { s.audio = { ...(s.audio || {}), mode: sb.include_vo ? 'same_pass' : 'separate' }; });
+    await _persistStoryboard();
+    showFormMsg(sb.include_vo ? L('已切换为「带台词版」，并重编译全部镜头。', 'Switched to With-VO & recompiled.') : L('已切换为「无台词版」，仅保留真实物理拟音。', 'Switched to No-VO (clean Foley).'), 3000);
+    _renderStoryboardDrawer();
+  };
+
+  actions.append(voBtn, kfBtn, animBtn, vidBtn, otioBtn, deckBtn);
   if (readyVidIds.length >= 2 && typeof openStitchModal === 'function') {
     const stBtn = tx('button', '', 'sbChip');
     stBtn.type = 'button';

@@ -149,6 +149,7 @@ function syncActiveTopicFromDom() {
   t.videoEngine = videoEngine;
   t.imageEngine = imageEngine;
   t.aspect = imageAspect;
+  t.includeVo = includeVo;
   t.quality = videoQuality;
   t.seconds = snapDuration(duration);
   t.updatedAt = Date.now();
@@ -159,6 +160,7 @@ function loadTopicIntoDom(t) {
   if (t._stub && typeof hydrateTopic === 'function') hydrateTopic(t);
   creationKind = t.kind === 'image' ? 'image' : 'video';
   imageAspect = VALID_ASPECTS.includes(t.aspect) ? t.aspect : 'auto';
+  if (typeof t.includeVo === 'boolean') includeVo = t.includeVo;
   videoQuality = ['hd_fast', 'hd', 'fast'].includes(t.quality) ? t.quality : 'hd_fast';
   duration = snapDuration(t.seconds);
   parentId = '';
@@ -208,6 +210,21 @@ function setStudioMode(nextMode, persist = true) {
 // ---------- Composer controls (engine always auto: Flow + parallel API pool) ----------
 const refUse = () => document.querySelector('[name=refUse]:checked')?.value || 'refs';
 
+function paintVoToggle() {
+  const btn = $('voToggle');
+  if (!btn) return;
+  const on = Boolean(includeVo);
+  btn.classList.toggle('isOn', on);
+  btn.setAttribute('aria-pressed', String(on));
+  btn.title = on
+    ? L('已勾选带台词：模型直接生成原声旁白/台词（点击切回无台词版）', 'Voiceover ON: model speaks lines directly (click for clean no-VO)')
+    : L('默认无台词版：纯画面与物理拟音，方便后期配 TTS（点击勾选带台词）', 'Default No-VO: clean Foley & visuals for post TTS (click to enable VO)');
+  const ic = $('voToggleIcon');
+  if (ic) ic.replaceChildren(svgIcon(on ? 'mic' : 'micOff', 13));
+  const lbl = $('voToggleLabel');
+  if (lbl) lbl.textContent = on ? L('带台词', 'With VO') : L('无台词', 'No VO');
+}
+
 function paintMode() {
   const isPitch = studioMode === 'pitch';
   const image = !isPitch && creationKind === 'image';
@@ -215,6 +232,8 @@ function paintMode() {
 
   const isDirectVideo = !isPitch && !image;
   if ($('kindSeg')) $('kindSeg').hidden = isPitch;
+  if ($('voToggle')) $('voToggle').hidden = image;
+  paintVoToggle();
   $('videoDuration').hidden = isPitch || image;
   if ($('imageCanvasWrap')) $('imageCanvasWrap').hidden = isDirectVideo && Boolean(parentId);
   if ($('aspectSquareOpt')) $('aspectSquareOpt').hidden = isDirectVideo;

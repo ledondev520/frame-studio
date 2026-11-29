@@ -182,8 +182,9 @@ async function _exportDirectorPitchDeckImpl() {
               img: kfSrc
             });
           }
+          const voTag = sh.audio?.mode === 'same_pass' ? 'VO:' : L('后期配音稿:', 'Post TTS:');
           const audLines = [
-            sh.audio?.vo ? `<b>VO:</b> ${_pdEsc(sh.audio.vo)}` : '',
+            sh.audio?.vo ? `<b>${voTag}</b> ${_pdEsc(sh.audio.vo)}` : '',
             sh.audio?.sfx ? `<b>SFX:</b> ${_pdEsc(sh.audio.sfx)}` : '',
             sh.audio?.bgm ? `<b>BGM:</b> ${_pdEsc(sh.audio.bgm)}` : ''
           ].filter(Boolean).join('<br>');

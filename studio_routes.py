@@ -602,7 +602,8 @@ def handle_stitch(h, d, cookie_attr, srv):
     if len(jids) < 2:
         srv.fail(400, '至少需要 2 条有效视频')
     tok_map = d.get('tokens') if isinstance(d.get('tokens'), dict) else {}
-    crossfade = bool(d.get('crossfade'))
+    crossfade = bool(d.get('crossfade')) or str(d.get('transition') or '').strip().lower() == 'crossfade'
+    smooth_audio = (not crossfade) and str(d.get('transition') or '').strip().lower() == 'smooth_audio'
     custom_title = srv.s(d.get('title'), 120)
 
     extra_hdr = None
@@ -641,7 +642,11 @@ def handle_stitch(h, d, cookie_attr, srv):
         with tempfile.NamedTemporaryFile(prefix='put-stitch-', suffix='.part', dir=media_dir, delete=False) as tf:
             tmp_out = Path(tf.name)
         try:
-            info = media_mod.stitch_lossless(clips, tmp_out, crossfade=crossfade)
+            if smooth_audio:
+                import storyboard_export as sb_exp
+                info = sb_exp.stitch_smooth_audio(clips, tmp_out)
+            else:
+                info = media_mod.stitch_lossless(clips, tmp_out, crossfade=crossfade)
         except Exception as exc:
             srv.fail(500, '拼片合成失败，请稍后重试')
         nbytes = tmp_out.stat().st_size
@@ -661,7 +666,7 @@ def handle_stitch(h, d, cookie_attr, srv):
 
     total_sec = max(1, int(round(info['duration'])))
     n_clips = len(rows)
-    mode_lbl = '无损直拼' if info['mode'] == 'stream_copy' else ('转场拼片' if crossfade else '母版拼片')
+    mode_lbl = '无损平滑拼片' if info['mode'] == 'smooth_audio_copy' else ('无损直拼' if info['mode'] == 'stream_copy' else ('转场拼片' if crossfade else '母版拼片'))
     first_brief = (rows[0].get('brief') or rows[0].get('prompt') or '拼接成片').strip()
     brief = (f'【{mode_lbl} · {n_clips}段】' + (custom_title or first_brief))[:8000]
     shots = [

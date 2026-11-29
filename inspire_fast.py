@@ -236,8 +236,8 @@ def fast_preview(d, keys, image_parts=None, *, media_bundle=None):
     return (out if (out['diagnosis'] or out['style_anchor']) else None), usage
 
 
-def _prompt_key(title, visual, lang, aspect):
-    return hashlib.sha256(f'{title.strip()}|{visual.strip()[:600]}|{lang}|{aspect}'.encode('utf-8')).hexdigest()
+def _prompt_key(title, visual, lang, aspect, include_vo=False):
+    return hashlib.sha256(f'{title.strip()}|{visual.strip()[:600]}|{lang}|{aspect}|{int(bool(include_vo))}'.encode('utf-8')).hexdigest()
 
 
 def _prune_inflight(now_m):
@@ -248,7 +248,7 @@ def _prune_inflight(now_m):
             _inflight_prompts.pop(k, None)
 
 
-def _call_expand_prompts(direction, brief, style, lang, aspect, keys, image_parts=None, *, media_bundle=None):
+def _call_expand_prompts(direction, brief, style, lang, aspect, keys, image_parts=None, *, media_bundle=None, include_vo=False):
     title = str(direction.get('title') or '').strip()[:120]
     visual = str(direction.get('visual_metaphor') or '').strip()[:1500]
     sec = 10 if direction.get('recommended_seconds') == 10 else 15
@@ -258,11 +258,16 @@ def _call_expand_prompts(direction, brief, style, lang, aspect, keys, image_part
         '参考图强一致锁定：已附带用户参考图，两条提示词必须严格还原参考图中人物的真实五官、年龄段、发型、穿着配色与核心主体细节，绝不擅自换装、改龄或替换人物特征，并在 video_prompt 开头显式写明严格保持参考图中同一人物外貌与服饰高度一致。\n'
         if has_media else ''
     )
+    vo_rule = (
+        '如有 hook_line，必须把原文用引号自然融入开场原声旁白或角色台词，注明音色与节奏，画面不加文字字幕。\n'
+        if include_vo else
+        '当前为默认无台词版：video_prompt 严禁写任何旁白朗读、口播台词或人物开口说话，明确要求无语音台词、仅保留真实物理环境拟音（Foley）与克制氛围声，画面不加文字字幕，方便后期统一配 TTS。\n'
+    )
     sys_prompt = (
         '你是顶级商业广告分镜与摄影指导。基于给定创意方向，补齐两条可直接交付生图/生片模型的专业提示词，输出严格 JSON 对象：\n'
         '1. image_prompt（单一静止决定性瞬间，120-200字）：不写时间流水账；写清主体形态姿态、材质纹理与物理状态、前中后景构图留白、光源方向/色温/阴影、景别机位与色彩控制；无乱码文字和水印。\n'
         f'2. video_prompt（{sec}秒连续概念样片，160-260字）：起幅与 image_prompt 保持同一主体、场景与光线；安排 1 个清晰稳定的物理/动作弧线，写明运镜轨迹与速度、画内真实声景与克制配乐；'
-        '如有 hook_line，必须把原文用引号自然融入开场原声旁白或角色台词，注明音色与节奏，画面不加文字字幕。\n'
+        + vo_rule
         + ref_lock +
         '安全合规：禁止使用易触发视频平台内容安全拦截的暴力/爆炸隐喻词（如炸弹、引爆、巴掌、袭击、武器、偷拍等）；涉及亲子或儿童时优先采用明亮客厅、公园或器物特写，避开床铺/床垫、光脚或密闭漆黑容器描写。\n'
         + ('Write both values in vivid, concise commercial English.' if lang == 'en' else '两条提示词均使用精炼、具象的简体中文光学与镜头语言。')
@@ -292,9 +297,9 @@ def _call_expand_prompts(direction, brief, style, lang, aspect, keys, image_part
     return {'image_prompt': img_p or visual, 'video_prompt': vid_p or visual}, usage
 
 
-def _prefetch_card_prompts(item, brief, style, lang, aspect, keys, db, vis_log, req_ip, image_parts=None, *, media_bundle=None):
+def _prefetch_card_prompts(item, brief, style, lang, aspect, keys, db, vis_log, req_ip, image_parts=None, *, media_bundle=None, include_vo=False):
     """Winner-triggered lazy Flash prompt expansion; deduped with /api/inspire/prompts."""
-    pkey, fut, now_m = _prompt_key(item.get('title') or '', item.get('visual_metaphor') or '', lang, aspect), Future(), time.monotonic()
+    pkey, fut, now_m = _prompt_key(item.get('title') or '', item.get('visual_metaphor') or '', lang, aspect, include_vo=include_vo), Future(), time.monotonic()
     with _inflight_lock:
         _prune_inflight(now_m)
         existing = _inflight_prompts.get(pkey)
@@ -303,7 +308,7 @@ def _prefetch_card_prompts(item, brief, style, lang, aspect, keys, db, vis_log, 
 
     def _run():
         try:
-            out, usage = _call_expand_prompts(item, brief, style, lang, aspect, keys, image_parts=image_parts, media_bundle=media_bundle)
+            out, usage = _call_expand_prompts(item, brief, style, lang, aspect, keys, image_parts=image_parts, media_bundle=media_bundle, include_vo=include_vo)
             if usage and db is not None:
                 try:
                     with db() as c: usage_ledger.record(c, action='inspire_prompts', visitor=vis_log, client_ip=req_ip, **usage)
@@ -324,8 +329,9 @@ def expand_prompts(d, keys, fail, data=None):
         fail(400, '缺少创意方向描述，无法生成提示词。')
     lang = 'en' if str(d.get('lang') or '').strip().lower().startswith('en') else 'zh'
     brief, style, aspect = str(d.get('brief') or '').strip()[:2000], str(d.get('style_anchor') or d.get('style') or '').strip()[:1200], str(d.get('aspect') or 'auto').strip().lower()
+    include_vo = bool(d.get('include_vo'))
 
-    pkey = _prompt_key(title, visual, lang, aspect)
+    pkey = _prompt_key(title, visual, lang, aspect, include_vo=include_vo)
     with _inflight_lock: entry = _inflight_prompts.get(pkey)
     if entry and (time.monotonic() - entry[0]) < 120:
         try:
@@ -335,7 +341,7 @@ def expand_prompts(d, keys, fail, data=None):
         except Exception: pass
 
     media_bundle = _load_media_bundle(d, data)
-    out, usage = _call_expand_prompts(direction, brief, style, lang, aspect, keys, media_bundle=media_bundle)
+    out, usage = _call_expand_prompts(direction, brief, style, lang, aspect, keys, media_bundle=media_bundle, include_vo=include_vo)
     if not out: fail(503, '提示词补全服务暂时繁忙，请重试。')
     return out, usage
 
@@ -744,7 +750,7 @@ def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, 
                         try:
                             with db() as c: total_cost[0] += usage_ledger.record(c, action='inspire', visitor=vis_log, client_ip=req_ip, **u_dict)
                         except Exception: pass
-                    pfut = _prefetch_card_prompts(snap, brief, cur_style, lang, req_aspect, keys, db, vis_log, req_ip, media_bundle=media_bundle)
+                    pfut = _prefetch_card_prompts(snap, brief, cur_style, lang, req_aspect, keys, db, vis_log, req_ip, media_bundle=media_bundle, include_vo=bool(d.get('include_vo')))
                     with state_lock: prompt_futs[idx] = pfut
 
                 if is_winner_3:

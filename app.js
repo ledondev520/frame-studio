@@ -353,7 +353,7 @@ $('submit').onclick = async () => {
       engine: activeEngine(),
       aspect: creationKind === 'image' ? imageAspect : (imageAspect === 'square' ? 'auto' : imageAspect),
       precision: modelMode,
-      ...(creationKind === 'image' ? {} : { quality: videoQuality }),
+      ...(creationKind === 'image' ? {} : { quality: videoQuality, include_vo: Boolean(includeVo) }),
       ...refPayload,
       seconds: creationKind === 'image' ? 0 : snapDuration(duration),
       parent: parentId,
@@ -388,6 +388,16 @@ $('submit').onclick = async () => {
 async function boot() {
   applyTheme(theme, false);
   applyStaticI18n();
+  if ($('voToggle')) {
+    $('voToggle').onclick = () => {
+      includeVo = !includeVo;
+      localWrite('include-vo', includeVo ? '1' : '0');
+      const t = currentTopic();
+      if (t) t.includeVo = includeVo;
+      paintVoToggle();
+      changed();
+    };
+  }
   if (typeof initJobSearch === 'function') initJobSearch();
   if (typeof initBatchSelect === 'function') initBatchSelect();
   const prefs = readPrefs();

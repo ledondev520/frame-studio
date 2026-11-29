@@ -306,6 +306,7 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
                 'title': str(direction.get('title') or '').strip()[:80],
                 'template': planned['template'],
                 'aspect': aspect,
+                'include_vo': bool(planned.get('include_vo', False)),
                 'director_statement': planned['director_statement'],
                 'shots': planned['shots'],
             }
@@ -358,7 +359,8 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
         lang = 'en' if str(d.get('lang') or '').lower().startswith('en') else 'zh'
         bible = pc.normalize_bible(d.get('bible')) if isinstance(d.get('bible'), dict) else None
         has_refs = bool(d.get('has_refs'))
-        shots = [sb._normalize_shot(sh, i, bible or {}, has_refs=has_refs, lang=lang, existing_id=sh.get('id') if isinstance(sh, dict) else None) for i, sh in enumerate(raw_shots)]
+        inc_vo_arg = bool(d.get('include_vo')) if 'include_vo' in d else None
+        shots = [sb._normalize_shot(sh, i, bible or {}, has_refs=has_refs, lang=lang, existing_id=sh.get('id') if isinstance(sh, dict) else None, include_vo=inc_vo_arg) for i, sh in enumerate(raw_shots)]
         tpl = str(d.get('template') or '30s_tvc')
         if tpl not in pc.COMMERCIAL_TEMPLATES:
             tpl = '30s_tvc'
@@ -367,6 +369,7 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
             'title': srv.s(d.get('title'), 80),
             'template': tpl,
             'aspect': aspect,
+            'include_vo': bool(inc_vo_arg) if inc_vo_arg is not None else any((s.get('audio') or {}).get('mode') == 'same_pass' for s in shots),
             'director_statement': srv.s(d.get('director_statement'), 600),
             'shots': shots,
         }

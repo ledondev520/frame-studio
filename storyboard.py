@@ -168,6 +168,10 @@ def polish_expanded_prompts(out, d):
         out['image_prompt'] = ip[:3000]
     if out.get('video_prompt'):
         vp = pc.strip_plastic(out['video_prompt'])
+        if not bool(d.get('include_vo')):
+            no_vo = 'No spoken voiceover or dialogue; keep only natural physical Foley and ambient sound.' if lang == 'en' else '无语音旁白与人物对白，仅保留真实物理环境拟音与自然氛围声。'
+            if 'no spoken' not in vp.lower() and '无语音' not in vp:
+                vp = (vp + ' ' + no_vo).strip()
         if 'no on-screen' not in vp.lower() and '不叠加' not in vp and '无字幕' not in vp:
             guard = 'Clean frame without text overlays or subtitles.' if lang == 'en' else '画面保持纯净无字幕文字水印。'
             vp = (vp + ' ' + guard).strip()
@@ -387,7 +391,7 @@ def extract_bible(d, keys, data_dir, fail):
     return {'bible': bible, 'style_anchor': pc.derive_style_anchor(bible), 'usage': usage}
 
 
-def _normalize_shot(raw, idx, bible, has_refs=False, lang='zh', existing_id=None):
+def _normalize_shot(raw, idx, bible, has_refs=False, lang='zh', existing_id=None, include_vo=None):
     sh = raw if isinstance(raw, dict) else {}
     sid = str(existing_id or sh.get('id') or f'SHOT-{idx + 1:03d}').strip()[:24]
     if not re.fullmatch(r'[A-Za-z0-9_-]{3,24}', sid):
@@ -412,8 +416,15 @@ def _normalize_shot(raw, idx, bible, has_refs=False, lang='zh', existing_id=None
         return fallback
 
     aud_raw = sh.get('audio') if isinstance(sh.get('audio'), dict) else {}
+    raw_mode = str(aud_raw.get('mode') or '').strip().lower()
+    if include_vo is not None:
+        eff_mode = 'same_pass' if include_vo else 'separate'
+    elif raw_mode in ('same_pass', 'separate'):
+        eff_mode = raw_mode
+    else:
+        eff_mode = 'separate'
     aud = {
-        'mode': 'separate' if str(aud_raw.get('mode') or '').lower() == 'separate' else 'same_pass',
+        'mode': eff_mode,
         'vo': str(aud_raw.get('vo') or '').strip()[:260],
         'sfx': str(aud_raw.get('sfx') or '').strip()[:240],
         'bgm': str(aud_raw.get('bgm') or '').strip()[:200],
@@ -462,6 +473,7 @@ def plan_storyboard(d, keys, data_dir, fail, on_event=None):
     if not brief:
         fail(400, '缺少创意方向或需求内容')
     lang = 'en' if str(d.get('lang') or '').strip().lower().startswith('en') else 'zh'
+    include_vo = bool(d.get('include_vo'))
     req_sec = int(d.get('total_seconds') or 0)
     req_tpl = str(d.get('template') or 'auto').strip().lower()
     style = str(d.get('style') or '').strip()[:1200]
@@ -482,8 +494,9 @@ def plan_storyboard(d, keys, data_dir, fail, on_event=None):
         '1. 每镜时长 3-10 秒（总和贴近目标总长），严格遵守【1 镜 = 1 核心微动作 + 1 个清晰主运镜】，严禁堆砌冲突运镜。\n'
         '2. 相邻切镜遵守 30 度法则与轴线连贯（景别或角度明显拉开），明确 transition_out 转场动机。\n'
         '3. 末镜必须是清晰 Packshot 产品落版（>=3 秒），留出品牌与文字负空间。\n'
-        '4. 每镜 VO 旁白字数严格 <= 镜长×3.8 字，留出 15% 呼吸气口；同时给出具体物理 Foley 音效(sfx)与配乐提示(bgm)。\n'
-        '5. gen_mode 自动择优：常规镜头用 first_frame（先锁首帧静帧并行出片）；仅在需要精确起止形态变化/转场咬合的 1-2 个关键镜用 first_last 并同时写 end_keyframe_prompt；纯多图元素直出用 ref_multi。\n'
+        '4. 每镜 VO 旁白字数严格 <= 镜长×3.8 字，留出 15% 呼吸气口；同时给出具体物理 Foley 音效(sfx)与配乐提示(bgm)。'
+        + (' 当前为【带台词版】，audio.mode 设为 same_pass。\n' if include_vo else ' 当前为【无台词版（默认）】：视频生成画面严禁念旁白/对白（audio.mode 固定为 separate），audio.vo 仅留简短后期配音参考稿，sfx 与 bgm 必须给出连贯、克制的真实物理拟音与氛围底噪。\n')
+        + '5. gen_mode 自动择优：常规镜头用 first_frame（先锁首帧静帧并行出片）；仅在需要精确起止形态变化/转场咬合的 1-2 个关键镜用 first_last 并同时写 end_keyframe_prompt；纯多图元素直出用 ref_multi。\n'
         '6. keyframe_prompt 描述决定性静帧画面（主体/材质/前景中景后景/光位），motion_prompt 只写物理动作变化与运镜，禁用 AI 塑料词、敏感暴力隐喻，严禁写“瓶身丝印XX字样/哑光极简文字/细小说明文字”等元排版描述，除明确品牌名外包装保持洁净无字。\n'
         f'可选枚举严格限定：\n'
         f'- shot_size: {", ".join(pc.SHOT_SIZES.keys())}\n'
@@ -564,7 +577,7 @@ def plan_storyboard(d, keys, data_dir, fail, on_event=None):
                 on_event({'type': 'statement', 'director_statement': stmt, 'template': tpl_key})
             while emitted_n[0] < len(raw_shots) and emitted_n[0] < MAX_SHOTS:
                 idx = emitted_n[0]
-                norm = _normalize_shot(raw_shots[idx], idx, bible, has_refs=bool(refs_list), lang=lang)
+                norm = _normalize_shot(raw_shots[idx], idx, bible, has_refs=bool(refs_list), lang=lang, include_vo=include_vo)
                 emitted_n[0] += 1
                 on_event({'type': 'shot', 'index': idx, 'shot': norm, 'template': tpl_key})
         parsed, usage = _gemini_stream_plan(keys, body, model='gemini-4-neon', thinking='MEDIUM', on_partial=_on_raw_partial, timeout=55)
@@ -574,12 +587,13 @@ def plan_storyboard(d, keys, data_dir, fail, on_event=None):
         fail(502, 'AI 分镜拆解失败，请重试')
 
     shots = [
-        _normalize_shot(raw, i, bible, has_refs=bool(refs_list), lang=lang)
+        _normalize_shot(raw, i, bible, has_refs=bool(refs_list), lang=lang, include_vo=include_vo)
         for i, raw in enumerate(parsed['shots'][:MAX_SHOTS])
     ]
     lint = pc.lint_storyboard(shots, bible, template=tpl_key)
     return {
         'template': tpl_key,
+        'include_vo': include_vo,
         'director_statement': str(parsed.get('director_statement') or '').strip()[:600],
         'shots': shots,
         'total_seconds': sum(s['seconds'] for s in shots),
@@ -695,6 +709,7 @@ def _load_sb_bundle(c, row, bible=None):
         'topic_id': row['topic_id'],
         'direction_id': row['direction_id'],
         'template': tpl,
+        'include_vo': bool(data.get('include_vo', any((s.get('audio') or {}).get('mode') == 'same_pass' for s in enriched))),
         'total_seconds': sum(int(x.get('seconds') or 0) for x in enriched),
         'aspect': row['aspect'] or data.get('aspect') or '16:9',
         'title': data.get('title') or '',

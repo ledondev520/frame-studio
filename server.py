@@ -809,8 +809,8 @@ class Handler(BaseHTTPRequestHandler):
      if not brief:brief=custom_shots[0]['prompt'][:200]
     else:
      sec=0 if kind=='image' else d.get('seconds')
-    raw_am='original' if kind=='image' else d.get('audio_mode');raw_q='standard' if kind=='image' else d.get('quality')
-    if raw_am is not None and raw_am not in ('auto','original','continuous'):fail(400,'无效的声音设置')
+    raw_am='original' if kind=='image' else (d.get('audio_mode') or ('no_vo' if d.get('include_vo') is False else None));raw_q='standard' if kind=='image' else d.get('quality')
+    if raw_am is not None and raw_am not in ('auto','original','continuous','no_vo'):fail(400,'无效的声音设置')
     if raw_q is not None and raw_q not in ('auto','standard','fast','hd','hd_fast'):fail(400,'无效生成模式')
     explicit_q=None if raw_q in (None,'auto') else raw_q
     if not brief or type(sec) is not int or not (sec==0 if kind=='image' else (3<=sec<=120 if custom_shots else sec in director.ALLOWED_SECONDS)) or not re.fullmatch(r'[a-zA-Z0-9-]{16,100}',req):fail(400,'请输入创意，并选择 10 至 120 秒（5 秒一档）。')

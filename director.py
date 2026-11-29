@@ -419,6 +419,8 @@ def plan(d, keys, fail, emit=None, data=None):
         payload['画幅要求']='用户未强制指定画幅，请由导演根据题材与观看场景判定横屏（landscape，16:9）或竖屏（portrait，9:16），并在第二项末尾附加 |landscape 或 |portrait（如 hd|tea-pour|portrait）：适合手机竖屏刷看/单人特写/小红书抖音短片选 portrait，适合横向宽银幕叙事/空间纵深/多主体调度选 landscape。'
     else:
         payload['画幅要求']='用户指定 16:9 横屏，请按宽画幅横向构图与运镜调度设计分镜。'
+    if d.get('audio_mode')=='no_vo':
+        payload['声音要求']='【无台词版（严格执行）】严禁在视频中生成旁白朗读、口播台词或人物开口对白（人物保持闭口）；仅保留真实物理环境拟音（Foley）与克制自然氛围声，便于后期统一配 TTS。'
     if d.get('avoid'):
         payload['同创意焕新要求']='用户点击重试希望用同一核心创意生成全新一版。请在忠实保留用户主体与核心设定前提下，更换全新的构图视角、运镜切入点、场景调度与提示词细节，避免复刻此前版本。'
         payload['此前已生成版本摘要']=d['avoid']

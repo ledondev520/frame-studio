@@ -200,3 +200,54 @@ def run_media_qc(media_path):
         return {'checked': False, 'passed': True, 'reason': str(exc)[:120], 'warnings': [], 'metrics': metrics}
 
     return {'checked': True, 'passed': not warnings, 'warnings': warnings, 'metrics': metrics}
+
+
+def stitch_smooth_audio(clips, dest):
+    """Bit-exact lossless video copy (-c:v copy) with 60ms audio micro-fades & -1dB peak limiter across cut seams."""
+    import media as media_mod
+
+    sigs = [media_mod._stream_sig(p) for p in clips]
+    same_v = len(clips) >= 2 and all(s['v'] == sigs[0]['v'] for s in sigs[1:]) and sigs[0]['w'] > 0
+    if not same_v or not shutil.which('ffmpeg'):
+        return media_mod.stitch_lossless(clips, dest, crossfade=False)
+
+    lst = Path(dest).with_suffix('.vconcat.txt')
+    try:
+        lst.write_text(''.join("file '" + str(Path(p).resolve()).replace("'", "'\\''") + "'\n" for p in clips), encoding='utf-8')
+        cmd = ['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', str(lst)]
+        for p in clips:
+            cmd += ['-i', str(p)]
+        fparts = []
+        extra = 1 + len(clips)
+        a_labels = []
+        fade_s = 0.06
+        for i, s in enumerate(sigs):
+            vdur = max(0.25, float(s['dur'] or 0.25))
+            if s['a'] is None:
+                cmd += ['-f', 'lavfi', '-t', f'{vdur:.3f}', '-i', 'anullsrc=r=48000:cl=stereo']
+                asrc = extra
+                extra += 1
+            else:
+                asrc = 1 + i
+            fd = min(fade_s, vdur * 0.25)
+            fout_st = max(0.0, vdur - fd)
+            fparts.append(
+                f'[{asrc}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,'
+                f'atrim=end={vdur:.5f},afade=t=in:d={fd:.3f},afade=t=out:st={fout_st:.5f}:d={fd:.3f}[a{i}]'
+            )
+            a_labels.append(f'[a{i}]')
+        fparts.append(f'{"".join(a_labels)}concat=n={len(clips)}:v=0:a=1,alimiter=limit=0.89:attack=5:release=50[aout]')
+        cmd += [
+            '-filter_complex', ';'.join(fparts),
+            '-map', '0:v:0', '-map', '[aout]',
+            '-c:v', 'copy', '-c:a', 'aac', '-b:a', '256k',
+            '-movflags', '+faststart', '-f', 'mp4', str(dest),
+        ]
+        r = subprocess.run(cmd, capture_output=True, timeout=120)
+        if r.returncode == 0 and Path(dest).is_file() and Path(dest).stat().st_size > 1024:
+            with Path(dest).open('rb') as f:
+                if media_mod.video_file(f, Path(dest).stat().st_size):
+                    return {'mode': 'smooth_audio_copy', 'duration': round(sum(s['dur'] for s in sigs), 2), 'w': sigs[0]['w'], 'h': sigs[0]['h']}
+    finally:
+        lst.unlink(missing_ok=True)
+    return media_mod.stitch_lossless(clips, dest, crossfade=False)

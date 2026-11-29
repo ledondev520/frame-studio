@@ -251,7 +251,7 @@ async function consumeInspireStream(payload, onEvent, outerSignal = null) {
         'Content-Type': 'application/json',
         'Accept': 'application/x-ndjson'
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify({ include_vo: Boolean(typeof includeVo !== 'undefined' && includeVo), ...payload })
     });
     resetStall();
     const ctype = (res.headers.get('Content-Type') || '').toLowerCase();
@@ -641,7 +641,7 @@ function ensureDirectionPrompts(dir, topic = currentTopic()) {
         brief: topic?.brief || '',
         style_anchor: ($('styleAnchorInput')?.value || topic?.styleAnchor || '').trim(),
         ...(topic?.bible ? { bible: topic.bible } : {}),
-        lang,
+        lang, include_vo: Boolean(topic?.includeVo ?? (typeof includeVo !== 'undefined' && includeVo)),
         aspect: imageAspect,
         refs: (topic?.refs || []).map(r => r.id).filter(Boolean).slice(0, 4),
         direction: {
