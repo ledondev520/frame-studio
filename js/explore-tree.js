@@ -21,7 +21,7 @@ function loadStoryboardLazy() {
     if (!cssDone) {
       const l = document.createElement('link');
       l.rel = 'stylesheet';
-      l.href = 'css/storyboard.css?v=clean79';
+      l.href = 'css/storyboard.css?v=clean79b';
       l.onload = l.onerror = () => { cssDone = true; check(); };
       document.head.append(l);
     }

@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const SHELL_CACHE = 'feimu-shell-clean79';
+const SHELL_CACHE = 'feimu-shell-clean79b';
 const THUMB_CACHE = 'feimu-thumb-v3';
 const THUMB_MAX = 120;
 
@@ -45,7 +45,7 @@ async function prewarmShell() {
     urls.add(new URL('js/explore-sheet.js?v=clean79', href).href);
     urls.add(new URL('css/sheet.css?v=clean79', href).href);
     urls.add(new URL('js/storyboard-lazy.js?v=clean79', href).href);
-    urls.add(new URL('css/storyboard.css?v=clean79', href).href);
+    urls.add(new URL('css/storyboard.css?v=clean79b', href).href);
     urls.add(new URL('js/pitch-deck-lazy.js?v=clean79', href).href);
     await Promise.all([...urls].map(async u => {
       try {
