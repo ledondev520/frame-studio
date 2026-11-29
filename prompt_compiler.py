@@ -168,13 +168,23 @@ _RAW_OPTIC_NUM_RE = re.compile(
     re.I,
 )
 
+# Meta-typography prose that image models literally print onto bottles/packaging if left in prompts.
+_META_TYPO_RE = re.compile(
+    r'(?:瓶身|罐身|盒身|包装|正面|侧面|标签)?(?:丝印|印有|压印|烫金|镭雕)?[^，。.;；“”"「」『』]{0,16}'
+    r'(?:极细|极简|哑光|米白|细小|微缩)[^，。.;；“”"「」『』]{0,10}(?:字样|文字|小字|标识文字|说明文字)'
+    r'|(?:瓶身|罐身|盒身|包装)?(?:丝印|印有|压印)[^，。.;；“”"「」『』]{1,14}(?:字样|小字|说明文字)'
+    r'|\b(?:tiny|minimalist|micro|subtle|matte)\s+(?:specification|ingredient|typography|lettering|placeholder)\s+(?:text|wording|copy)\b',
+    re.I,
+)
+
 
 def strip_plastic(text):
-    """Remove AI plastic buzzwords and tidy stray punctuation."""
+    """Remove AI plastic buzzwords, packaging meta-typography prose, and tidy stray punctuation."""
     s = str(text or '').strip()
     if not s:
         return ''
     s = _PLASTIC_RE.sub('', s)
+    s = _META_TYPO_RE.sub('', s)
     s = re.sub(r'[,，、;；]{2,}', '，', s)
     s = re.sub(r'\s{2,}', ' ', s)
     return s.strip(' ,，;；')
@@ -363,7 +373,7 @@ def compile_image_prompt(shot, bible=None, has_refs=False, end_frame=False, engi
     rules = str(sh.get('rules') or b.get('rules') or '').strip()
     if rules:
         parts.append(rules)
-    parts.append('Clean cinematic still frame without watermarks or unintended UI text.')
+    parts.append('Clean cinematic still frame without watermarks, UI overlays, or gibberish placeholder label text.')
 
     compiled = ' '.join(p.strip() for p in parts if p and p.strip())
     # For Nano Banana / Gemini Image, strip bare ISO/aperture numbers while preserving optical semantics.

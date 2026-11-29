@@ -295,6 +295,10 @@ html[data-theme="dark"] .sbLintBar.isWarn { color: #fbbf24; }
   color: var(--muted);
   padding: 18px 10px;
 }
+.sbSlotEmpty.isFail {
+  color: #b42318;
+  font-weight: 500;
+}
 .sbHudLine {
   font: 11.5px/1.4 var(--mono);
   color: var(--dim);

@@ -21,13 +21,13 @@ function loadStoryboardLazy() {
     if (!cssDone) {
       const l = document.createElement('link');
       l.rel = 'stylesheet';
-      l.href = 'css/storyboard.css?v=clean79b';
+      l.href = 'css/storyboard.css?v=clean79c';
       l.onload = l.onerror = () => { cssDone = true; check(); };
       document.head.append(l);
     }
     if (!jsDone) {
       const s = document.createElement('script');
-      s.src = 'js/storyboard-lazy.js?v=clean79';
+      s.src = 'js/storyboard-lazy.js?v=clean79c';
       s.async = true;
       s.onload = () => { jsDone = true; check(); };
       s.onerror = () => { _storyboardLazyPromise = null; reject(new Error('Failed to load storyboard chunk')); };

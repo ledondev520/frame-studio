@@ -201,6 +201,7 @@ def extract_bible(d, keys, data_dir, fail):
         '你是顶级商业广告制作房的美术指导与摄影指导（DP）。\n'
         '基于客户 Brief、已有基调与上传的参考图，提炼一份精炼、可直接驱动多镜头连戏的【视觉与连贯性圣经（Visual Bible）】。\n'
         '严禁使用空洞 AI 塑料词（如 hyperrealistic/8K/电影感大片/极致高清）；必须给出物理可执行的光位、光比、材质、60-30-10 三枚精准十六进制色值与商业底线规则。\n'
+        '严禁在 product_block 中用描述性词写字体/排版样式（如“瓶身丝印极细字样”“印有哑光小字”“微缩说明文字”），否则生图模型会把描述词直接印在包装上；除 Brief 明确给出的品牌名外，包装一律写为洁净素面材质与几何结构。\n'
         '如有参考图，逐一按序识别每张图的角色（product/identity/location/plate/prop/frame/look）与不可变物理事实。\n'
         '只输出严格 JSON 对象。'
         + (' Write all descriptive strings in concise commercial English.' if lang == 'en' else ' 除十六进制色值与角色枚举外全部使用简洁简体中文。')
@@ -353,7 +354,7 @@ def plan_storyboard(d, keys, data_dir, fail):
         '3. 末镜必须是清晰 Packshot 产品落版（>=3 秒），留出品牌与文字负空间。\n'
         '4. 每镜 VO 旁白字数严格 <= 镜长×3.8 字，留出 15% 呼吸气口；同时给出具体物理 Foley 音效(sfx)与配乐提示(bgm)。\n'
         '5. gen_mode 自动择优：常规镜头用 first_frame（先锁首帧静帧并行出片）；仅在需要精确起止形态变化/转场咬合的 1-2 个关键镜用 first_last 并同时写 end_keyframe_prompt；纯多图元素直出用 ref_multi。\n'
-        '6. keyframe_prompt 描述决定性静帧画面（主体/材质/前景中景后景/光位），motion_prompt 只写物理动作变化与运镜，禁用 AI 塑料词与敏感暴力隐喻。\n'
+        '6. keyframe_prompt 描述决定性静帧画面（主体/材质/前景中景后景/光位），motion_prompt 只写物理动作变化与运镜，禁用 AI 塑料词、敏感暴力隐喻，严禁写“瓶身丝印XX字样/哑光极简文字/细小说明文字”等元排版描述，除明确品牌名外包装保持洁净无字。\n'
         f'可选枚举严格限定：\n'
         f'- shot_size: {", ".join(pc.SHOT_SIZES.keys())}\n'
         f'- angle: {", ".join(pc.CAMERA_ANGLES.keys())}\n'
@@ -561,23 +562,37 @@ def _load_sb_bundle(c, row, bible=None):
     }
 
 
-def _plan_auto_produce(sb, stage, topic_refs, aspect, engine, lang):
-    """Build autonomous batch dispatch tasks for missing/stale keyframes or videos."""
+def _plan_auto_produce(sb, stage, topic_refs, aspect, engine, lang, job_states=None):
+    """Build autonomous batch dispatch tasks for missing/stale/failed keyframes or videos."""
     tasks = []
     ready_n = 0
     stale_n = 0
+    failed_n = 0
+    jstates = job_states if isinstance(job_states, dict) else {}
+
+    def _is_failed(jid):
+        return bool(jid) and jstates.get(jid) in ('failed', 'cancelled')
+
     for sh in sb.get('shots') or []:
         sid = sh['id']
         s_frames = sh.get('frames') or []
         af = next((x for x in s_frames if x['role'] == 'first' and x['active']), None)
         al = next((x for x in s_frames if x['role'] == 'last' and x['active']), None)
         if stage == 'keyframes':
-            need_first = (not af) or bool(sh.get('first_stale'))
-            need_last = sh.get('gen_mode') == 'first_last' and bool(sh.get('end_keyframe_prompt')) and ((not al) or bool(sh.get('last_stale')))
+            f_fail = bool(af) and not af.get('ref_id') and _is_failed(af.get('job_id'))
+            l_fail = bool(al) and not al.get('ref_id') and _is_failed(al.get('job_id'))
+            need_first = (not af) or bool(sh.get('first_stale')) or f_fail
+            need_last = sh.get('gen_mode') == 'first_last' and bool(sh.get('end_keyframe_prompt')) and (
+                (not al) or bool(sh.get('last_stale')) or l_fail
+            )
             if not need_first and not need_last:
                 ready_n += 1
             if sh.get('first_stale') or sh.get('last_stale'):
                 stale_n += 1
+            if f_fail:
+                failed_n += 1
+            if l_fail and sh.get('gen_mode') == 'first_last':
+                failed_n += 1
             if need_first:
                 tasks.append({
                     'shot_id': sid,
@@ -601,12 +616,16 @@ def _plan_auto_produce(sb, stage, topic_refs, aspect, engine, lang):
                     'slug': f'{sid.lower()}-end',
                 })
         else:
-            has_vid = bool(sh.get('video_job_id')) and not bool(sh.get('video_stale'))
+            vjid = sh.get('video_job_id')
+            v_fail = _is_failed(vjid)
+            has_vid = bool(vjid) and not bool(sh.get('video_stale')) and not v_fail
             if has_vid:
                 ready_n += 1
                 continue
             if sh.get('video_stale'):
                 stale_n += 1
+            if v_fail:
+                failed_n += 1
             f_ref = (af or {}).get('ref_id') or ''
             l_ref = (al or {}).get('ref_id') or ''
             sec = int(sh.get('seconds') or 5)
@@ -639,6 +658,7 @@ def _plan_auto_produce(sb, stage, topic_refs, aspect, engine, lang):
         'ready_count': ready_n,
         'pending_count': len(tasks),
         'stale_count': stale_n,
+        'failed_count': failed_n,
         'estimated_credits': est_credits,
         'tasks': tasks,
     }

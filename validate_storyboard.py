@@ -30,6 +30,14 @@ def test_prompt_compiler():
     assert '极致高清' not in clean and '磨皮质感' not in clean, clean
     assert 'warm window light' in clean, clean
 
+    # 1b. Meta-typography prose sanitizer (prevents printing prompt prose onto bottles, preserves quoted brand)
+    typo_dirty = '方形磨砂琥珀色玻璃瓶，瓶身丝印极细极简哑光米白字样，拉丝黄铜旋盖'
+    typo_clean = pc.strip_plastic(typo_dirty)
+    assert '字样' not in typo_clean and '丝印' not in typo_clean, typo_clean
+    assert '拉丝黄铜旋盖' in typo_clean and '方形磨砂琥珀色玻璃瓶' in typo_clean, typo_clean
+    quoted_ok = pc.strip_plastic('方形磨砂瓶正面印有“冷萃乌龙”品牌字，黄铜盖')
+    assert '“冷萃乌龙”' in quoted_ok, quoted_ok
+
     # 2. Bible normalization + deterministic SHA-256 hash
     b1 = pc.normalize_bible({
         'one_liner': 'Matte brass perfume in chiaroscuro light',
@@ -363,6 +371,51 @@ def test_http_and_sqlite_flow():
                 assert st == 200 and json.loads(raw)['shot']['title'] == 'Revised Brighter Rim', (st, raw)
             finally:
                 inspire_fast._call_fast_json = orig_call
+
+            # 12. Failed/cancelled video & keyframe jobs are automatically retried by auto-produce while done shots stay skipped
+            with server.db() as c:
+                # Save dir-retry-01 with SHOT-001 pointing to a failed job and SHOT-002 pointing to a done job
+                v_hash = server.digest(cookie.split('=', 1)[1])
+                c.execute(
+                    "INSERT INTO jobs(id,visitor,state,prompt,shots,seconds,created,updated,renderer) VALUES(?,?,?,?,?,?,?,?,?)",
+                    ('job-fail-01', v_hash, 'failed', 'p1', '[]', 4, server.now(), server.now(), 'flow'),
+                )
+                c.execute(
+                    "INSERT INTO jobs(id,visitor,state,prompt,shots,seconds,created,updated,renderer) VALUES(?,?,?,?,?,?,?,?,?)",
+                    ('job-done-02', v_hash, 'done', 'p2', '[]', 5, server.now(), server.now(), 'flow'),
+                )
+                c.execute(
+                    "INSERT INTO jobs(id,visitor,state,prompt,shots,seconds,created,updated,renderer) VALUES(?,?,?,?,?,?,?,?,?)",
+                    ('job-kf-fail', v_hash, 'failed', 'kf', '[]', 0, server.now(), server.now(), 'flow'),
+                )
+            st, raw, _ = req('POST', '/api/storyboard/save', {
+                'topic_id': 'topic-test-01', 'direction_id': 'dir-retry-01', 'title': 'Retry Check',
+                'template': '15s_hook', 'aspect': '9:16', 'bible': bible,
+                'shots': [
+                    {**shots_in[0], 'video_job_id': 'job-fail-01'},
+                    {**shots_in[1], 'video_job_id': 'job-done-02'},
+                ],
+            }, cookie=cookie)
+            assert st == 200, (st, raw)
+            sb_retry = json.loads(raw)['storyboard']
+            # Bind failed keyframe job (without ref_id) onto SHOT-001 first frame
+            st, raw, _ = req('POST', '/api/storyboard/frame', {
+                'direction_id': 'dir-retry-01', 'shot_id': 'SHOT-001', 'role': 'first',
+                'job_id': 'job-kf-fail', 'input_hash': sb_retry['shots'][0]['input_hash'],
+            }, cookie=cookie)
+            assert st == 200, (st, raw)
+            st, raw, _ = req('POST', '/api/storyboard/auto-produce', {
+                'direction_id': 'dir-retry-01', 'stage': 'keyframes', 'aspect': '9:16', 'engine': 'flow',
+            }, cookie=cookie)
+            kf_plan = json.loads(raw)
+            assert st == 200 and kf_plan['failed_count'] == 1, kf_plan
+            assert any(t['shot_id'] == 'SHOT-001' and t['frame_role'] == 'first' for t in kf_plan['tasks']), kf_plan
+            st, raw, _ = req('POST', '/api/storyboard/auto-produce', {
+                'direction_id': 'dir-retry-01', 'stage': 'videos', 'aspect': '9:16', 'engine': 'flow',
+            }, cookie=cookie)
+            v_plan = json.loads(raw)
+            assert st == 200 and v_plan['failed_count'] == 1 and v_plan['ready_count'] == 1, v_plan
+            assert [t['shot_id'] for t in v_plan['tasks']] == ['SHOT-001'], v_plan
         finally:
             httpd.shutdown()
             httpd.server_close()

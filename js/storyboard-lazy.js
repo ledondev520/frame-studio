@@ -206,25 +206,14 @@ async function _generateShotFrame(shot, role = 'first') {
   try {
     const refs = _sbRefIds().slice(0, 4);
     const r = await api('create', {
-      prompt,
-      kind: 'image',
-      direct: true,
-      engine: imageEngine,
-      aspect: _sbAspect(),
-      seconds: 0,
-      slug: `${shot.id.toLowerCase()}-${role}`,
-      ...(refs.length ? { refs } : {}),
-      request_id: crypto.randomUUID()
+      prompt, kind: 'image', direct: true, engine: imageEngine, aspect: _sbAspect(), seconds: 0,
+      slug: `${shot.id.toLowerCase()}-${role}`, ...(refs.length ? { refs } : {}), request_id: crypto.randomUUID()
     });
     _cacheOneJob(r.job);
     watchJob(r.job);
     const fr = await api('storyboard/frame', {
-      direction_id: dir.id,
-      shot_id: shot.id,
-      role,
-      job_id: r.job.id,
-      input_hash: shot.input_hash || '',
-      compiled_prompt: prompt
+      direction_id: dir.id, shot_id: shot.id, role, job_id: r.job.id,
+      input_hash: shot.input_hash || '', compiled_prompt: prompt
     });
     if (fr?.storyboard) {
       _ingestSbJobs(fr);
@@ -350,17 +339,17 @@ async function _runAutoProduce(stage) {
     for (const t of tasks) {
       const sh = (sbState.sb?.shots || []).find(s => s.id === t.shot_id);
       if (!sh) continue;
-      if (stage === 'keyframes') {
-        await _generateShotFrame(sh, t.frame_role || 'first');
-      } else {
-        await _generateShotVideo(sh);
-      }
+      if (stage === 'videos' && launched > 0) await new Promise(r => setTimeout(r, 1200));
+      if (stage === 'keyframes') await _generateShotFrame(sh, t.frame_role || 'first');
+      else await _generateShotVideo(sh);
       launched++;
     }
+    const retried = Number(plan?.failed_count || 0);
+    const tail = retried > 0 ? L(`（含 ${retried} 项失败自动补拍）`, ` (incl. ${retried} auto-retried)`) : '';
     showFormMsg(
       stage === 'keyframes'
-        ? L(`已并行提交 ${launched} 张关键帧静帧。`, `Submitted ${launched} keyframe stills in parallel.`)
-        : L(`已提交 ${launched} 镜视频渲染（含自动首尾帧桥接）。`, `Submitted ${launched} shot video renders.`),
+        ? L(`已并行提交 ${launched} 张关键帧静帧${tail}。`, `Submitted ${launched} keyframes${tail}.`)
+        : L(`已提交 ${launched} 镜视频渲染${tail}。`, `Submitted ${launched} shot videos${tail}.`),
       4500
     );
     await refresh();
@@ -496,16 +485,13 @@ function _renderFrameSlot(shot, role, label) {
   } else if (job && isActiveState(job.state)) {
     slot.append(tx('span', L('生成中…', 'Rendering…'), 'sbSlotEmpty'));
   } else {
-    const empty = tx('span', '', 'sbSlotEmpty');
-    empty.append(svgIcon('image', 14), tx('span', L('点击生成', 'Generate')));
+    const failed = job && (job.state === 'failed' || job.state === 'cancelled');
+    const empty = tx('span', '', 'sbSlotEmpty' + (failed ? ' isFail' : ''));
+    empty.append(svgIcon(failed ? 'alert' : 'image', 14), tx('span', failed ? L('失败 · 点重绘', 'Failed · Retry') : L('点击生成', 'Generate')));
     slot.append(empty);
     slot.onclick = async () => {
-      try {
-        await _generateShotFrame(shot, role);
-        _renderStoryboardDrawer();
-      } catch (e) {
-        showFormMsg(formatUserError(e, '关键帧提交失败', 'Keyframe failed'), 4000);
-      }
+      try { await _generateShotFrame(shot, role); _renderStoryboardDrawer(); }
+      catch (e) { showFormMsg(formatUserError(e, '关键帧提交失败', 'Keyframe failed'), 4000); }
     };
   }
   return slot;
@@ -575,11 +561,17 @@ function _renderShotCard(shot, idx) {
       const v = document.createElement('video');
       v.src = mediaUrl(vj);
       v.poster = thumbUrl(vj, 'sm');
-      v.muted = true;
-      v.playsInline = true;
-      v.preload = 'metadata';
+      v.muted = true; v.playsInline = true; v.preload = 'metadata';
       vSlot.append(v);
       vSlot.onclick = () => { if (typeof openPreview === 'function') openPreview(vj); };
+    } else if (vj && (vj.state === 'failed' || vj.state === 'cancelled')) {
+      const failEl = tx('span', '', 'sbSlotEmpty isFail');
+      failEl.append(svgIcon('alert', 14), tx('span', L('渲染失败 · 点补拍', 'Failed · Retry')));
+      vSlot.append(failEl);
+      vSlot.onclick = async () => {
+        try { await _generateShotVideo(shot); _renderStoryboardDrawer(); }
+        catch (e) { showFormMsg(formatUserError(e, '视频补拍失败', 'Retry failed'), 4000); }
+      };
     } else {
       vSlot.append(tx('span', vj ? cleanUserStatus(vj.message || vj.state) : L('排队中…', 'Queued…'), 'sbSlotEmpty'));
     }

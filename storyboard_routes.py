@@ -68,6 +68,31 @@ def _hydrate_sb_jobs(c, bundles, visitor, srv):
     return [srv.jobrow(r, c=c, slim=True) for r in rows]
 
 
+def _job_state_map(c, bundle, visitor):
+    """Map referenced job IDs in a storyboard bundle to their current state for failed-shot retry."""
+    ids = []
+    seen = set()
+    for sh in (bundle or {}).get('shots') or []:
+        vj = sh.get('video_job_id')
+        if vj and vj not in seen:
+            seen.add(vj)
+            ids.append(vj)
+        for fr in sh.get('frames') or []:
+            fj = fr.get('job_id')
+            if fj and fj not in seen:
+                seen.add(fj)
+                ids.append(fj)
+    if not ids:
+        return {}
+    ids = ids[:96]
+    ph = ','.join('?' for _ in ids)
+    if visitor is None:
+        rows = c.execute(f'SELECT id, state FROM jobs WHERE id IN ({ph})', tuple(ids)).fetchall()
+    else:
+        rows = c.execute(f'SELECT id, state FROM jobs WHERE id IN ({ph}) AND visitor=?', (*ids, visitor)).fetchall()
+    return {r['id']: r['state'] for r in rows}
+
+
 def handle_http(h, p, qs, d, cookie_attr, srv):
     """Unified HTTP router for /api/storyboard/* endpoints."""
     if p == '/api/storyboard/capabilities' and h.command == 'GET':
@@ -379,7 +404,8 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
                 srv.fail(404, '尚未生成此方向的分镜表')
             bible = d.get('bible') if isinstance(d.get('bible'), dict) else _topic_bible(c, row['topic_id'], visitor)
             bundle = sb._load_sb_bundle(c, row, bible=bible)
-        return h.send(200, sb._plan_auto_produce(bundle, stage, topic_refs, aspect, engine, lang))
+            jstates = _job_state_map(c, bundle, visitor)
+        return h.send(200, sb._plan_auto_produce(bundle, stage, topic_refs, aspect, engine, lang, job_states=jstates))
 
     if p == '/api/storyboard/note':
         dir_id = srv.s(d.get('direction_id'), 80)
