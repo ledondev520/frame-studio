@@ -6,6 +6,7 @@ import re
 
 import media
 
+_DEFAULT_STATE_PAGE_SIZE = 24
 _DEFAULT_PAGE_SIZE = 8
 _MAX_PAGE_SIZE = 60
 _MAX_IDS_BATCH = 32
@@ -239,7 +240,7 @@ def state_fingerprint(c, visitor, page_size, active_topic_id, srv):
 def handle_state(h, qs, cookie_attr, srv):
     srv._maybe_cleanup_ro()
     req_etag = srv.s((qs.get('etag') or [''])[0], 40)
-    page_size = _clamp_int((qs.get('page_size') or [_DEFAULT_PAGE_SIZE])[0], _DEFAULT_PAGE_SIZE, 4, _MAX_PAGE_SIZE)
+    page_size = _clamp_int((qs.get('page_size') or [_DEFAULT_STATE_PAGE_SIZE])[0], _DEFAULT_STATE_PAGE_SIZE, 4, _MAX_PAGE_SIZE)
     active_topic = srv.s((qs.get('active_topic') or [''])[0], 80)
     with srv.ro_db() as c:
         try:
