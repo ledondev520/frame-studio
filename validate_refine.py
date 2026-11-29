@@ -433,14 +433,15 @@ def run():
             assert code_ba0 == 200 and set(ba0["ids"]) == {"pgvid0", "pgvid1"} and ba0["archived"] is False, ba0
 
             # 10. clean75: AVIF thumb negotiation + non-blocking fallback + FS dir-mtime cache + SW/Manifest routes
+            with server.ro_db() as c_av:
+                row_a = c_av.execute("SELECT * FROM jobs WHERE id='clipA'").fetchone()
+            sha_a = row_a["media_sha"]
             conn_75 = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
             # Before .avif exists, Accept: image/avif falls back cleanly to WebP without blocking & sets short max-age
             conn_75.request("GET", f"/api/thumb/clipA?size=sm&v={sha_a[:12]}", headers={**hdr_a, "Accept": "image/avif,image/webp,image/*"})
             r_av_fb = conn_75.getresponse(); b_av_fb = r_av_fb.read()
             assert r_av_fb.status == 200 and r_av_fb.getheader("Content-Type") == "image/webp" and "max-age=60" in (r_av_fb.getheader("Cache-Control") or "") and b_av_fb[:4] == b"RIFF"
             # Pre-bake AVIF in background helper (when ffmpeg has libsvtav1) and verify direct + X-Accel-Redirect serving
-            with server.ro_db() as c_av:
-                row_a = c_av.execute("SELECT * FROM jobs WHERE id='clipA'").fetchone()
             av_file = media.make_thumb(data, row_a, "sm", "avif")
             if av_file is not None:
                 assert av_file.is_file() and av_file.stat().st_size > 100
