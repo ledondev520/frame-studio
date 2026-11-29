@@ -260,7 +260,7 @@ def test_incremental_card_json_parser():
     assert stream_opt.close_partial_json('{"a":"hi\\\\\\') == {'a': 'hi\\'}
     assert stream_opt.close_partial_json('{"a":"\\u4e2d\\u4e') == {'a': '中'}
     assert stream_opt.close_partial_json('{"a":1,"b"') == {'a': 1}
-    assert stream_opt.close_partial_json('{"a":1,"b":') == {'a': 1, 'b': None}
+    assert stream_opt.close_partial_json('{"a":1,"b":') == {'a': 1}
     assert stream_opt.preview_string_array('["第一句","第二\\u4e') == ['第一句', '第二']
 
     def bench(num_cards):

@@ -547,8 +547,7 @@ def _close_partial_bytes(raw):
     base = (_trim_incomplete_escape(s) + b'"') if in_str else s.rstrip(_WS)
     closing = bytes(reversed(stack))
     cands = [base + closing]
-    if base.endswith(b':'): cands.append(base + b'null' + closing)
-    elif base.endswith(b','): cands.append(base[:-1] + closing)
+    if base.endswith(b','): cands.append(base[:-1] + closing)
     cut_pos = safe_cuts.get(len(stack))
     if cut_pos is not None and cut_pos < len(base): cands.append(s[:cut_pos] + closing)
     for cand in cands:
