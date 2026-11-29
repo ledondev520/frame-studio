@@ -577,3 +577,9 @@ document.addEventListener('visibilitychange', () => {
   window.addEventListener('resize', () => syncAll(true), { passive: true });
   syncAll(true);
 })();
+
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === '127.0.0.1' || location.hostname === 'localhost')) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('sw.js', { scope: './', updateViaCache: 'none' }).catch(() => {});
+  }, { once: true });
+}

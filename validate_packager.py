@@ -131,6 +131,7 @@ def run():
 
         (keys_dir / 'packager-url').write_text(mock_url + '\n')
         (keys_dir / 'packager-token').write_text(mock_tok + '\n')
+        (keys_dir / 'packager-bucket').write_text('test-render-bucket\n')
 
         os.environ['STUDIO_DATA'] = str(data_dir)
         os.environ['STUDIO_KEYS'] = str(keys_dir)
@@ -240,7 +241,7 @@ def run():
                     headers={'Cookie': f'h3_vid={vis_a_tok}', 'X-H3-Accel-GCS': '1'},
                 )
                 assert code == 200 and body == b'', (code, len(body))
-                assert hdrs.get('x-accel-redirect', '').startswith('/_gcs_internal/hyperframes-render-project-3f3b5aad-2484-4d31-bdc/renders/'), hdrs
+                assert hdrs.get('x-accel-redirect', '').startswith('/_gcs_internal/test-render-bucket/renders/'), hdrs
             finally:
                 gcs_store.enabled = orig_enabled
                 gcs_store.sign_url = orig_sign

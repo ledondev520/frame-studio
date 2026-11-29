@@ -65,6 +65,8 @@ def precompress(root: Path) -> tuple[int, int]:
         "voice.html",
         "app.js",
         "theme.js",
+        "sw.js",
+        "manifest.json",
         "admin.js",
         "admin.css",
         "voice.js",
@@ -153,7 +155,7 @@ def bundle(root: Path) -> None:
     else:
         out_lines = [l for l in out_lines if l != "__JS_BUNDLE_SLOT__\n"]
 
-    for extra_js in ("theme.js", "admin.js", "voice.js"):
+    for extra_js in ("theme.js", "sw.js", "admin.js", "voice.js"):
         ep = root / extra_js
         if ep.is_file():
             _minify_file(ep, "js")

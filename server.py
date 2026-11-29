@@ -596,10 +596,10 @@ class Handler(BaseHTTPRequestHandler):
     return self.send(200,asset_path.read_bytes(),ctype,{'Cache-Control':cc})
   if self.command in ('GET','HEAD') and p in ('/favicon.ico','/apple-touch-icon.png','/apple-touch-icon-precomposed.png'):
    return self.send(200,(ROOT/'logo.png').read_bytes(),'image/png',{'Cache-Control':'public, max-age=86400'})
-  if self.command in ('GET','HEAD') and p in ('/','/index.html','/theme.js','/app.js','/studio-art.svg','/logo.png','/admin','/admin.html','/admin.js','/admin.css','/voice','/voice.html','/voice.js','/voice.css'):
+  if self.command in ('GET','HEAD') and p in ('/','/index.html','/theme.js','/app.js','/sw.js','/manifest.json','/studio-art.svg','/logo.png','/admin','/admin.html','/admin.js','/admin.css','/voice','/voice.html','/voice.js','/voice.css'):
    name='index.html' if p in ('/','/index.html') else ('admin.html' if p in ('/admin','/admin.html') else ('voice.html' if p in ('/voice','/voice.html') else p[1:]))
-   cc='no-cache' if name in ('index.html','admin.html','voice.html') else ('public, max-age=31536000, immutable' if qver else 'public, max-age=3600')
-   return self.send(200,(ROOT/name).read_bytes(),{'html':'text/html; charset=utf-8','js':'application/javascript; charset=utf-8','css':'text/css; charset=utf-8','svg':'image/svg+xml','png':'image/png'}[name.split('.')[-1]],{'Cache-Control':cc})
+   cc='no-cache' if name in ('index.html','admin.html','voice.html','sw.js') else ('public, max-age=31536000, immutable' if qver else 'public, max-age=3600')
+   return self.send(200,(ROOT/name).read_bytes(),{'html':'text/html; charset=utf-8','js':'application/javascript; charset=utf-8','css':'text/css; charset=utf-8','json':'application/manifest+json; charset=utf-8','svg':'image/svg+xml','png':'image/png'}[name.split('.')[-1]],{'Cache-Control':cc})
   if p=='/api/health' and self.command in ('GET','HEAD'):return self.send(200,{'ok':True,'service':'minimax-h3-studio','flow':flow_health(),'gcs':gcs_store.enabled(KEYS),'packager':packager.enabled(KEYS)})
   if p.startswith('/api/packager/'):
    return packager.handle_http(self,p,qs,db,DATA,KEYS,fail,_throttle,valid_origin,valid_watch,watch_token,ORIGIN,PREFIX,PUBLIC_ORIGIN,digest)

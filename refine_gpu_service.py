@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """On-demand Colab GPU refinement daemon for Feimu (universal lossless 2K / 4K video & image refinement).
 
-Runs on jiesong-vps as h3-refine-gpu.service:
+Runs on the studio server as h3-refine-gpu.service:
 - 0 GPU usage while idle; wakes an isolated Colab GPU (runtimes/rf-*) on demand when refine_gpu jobs arrive.
 - Reuses the warm runtime across back-to-back refines and releases automatically after IDLE seconds (default 600s).
 - Transfers media over Google backbone via GCS V4 Signed URLs (falls back to RuntimeFiles when GCS is disabled).

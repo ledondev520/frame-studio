@@ -431,11 +431,39 @@ def run():
             code_ba0, raw_ba0 = req(port, "POST", "/api/jobs/archive-batch", {"ids": ["pgvid0", "pgvid1"], "archived": False}, hdr_a)
             ba0 = json.loads(raw_ba0)
             assert code_ba0 == 200 and set(ba0["ids"]) == {"pgvid0", "pgvid1"} and ba0["archived"] is False, ba0
+
+            # 10. clean75: AVIF thumb negotiation + non-blocking fallback + FS dir-mtime cache + SW/Manifest routes
+            conn_75 = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            # Before .avif exists, Accept: image/avif falls back cleanly to WebP without blocking & sets short max-age
+            conn_75.request("GET", f"/api/thumb/clipA?size=sm&v={sha_a[:12]}", headers={**hdr_a, "Accept": "image/avif,image/webp,image/*"})
+            r_av_fb = conn_75.getresponse(); b_av_fb = r_av_fb.read()
+            assert r_av_fb.status == 200 and r_av_fb.getheader("Content-Type") == "image/webp" and "max-age=60" in (r_av_fb.getheader("Cache-Control") or "") and b_av_fb[:4] == b"RIFF"
+            # Pre-bake AVIF in background helper (when ffmpeg has libsvtav1) and verify direct + X-Accel-Redirect serving
+            with server.ro_db() as c_av:
+                row_a = c_av.execute("SELECT * FROM jobs WHERE id='clipA'").fetchone()
+            av_file = media.make_thumb(data, row_a, "sm", "avif")
+            if av_file is not None:
+                assert av_file.is_file() and av_file.stat().st_size > 100
+                conn_75.request("GET", f"/api/thumb/clipA?size=sm&v={sha_a[:12]}", headers={**hdr_a, "Accept": "image/avif,image/webp"})
+                r_av = conn_75.getresponse(); b_av = r_av.read()
+                assert r_av.status == 200 and r_av.getheader("Content-Type") == "image/avif" and r_av.getheader("Vary") == "Accept" and "immutable" in (r_av.getheader("Cache-Control") or "") and b"ftyp" in b_av[:32]
+                conn_75.request("GET", f"/api/thumb/clipA?size=sm&v={sha_a[:12]}", headers={**hdr_a, "Accept": "image/avif", "X-H3-Accel-Local": "1"})
+                r_av_acc = conn_75.getresponse(); b_av_acc = r_av_acc.read()
+                assert r_av_acc.status == 200 and r_av_acc.getheader("Content-Type") == "image/avif" and (r_av_acc.getheader("X-Accel-Redirect") or "").endswith("-thumb-sm.avif") and r_av_acc.getheader("Vary") == "Accept" and b_av_acc == b""
+            # SW & Manifest routes
+            conn_75.request("GET", "/sw.js")
+            r_sw = conn_75.getresponse(); b_sw = r_sw.read()
+            assert r_sw.status == 200 and "javascript" in (r_sw.getheader("Content-Type") or "") and r_sw.getheader("Cache-Control") == "no-cache" and b"feimu-shell-" in b_sw
+            conn_75.request("GET", "/manifest.json?v=clean75")
+            r_mf = conn_75.getresponse(); b_mf = r_mf.read()
+            mf_obj = json.loads(b_mf)
+            assert r_mf.status == 200 and "manifest+json" in (r_mf.getheader("Content-Type") or "") and "immutable" in (r_mf.getheader("Cache-Control") or "") and mf_obj.get("short_name") == "飞幕"
+            conn_75.close()
         finally:
             srv.shutdown()
             srv.server_close()
 
-    # 10. Release static bundler, minifier, and gzip-9 + brotli-11 pre-compressor check (in isolated temp copy)
+    # 11. Release static bundler, minifier, and gzip-9 + brotli-11 pre-compressor check (in isolated temp copy)
     import shutil
     import deploy.bundle_static as bundle_static
     with tempfile.TemporaryDirectory(prefix="feimu-bundle-") as btd:
@@ -443,7 +471,7 @@ def run():
         src_root = Path(__file__).resolve().parent
         (broot / "css").mkdir()
         (broot / "js").mkdir()
-        for f in ("index.html", "app.js", "theme.js"):
+        for f in ("index.html", "app.js", "theme.js", "sw.js", "manifest.json"):
             (broot / f).write_bytes((src_root / f).read_bytes())
         for sub in ("css", "js"):
             for fp in (src_root / sub).glob(f"*.{sub}"):
@@ -451,12 +479,12 @@ def run():
         bundle_static.bundle(broot)
         b_idx = (broot / "index.html").read_text(encoding="utf-8")
         assert "css/studio-bundle.css?v=" in b_idx and "js/studio-bundle.js?v=" in b_idx, "bundled index.html"
-        assert (broot / "css" / "studio-bundle.css.gz").is_file() and (broot / "js" / "studio-bundle.js.gz").is_file() and (broot / "index.html.gz").is_file()
+        assert (broot / "css" / "studio-bundle.css.gz").is_file() and (broot / "js" / "studio-bundle.js.gz").is_file() and (broot / "index.html.gz").is_file() and (broot / "sw.js.gz").is_file() and (broot / "manifest.json.gz").is_file()
         if shutil.which("brotli"):
-            assert (broot / "js" / "studio-bundle.js.br").is_file() and (broot / "css" / "studio-bundle.css.br").is_file() and (broot / "index.html.br").is_file()
+            assert (broot / "js" / "studio-bundle.js.br").is_file() and (broot / "css" / "studio-bundle.css.br").is_file() and (broot / "index.html.br").is_file() and (broot / "sw.js.br").is_file()
             assert (broot / "js" / "studio-bundle.js.br").stat().st_size < (broot / "js" / "studio-bundle.js.gz").stat().st_size
 
-    print("PASS validate_refine: universal 2K/4K GPU upscale, prewarm, last-frame grab, lossless stitch, Route A remaster, isolation, clean71+72+73")
+    print("PASS validate_refine: universal 2K/4K GPU upscale, prewarm, last-frame grab, lossless stitch, Route A remaster, isolation, clean71+72+73+74+75")
 
 
 if __name__ == "__main__":

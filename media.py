@@ -161,7 +161,7 @@ def driveid(r):
  m=re.fullmatch(r'https://drive\.google\.com/file/d/([A-Za-z0-9_-]{10,160})/view(?:\?usp=(?:sharing|drive_link))?',r['result'] or '')
  return m.group(1) if m and r['state']=='done' else None
 def gcs_uri(r):
- return gcs_store.parse_uri(r['result']) if r and r['state']=='done' else None
+ return gcs_store.parse_uri(_row_val(r,'result')) if r and _row_val(r,'state')=='done' else None
 def local(r):return ('renderer' in r.keys() and r['renderer'] in ('flow','refine_gpu') and r['state']=='done') or bool(gcs_uri(r))
 def image_job(r):return 'precision' in r.keys() and r['precision']=='image-bf16'
 def path(data,id,image=False):return data/'media'/(hashlib.sha256(id.encode()).hexdigest()+('.png' if image else '.mp4'))
@@ -171,15 +171,41 @@ def gcs_ready(data,obj,keys=None):return gcs_store.enabled(keys) and _sync_marke
 def _mark_synced(data,obj):
  d=data/'gcs-synced';d.mkdir(mode=0o700,exist_ok=True)
  _sync_marker(data,obj).write_text(obj+'\n')
+_FS_CACHE={}
+_FS_CACHE_LOCK=threading.Lock()
+def _dir_files(directory):
+ try:
+  st=os.stat(directory)
+ except OSError:
+  return None
+ now_ns=time.time_ns()
+ # Bypass memo for 50ms after a directory change so same-tick test writes never observe stale entries.
+ if now_ns-st.st_mtime_ns<50_000_000:
+  return None
+ key=(str(directory),st.st_mtime_ns,st.st_ctime_ns,st.st_size)
+ with _FS_CACHE_LOCK:
+  hit=_FS_CACHE.get(key)
+  if hit is not None:return hit
+ try:
+  names=frozenset(os.listdir(directory))
+ except OSError:
+  return None
+ with _FS_CACHE_LOCK:
+  if len(_FS_CACHE)>=8:_FS_CACHE.clear()
+  _FS_CACHE[key]=names
+ return names
+def _file_exists_fast(p):
+ names=_dir_files(p.parent)
+ return (p.name in names) if names is not None else p.is_file()
 def ready(data,r,keys=None):
  if not r['media_sha']:
-  return bool(gcs_uri(r) and gcs_store.enabled(keys))
- return path(data,r['id'],image_job(r)).is_file() or gcs_ready(data,media_object(r['id'],image_job(r)),keys) or bool(gcs_uri(r) and gcs_store.enabled(keys))
+  return bool(gcs_store.enabled(keys) and gcs_uri(r))
+ return _file_exists_fast(path(data,r['id'],image_job(r))) or gcs_ready(data,media_object(r['id'],image_job(r)),keys) or bool(gcs_store.enabled(keys) and gcs_uri(r))
 def preview_path(data,r):
  return data/'previews'/(hashlib.sha256(r['id'].encode()).hexdigest()+'-'+r['media_sha']+'-v2.mp4')
 def thumb_path(data,r,size='sm',fmt='jpg'):
  sz='lg' if size=='lg' else 'sm'
- ext='webp' if fmt=='webp' else 'jpg'
+ ext='avif' if fmt=='avif' else ('webp' if fmt=='webp' else 'jpg')
  return data/'previews'/(hashlib.sha256(r['id'].encode()).hexdigest()+'-'+r['media_sha']+'-thumb-'+sz+'.'+ext)
 def strip_path(data,r):
  return data/'previews'/(hashlib.sha256(r['id'].encode()).hexdigest()+'-'+r['media_sha']+'-strip-v1.jpg')
@@ -190,7 +216,7 @@ def preview_status(data,r,keys=None):
  if not r['media_sha']:return 'pending'
  p=preview_path(data,r)
  obj='previews/'+p.name
- return 'ready' if (p.is_file() or gcs_ready(data,obj,keys)) else 'failed' if p.with_suffix('.failed').exists() else 'pending'
+ return 'ready' if (_file_exists_fast(p) or gcs_ready(data,obj,keys)) else 'failed' if _file_exists_fast(p.with_suffix('.failed')) else 'pending'
 
 def make_strip(data,r):
  if image_job(r):return None
@@ -221,18 +247,21 @@ def make_thumb(data,r,size='sm',fmt='jpg'):
  sz='lg' if size=='lg' else 'sm'
  edge=1080 if sz=='lg' else 560
  qv='5' if sz=='lg' else '6'
- is_webp=(fmt=='webp')
+ fmt_norm='avif' if fmt=='avif' else ('webp' if fmt=='webp' else 'jpg')
  source=path(data,r['id'],image_job(r))
- if is_webp and not source.is_file():
+ if fmt_norm!='jpg' and not source.is_file():
   jpg_fb=thumb_path(data,r,sz,'jpg')
   if jpg_fb.is_file():source=jpg_fb
- dest=thumb_path(data,r,sz,'webp' if is_webp else 'jpg');tmp=None
+ dest=thumb_path(data,r,sz,fmt_norm);tmp=None
  if dest.is_file():return dest
  if not source.is_file():return None
  try:
   with tempfile.NamedTemporaryFile(dir=dest.parent,suffix='.part',delete=False) as f:tmp=Path(f.name)
   vf=f"scale='min(iw,{edge})':'min(ih,{edge})':force_original_aspect_ratio=decrease:force_divisible_by=2"
-  if is_webp:
+  if fmt_norm=='avif':
+   cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),
+    '-frames:v','1','-vf',vf,'-c:v','libsvtav1','-crf','34' if sz=='lg' else '36','-preset','8','-still-picture','1','-f','avif',str(tmp)]
+  elif fmt_norm=='webp':
    cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),
     '-frames:v','1','-vf',vf,'-c:v','libwebp','-quality','75' if sz=='lg' else '64','-compression_level','4','-f','webp',str(tmp)]
   else:
@@ -266,9 +295,10 @@ def make_preview(data,r):
   with tmp.open('rb') as f:os.fsync(f.fileno())
   os.replace(tmp,dest)
   dest.with_suffix('.failed').unlink(missing_ok=True)
-  # Pre-warm poster (JPEG + WebP) and 6-frame storyboard strip in background so first visitor hits disk cache.
+  # Pre-warm poster (JPEG + WebP + AVIF) and 6-frame storyboard strip in background so first visitor hits disk cache.
   make_thumb(data,r,'sm','jpg')
   make_thumb(data,r,'sm','webp')
+  make_thumb(data,r,'sm','avif')
   make_strip(data,r)
   GCS_SYNC_WAKE.set()
  except (OSError,ValueError,subprocess.SubprocessError) as e:
@@ -299,8 +329,27 @@ def run_preview_once(data,db):
    _PREVIEW_ACTIVE.add(r['id'])
   try:
    did=False
-   if not thumb_path(data,r,'sm').is_file() and make_thumb(data,r,'sm') is not None:did=True
+   if not thumb_path(data,r,'sm','jpg').is_file() and make_thumb(data,r,'sm','jpg') is not None:did=True
+   if not thumb_path(data,r,'sm','webp').is_file() and make_thumb(data,r,'sm','webp') is not None:did=True
+   if not thumb_path(data,r,'sm','avif').is_file() and make_thumb(data,r,'sm','avif') is not None:did=True
    if not strip_path(data,r).is_file() and make_strip(data,r) is not None:did=True
+  finally:
+   with _PREVIEW_LOCK:_PREVIEW_ACTIVE.discard(r['id'])
+  if did:return True
+ # Backfill WebP + AVIF thumbnails for completed images as well.
+ with db() as c:
+  irows=c.execute("SELECT id,media_sha,precision,seconds FROM jobs WHERE state='done' AND media_sha IS NOT NULL AND precision='image-bf16' ORDER BY created DESC,rowid").fetchall()
+ for r in irows:
+  if not ready(data,r):continue
+  if thumb_path(data,r,'sm','avif').is_file() and thumb_path(data,r,'sm','webp').is_file():continue
+  with _PREVIEW_LOCK:
+   if r['id'] in _PREVIEW_ACTIVE:continue
+   _PREVIEW_ACTIVE.add(r['id'])
+  try:
+   did=False
+   if not thumb_path(data,r,'sm','jpg').is_file() and make_thumb(data,r,'sm','jpg') is not None:did=True
+   if not thumb_path(data,r,'sm','webp').is_file() and make_thumb(data,r,'sm','webp') is not None:did=True
+   if not thumb_path(data,r,'sm','avif').is_file() and make_thumb(data,r,'sm','avif') is not None:did=True
   finally:
    with _PREVIEW_LOCK:_PREVIEW_ACTIVE.discard(r['id'])
   if did:return True
@@ -677,25 +726,33 @@ def serve(h,jid,data,db,fail,watch_ok=False,preview=False,download=False,ver='',
 
 def serve_thumb(h,jid,data,db,fail,watch_ok=False,size='sm',ver='',keys=None):
  sz='lg' if size=='lg' else 'sm'
- want_webp='image/webp' in (h.headers.get('Accept') or '').lower()
+ acc=(h.headers.get('Accept') or '').lower()
+ want_avif='image/avif' in acc
+ want_webp='image/webp' in acc
  with db() as c:
   visitor=None if watch_ok else h.visitor(c)
   r=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
   if not r or (visitor and r['visitor']!=visitor) or not (driveid(r) or local(r)) or not ready(data,r,keys) or not r['media_sha']:fail(404,'缩略图尚未就绪')
-  etag='"'+r['media_sha']+'-thumb-'+sz+('-webp' if want_webp else '')+'"'
   cc=_cache_hdr(ver,r['media_sha'],'private, max-age=86400')
+ target=None;ctype='image/jpeg';etag='"'+r['media_sha']+'-thumb-'+sz+'"'
+ if want_avif:
+  av=thumb_path(data,r,sz,'avif')
+  if _file_exists_fast(av):
+   target=av;ctype='image/avif';etag='"'+r['media_sha']+'-thumb-'+sz+'-avif"'
+  else:
+   PREVIEW_WAKE.set()
+   cc='private, max-age=60'
+ if target is None and want_webp:
+  wp=thumb_path(data,r,sz,'webp')
+  if not _file_exists_fast(wp):wp=make_thumb(data,r,sz,'webp')
+  if wp is not None and wp.is_file():
+   target=wp;ctype='image/webp';etag='"'+r['media_sha']+'-thumb-'+sz+'-webp"'
  if _etag_match(h.headers.get('If-None-Match'),etag):
   h.send_response(304);h.send_header('ETag',etag);h.send_header('Cache-Control',cc);h.send_header('Vary','Accept');h.end_headers()
   return
- target=None;ctype='image/jpeg'
- if want_webp:
-  wp=thumb_path(data,r,sz,'webp')
-  if not wp.is_file():wp=make_thumb(data,r,sz,'webp')
-  if wp is not None and wp.is_file():target=wp;ctype='image/webp'
  if target is None:
-  etag='"'+r['media_sha']+'-thumb-'+sz+'"'
   target=thumb_path(data,r,sz,'jpg')
-  if not target.is_file() and gcs_store.enabled(keys):
+  if not _file_exists_fast(target) and gcs_store.enabled(keys):
    tb_obj='previews/'+target.name
    if gcs_ready(data,tb_obj,keys):
     if _serve_gcs(h,tb_obj,keys=keys,cc=cc):return

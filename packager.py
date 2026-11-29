@@ -18,7 +18,7 @@ import media
 MAX_IP_PACKAGER = int(os.environ.get('H3_MAX_IP_PACKAGER', '60'))
 MAX_VISITOR_ACTIVE = int(os.environ.get('H3_MAX_VISITOR_PACKAGER_ACTIVE', '6'))
 RETENTION_DAYS = int(os.environ.get('H3_PACKAGER_RETENTION_DAYS', '30'))
-DEFAULT_RENDER_BUCKET = 'hyperframes-render-project-3f3b5aad-2484-4d31-bdc'
+DEFAULT_RENDER_BUCKET = ''
 PACK_ID_RE = re.compile(r'^pk-[a-f0-9]{16}$')
 JOB_ID_RE = re.compile(r'^[A-Za-z0-9_-]{4,120}$')
 
@@ -110,6 +110,8 @@ def _accel_gcs_video(h, remote_pack_id, local_id, keys, download):
     if h.headers.get('X-H3-Accel-GCS') != '1' or not gcs_store.enabled(keys):
         return False
     rb = render_bucket(keys)
+    if not rb:
+        return False
     obj = f'renders/{remote_pack_id}/final.mp4'
     method = 'HEAD' if h.command == 'HEAD' else 'GET'
     disp = f'attachment; filename="feimu-{local_id}.mp4"' if download else None

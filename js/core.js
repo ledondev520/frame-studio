@@ -409,6 +409,8 @@ function applyStaticI18n() {
 
   setText('brandName', '飞幕', 'Frame');
   setText('drawerBrandTitle', '飞幕', 'Frame');
+  setAttr('githubLink', 'aria-label', 'GitHub 开源仓库', 'GitHub Repository');
+  setAttr('githubLink', 'title', 'GitHub 开源仓库', 'GitHub Repository');
   setText('outlineHeading', '发散大纲', 'Outline');
   setAttr('historyToggle', 'aria-label', '展开项目与大纲抽屉', 'Open projects & outline drawer');
   setAttr('historyToggle', 'title', '项目与大纲', 'Projects & Outline');
