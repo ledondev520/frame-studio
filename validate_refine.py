@@ -397,6 +397,7 @@ def run():
             srv.server_close()
 
     # 9. Release static bundler, minifier, and gzip-9 + brotli-11 pre-compressor check (in isolated temp copy)
+    import shutil
     import deploy.bundle_static as bundle_static
     with tempfile.TemporaryDirectory(prefix="feimu-bundle-") as btd:
         broot = Path(btd)
