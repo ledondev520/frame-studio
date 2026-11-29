@@ -344,7 +344,7 @@ def run():
                     )
                     (root / "media" / (media.path(root, f"pgvid{idx_p}", False).name)).write_bytes((root / "media" / media.path(root, "clipA", False).name).read_bytes())
                 # Two topics: newer active topic links older job `old_id_hex`; older topic should return as _stub
-                t_old = {"id": "topic-old-stub", "title": "旧方案", "brief": "很长的旧方案背景" * 30, "directions": [{"id": "d_old", "title": "老方向", "imageJobs": [{"id": "newimg1", "token": ""}]}], "updatedAt": 1700000001000}
+                t_old = {"id": "topic-old-stub", "title": "旧方案", "brief": "很长的旧方案背景" * 30, "directions": [{"id": "d_old", "title": "老方向", "imageJobs": [{"id": "img1", "token": ""}]}], "updatedAt": 1700000001000}
                 t_new = {"id": "topic-cur-full", "title": "当前方案", "brief": "当前激活主题", "directions": [{"id": "d_cur", "title": "当前方向", "videoJobs": [{"id": old_id_hex, "token": ""}]}], "updatedAt": 1700000002000}
                 c.execute("INSERT INTO topics(id,visitor,title,data,updated) VALUES(?,?,?,?,?)", (t_old["id"], vis_a, t_old["title"], json.dumps(t_old, ensure_ascii=False), t_old["updatedAt"]))
                 c.execute("INSERT INTO topics(id,visitor,title,data,updated) VALUES(?,?,?,?,?)", (t_new["id"], vis_a, t_new["title"], json.dumps(t_new, ensure_ascii=False), t_new["updatedAt"]))
@@ -360,7 +360,7 @@ def run():
             # Active topic is full; non-active topic is a slim stub with _dir_count and _cover_job; pinned_jobs includes old_id_hex
             t_by_id = {x["id"]: x for x in p1["topics"]}
             assert not t_by_id["topic-cur-full"].get("_stub") and len(t_by_id["topic-cur-full"]["directions"]) == 1
-            assert t_by_id["topic-old-stub"].get("_stub") is True and t_by_id["topic-old-stub"]["_dir_count"] == 1 and t_by_id["topic-old-stub"]["directions"] == [] and t_by_id["topic-old-stub"].get("_cover_job", {}).get("id") == "newimg1", t_by_id["topic-old-stub"]
+            assert t_by_id["topic-old-stub"].get("_stub") is True and t_by_id["topic-old-stub"]["_dir_count"] == 1 and t_by_id["topic-old-stub"]["directions"] == [] and t_by_id["topic-old-stub"].get("_cover_job", {}).get("id") == "img1", t_by_id["topic-old-stub"]
             assert any(x["id"] == old_id_hex for x in p1["pinned_jobs"]), p1["pinned_jobs"]
 
             # Fast f1- ETag hit returns unchanged=True; DB mutation immediately busts ETag
@@ -389,7 +389,7 @@ def run():
             # GET /api/topics/<id> hydrates stub + pinned_jobs and enforces isolation
             code_th, raw_th = req(port, "GET", "/api/topics/topic-old-stub", headers=hdr_a)
             th_obj = json.loads(raw_th)
-            assert code_th == 200 and len(th_obj["topic"]["directions"]) == 1 and any(x["id"] == "newimg1" for x in th_obj["pinned_jobs"]), th_obj
+            assert code_th == 200 and len(th_obj["topic"]["directions"]) == 1 and any(x["id"] == "img1" for x in th_obj["pinned_jobs"]), th_obj
             code_tb, _ = req(port, "GET", "/api/topics/topic-old-stub", headers=hdr_b)
             assert code_tb == 404, code_tb
         finally:
