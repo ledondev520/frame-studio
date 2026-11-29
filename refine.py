@@ -1,5 +1,6 @@
 """True lossless & Pro-model refinement engine for Feimu (Route A: Neon + Pro remaster, Route B: Flow native 1080p/4K upscale)."""
 import base64
+import contextlib
 import json
 import os
 import re
@@ -33,15 +34,14 @@ def find_flow_assets(job_id, homes):
             continue
         try:
             uri = 'file:' + urllib.parse.quote(str(db_path)) + '?mode=ro'
-            conn = sqlite3.connect(uri, uri=True, timeout=5)
-            rows = conn.execute(
-                """SELECT a.profile_name, a.flow_project_id, a.flow_media_id, a.kind, a.model, lf.path
-                   FROM assets a JOIN local_files lf ON lf.asset_id = a.id
-                   WHERE lf.path LIKE ? AND a.flow_media_id IS NOT NULL
-                   ORDER BY a.id DESC""",
-                (f'%/flow-scratch/{job_id}/%',),
-            ).fetchall()
-            conn.close()
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+                rows = conn.execute(
+                    """SELECT a.profile_name, a.flow_project_id, a.flow_media_id, a.kind, a.model, lf.path
+                       FROM assets a JOIN local_files lf ON lf.asset_id = a.id
+                       WHERE lf.path LIKE ? AND a.flow_media_id IS NOT NULL
+                       ORDER BY a.id DESC""",
+                    (f'%/flow-scratch/{job_id}/%',),
+                ).fetchall()
         except Exception:
             continue
         for prof_name, proj_id, media_id, kind, model, lpath in rows:
@@ -77,6 +77,90 @@ def source_has_flow_upscale(row):
     return source_can_upscale(row)
 
 
+def _image_dims(path):
+    """Read (width, height) from PNG/WEBP/JPEG headers in O(1) RAM without loading the full image."""
+    try:
+        with path.open('rb') as f:
+            h = f.read(32)
+            if len(h) >= 24 and h[:8] == b'\x89PNG\r\n\x1a\n' and h[12:16] == b'IHDR':
+                return int.from_bytes(h[16:20], 'big'), int.from_bytes(h[20:24], 'big')
+            if len(h) >= 30 and h[:4] == b'RIFF' and h[8:12] == b'WEBP':
+                ck = h[12:16]
+                if ck == b'VP8X':
+                    return 1 + int.from_bytes(h[24:27], 'little'), 1 + int.from_bytes(h[27:30], 'little')
+                if ck == b'VP8L':
+                    b = int.from_bytes(h[21:25], 'little')
+                    return (b & 0x3FFF) + 1, ((b >> 14) & 0x3FFF) + 1
+                if ck == b'VP8 ':
+                    return int.from_bytes(h[26:28], 'little') & 0x3FFF, int.from_bytes(h[28:30], 'little') & 0x3FFF
+            if len(h) >= 4 and h[:2] == b'\xff\xd8':
+                f.seek(2)
+                while True:
+                    b = f.read(1)
+                    if not b:
+                        break
+                    if b != b'\xff':
+                        continue
+                    while b == b'\xff':
+                        b = f.read(1)
+                    if not b or b in (b'\xd9', b'\xda'):
+                        break
+                    m = b[0]
+                    if 0xD0 <= m <= 0xD8 or m == 0x01:
+                        continue
+                    lb = f.read(2)
+                    if len(lb) < 2:
+                        break
+                    seg = int.from_bytes(lb, 'big')
+                    if seg < 2:
+                        break
+                    if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                        sof = f.read(5)
+                        if len(sof) == 5:
+                            return int.from_bytes(sof[3:5], 'big'), int.from_bytes(sof[1:3], 'big')
+                        break
+                    f.seek(seg - 2, 1)
+    except OSError:
+        pass
+    return 0, 0
+
+
+def _downscale_jpeg(path, max_edge=1024):
+    """Downscale an oversized image cleanly to <= max_edge JPEG bytes via ffmpeg under media.FFMPEG_SLOTS."""
+    vf = f"scale='min(iw,{max_edge})':'min(ih,{max_edge})':force_original_aspect_ratio=decrease:force_divisible_by=2"
+    try:
+        with media.FFMPEG_SLOTS:
+            res = subprocess.run(
+                ['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-i', str(path),
+                 '-frames:v', '1', '-vf', vf, '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1'],
+                capture_output=True, timeout=15,
+            )
+        if res.returncode == 0 and len(res.stdout) > 200:
+            return res.stdout
+    except Exception:
+        pass
+    return None
+
+
+def _image_inline_part(path, max_bytes, max_edge=2048):
+    try:
+        sz = path.stat().st_size
+    except OSError:
+        return None
+    if sz <= 0:
+        return None
+    w, h = _image_dims(path)
+    if sz > max_bytes or max(w, h) > max_edge:
+        jpg = _downscale_jpeg(path, max_edge=1024)
+        if jpg and len(jpg) <= max_bytes:
+            return {'inlineData': {'mimeType': 'image/jpeg', 'data': base64.b64encode(jpg).decode('ascii')}}
+        return None
+    raw = path.read_bytes()
+    if len(raw) > max_bytes:
+        return None
+    return {'inlineData': {'mimeType': imgapi.mime(path), 'data': base64.b64encode(raw).decode('ascii')}}
+
+
 def _extract_source_frame_part(source_job, data):
     """Return a Gemini inlineData dict from the source PNG or a middle keyframe of the source MP4."""
     is_img = (source_job['precision'] or '') == 'image-bf16'
@@ -84,16 +168,14 @@ def _extract_source_frame_part(source_job, data):
     if not src_path.is_file():
         return None
     if is_img:
-        raw = src_path.read_bytes()
-        if len(raw) > 12 * 1024 * 1024:
-            return None
-        return {'inlineData': {'mimeType': imgapi.mime(src_path), 'data': base64.b64encode(raw).decode('ascii')}}
+        return _image_inline_part(src_path, 12 * 1024 * 1024)
     try:
-        res = subprocess.run(
-            ['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-ss', '1.2', '-i', str(src_path),
-             '-frames:v', '1', '-vf', 'scale=min(960\\,iw):-2', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1'],
-            capture_output=True, timeout=15,
-        )
+        with media.FFMPEG_SLOTS:
+            res = subprocess.run(
+                ['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-ss', '1.2', '-i', str(src_path),
+                 '-frames:v', '1', '-vf', 'scale=min(960\\,iw):-2', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1'],
+                capture_output=True, timeout=15,
+            )
         if res.returncode == 0 and len(res.stdout) > 1000:
             return {'inlineData': {'mimeType': 'image/jpeg', 'data': base64.b64encode(res.stdout).decode('ascii')}}
     except Exception:
@@ -124,9 +206,9 @@ def _load_existing_ref_parts(source_job, data):
         seen.add(rid)
         p = refs_mod.path(data, rid)
         if p and p.is_file():
-            raw = p.read_bytes()
-            if len(raw) <= 10 * 1024 * 1024:
-                out.append({'inlineData': {'mimeType': imgapi.mime(p), 'data': base64.b64encode(raw).decode('ascii')}})
+            part = _image_inline_part(p, 10 * 1024 * 1024)
+            if part:
+                out.append(part)
         if len(out) >= 3:
             break
     return out

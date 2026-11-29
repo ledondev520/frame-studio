@@ -29,7 +29,7 @@ jobs:
       - name: Install video preview tools
         run: sudo apt-get update -qq && sudo apt-get install -y ffmpeg
       - name: Install test and bundle dependencies
-        run: python3 -m pip install requests cryptography brotli
+        run: python3 -m pip install requests cryptography brotli jiter orjson
       - name: Verify worker artifacts are synchronized
         run: |
           python3 build_workers.py
@@ -44,6 +44,8 @@ jobs:
           python3 validate_filesize.py
           python3 validate_p1_perf.py
           python3 validate_p5_perf.py
+          python3 validate_clean80_perf.py
+          python3 validate_refine_packager_perf.py
           python3 validate_previews.py
           python3 validate_pool.py
           python3 validate_preparation.py

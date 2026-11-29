@@ -7,15 +7,12 @@ Runs on the studio server as h3-refine-gpu.service:
 - Transfers media over Google backbone via GCS V4 Signed URLs (falls back to RuntimeFiles when GCS is disabled).
 - Never falls back to remaster or fake FFmpeg interpolation; never interferes with h3-autowake (h3-*) runtimes.
 """
-import base64
-import contextlib
 import hashlib
 import json
 import os
 import re
 import secrets
 import signal
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -28,9 +25,11 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "autowake"))
 
+import db_runtime
 import gcs_store
 import media
 import server
+import stream_opt
 import usage_ledger
 
 DATA = Path(os.environ.get("STUDIO_DATA", "/var/lib/h3-studio"))
@@ -52,23 +51,18 @@ GPU_ORDER = [x.strip().upper() for x in os.environ.get("H3_REFINE_GPU_ORDER", "G
 MODEL_2K = os.environ.get("H3_REFINE_MODEL_2K", "span_2x")
 MODEL_4K = os.environ.get("H3_REFINE_MODEL_4K", "span_4x")
 MODEL_IMG = os.environ.get("H3_REFINE_MODEL_IMG", "nomos8k_sc")
+HEARTBEAT_SEC = float(os.environ.get("H3_REFINE_HEARTBEAT_SEC", "30"))
+WAKE_WAIT_SEC = float(os.environ.get("H3_REFINE_WAKE_WAIT_SEC", "30"))
+ERROR_RESET_TOKENS = ("404", "connection", "timeout", "超时", "launch", "未回报", "cuda", "out of memory")
 WID = "refine-gpu"
 
 
-@contextlib.contextmanager
 def db():
-    c = sqlite3.connect(DB, timeout=25, isolation_level=None)
-    c.row_factory = sqlite3.Row
-    c.execute("PRAGMA busy_timeout=25000")
-    try:
-        c.execute("BEGIN IMMEDIATE")
-        yield c
-        c.commit()
-    except BaseException:
-        c.rollback()
-        raise
-    finally:
-        c.close()
+    return db_runtime.rw_db(DB, timeout=25.0)
+
+
+def ro_db():
+    return db_runtime.ro_db(DB, timeout=25.0, snapshot=True)
 
 
 def save_json(path, obj):
@@ -103,6 +97,13 @@ def short_gpu(name):
 
 
 def claim_next_job():
+    # Zero-write-lock precheck: skip BEGIN IMMEDIATE completely when idle
+    with ro_db() as rc:
+        peek = rc.execute(
+            "SELECT id FROM jobs WHERE state='queued' AND renderer='refine_gpu' ORDER BY created, rowid LIMIT 1"
+        ).fetchone()
+        if not peek:
+            return None
     t = int(time.time())
     with db() as c:
         row = c.execute(
@@ -118,6 +119,12 @@ def claim_next_job():
         return dict(c.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone())
 
 
+def check_job_lease(jid, lease):
+    with ro_db() as c:
+        row = c.execute("SELECT state, lease FROM jobs WHERE id=?", (jid,)).fetchone()
+        return bool(row and row["state"] == "running" and row["lease"] == lease)
+
+
 def update_job_progress(jid, lease, pct, msg):
     t = int(time.time())
     with db() as c:
@@ -129,6 +136,50 @@ def update_job_progress(jid, lease, pct, msg):
             (max(0, min(99, int(pct))), str(msg or "")[:360], t + LEASE_TTL, t, jid, lease),
         )
     return True
+
+
+class _IterStream:
+    """Minimal file-like adapter over requests.Response.iter_content for O(64 KiB) streaming extraction."""
+
+    def __init__(self, chunks):
+        self._it = iter(chunks)
+        self._buf = b""
+
+    def read(self, n=65536):
+        if self._buf:
+            out, self._buf = self._buf[:n], self._buf[n:]
+            return out
+        for chunk in self._it:
+            if chunk:
+                if len(chunk) > n:
+                    self._buf = chunk[n:]
+                    return chunk[:n]
+                return chunk
+        return b""
+
+
+def _download_runtime_file(sess, base_url, hdr, remote_name, dest_path, prefer_mp4=False):
+    """Download remote Colab file in O(1) RAM: raw /files/ stream first, streaming base64 JSON fallback."""
+    raw_url = f"{base_url}/files/content/{remote_name}"
+    with sess.get(raw_url, headers=hdr, stream=True, allow_redirects=False, timeout=(15, 240)) as dl:
+        if dl.status_code == 200 and "text/html" not in (dl.headers.get("Content-Type") or "").lower():
+            written = 0
+            with Path(dest_path).open("wb") as f:
+                for chunk in dl.iter_content(262144):
+                    if chunk:
+                        f.write(chunk)
+                        written += len(chunk)
+            if written > 0:
+                return written
+    api_url = f"{base_url}/api/contents/content/{remote_name}"
+    with sess.get(api_url, headers=hdr, params={"content": "1", "format": "base64"}, stream=True, timeout=(15, 240)) as dl:
+        dl.raise_for_status()
+        res = stream_opt.stream_extract_base64_to_file(
+            _IterStream(dl.iter_content(65536)), dest_path, field_names=("content",), prefer_mp4=prefer_mp4,
+        )
+        if not res.extracted or res.bytes_written <= 0:
+            raise RuntimeError("云端精修成品流式下载解析失败")
+        return res.bytes_written
 
 
 def fail_or_requeue(jid, lease, err_msg, retryable=True):
@@ -215,17 +266,58 @@ class ColabRefinePool:
         self.cache = json.loads(self.state_file.read_text()) if self.state_file.is_file() else {}
         self.sku_cooldown = {}
         self.script_sha_uploaded = ""
+        self._auth_sess = None
+        self._auth_client_cached = None
+        self._auth_token_mtime = None
+        self._http = None
+
+    def _http_session(self):
+        if self._http is None:
+            import requests
+
+            self._http = requests.Session()
+        return self._http
+
+    def _close_http(self):
+        if self._http is not None:
+            try:
+                self._http.close()
+            except Exception:
+                pass
+            self._http = None
+
+    def _close_auth(self):
+        if self._auth_sess is not None:
+            try:
+                self._auth_sess.close()
+            except Exception:
+                pass
+            self._auth_sess = None
+            self._auth_client_cached = None
+            self._auth_token_mtime = None
+
+    def close(self):
+        self._close_http()
+        self._close_auth()
 
     def _auth_client(self):
-        from google.auth.transport.requests import AuthorizedSession
-        from google.oauth2.credentials import Credentials
         import colab_rest
 
         if not TOKEN_PATH.is_file():
             raise RuntimeError(f"Colab token missing: {TOKEN_PATH}")
+        mtime = TOKEN_PATH.stat().st_mtime_ns
+        if self._auth_client_cached is not None and self._auth_token_mtime == mtime:
+            return self._auth_client_cached, colab_rest
+        self._close_auth()
+        from google.auth.transport.requests import AuthorizedSession
+        from google.oauth2.credentials import Credentials
+
         auth = AuthorizedSession(Credentials.from_authorized_user_file(str(TOKEN_PATH)))
         auth.headers["X-Goog-User-Project"] = colab_rest.PROJECT
-        return colab_rest.PublicColab(auth), colab_rest
+        self._auth_sess = auth
+        self._auth_client_cached = colab_rest.PublicColab(auth)
+        self._auth_token_mtime = mtime
+        return self._auth_client_cached, colab_rest
 
     def _register_cli(self, machine):
         from colab_cli.state import StateStore, SessionState
@@ -252,6 +344,7 @@ class ColabRefinePool:
         self.cache.pop("last_use", None)
         self.cache.pop("prewarm_only", None)
         self.script_sha_uploaded = ""
+        self._close_http()
         self._persist()
 
     def release(self, reason="idle"):
@@ -265,6 +358,18 @@ class ColabRefinePool:
         except Exception as exc:
             print(f"[refine-gpu] release warn {ep}: {type(exc).__name__} {exc}", flush=True)
         self.clear_runtime()
+        if reason == "error-reset":
+            self._close_auth()
+
+    def _cleanup_remote_job(self, base_url, hdr, jid, ext):
+        if not base_url:
+            return
+        sess = self._http_session()
+        for name in (f"in_{jid}{ext}", f"out_{jid}{ext}", f"job_{jid}.json", f"refine_status_{jid}.json", f"refine_{jid}.log"):
+            try:
+                sess.delete(f"{base_url}/api/contents/content/{name}", headers=hdr, timeout=(5, 10))
+            except Exception:
+                pass
 
     def maybe_release_idle(self):
         ep = self.cache.get("endpoint")
@@ -403,9 +508,10 @@ class ColabRefinePool:
         target_res = "4k" if (job.get("quality") == "refine_4k" or shot0.get("target_res") == "4k") else "2k"
         res_tag = target_res.upper()
         ctype = "image/png" if is_img else "video/mp4"
+        ext = ".png" if is_img else ".mp4"
         t_start = time.monotonic()
 
-        with db() as c:
+        with ro_db() as c:
             src_row = c.execute("SELECT * FROM jobs WHERE id=?", (src_id,)).fetchone()
         if not src_row or src_row["state"] != "done":
             fail_or_requeue(jid, lease, "源作品不存在或尚未完成，无法无损精修", retryable=False)
@@ -415,13 +521,30 @@ class ColabRefinePool:
             fail_or_requeue(jid, lease, "源作品文件尚未就绪，请稍后重试", retryable=False)
             return
 
-        def beat(pct, msg):
-            return update_job_progress(jid, lease, pct, msg)
+        last_beat = {"key": None, "mono": 0.0}
 
+        def beat(pct, msg, force=False):
+            norm_pct = max(0, min(99, int(pct)))
+            norm_msg = str(msg or "")[:360]
+            key = (norm_pct, norm_msg)
+            now_m = time.monotonic()
+            if not force and last_beat["key"] == key and (now_m - last_beat["mono"]) < HEARTBEAT_SEC:
+                return check_job_lease(jid, lease)
+            ok = update_job_progress(jid, lease, norm_pct, norm_msg)
+            if ok:
+                last_beat["key"] = key
+                last_beat["mono"] = now_m
+            return ok
+
+        base_url = ""
+        hdr = {}
+        remote_touched = False
         try:
             machine, st, colab_rest = self.ensure_runtime(beat)
             self.cache["prewarm_only"] = False
             self._persist()
+            hdr = {"X-Colab-Runtime-Proxy-Token": st.token}
+            base_url = st.url.rstrip("/")
             rf = colab_rest.RuntimeFiles(st)
             self._upload_remote_script(rf)
 
@@ -440,8 +563,8 @@ class ColabRefinePool:
                 gcs_uri = f"gcs://{gcs_store.bucket_name(KEYS)}/{dst_obj}"
             else:
                 beat(8, "正在上传源素材至云端 GPU")
-                ext = ".png" if is_img else ".mp4"
                 rf.upload(str(src_local), f"in_{jid}{ext}")
+                remote_touched = True
                 local_in = f"/content/in_{jid}{ext}"
                 local_out = f"/content/out_{jid}{ext}"
 
@@ -466,15 +589,16 @@ class ColabRefinePool:
                 jp = Path(jf.name)
             try:
                 rf.upload(str(jp), job_name)
+                remote_touched = True
             finally:
                 jp.unlink(missing_ok=True)
 
-            beat(10, f"已连接云端 {machine.accelerator.value} GPU，正在启动 {res_tag} 无损精修")
+            if not beat(10, f"已连接云端 {machine.accelerator.value} GPU，正在启动 {res_tag} 无损精修"):
+                return
             self._launch_remote(job_name, f"refine_{jid}.log")
 
             # Poll status JSON every 2.5s until done/failed/cancelled/timeout
-            hdr = {"X-Colab-Runtime-Proxy-Token": st.token}
-            base_url = st.url.rstrip("/")
+            sess = self._http_session()
             deadline = time.monotonic() + MAX_JOB_SEC
             missing_status_since = time.monotonic()
             poll_errs = 0
@@ -484,7 +608,7 @@ class ColabRefinePool:
                 if time.monotonic() > deadline:
                     raise RuntimeError("云端 GPU 精修超时，将自动重试")
                 try:
-                    r = requests.get(
+                    r = sess.get(
                         f"{base_url}/api/contents/content/{status_name}",
                         headers=hdr, params={"content": "1", "format": "text"}, timeout=(10, 30),
                     )
@@ -495,11 +619,14 @@ class ColabRefinePool:
                     if poll_errs >= 6:
                         raise
                     if not beat(last_meta.get("pct", 20), last_meta.get("msg") or f"GPU {res_tag} 无损精修中"):
+                        print(f"[refine-gpu] job {jid} cancelled during poll error; releasing runtime", flush=True)
+                        self.release("cancelled")
                         return
                     continue
                 if r.status_code == 404:
                     if not beat(12, f"云端 {machine.accelerator.value} 正在初始化精修进程"):
-                        print(f"[refine-gpu] job {jid} cancelled while starting", flush=True)
+                        print(f"[refine-gpu] job {jid} cancelled while starting; releasing runtime", flush=True)
+                        self.release("cancelled")
                         return
                     if time.monotonic() - missing_status_since > 120:
                         raise RuntimeError("云端精修脚本未回报状态")
@@ -521,14 +648,15 @@ class ColabRefinePool:
                 st_state = st_obj.get("state")
                 if st_state == "running":
                     if not beat(st_obj.get("pct", 20), st_obj.get("msg") or f"GPU {res_tag} 无损精修中"):
-                        print(f"[refine-gpu] job {jid} cancelled by user", flush=True)
+                        print(f"[refine-gpu] job {jid} cancelled by user; releasing runtime", flush=True)
+                        self.release("cancelled")
                         return
                 elif st_state == "done":
                     break
                 elif st_state == "failed":
                     raise RuntimeError(st_obj.get("error") or st_obj.get("msg") or "云端精修进程异常")
 
-            beat(96, f"正在校验并入库 {res_tag} 无损成品")
+            beat(96, f"正在校验并入库 {res_tag} 无损成品", force=True)
             tmp_dir = DATA / "media"
             tmp_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(prefix=f"put-rf-{jid[:8]}-", suffix=".part", dir=tmp_dir, delete=False) as tf:
@@ -537,12 +665,7 @@ class ColabRefinePool:
                 if use_gcs:
                     gcs_store.download_to(media.media_object(jid, is_img), tmp_out, keys=KEYS, timeout=300)
                 else:
-                    dl = requests.get(
-                        f"{base_url}/api/contents/content/{Path(local_out).name}",
-                        headers=hdr, params={"content": "1", "format": "base64"}, timeout=(15, 240),
-                    )
-                    dl.raise_for_status()
-                    tmp_out.write_bytes(base64.b64decode(dl.json()["content"]))
+                    _download_runtime_file(sess, base_url, hdr, Path(local_out).name, tmp_out, prefer_mp4=not is_img)
                 ok = finish_job(jid, lease, is_img, tmp_out, gcs_uri, target_res, last_meta, (time.monotonic() - t_start) * 1000)
                 self.cache["last_use"] = time.time()
                 self._persist()
@@ -557,10 +680,13 @@ class ColabRefinePool:
         except Exception as exc:
             msg = str(exc)[:300]
             print(f"[refine-gpu] job={jid} failed: {type(exc).__name__} {msg}", flush=True)
-            # Clear potentially dead runtime on transport/runtime failures so next retry allocates fresh
-            if any(k in msg.lower() for k in ("404", "connection", "timeout", "launch", "未回报", "cuda")):
+            # Clear potentially hung/dead runtime on timeout/CUDA/transport failures so next retry allocates fresh
+            if any(k in msg.lower() for k in ERROR_RESET_TOKENS):
                 self.release("error-reset")
             fail_or_requeue(jid, lease, f"云端 GPU {res_tag} 无损精修失败：{msg}", retryable=True)
+        finally:
+            if remote_touched and self.cache.get("endpoint"):
+                self._cleanup_remote_job(base_url, hdr, jid, ext)
 
 
 def release_changed():
@@ -574,41 +700,71 @@ def main():
     os.umask(0o077)
     STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     stopping = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
-    signal.signal(signal.SIGINT, lambda *_: stopping.set())
     server.DATA = DATA
     server.KEYS = KEYS
     server.setup()
 
-    pool = ColabRefinePool()
-    pool.sweep_orphans()
-    print(f"[refine-gpu] started order={GPU_ORDER} idle={IDLE_TTL}s m2k={MODEL_2K} m4k={MODEL_4K} gcs={gcs_store.enabled(KEYS)}", flush=True)
+    wake_path = db_runtime.wake_socket_path(DATA, "refine_gpu")
+    wake = db_runtime.WakeChannel(wake_path)
+    try:
+        wake.open()
+    except OSError:
+        wake = None
+    _sig_once = [False]
 
-    last_sweep = time.monotonic()
-    while not stopping.is_set():
-        try:
-            job = claim_next_job()
-            if job:
-                pool.run_job(job)
-                continue
-            if prewarm_until() > time.time():
-                try:
-                    pool.prewarm()
-                except Exception as pexc:
-                    print(f"[refine-gpu] prewarm skipped: {type(pexc).__name__} {str(pexc)[:140]}", flush=True)
-                    clear_prewarm_signal()
-                continue
-            pool.maybe_release_idle()
-            if time.monotonic() - last_sweep >= 180:
-                last_sweep = time.monotonic()
-                pool.sweep_orphans()
-            if release_changed():
-                print("[refine-gpu] new release detected while idle; exiting for clean systemd restart", flush=True)
+    def _on_stop(*_):
+        if not _sig_once[0]:
+            _sig_once[0] = True
+            stopping.set()
+            if wake is not None:
+                db_runtime.notify_wake(wake_path)
+
+    signal.signal(signal.SIGTERM, _on_stop)
+    signal.signal(signal.SIGINT, _on_stop)
+
+    pool = ColabRefinePool()
+    try:
+        pool.sweep_orphans()
+        print(f"[refine-gpu] started order={GPU_ORDER} idle={IDLE_TTL}s m2k={MODEL_2K} m4k={MODEL_4K} gcs={gcs_store.enabled(KEYS)}", flush=True)
+
+        last_sweep = time.monotonic()
+        while not stopping.is_set():
+            try:
+                job = claim_next_job()
+                if job:
+                    pool.run_job(job)
+                    continue
+                if prewarm_until() > time.time():
+                    try:
+                        pool.prewarm()
+                    except Exception as pexc:
+                        print(f"[refine-gpu] prewarm skipped: {type(pexc).__name__} {str(pexc)[:140]}", flush=True)
+                        clear_prewarm_signal()
+                    continue
+                pool.maybe_release_idle()
+                if time.monotonic() - last_sweep >= 180:
+                    last_sweep = time.monotonic()
+                    pool.sweep_orphans()
+                if release_changed():
+                    print("[refine-gpu] new release detected while idle; exiting for clean systemd restart", flush=True)
+                    break
+            except Exception as exc:
+                print(f"[refine-gpu] loop error: {type(exc).__name__} {exc}", flush=True)
+                stopping.wait(10)
+            if stopping.is_set():
                 break
-        except Exception as exc:
-            print(f"[refine-gpu] loop error: {type(exc).__name__} {exc}", flush=True)
-            stopping.wait(10)
-        stopping.wait(3)
+            if wake is not None:
+                try:
+                    wake.wait(WAKE_WAIT_SEC)
+                except OSError:
+                    stopping.wait(WAKE_WAIT_SEC)
+            else:
+                stopping.wait(WAKE_WAIT_SEC)
+    finally:
+        if wake is not None:
+            wake.close()
+        pool.close()
+        db_runtime.close_thread_connections()
 
 
 if __name__ == "__main__":

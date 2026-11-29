@@ -16,6 +16,7 @@ import director
 import imgapi
 import inspire_fast
 import prompt_compiler as pc
+import stream_opt
 
 MAX_SHOTS = 12
 ALLOWED_ROLES = ('first', 'last', 'key', 'preview')
@@ -78,6 +79,8 @@ def setup(c):
       created INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS sf_sb_shot_idx ON shot_frames(storyboard_id, shot_id, role, active);
+    CREATE INDEX IF NOT EXISTS sf_sb_created_idx ON shot_frames(storyboard_id, created DESC);
+    CREATE INDEX IF NOT EXISTS sf_active_ref_idx ON shot_frames(ref_id) WHERE active=1 AND ref_id IS NOT NULL AND ref_id!='';
     CREATE TABLE IF NOT EXISTS shot_notes(
       id TEXT PRIMARY KEY,
       storyboard_id TEXT NOT NULL,
@@ -89,6 +92,8 @@ def setup(c):
       created INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS sn_sb_idx ON shot_notes(storyboard_id, shot_id, created DESC);
+    CREATE INDEX IF NOT EXISTS sn_sb_created_idx ON shot_notes(storyboard_id, created DESC);
+    CREATE INDEX IF NOT EXISTS sn_unresolved_ref_idx ON shot_notes(frame_ref) WHERE resolved=0 AND frame_ref IS NOT NULL AND frame_ref!='';
     """)
 
 
@@ -131,7 +136,7 @@ def enrich_inspire_payload(d):
     if bible:
         nb = pc.normalize_bible(bible)
         if not str(d.get('style') or '').strip():
-            derived = pc.derive_style_anchor(nb)
+            derived = pc.derive_style_anchor(nb, _normalized=True)
             if derived:
                 d['style'] = derived
         bits = []
@@ -212,7 +217,7 @@ def _extract_partial_plan(raw):
     return stmt, shots
 
 
-def _gemini_stream_plan(keys, body, model='gemini-4-neon', thinking='MEDIUM', on_partial=None, timeout=55, hedge_delay=7.0):
+def _gemini_stream_plan(keys, body, model='gemini-4-neon', thinking='MEDIUM', on_partial=None, on_chunk=None, timeout=55, hedge_delay=7.0):
     """Stream storyboard JSON over Gemini SSE with staggered 2-key tail hedging (zero thinking downgrade)."""
     gkeys = imgapi.sticky_gemini_keys()
     if not gkeys:
@@ -223,46 +228,58 @@ def _gemini_stream_plan(keys, body, model='gemini-4-neon', thinking='MEDIUM', on
     gcfg = {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}
     if thinking:
         gcfg['thinkingConfig'] = {'thinkingLevel': thinking}
-    payload = json.dumps({**body, 'generationConfig': gcfg}).encode()
+    payload = stream_opt.json_dumps_bytes({**body, 'generationConfig': gcfg})
     t0 = time.monotonic()
     cancel_ev = threading.Event()
     first_json_ev = threading.Event()
+    slot0_done_ev = threading.Event()
+    hedge_wake_ev = threading.Event()
+    aborted_ev = threading.Event()
     state_lock = threading.Lock()
     active_slot = [None]
     open_resps = []
 
     def _run_slot(slot_idx, label, gkey, wait_hedge=False):
-        if wait_hedge:
-            if first_json_ev.wait(timeout=hedge_delay) or cancel_ev.is_set():
-                return None, None
-        if cancel_ev.is_set():
-            return None, None
-        url = f'{imgapi.GEMINI_BASE}/models/{model}:streamGenerateContent?alt=sse'
-        req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json', 'x-goog-api-key': gkey})
-        meta = {}
-        def _on_raw(raw):
-            if cancel_ev.is_set():
-                return
-            if raw and raw.strip():
-                first_json_ev.set()
-            if not on_partial:
-                return
-            with state_lock:
-                if active_slot[0] is None:
-                    active_slot[0] = slot_idx
-                if active_slot[0] != slot_idx:
-                    return
-            on_partial(raw)
         try:
+            if wait_hedge:
+                hedge_wake_ev.wait(timeout=hedge_delay)
+                if first_json_ev.is_set() or cancel_ev.is_set():
+                    return None, None
+            if cancel_ev.is_set():
+                return None, None
+            url = f'{imgapi.GEMINI_BASE}/models/{model}:streamGenerateContent?alt=sse'
+            req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json', 'x-goog-api-key': gkey})
+            meta = {}
+            raw_parts = []
+
+            def _on_chunk(chunk):
+                if cancel_ev.is_set() or not chunk:
+                    return
+                if chunk.strip():
+                    first_json_ev.set()
+                    hedge_wake_ev.set()
+                if not on_chunk and not on_partial:
+                    return
+                with state_lock:
+                    if active_slot[0] is None:
+                        active_slot[0] = slot_idx
+                    if active_slot[0] != slot_idx:
+                        return
+                if on_chunk:
+                    on_chunk(chunk)
+                elif on_partial:
+                    raw_parts.append(chunk)
+                    on_partial(''.join(raw_parts))
+
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 with state_lock:
                     if cancel_ev.is_set():
                         return None, None
                     open_resps.append(r)
-                raw = director._stream_sse(r, _on_raw, usage_out=meta, cancel_ev=cancel_ev)
+                raw = director._stream_sse(r, on_chunk=_on_chunk, usage_out=meta, cancel_ev=cancel_ev)
             if cancel_ev.is_set() or not raw:
                 return None, None
-            parsed = json.loads(raw)
+            parsed = stream_opt.json_loads(raw)
             if not isinstance(parsed, dict):
                 return None, None
             in_tok = int(meta.get('promptTokenCount') or 0)
@@ -274,6 +291,13 @@ def _gemini_stream_plan(keys, body, model='gemini-4-neon', thinking='MEDIUM', on
                 'elapsed_ms': max(1, int((time.monotonic() - t0) * 1000)),
             }
             return parsed, usage
+        except (BrokenPipeError, ConnectionResetError):
+            aborted_ev.set()
+            cancel_ev.set()
+            hedge_wake_ev.set()
+            return None, None
+        except director.BlockedError:
+            return None, None
         except urllib.error.HTTPError as e:
             if not cancel_ev.is_set() and e.code in (401, 403, 429, 500, 502, 503, 504):
                 imgapi.cool_gemini_key(label, 300 if e.code in (401, 403) else (60 if e.code == 429 else 20))
@@ -282,6 +306,10 @@ def _gemini_stream_plan(keys, body, model='gemini-4-neon', thinking='MEDIUM', on
             if not cancel_ev.is_set():
                 imgapi.cool_gemini_key(label, 20)
             return None, None
+        finally:
+            if slot_idx == 0:
+                slot0_done_ev.set()
+                hedge_wake_ev.set()
 
     cand_keys = gkeys[:2]
     pool = ThreadPoolExecutor(max_workers=len(cand_keys))
@@ -289,18 +317,26 @@ def _gemini_stream_plan(keys, body, model='gemini-4-neon', thinking='MEDIUM', on
         futs = [pool.submit(_run_slot, i, lbl, gk, i == 1) for i, (lbl, gk) in enumerate(cand_keys)]
         for fut in as_completed(futs):
             parsed, usage = fut.result()
+            if aborted_ev.is_set():
+                break
             if parsed is not None:
                 cancel_ev.set()
                 first_json_ev.set()
-                with state_lock:
-                    to_close = list(open_resps)
-                    open_resps.clear()
-                inspire_fast._close_responses_async(to_close)
+                hedge_wake_ev.set()
                 return parsed, usage
     finally:
         cancel_ev.set()
         first_json_ev.set()
+        slot0_done_ev.set()
+        hedge_wake_ev.set()
+        with state_lock:
+            to_close = list(open_resps)
+            open_resps.clear()
+        if to_close:
+            inspire_fast._close_responses_async(to_close)
         pool.shutdown(wait=False)
+    if aborted_ev.is_set():
+        return None, None
     return _gemini_json_call(keys, body, model=model, thinking=thinking, timeout=timeout, hedge=True)
 
 
@@ -388,10 +424,10 @@ def extract_bible(d, keys, data_dir, fail):
         if isinstance(item, dict) and idx < len(refs_list):
             item['ref_id'] = str(refs_list[idx])[:32]
     bible = pc.normalize_bible(parsed)
-    return {'bible': bible, 'style_anchor': pc.derive_style_anchor(bible), 'usage': usage}
+    return {'bible': bible, 'style_anchor': pc.derive_style_anchor(bible, _normalized=True), 'usage': usage}
 
 
-def _normalize_shot(raw, idx, bible, has_refs=False, lang='zh', existing_id=None, include_vo=None):
+def _normalize_shot(raw, idx, bible, has_refs=False, lang='zh', existing_id=None, include_vo=None, _normalized_bible=False):
     sh = raw if isinstance(raw, dict) else {}
     sid = str(existing_id or sh.get('id') or f'SHOT-{idx + 1:03d}').strip()[:24]
     if not re.fullmatch(r'[A-Za-z0-9_-]{3,24}', sid):
@@ -455,14 +491,16 @@ def _normalize_shot(raw, idx, bible, has_refs=False, lang='zh', existing_id=None
         'video_job_id': str(sh.get('video_job_id') or '').strip()[:40],
         'video_input_hash': str(sh.get('video_input_hash') or '').strip()[:24],
     }
-    norm['input_hash'] = pc.compute_shot_hash(norm, bible)
-    norm['compiled_image_prompt'] = pc.compile_image_prompt(norm, bible, has_refs=has_refs, end_frame=False, lang=lang)
+    nb = (bible if (_normalized_bible and isinstance(bible, dict)) else pc.normalize_bible(bible)) if bible else {}
+    bhash = (nb.get('content_hash') or pc.compute_bible_hash(nb)) if _normalized_bible and nb else (pc.compute_bible_hash(bible) if bible else '')
+    norm['input_hash'] = pc.compute_shot_hash(norm, bible_hash=bhash)
+    norm['compiled_image_prompt'] = pc.compile_image_prompt(norm, nb, has_refs=has_refs, end_frame=False, lang=lang, _normalized=bool(nb))
     norm['compiled_end_image_prompt'] = (
-        pc.compile_image_prompt(norm, bible, has_refs=has_refs, end_frame=True, lang=lang)
+        pc.compile_image_prompt(norm, nb, has_refs=has_refs, end_frame=True, lang=lang, _normalized=bool(nb))
         if norm['gen_mode'] == 'first_last' and norm['end_keyframe_prompt'] else ''
     )
-    norm['compiled_video_prompt'] = pc.compile_video_prompt(norm, bible, mode=norm['gen_mode'], engine='flow', lang=lang)
-    norm['compiled_h3_prompt'] = pc.compile_video_prompt(norm, bible, mode=norm['gen_mode'], engine='h3', lang=lang)
+    norm['compiled_video_prompt'] = pc.compile_video_prompt(norm, nb, mode=norm['gen_mode'], engine='flow', lang=lang, _normalized=bool(nb))
+    norm['compiled_h3_prompt'] = pc.compile_video_prompt(norm, nb, mode=norm['gen_mode'], engine='h3', lang=lang, _normalized=bool(nb))
     return norm
 
 
@@ -568,26 +606,37 @@ def plan_storyboard(d, keys, data_dir, fail, on_event=None):
         },
     }
     if on_event is not None:
+        parser = stream_opt.IncrementalCardJsonParser()
         emitted_stmt = ['']
         emitted_n = [0]
-        def _on_raw_partial(raw):
-            stmt, raw_shots = _extract_partial_plan(raw)
-            if stmt and stmt != emitted_stmt[0]:
-                emitted_stmt[0] = stmt
-                on_event({'type': 'statement', 'director_statement': stmt, 'template': tpl_key})
+
+        def _on_plan_chunk(chunk):
+            parser.feed(chunk)
+            stmt_val = parser._obj.get('director_statement')
+            if isinstance(stmt_val, str):
+                stmt = stmt_val.strip()[:600]
+                if stmt and stmt != emitted_stmt[0]:
+                    emitted_stmt[0] = stmt
+                    on_event({'type': 'statement', 'director_statement': stmt, 'template': tpl_key})
+            raw_shots = parser._obj.get('shots') if isinstance(parser._obj.get('shots'), list) else (
+                parser._arr_items if parser._arr_key == 'shots' else ()
+            )
             while emitted_n[0] < len(raw_shots) and emitted_n[0] < MAX_SHOTS:
                 idx = emitted_n[0]
-                norm = _normalize_shot(raw_shots[idx], idx, bible, has_refs=bool(refs_list), lang=lang, include_vo=include_vo)
+                item = raw_shots[idx]
                 emitted_n[0] += 1
-                on_event({'type': 'shot', 'index': idx, 'shot': norm, 'template': tpl_key})
-        parsed, usage = _gemini_stream_plan(keys, body, model='gemini-4-neon', thinking='MEDIUM', on_partial=_on_raw_partial, timeout=55)
+                if isinstance(item, dict):
+                    norm = _normalize_shot(item, idx, bible, has_refs=bool(refs_list), lang=lang, include_vo=include_vo, _normalized_bible=True)
+                    on_event({'type': 'shot', 'index': idx, 'shot': norm, 'template': tpl_key})
+
+        parsed, usage = _gemini_stream_plan(keys, body, model='gemini-4-neon', thinking='MEDIUM', on_chunk=_on_plan_chunk, timeout=55)
     else:
         parsed, usage = _gemini_json_call(keys, body, model='gemini-4-neon', thinking='MEDIUM', timeout=50, hedge=True)
     if not isinstance(parsed, dict) or not isinstance(parsed.get('shots'), list) or not parsed['shots']:
         fail(502, 'AI 分镜拆解失败，请重试')
 
     shots = [
-        _normalize_shot(raw, i, bible, has_refs=bool(refs_list), lang=lang, include_vo=include_vo)
+        _normalize_shot(raw, i, bible, has_refs=bool(refs_list), lang=lang, include_vo=include_vo, _normalized_bible=True)
         for i, raw in enumerate(parsed['shots'][:MAX_SHOTS])
     ]
     lint = pc.lint_storyboard(shots, bible, template=tpl_key)
@@ -632,7 +681,8 @@ def revise_shot_with_ai(sb_data, target_shot_id, feedback, bible, has_refs, keys
     if not isinstance(parsed, dict):
         fail(502, 'AI 返修镜头失败，请重试')
     merged = {**cur, **parsed}
-    updated = _normalize_shot(merged, idx, bible, has_refs=has_refs, lang=lang, existing_id=cur['id'])
+    nb = pc.normalize_bible(bible) if bible else {}
+    updated = _normalize_shot(merged, idx, nb, has_refs=has_refs, lang=lang, existing_id=cur['id'], _normalized_bible=bool(nb))
     # Clear old video hash binding since shot changed, keeping history cleanly in SQLite.
     shots[idx] = updated
     return updated, usage
@@ -666,30 +716,17 @@ def build_turnaround_prompt(bible, target='product', has_refs=False, lang='zh'):
     return core[:3000]
 
 
-def _load_sb_bundle(c, row, bible=None):
+def _build_sb_bundle(row, frames_by_shot, notes_by_shot, bible=None, cur_bhash=None):
     data = json.loads(row['data'])
     shots = data.get('shots') or []
     sb_id = row['id']
-    cur_bhash = pc.compute_bible_hash(bible) if bible else (row['bible_hash'] or '')
-    f_rows = c.execute(
-        'SELECT * FROM shot_frames WHERE storyboard_id=? ORDER BY created DESC', (sb_id,)
-    ).fetchall()
-    n_rows = c.execute(
-        'SELECT * FROM shot_notes WHERE storyboard_id=? ORDER BY created DESC', (sb_id,)
-    ).fetchall()
-    frames_by_shot = {}
-    for fr in f_rows:
-        fd = dict(fr)
-        frames_by_shot.setdefault(fd['shot_id'], []).append(fd)
-    notes_by_shot = {}
-    for nr in n_rows:
-        nd = dict(nr)
-        notes_by_shot.setdefault(nd['shot_id'], []).append(nd)
+    if cur_bhash is None:
+        cur_bhash = pc.compute_bible_hash(bible) if bible else (row['bible_hash'] or '')
 
     enriched = []
     for sh in shots:
         s = dict(sh)
-        expected_hash = pc.compute_shot_hash(s, bible) if bible else (s.get('input_hash') or '')
+        expected_hash = pc.compute_shot_hash(s, bible_hash=cur_bhash) if bible else (s.get('input_hash') or '')
         s['input_hash'] = expected_hash
         s_frames = frames_by_shot.get(s['id'], [])
         active_first = next((x for x in s_frames if x['role'] == 'first' and x['active']), None)
@@ -720,6 +757,59 @@ def _load_sb_bundle(c, row, bible=None):
         'lint': lint,
         'updated': row['updated'],
     }
+
+
+def _load_sb_bundle(c, row, bible=None):
+    sb_id = row['id']
+    f_rows = c.execute(
+        'SELECT * FROM shot_frames WHERE storyboard_id=? ORDER BY created DESC', (sb_id,)
+    ).fetchall()
+    n_rows = c.execute(
+        'SELECT * FROM shot_notes WHERE storyboard_id=? ORDER BY created DESC', (sb_id,)
+    ).fetchall()
+    frames_by_shot = {}
+    for fr in f_rows:
+        fd = dict(fr)
+        frames_by_shot.setdefault(fd['shot_id'], []).append(fd)
+    notes_by_shot = {}
+    for nr in n_rows:
+        nd = dict(nr)
+        notes_by_shot.setdefault(nd['shot_id'], []).append(nd)
+    return _build_sb_bundle(row, frames_by_shot, notes_by_shot, bible=bible)
+
+
+def load_sb_bundles(c, sb_rows, bible=None):
+    """Batch-load storyboard bundles for multiple rows in 2 SQL queries (eliminates N+1 on topic view)."""
+    rows = list(sb_rows or ())
+    if not rows:
+        return []
+    sb_ids = [r['id'] for r in rows]
+    ph = ','.join('?' for _ in sb_ids)
+    f_rows = c.execute(
+        f'SELECT * FROM shot_frames WHERE storyboard_id IN ({ph}) ORDER BY created DESC', tuple(sb_ids)
+    ).fetchall()
+    n_rows = c.execute(
+        f'SELECT * FROM shot_notes WHERE storyboard_id IN ({ph}) ORDER BY created DESC', tuple(sb_ids)
+    ).fetchall()
+    frames_by_sb = {}
+    for fr in f_rows:
+        fd = dict(fr)
+        frames_by_sb.setdefault(fd['storyboard_id'], {}).setdefault(fd['shot_id'], []).append(fd)
+    notes_by_sb = {}
+    for nr in n_rows:
+        nd = dict(nr)
+        notes_by_sb.setdefault(nd['storyboard_id'], {}).setdefault(nd['shot_id'], []).append(nd)
+    cur_bhash = pc.compute_bible_hash(bible) if bible else None
+    return [
+        _build_sb_bundle(
+            r,
+            frames_by_sb.get(r['id'], {}),
+            notes_by_sb.get(r['id'], {}),
+            bible=bible,
+            cur_bhash=(cur_bhash if bible else (r['bible_hash'] or '')),
+        )
+        for r in rows
+    ]
 
 
 def _plan_auto_produce(sb, stage, topic_refs, aspect, engine, lang, job_states=None):

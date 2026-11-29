@@ -72,6 +72,15 @@ if [ -s "$COLAB_PROJ_FILE" ]; then
   done
 fi
 
+# Optional best-effort Rust JSON accelerators for system Python (non-fatal if offline/restricted).
+SYS_PY="/usr/bin/python3"
+[ -x "$SYS_PY" ] || SYS_PY="$(command -v python3 || true)"
+if [ -n "$SYS_PY" ] && ! "$SYS_PY" -c "import jiter, orjson" 2>/dev/null; then
+  "$SYS_PY" -m pip install --break-system-packages -q jiter orjson 2>/dev/null \
+    || pip3 install --break-system-packages -q jiter orjson 2>/dev/null \
+    || true
+fi
+
 # 2. Fetch latest repository and install deployer + systemd timer.
 TMP_SRC="$(mktemp -d)"
 trap 'rm -rf "$TMP_SRC"' EXIT

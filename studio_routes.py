@@ -11,6 +11,7 @@ import secrets
 import shutil
 import time
 
+import db_runtime
 import director
 import fleet
 import media
@@ -68,7 +69,7 @@ def handle_worker(h, p, d, srv):
             sampling.accept(c, wid, d, srv.now(), srv.fail)
         return h.send(200, {'ok': True})
     if p == '/api/worker/source':
-        with srv.db() as c:
+        with srv.ro_db() as c:
             child = c.execute("SELECT * FROM jobs WHERE id=? AND state='running' AND wid=?", (srv.s(d.get('id'), 100), wid)).fetchone()
             if (
                 not child
@@ -89,6 +90,8 @@ def handle_worker(h, p, d, srv):
             h.end_headers()
             shutil.copyfileobj(f, h.wfile, 262144)
         return
+    wake_gcs = False
+    is_media_pending = (p == '/api/worker/media-pending')
     with srv.db() as c:
         srv.cleanup(c)
         t = srv.now()
@@ -97,10 +100,8 @@ def handle_worker(h, p, d, srv):
         fleet.register(c, wid, d)
         if p == '/api/worker/claim' and (c.execute('select 1 from worker_drain where device=?', (wid.split('/')[0],)).fetchone()):
             out = {'job': None, 'assist': None}
-        elif p == '/api/worker/heartbeat':
+        elif p == '/api/worker/heartbeat' or is_media_pending:
             out = {'ok': True}
-        elif p == '/api/worker/media-pending':
-            out = {'jobs': media.pending(c, srv.DATA)}
         elif p.startswith('/api/worker/shot/'):
             out = shot_tasks.handle(c, p.rsplit('/', 1)[1], wid, d, t, srv.fail)
         elif p == '/api/worker/claim':
@@ -173,35 +174,45 @@ def handle_worker(h, p, d, srv):
                 )
                 out = {'ok': True}
                 if st == 'done' and link and link.startswith('gcs://'):
-                    media.GCS_SYNC_WAKE.set()
+                    wake_gcs = True
         else:
             srv.fail(404, '无此接口')
+    if wake_gcs:
+        media.GCS_SYNC_WAKE.set()
+    if is_media_pending:
+        with srv.ro_db() as c:
+            out = {'jobs': media.pending(c, srv.DATA)}
     return h.send(200, out)
 
 
 def handle_director(h, d, srv):
     req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
-    with srv.db() as c:
+    is_admin = False
+    with srv.ro_db() as c:
         try:
             h.session(c)
             dir_vis = None
+            is_admin = True
         except srv.Problem:
             try:
                 dir_vis = h.visitor(c)
             except srv.Problem:
                 dir_vis = None
+    if not is_admin:
+        with srv.db() as c:
             srv._throttle(c, 'director', req_ip, srv.MAX_IP_DIRECTOR, '本小时分镜编排次数较多，请稍后再试。')
     t_dir = time.monotonic()
     ck = srv._prompt_cache_key('plan_video', d, srv.DATA)
     hit = None
     if ck:
-        with srv.db() as c:
-            hit = usage_ledger.cache_get(c, ck)
+        with srv.ro_db() as c:
+            hit = usage_ledger.cache_peek(c, ck)
     if hit is not None:
         res_cached, est_saved = hit
         el_ms = max(1, int((time.monotonic() - t_dir) * 1000))
         try:
             with srv.db() as c:
+                usage_ledger.cache_hit(c, ck)
                 usage_ledger.record(
                     c,
                     action='plan_video',
@@ -290,13 +301,14 @@ def handle_director(h, d, srv):
 def handle_inspire(h, p, d, srv):
     if p in ('/api/inspire/prompts', '/api/inspire/safe-rewrite'):
         req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
-        with srv.db() as c:
+        with srv.ro_db() as c:
             try:
                 visitor = h.visitor(c)
             except srv.Problem:
                 visitor = None
-            vis_log = visitor if visitor else None
-            if visitor is not None:
+        vis_log = visitor if visitor else None
+        if visitor is not None:
+            with srv.db() as c:
                 srv._throttle(c, 'inspire', req_ip, srv.MAX_IP_DIRECTOR * 3, '本小时操作较多，请稍后再试。')
         import inspire_fast, storyboard
         if p == '/api/inspire/safe-rewrite':
@@ -316,29 +328,32 @@ def handle_inspire(h, p, d, srv):
 
     t_insp = time.monotonic()
     req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
-    with srv.db() as c:
+    raw_refs = d.get('refs') if isinstance(d.get('refs'), list) else []
+    clean_refs = [srv.s(x, 32) for x in raw_refs[:4] if srv.s(x, 32)]
+    with srv.ro_db() as c:
         try:
             visitor = h.visitor(c)
         except srv.Problem:
             visitor = '__anon__'
-        if visitor is not None:
-            srv._throttle(c, 'inspire', req_ip, srv.MAX_IP_INSPIRE, '本小时创意发散次数较多，请稍后再试。')
-        raw_refs = d.get('refs') if isinstance(d.get('refs'), list) else []
-        if any(not srv._ref_allowed(c, srv.s(x, 32), None if visitor is None else visitor) for x in raw_refs[:4] if srv.s(x, 32)):
+        if clean_refs and any(not srv._ref_allowed(c, x, None if visitor is None else visitor) for x in clean_refs):
             srv.fail(400, '参考图无效或已过期，请重新上传')
+    if visitor is not None:
+        with srv.db() as c:
+            srv._throttle(c, 'inspire', req_ip, srv.MAX_IP_INSPIRE, '本小时创意发散次数较多，请稍后再试。')
     vis_log = None if visitor in (None, '__anon__') else visitor
     import storyboard
     storyboard.enrich_inspire_payload(d)
     ck = srv._prompt_cache_key('inspire', d, srv.DATA)
     hit = None
     if ck:
-        with srv.db() as c:
-            hit = usage_ledger.cache_get(c, ck)
+        with srv.ro_db() as c:
+            hit = usage_ledger.cache_peek(c, ck)
     if hit is not None:
         res_cached, est_saved = hit
         el_ms = max(1, int((time.monotonic() - t_insp) * 1000))
         try:
             with srv.db() as c:
+                usage_ledger.cache_hit(c, ck)
                 usage_ledger.record(
                     c,
                     action='inspire',
@@ -408,11 +423,15 @@ def handle_auth_admin(h, p, qs, d, cookie_attr, srv):
         bucket = srv.now() // 600
         uname = srv.s(d.get('username'), 80)
         pwd = srv.s(d.get('password'), 256)
+        with srv.ro_db() as c:
+            row = c.execute('SELECT * FROM throttles WHERE ip=?', (ip,)).fetchone()
+        if row and row['minute'] == bucket and row['n'] >= 10:
+            srv.fail(429, '尝试过多，请稍后再试')
+        ok = usage_ledger.verify_admin(srv.KEYS, uname, pwd)
         with srv.db() as c:
             row = c.execute('SELECT * FROM throttles WHERE ip=?', (ip,)).fetchone()
             if row and row['minute'] == bucket and row['n'] >= 10:
                 srv.fail(429, '尝试过多，请稍后再试')
-            ok = usage_ledger.verify_admin(srv.KEYS, uname, pwd)
             if not ok:
                 c.execute(
                     'INSERT INTO throttles VALUES(?,?,1) ON CONFLICT(ip) DO UPDATE SET minute=excluded.minute,n=CASE WHEN minute=excluded.minute THEN n+1 ELSE 1 END',
@@ -427,20 +446,24 @@ def handle_auth_admin(h, p, qs, d, cookie_attr, srv):
         h.send(200, {'ok': True}, hdr={'Set-Cookie': f'h3_sid={tok}; Max-Age=2592000' + cookie_attr})
         return True
     if p in ('/api/admin/me', '/api/admin/usage', '/api/admin/usage.csv') and h.command == 'GET':
-        with srv.db() as c:
-            h.session(c)
-            if p == '/api/admin/me':
-                h.send(200, {'ok': True, 'role': 'owner'})
-                return True
-            raw_days = (qs.get('days') or ['7'])[0]
-            days = int(raw_days) if raw_days.isdigit() else 7
-            day_q = srv.s((qs.get('day') or [''])[0], 20) or None
-            actor_q = srv.s((qs.get('actor') or [''])[0], 120) or None
-            if p == '/api/admin/usage.csv':
+        if p == '/api/admin/me':
+            with srv.ro_db() as c:
+                h.session(c)
+            h.send(200, {'ok': True, 'role': 'owner'})
+            return True
+        raw_days = (qs.get('days') or ['7'])[0]
+        days = int(raw_days) if raw_days.isdigit() else 7
+        day_q = srv.s((qs.get('day') or [''])[0], 20) or None
+        actor_q = srv.s((qs.get('actor') or [''])[0], 120) or None
+        if p == '/api/admin/usage.csv':
+            with srv.ro_db() as c:
+                h.session(c)
                 blob = usage_ledger.export_csv(c, days=days, day=day_q, actor=actor_q)
-                fname = f'yingshi-usage-{day_q or (str(days) + "d" if days else "all")}.csv'
-                h.send(200, blob, 'text/csv; charset=utf-8', {'Content-Disposition': f'attachment; filename="{fname}"'})
-                return True
+            fname = f'yingshi-usage-{day_q or (str(days) + "d" if days else "all")}.csv'
+            h.send(200, blob, 'text/csv; charset=utf-8', {'Content-Disposition': f'attachment; filename="{fname}"'})
+            return True
+        with srv.ro_db() as c:
+            h.session(c)
             out = {**usage_ledger.summary(c, days=days, day=day_q, actor=actor_q), 'flow': srv.flow_state(c, public=False)}
         h.send(200, out)
         return True
@@ -481,10 +504,12 @@ def handle_refine(h, d, cookie_attr, srv):
         src_row = c.execute('SELECT * FROM jobs WHERE id=?', (src_id,)).fetchone()
         if not src_row or (visitor is not None and not srv.valid_watch(src_id, src_tok) and src_row['visitor'] != visitor):
             srv.fail(404, '未找到该源作品')
-        if src_row['state'] != 'done' or not media_mod.ready(srv.DATA, src_row, srv.KEYS):
+        if src_row['state'] != 'done':
             srv.fail(409, '源作品尚未就绪，请稍后再试')
         src = dict(src_row)
         fs = srv.flow_state(c)
+    if not media_mod.ready(srv.DATA, src, srv.KEYS):
+        srv.fail(409, '源作品尚未就绪，请稍后再试')
 
     is_img = (src['precision'] or '') == 'image-bf16'
     jid = uuid.uuid4().hex
@@ -566,15 +591,20 @@ def handle_refine(h, d, cookie_attr, srv):
                 pass
         row = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
         out = {'job': srv.jobrow(row, c=c), 'summary': summary}
+    if renderer == 'flow':
+        db_runtime.notify_wake(srv.DATA, 'flow')
+    elif renderer == 'refine_gpu':
+        db_runtime.notify_wake(srv.DATA, 'refine_gpu')
     return h.send(200, out, hdr=extra_hdr)
 
 
 def handle_refine_prewarm(h, d, srv):
     """Silently signal h3-refine-gpu.service to pre-allocate and warm a GPU when the user opens #refineModal."""
     req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
-    with srv.db() as c:
+    with srv.ro_db() as c:
         visitor = h.visitor(c)
-        if visitor is not None:
+    if visitor is not None:
+        with srv.db() as c:
             srv._throttle(c, 'refine_prewarm', req_ip, 30, '预热请求过于频繁，请稍后再试。')
     t = srv.now()
     sig_path = srv.DATA / 'refine-prewarm.json'
@@ -584,6 +614,7 @@ def handle_refine_prewarm(h, d, srv):
         os.replace(tmp, sig_path)
     except OSError:
         tmp.unlink(missing_ok=True)
+    db_runtime.notify_wake(srv.DATA, 'refine_gpu')
     return h.send(200, {'ok': True, 'until': t + 240})
 
 
@@ -609,23 +640,30 @@ def handle_stitch(h, d, cookie_attr, srv):
     extra_hdr = None
     req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
     rows = []
-    with srv.db() as c:
+    uniq_ids = list(dict.fromkeys(jids))
+    ph = ','.join('?' for _ in uniq_ids)
+    with srv.ro_db() as c:
         try:
             visitor = h.visitor(c)
         except srv.Problem:
             new_tok = secrets.token_hex(32)
             visitor = srv.digest(new_tok)
             extra_hdr = {'Set-Cookie': f'h3_vid={new_tok}; Max-Age=15552000' + cookie_attr}
-        if visitor is not None:
+        by_id = {
+            r['id']: dict(r)
+            for r in c.execute(f'SELECT * FROM jobs WHERE id IN ({ph})', tuple(uniq_ids)).fetchall()
+        }
+    for sid in jids:
+        r = by_id.get(sid)
+        tok = srv.s(tok_map.get(sid), 64)
+        if not r or (visitor is not None and r['visitor'] != visitor and not srv.valid_watch(sid, tok)):
+            srv.fail(404, '包含不存在或无权访问的视频片段')
+        if r['state'] != 'done' or (r['precision'] or '') == 'image-bf16' or not media_mod.ready(srv.DATA, r, srv.KEYS):
+            srv.fail(409, '所选视频中存在尚未就绪或非视频任务')
+        rows.append(r)
+    if visitor is not None:
+        with srv.db() as c:
             srv._throttle(c, 'public', req_ip, srv.MAX_IP_SUBMISSIONS, '本小时操作较多，请稍后再试。')
-        for sid in jids:
-            r = c.execute('SELECT * FROM jobs WHERE id=?', (sid,)).fetchone()
-            tok = srv.s(tok_map.get(sid), 64)
-            if not r or (visitor is not None and r['visitor'] != visitor and not srv.valid_watch(sid, tok)):
-                srv.fail(404, '包含不存在或无权访问的视频片段')
-            if r['state'] != 'done' or (r['precision'] or '') == 'image-bf16' or not media_mod.ready(srv.DATA, r, srv.KEYS):
-                srv.fail(409, '所选视频中存在尚未就绪或非视频任务')
-            rows.append(dict(r))
 
     if not media_mod.BUNDLE_SLOTS.acquire(blocking=False):
         srv.fail(429, '正在拼片或打包其他作品，请稍后重试')
@@ -702,7 +740,7 @@ def handle_ref_from_job(h, d, cookie_attr, srv):
     wtok = srv.s(d.get('watch_token'), 64) or h.headers.get('X-H3-Watch-Token', '')
     watch_ok = srv.valid_watch(jid, wtok)
     extra_hdr = None
-    with srv.db() as c:
+    with srv.ro_db() as c:
         if watch_ok:
             visitor = None
         else:
@@ -715,10 +753,12 @@ def handle_ref_from_job(h, d, cookie_attr, srv):
         r = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
         if not r or (not watch_ok and visitor and r['visitor'] != visitor):
             srv.fail(404, '没有此作品任务')
-        if r['state'] != 'done' or not media_mod.ready(srv.DATA, r, srv.KEYS):
+        if r['state'] != 'done':
             srv.fail(409, '作品尚未就绪')
         row_d = dict(r)
         keep_refs = srv._active_refs(c)
+    if not media_mod.ready(srv.DATA, row_d, srv.KEYS):
+        srv.fail(409, '作品尚未就绪')
 
     src = media_mod.ensure_local(srv.DATA, row_d, srv.KEYS)
     if not src or not src.is_file():
@@ -769,26 +809,33 @@ def handle_job_archive_batch(h, d, srv):
     tok_map = d.get('tokens') if isinstance(d.get('tokens'), dict) else {}
     t = srv.now()
     changed, skipped = [], []
+    ph = ','.join('?' for _ in jids)
     with srv.db() as c:
         try:
             visitor = h.visitor(c)
         except srv.Problem:
             visitor = '__unauth__'
+        by_id = {
+            r['id']: r
+            for r in c.execute(f'SELECT id, visitor, state FROM jobs WHERE id IN ({ph})', tuple(jids)).fetchall()
+        }
         for jid in jids:
             wtok = srv.s(tok_map.get(jid), 64)
             watch_ok = srv.valid_watch(jid, wtok)
             if visitor == '__unauth__' and not watch_ok:
                 skipped.append(jid)
                 continue
-            r = c.execute('SELECT id, visitor, state FROM jobs WHERE id=?', (jid,)).fetchone()
+            r = by_id.get(jid)
             if not r or (not watch_ok and visitor is not None and r['visitor'] != visitor):
                 skipped.append(jid)
                 continue
             if archived and r['state'] in ('planning', 'queued', 'running'):
                 skipped.append(jid)
                 continue
-            c.execute('UPDATE jobs SET archived=?, updated=? WHERE id=?', (archived, t, jid))
             changed.append(jid)
+        if changed:
+            cph = ','.join('?' for _ in changed)
+            c.execute(f'UPDATE jobs SET archived=?, updated=? WHERE id IN ({cph})', (archived, t, *changed))
     if not changed:
         srv.fail(409, '所选作品均不可归档或无权操作')
     return h.send(200, {'ok': True, 'ids': changed, 'skipped': skipped, 'archived': bool(archived)})

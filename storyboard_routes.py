@@ -4,6 +4,7 @@ import re
 import time
 import uuid
 
+import fleet
 import media
 import prompt_compiler as pc
 import storyboard as sb
@@ -65,7 +66,10 @@ def _hydrate_sb_jobs(c, bundles, visitor, srv):
         rows = c.execute(f'SELECT rowid, * FROM jobs WHERE id IN ({ph})', tuple(want)).fetchall()
     else:
         rows = c.execute(f'SELECT rowid, * FROM jobs WHERE id IN ({ph}) AND visitor=?', (*want, visitor)).fetchall()
-    return [srv.jobrow(r, c=c, slim=True) for r in rows]
+    t = srv.now()
+    has_active = any(r['state'] in ('planning', 'queued', 'running') for r in rows)
+    fctx = fleet.state_context(c, t) if has_active else None
+    return [srv.jobrow(r, c=c, slim=True, fleet_ctx=fctx, now_ts=t) for r in rows]
 
 
 def _job_state_map(c, bundle, visitor):
@@ -145,27 +149,35 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
     m_topic = re.fullmatch(r'/api/storyboard/topic/([A-Za-z0-9_-]{3,80})', p)
     if m_topic and h.command == 'GET':
         tid = m_topic[1]
+        out = {}
+        jobs = []
         with srv.ro_db() as c:
             try:
                 visitor = h.visitor(c)
             except srv.Problem:
-                return h.send(200, {'storyboards': {}, 'jobs': []})
-            bible = _topic_bible(c, tid, visitor)
-            if visitor is None:
-                rows = c.execute(
-                    'SELECT * FROM storyboards WHERE topic_id=? ORDER BY (visitor IS NULL) DESC, updated DESC LIMIT 48',
-                    (tid,),
-                ).fetchall()
-            else:
-                rows = c.execute(
-                    'SELECT * FROM storyboards WHERE topic_id=? AND visitor=? ORDER BY updated DESC LIMIT 48',
-                    (tid, visitor),
-                ).fetchall()
-            out = {}
-            for row in rows:
-                if row['direction_id'] not in out:
-                    out[row['direction_id']] = sb._load_sb_bundle(c, row, bible=bible)
-            jobs = _hydrate_sb_jobs(c, list(out.values()), visitor, srv)
+                visitor = '__unauth__'
+            if visitor != '__unauth__':
+                bible = _topic_bible(c, tid, visitor)
+                if visitor is None:
+                    rows = c.execute(
+                        'SELECT * FROM storyboards WHERE topic_id=? ORDER BY (visitor IS NULL) DESC, updated DESC LIMIT 48',
+                        (tid,),
+                    ).fetchall()
+                else:
+                    rows = c.execute(
+                        'SELECT * FROM storyboards WHERE topic_id=? AND visitor=? ORDER BY updated DESC LIMIT 48',
+                        (tid, visitor),
+                    ).fetchall()
+                dedup_rows = []
+                seen_dirs = set()
+                for row in rows:
+                    did = row['direction_id']
+                    if did not in seen_dirs:
+                        seen_dirs.add(did)
+                        dedup_rows.append(row)
+                bundles = sb.load_sb_bundles(c, dedup_rows, bible=bible)
+                out = {b['direction_id']: b for b in bundles}
+                jobs = _hydrate_sb_jobs(c, bundles, visitor, srv)
         return h.send(200, {'storyboards': out, 'jobs': jobs})
 
     # GET /api/storyboard/<dir_id>/otio — strictly scoped; job watch_token requires ownership
@@ -178,22 +190,26 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
             if not row:
                 srv.fail(404, '尚未生成此方向的分镜表')
             bundle = sb._load_sb_bundle(c, row, bible=_topic_bible(c, row['topic_id'], visitor))
-            media_map = {}
-            for sh in bundle['shots']:
-                jid = sh.get('video_job_id')
-                if not jid:
-                    continue
+            v_jids = list(dict.fromkeys(sh.get('video_job_id') for sh in bundle['shots'] if sh.get('video_job_id')))
+            jobs_by_id = {}
+            if v_jids:
+                ph = ','.join('?' for _ in v_jids)
                 if visitor is None:
-                    jr = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+                    jrows = c.execute(f'SELECT * FROM jobs WHERE id IN ({ph})', tuple(v_jids)).fetchall()
                 else:
-                    jr = c.execute('SELECT * FROM jobs WHERE id=? AND visitor=?', (jid, visitor)).fetchone()
-                if jr and jr['state'] == 'done' and media.ready(srv.DATA, jr, srv.KEYS):
-                    tok = srv.watch_token(jid)
-                    media_map[sh['id']] = {
-                        'url': f'{srv.PUBLIC_ORIGIN}/api/media/{jid}?token={tok}',
-                        'name': media.download_name(jr),
-                        'seconds': float(jr['seconds'] or sh.get('seconds') or 5),
-                    }
+                    jrows = c.execute(f'SELECT * FROM jobs WHERE id IN ({ph}) AND visitor=?', (*v_jids, visitor)).fetchall()
+                jobs_by_id = {jr['id']: dict(jr) for jr in jrows}
+        media_map = {}
+        for sh in bundle['shots']:
+            jid = sh.get('video_job_id')
+            jr = jobs_by_id.get(jid) if jid else None
+            if jr and jr['state'] == 'done' and media.ready(srv.DATA, jr, srv.KEYS):
+                tok = srv.watch_token(jid)
+                media_map[sh['id']] = {
+                    'url': f'{srv.PUBLIC_ORIGIN}/api/media/{jid}?token={tok}',
+                    'name': media.download_name(jr),
+                    'seconds': float(jr['seconds'] or sh.get('seconds') or 5),
+                }
         otio = sb_exp.build_otio(bundle, bundle['shots'], media_map=media_map)
         fname = re.sub(r'[^A-Za-z0-9_-]+', '-', dir_id)[:40] + '.otio'
         return h.send(
@@ -207,16 +223,18 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
     m_get = re.fullmatch(r'/api/storyboard/([A-Za-z0-9_-]{3,80})', p)
     if m_get and h.command == 'GET':
         dir_id = m_get[1]
+        bundle = None
+        jobs = []
         with srv.ro_db() as c:
             try:
                 visitor = h.visitor(c)
             except srv.Problem:
-                return h.send(200, {'storyboard': None, 'jobs': []})
-            row = _find_sb_row(c, dir_id, visitor)
-            if not row:
-                return h.send(200, {'storyboard': None, 'jobs': []})
-            bundle = sb._load_sb_bundle(c, row, bible=_topic_bible(c, row['topic_id'], visitor))
-            jobs = _hydrate_sb_jobs(c, [bundle], visitor, srv)
+                visitor = '__unauth__'
+            if visitor != '__unauth__':
+                row = _find_sb_row(c, dir_id, visitor)
+                if row:
+                    bundle = sb._load_sb_bundle(c, row, bible=_topic_bible(c, row['topic_id'], visitor))
+                    jobs = _hydrate_sb_jobs(c, [bundle], visitor, srv)
         return h.send(200, {'storyboard': bundle, 'jobs': jobs})
 
     if h.command != 'POST':
@@ -225,16 +243,18 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
     if p == '/api/storyboard/compile':
         shot = d.get('shot') if isinstance(d.get('shot'), dict) else d
         bible = d.get('bible') if isinstance(d.get('bible'), dict) else None
+        nb = pc.normalize_bible(bible) if bible else None
+        bhash = pc.compute_bible_hash(bible) if bible else ''
         kind = 'image' if d.get('kind') == 'image' else 'video'
         lang = 'en' if str(d.get('lang') or '').lower().startswith('en') else 'zh'
         engine = str(d.get('engine') or 'auto').strip().lower()
         if kind == 'image':
-            compiled = pc.compile_image_prompt(shot, bible, has_refs=bool(d.get('has_refs')), end_frame=bool(d.get('end_frame')), engine=engine, lang=lang)
-            return h.send(200, {'prompt': compiled, 'input_hash': pc.compute_shot_hash(shot, bible)})
+            compiled = pc.compile_image_prompt(shot, nb, has_refs=bool(d.get('has_refs')), end_frame=bool(d.get('end_frame')), engine=engine, lang=lang, _normalized=bool(nb))
+            return h.send(200, {'prompt': compiled, 'input_hash': pc.compute_shot_hash(shot, bible_hash=bhash)})
         mode = str(d.get('mode') or shot.get('gen_mode') or 't2v')
-        compiled = pc.compile_video_prompt(shot, bible, mode=mode, engine=('h3' if engine == 'h3' else 'flow'), lang=lang)
-        compiled_h3 = pc.compile_video_prompt(shot, bible, mode=mode, engine='h3', lang=lang)
-        return h.send(200, {'prompt': compiled, 'h3_prompt': compiled_h3, 'input_hash': pc.compute_shot_hash(shot, bible)})
+        compiled = pc.compile_video_prompt(shot, nb, mode=mode, engine=('h3' if engine == 'h3' else 'flow'), lang=lang, _normalized=bool(nb))
+        compiled_h3 = pc.compile_video_prompt(shot, nb, mode=mode, engine='h3', lang=lang, _normalized=bool(nb))
+        return h.send(200, {'prompt': compiled, 'h3_prompt': compiled_h3, 'input_hash': pc.compute_shot_hash(shot, bible_hash=bhash)})
 
     if p == '/api/storyboard/turnaround':
         bible = d.get('bible') if isinstance(d.get('bible'), dict) else {}
@@ -244,13 +264,15 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
         return h.send(200, {'prompt': prompt, 'target': target, 'aspect': '1:1'})
 
     if p == '/api/storyboard/bible':
-        with srv.db() as c:
+        raw_refs = d.get('refs') if isinstance(d.get('refs'), list) else []
+        clean_refs = [srv.s(x, 32) for x in raw_refs[:4] if srv.s(x, 32)]
+        with srv.ro_db() as c:
             visitor = _require_visitor(c, True)
-            if visitor is not None:
-                srv._throttle(c, 'storyboard', req_ip, srv.MAX_IP_DIRECTOR * 2, '本小时视觉圣经操作较多，请稍后再试。')
-            raw_refs = d.get('refs') if isinstance(d.get('refs'), list) else []
-            if any(not srv._ref_allowed(c, srv.s(x, 32), visitor) for x in raw_refs[:4] if srv.s(x, 32)):
+            if clean_refs and any(not srv._ref_allowed(c, x, visitor) for x in clean_refs):
                 srv.fail(400, '参考图无效或已过期，请重新上传')
+        if visitor is not None:
+            with srv.db() as c:
+                srv._throttle(c, 'storyboard', req_ip, srv.MAX_IP_DIRECTOR * 2, '本小时视觉圣经操作较多，请稍后再试。')
         out = sb.extract_bible(d, srv.KEYS, srv.DATA, srv.fail)
         u = out.pop('usage', None)
         if u:
@@ -266,13 +288,15 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
         dir_id = srv.s(d.get('direction_id'), 80)
         if not re.fullmatch(r'[A-Za-z0-9_-]{3,80}', dir_id):
             srv.fail(400, '无效的方向编号')
-        with srv.db() as c:
+        raw_refs = d.get('refs') if isinstance(d.get('refs'), list) else []
+        clean_refs = [srv.s(x, 32) for x in raw_refs[:4] if srv.s(x, 32)]
+        with srv.ro_db() as c:
             visitor = _require_visitor(c, True)
-            if visitor is not None:
-                srv._throttle(c, 'storyboard', req_ip, srv.MAX_IP_DIRECTOR * 2, '本小时分镜规划次数较多，请稍后再试。')
-            raw_refs = d.get('refs') if isinstance(d.get('refs'), list) else []
-            if any(not srv._ref_allowed(c, srv.s(x, 32), visitor) for x in raw_refs[:4] if srv.s(x, 32)):
+            if clean_refs and any(not srv._ref_allowed(c, x, visitor) for x in clean_refs):
                 srv.fail(400, '参考图无效或已过期，请重新上传')
+        if visitor is not None:
+            with srv.db() as c:
+                srv._throttle(c, 'storyboard', req_ip, srv.MAX_IP_DIRECTOR * 2, '本小时分镜规划次数较多，请稍后再试。')
         wants_stream = 'application/x-ndjson' in (h.headers.get('Accept') or '').lower()
         stream_started = False
 
@@ -329,6 +353,7 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
                         usage_ledger.record(c, action='storyboard_plan', visitor=visitor, client_ip=req_ip, **u)
                     except Exception:
                         pass
+            with srv.ro_db() as c:
                 row = c.execute('SELECT * FROM storyboards WHERE id=?', (sb_id,)).fetchone()
                 bible_eff = d.get('bible') if isinstance(d.get('bible'), dict) else _topic_bible(c, topic_id, visitor)
                 bundle = sb._load_sb_bundle(c, row, bible=bible_eff)
@@ -337,14 +362,22 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
                 _emit_ndjson({'type': 'done', 'storyboard': bundle, 'jobs': jobs})
                 return
             return h.send(200, {'storyboard': bundle, 'jobs': jobs}, hdr=extra_hdr)
+        except (ConnectionResetError, BrokenPipeError):
+            return
         except srv.Problem as exc:
             if stream_started:
-                _emit_ndjson({'type': 'error', 'error': exc.message})
+                try:
+                    _emit_ndjson({'type': 'error', 'error': str(exc)})
+                except (ConnectionResetError, BrokenPipeError):
+                    pass
                 return
             raise
         except Exception:
             if stream_started:
-                _emit_ndjson({'type': 'error', 'error': 'AI 分镜拆解失败，请重试'})
+                try:
+                    _emit_ndjson({'type': 'error', 'error': 'AI 分镜拆解失败，请重试'})
+                except (ConnectionResetError, BrokenPipeError):
+                    pass
                 return
             raise
 
@@ -360,7 +393,14 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
         bible = pc.normalize_bible(d.get('bible')) if isinstance(d.get('bible'), dict) else None
         has_refs = bool(d.get('has_refs'))
         inc_vo_arg = bool(d.get('include_vo')) if 'include_vo' in d else None
-        shots = [sb._normalize_shot(sh, i, bible or {}, has_refs=has_refs, lang=lang, existing_id=sh.get('id') if isinstance(sh, dict) else None, include_vo=inc_vo_arg) for i, sh in enumerate(raw_shots)]
+        shots = [
+            sb._normalize_shot(
+                sh, i, bible or {}, has_refs=has_refs, lang=lang,
+                existing_id=sh.get('id') if isinstance(sh, dict) else None,
+                include_vo=inc_vo_arg, _normalized_bible=bool(bible),
+            )
+            for i, sh in enumerate(raw_shots)
+        ]
         tpl = str(d.get('template') or '30s_tvc')
         if tpl not in pc.COMMERCIAL_TEMPLATES:
             tpl = '30s_tvc'
@@ -390,6 +430,7 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
                     'INSERT INTO storyboards(id,topic_id,direction_id,visitor,template,total_seconds,aspect,data,bible_hash,updated) VALUES(?,?,?,?,?,?,?,?,?,?)',
                     (sb_id, topic_id, dir_id, visitor, tpl, sum(s['seconds'] for s in shots), aspect, srv.pack(payload), bhash, now_ms),
                 )
+        with srv.ro_db() as c:
             row = c.execute('SELECT * FROM storyboards WHERE id=?', (sb_id,)).fetchone()
             bundle = sb._load_sb_bundle(c, row, bible=bible or _topic_bible(c, topic_id, visitor))
             jobs = _hydrate_sb_jobs(c, [bundle], visitor, srv)
@@ -405,28 +446,35 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
         ref_id = srv.s(d.get('ref_id'), 32)
         ihash = srv.s(d.get('input_hash'), 24)
         cprompt = srv.s(d.get('compiled_prompt'), 4000)
-        with srv.db() as c:
+        fid = srv.s(d.get('frame_id'), 32)
+        with srv.ro_db() as c:
             visitor = _require_visitor(c, True)
-            row = _find_sb_row(c, dir_id, visitor)
-            if not row:
+            pre_row = _find_sb_row(c, dir_id, visitor)
+            if not pre_row:
                 srv.fail(404, '找不到对应分镜表')
             if ref_id and not srv._ref_allowed(c, ref_id, visitor):
                 srv.fail(400, '参考图无效或已过期')
-            fid = srv.s(d.get('frame_id'), 32)
+        with srv.db() as c:
+            row = _find_sb_row(c, dir_id, visitor)
+            if not row:
+                srv.fail(404, '找不到对应分镜表')
+            sb_id = row['id']
             if fid:
-                ex = c.execute('SELECT id FROM shot_frames WHERE id=? AND storyboard_id=? AND shot_id=? AND role=?', (fid, row['id'], shot_id, role)).fetchone()
+                ex = c.execute('SELECT id FROM shot_frames WHERE id=? AND storyboard_id=? AND shot_id=? AND role=?', (fid, sb_id, shot_id, role)).fetchone()
                 if not ex:
                     srv.fail(404, '找不到对应关键帧记录')
-                c.execute('UPDATE shot_frames SET active=0 WHERE storyboard_id=? AND shot_id=? AND role=?', (row['id'], shot_id, role))
-                c.execute("UPDATE shot_frames SET active=1, ref_id=COALESCE(NULLIF(?,''),ref_id) WHERE id=? AND storyboard_id=?", (ref_id, fid, row['id']))
+                c.execute('UPDATE shot_frames SET active=0 WHERE storyboard_id=? AND shot_id=? AND role=?', (sb_id, shot_id, role))
+                c.execute("UPDATE shot_frames SET active=1, ref_id=COALESCE(NULLIF(?,''),ref_id) WHERE id=? AND storyboard_id=?", (ref_id, fid, sb_id))
             else:
                 fid = 'sf-' + uuid.uuid4().hex[:14]
-                c.execute('UPDATE shot_frames SET active=0 WHERE storyboard_id=? AND shot_id=? AND role=?', (row['id'], shot_id, role))
+                c.execute('UPDATE shot_frames SET active=0 WHERE storyboard_id=? AND shot_id=? AND role=?', (sb_id, shot_id, role))
                 c.execute(
                     'INSERT INTO shot_frames(id,storyboard_id,shot_id,role,job_id,ref_id,compiled_prompt,input_hash,active,created) VALUES(?,?,?,?,?,?,?,?,1,?)',
-                    (fid, row['id'], shot_id, role, job_id, ref_id, cprompt, ihash, int(time.time() * 1000)),
+                    (fid, sb_id, shot_id, role, job_id, ref_id, cprompt, ihash, int(time.time() * 1000)),
                 )
-            bundle = sb._load_sb_bundle(c, row, bible=_topic_bible(c, row['topic_id'], visitor))
+        with srv.ro_db() as c:
+            row2 = c.execute('SELECT * FROM storyboards WHERE id=?', (sb_id,)).fetchone()
+            bundle = sb._load_sb_bundle(c, row2, bible=_topic_bible(c, row2['topic_id'], visitor))
             jobs = _hydrate_sb_jobs(c, [bundle], visitor, srv)
         return h.send(200, {'frame_id': fid, 'storyboard': bundle, 'jobs': jobs}, hdr=extra_hdr)
 
@@ -451,27 +499,36 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
         dir_id = srv.s(d.get('direction_id'), 80)
         shot_id = srv.s(d.get('shot_id'), 32)
         note_id = srv.s(d.get('note_id'), 32)
-        with srv.db() as c:
+        resolve_mode = bool(note_id and 'resolved' in d)
+        txt = '' if resolve_mode else srv.s(d.get('text'), 600)
+        fref = '' if resolve_mode else srv.s(d.get('frame_ref'), 32)
+        with srv.ro_db() as c:
             visitor = _require_visitor(c, True)
+            pre_row = _find_sb_row(c, dir_id, visitor)
+            if not pre_row:
+                srv.fail(404, '找不到对应分镜表')
+            if not resolve_mode:
+                if not txt or not shot_id:
+                    srv.fail(400, '请输入审片批注内容')
+                if fref and not srv._ref_allowed(c, fref, visitor):
+                    srv.fail(400, '批注参考图无效或已过期')
+        with srv.db() as c:
             row = _find_sb_row(c, dir_id, visitor)
             if not row:
                 srv.fail(404, '找不到对应分镜表')
-            if note_id and 'resolved' in d:
-                c.execute('UPDATE shot_notes SET resolved=? WHERE id=? AND storyboard_id=?', (1 if d['resolved'] else 0, note_id, row['id']))
+            sb_id = row['id']
+            if resolve_mode:
+                c.execute('UPDATE shot_notes SET resolved=? WHERE id=? AND storyboard_id=?', (1 if d['resolved'] else 0, note_id, sb_id))
             else:
-                txt = srv.s(d.get('text'), 600)
-                if not txt or not shot_id:
-                    srv.fail(400, '请输入审片批注内容')
-                fref = srv.s(d.get('frame_ref'), 32)
-                if fref and not srv._ref_allowed(c, fref, visitor):
-                    srv.fail(400, '批注参考图无效或已过期')
                 nid = 'sn-' + uuid.uuid4().hex[:14]
                 tc = max(0, int(d.get('timecode_ms') or 0))
                 c.execute(
                     'INSERT INTO shot_notes(id,storyboard_id,shot_id,timecode_ms,text,frame_ref,resolved,created) VALUES(?,?,?,?,?,?,0,?)',
-                    (nid, row['id'], shot_id, tc, txt, fref, int(time.time() * 1000)),
+                    (nid, sb_id, shot_id, tc, txt, fref, int(time.time() * 1000)),
                 )
-            bundle = sb._load_sb_bundle(c, row, bible=_topic_bible(c, row['topic_id'], visitor))
+        with srv.ro_db() as c:
+            row2 = c.execute('SELECT * FROM storyboards WHERE id=?', (sb_id,)).fetchone()
+            bundle = sb._load_sb_bundle(c, row2, bible=_topic_bible(c, row2['topic_id'], visitor))
         return h.send(200, {'storyboard': bundle}, hdr=extra_hdr)
 
     if p == '/api/storyboard/revise':
@@ -479,34 +536,47 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
         shot_id = srv.s(d.get('shot_id'), 32)
         feedback = srv.s(d.get('feedback'), 1000)
         lang = 'en' if str(d.get('lang') or '').lower().startswith('en') else 'zh'
-        with srv.db() as c:
+        with srv.ro_db() as c:
             visitor = _require_visitor(c, True)
-            if visitor is not None:
-                srv._throttle(c, 'storyboard', req_ip, srv.MAX_IP_DIRECTOR * 2, '本小时 AI 返修次数较多，请稍后再试。')
             row = _find_sb_row(c, dir_id, visitor)
             if not row:
                 srv.fail(404, '找不到对应分镜表')
+            sb_id = row['id']
             data = json.loads(row['data'])
             if not feedback:
-                n_rows = c.execute('SELECT text FROM shot_notes WHERE storyboard_id=? AND shot_id=? AND resolved=0 ORDER BY created DESC LIMIT 5', (row['id'], shot_id)).fetchall()
+                n_rows = c.execute('SELECT text FROM shot_notes WHERE storyboard_id=? AND shot_id=? AND resolved=0 ORDER BY created DESC LIMIT 5', (sb_id, shot_id)).fetchall()
                 feedback = '；'.join(r[0] for r in n_rows)
             if not feedback:
                 srv.fail(400, '请先输入返修意见或添加审片批注')
             bible_src = d.get('bible') if isinstance(d.get('bible'), dict) else (_topic_bible(c, row['topic_id'], visitor) or {})
+        if visitor is not None:
+            with srv.db() as c:
+                srv._throttle(c, 'storyboard', req_ip, srv.MAX_IP_DIRECTOR * 2, '本小时 AI 返修次数较多，请稍后再试。')
         bible = pc.normalize_bible(bible_src)
         updated_shot, u = sb.revise_shot_with_ai(data, shot_id, feedback, bible, bool(d.get('has_refs')), srv.KEYS, lang, srv.fail)
         with srv.db() as c:
+            latest_row = c.execute('SELECT * FROM storyboards WHERE id=?', (sb_id,)).fetchone()
+            if not latest_row:
+                srv.fail(404, '找不到对应分镜表')
+            latest_data = json.loads(latest_row['data'])
+            latest_shots = latest_data.get('shots') or []
+            target_idx = next((i for i, s in enumerate(latest_shots) if isinstance(s, dict) and s.get('id') == shot_id), -1)
+            if target_idx < 0:
+                srv.fail(404, '找不到目标镜头')
+            latest_shots[target_idx] = updated_shot
+            latest_data['shots'] = latest_shots
             c.execute(
                 'UPDATE storyboards SET data=?,total_seconds=?,updated=? WHERE id=?',
-                (srv.pack(data), sum(int(x.get('seconds') or 0) for x in data.get('shots') or []), int(time.time() * 1000), row['id']),
+                (srv.pack(latest_data), sum(int(x.get('seconds') or 0) for x in latest_shots), int(time.time() * 1000), sb_id),
             )
-            c.execute('UPDATE shot_notes SET resolved=1 WHERE storyboard_id=? AND shot_id=? AND resolved=0', (row['id'], shot_id))
+            c.execute('UPDATE shot_notes SET resolved=1 WHERE storyboard_id=? AND shot_id=? AND resolved=0', (sb_id, shot_id))
             if u:
                 try:
                     usage_ledger.record(c, action='storyboard_revise', visitor=visitor, client_ip=req_ip, **u)
                 except Exception:
                     pass
-            row2 = c.execute('SELECT * FROM storyboards WHERE id=?', (row['id'],)).fetchone()
+        with srv.ro_db() as c:
+            row2 = c.execute('SELECT * FROM storyboards WHERE id=?', (sb_id,)).fetchone()
             bundle = sb._load_sb_bundle(c, row2, bible=bible or None)
             jobs = _hydrate_sb_jobs(c, [bundle], visitor, srv)
         return h.send(200, {'shot': updated_shot, 'storyboard': bundle, 'jobs': jobs}, hdr=extra_hdr)
@@ -515,11 +585,13 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
         dir_id = srv.s(d.get('direction_id'), 80)
         job_id = srv.s(d.get('job_id'), 40)
         lint = None
-        mp_to_check = None
-        with srv.db() as c:
+        cand_path = None
+        with srv.ro_db() as c:
             visitor = h.visitor(c)
-            if visitor is not None:
+        if visitor is not None:
+            with srv.db() as c:
                 srv._throttle(c, 'storyboard_qc', req_ip, 60, '本小时质检次数较多，请稍后再试。')
+        with srv.ro_db() as c:
             if dir_id:
                 row = _find_sb_row(c, dir_id, visitor)
                 if row:
@@ -527,9 +599,8 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
             if job_id:
                 jr = c.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
                 if jr and (visitor is None or jr['visitor'] == visitor):
-                    cand = media.path(srv.DATA, job_id, image=media.image_job(jr))
-                    if cand.is_file():
-                        mp_to_check = cand
+                    cand_path = media.path(srv.DATA, job_id, image=media.image_job(jr))
+        mp_to_check = cand_path if (cand_path and cand_path.is_file()) else None
         media_qc = sb_exp.run_media_qc(mp_to_check) if mp_to_check else None
         return h.send(200, {'lint': lint, 'media_qc': media_qc})
 

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 import urllib.error
@@ -12,6 +13,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import db_runtime
 import gcs_store
 import media
 
@@ -42,6 +44,18 @@ VALID_STYLE_IDS = {s['id'] for s in STYLES}
 VALID_ASPECTS = {'auto', 'landscape', 'portrait', 'square'}
 
 SYNC_WAKE = threading.Event()
+_DISPATCH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix='pkg-dispatch')
+_SYNC_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix='pkg-sync')
+
+
+def _ro_ctx(data, db):
+    if data is not None:
+        return db_runtime.ro_ctx(data, db)
+    mod = sys.modules.get(getattr(db, '__module__', ''))
+    mod_data = getattr(mod, 'DATA', None) if mod is not None else None
+    if mod_data is not None and (getattr(mod, '_orig_db', None) is db or getattr(mod, 'db', None) is db):
+        return db_runtime.ro_ctx(mod_data, db)
+    return db()
 
 
 def setup(c):
@@ -68,6 +82,8 @@ def setup(c):
     );
     CREATE INDEX IF NOT EXISTS pack_jobs_owner ON pack_jobs(visitor, created DESC);
     CREATE INDEX IF NOT EXISTS pack_jobs_source ON pack_jobs(source_job_id, created DESC);
+    CREATE INDEX IF NOT EXISTS pack_jobs_created ON pack_jobs(created DESC);
+    CREATE INDEX IF NOT EXISTS pack_jobs_active ON pack_jobs(created DESC) WHERE state IN ('queued','running');
     """)
     cols = {r[1] for r in c.execute('PRAGMA table_info(pack_jobs)')}
     for col, typ in (
@@ -298,12 +314,12 @@ def _apply_remote_update(c, local_id, save_to_drive, remote):
     )
 
 
-def sync_active_once(db, keys):
+def sync_active_once(db, keys, data=None):
     """Poll active pack jobs in parallel WITHOUT holding the SQLite lock during HTTP I/O."""
     if not enabled(keys):
         return False
     now_ts = int(time.time())
-    with db() as c:
+    with _ro_ctx(data, db) as c:
         rows = c.execute(
             "SELECT id, remote_id, save_to_drive, state, stage, updated FROM pack_jobs WHERE state IN ('queued','running') ORDER BY created DESC LIMIT 64"
         ).fetchall()
@@ -325,22 +341,21 @@ def sync_active_once(db, keys):
         def _fetch(item):
             lid, rkey, sdrive = item
             try:
-                code, data = _svc_json(keys, 'GET', f'/api/pack/{rkey}', timeout=12)
-                if code == 200 and isinstance(data, dict):
-                    return (lid, sdrive, data)
+                code, resp = _svc_json(keys, 'GET', f'/api/pack/{rkey}', timeout=12)
+                if code == 200 and isinstance(resp, dict):
+                    return (lid, sdrive, resp)
             except Exception:
                 pass
             return None
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(to_poll))) as pool:
-            for res in pool.map(_fetch, to_poll):
-                if res:
-                    results.append(res)
+        for res in _SYNC_POOL.map(_fetch, to_poll):
+            if res:
+                results.append(res)
 
     if results or stale_dispatch:
         with db() as c:
-            for lid, sdrive, data in results:
-                _apply_remote_update(c, lid, sdrive, data)
+            for lid, sdrive, resp in results:
+                _apply_remote_update(c, lid, sdrive, resp)
             for lid in stale_dispatch:
                 c.execute(
                     "UPDATE pack_jobs SET state='failed',stage='failed',stage_label='后台调度超时',error='云端调度超时，请重试',updated=? WHERE id=? AND remote_id IS NULL",
@@ -349,12 +364,12 @@ def sync_active_once(db, keys):
     return True
 
 
-def run_sync_loop(db, keys):
+def run_sync_loop(db, keys, data=None):
     """Lightweight daemon syncing active pack jobs every 4s; sleeps silently when idle."""
     while True:
         had_active = False
         try:
-            had_active = sync_active_once(db, keys)
+            had_active = sync_active_once(db, keys, data=data)
         except Exception as e:
             print('packager sync failed:', type(e).__name__, flush=True)
         SYNC_WAKE.wait(4.0 if had_active else 60.0)
@@ -493,7 +508,7 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
 
     if p == '/api/packager/status' and h.command in ('GET', 'HEAD'):
         is_admin = False
-        with db() as c:
+        with db_runtime.ro_ctx(data, db) as c:
             try:
                 h.session(c)
                 is_admin = True
@@ -510,22 +525,38 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
 
     if p == '/api/packager/list' and h.command == 'GET':
         src_filter = _clean_text((qs.get('source_job_id') or [''])[0], 120)
-        with db() as c:
+        unauthed = False
+        is_admin = False
+        rows = []
+        with db_runtime.ro_ctx(data, db) as c:
             try:
                 visitor = h.visitor(c)
             except Exception:
-                return h.send(200, {'enabled': is_on, 'is_admin': False, 'items': []})
-            is_admin = visitor is None
-            if src_filter:
-                rows = c.execute(
-                    'SELECT * FROM pack_jobs WHERE (? IS NULL OR visitor=?) AND source_job_id=? ORDER BY created DESC LIMIT 20',
-                    (visitor, visitor, src_filter),
-                ).fetchall()
+                unauthed = True
             else:
-                rows = c.execute(
-                    'SELECT * FROM pack_jobs WHERE (? IS NULL OR visitor=?) ORDER BY created DESC LIMIT 50',
-                    (visitor, visitor),
-                ).fetchall()
+                is_admin = visitor is None
+                if src_filter:
+                    if is_admin:
+                        rows = c.execute(
+                            'SELECT * FROM pack_jobs WHERE source_job_id=? ORDER BY created DESC LIMIT 20',
+                            (src_filter,),
+                        ).fetchall()
+                    else:
+                        rows = c.execute(
+                            'SELECT * FROM pack_jobs WHERE visitor=? AND source_job_id=? ORDER BY created DESC LIMIT 20',
+                            (visitor, src_filter),
+                        ).fetchall()
+                elif is_admin:
+                    rows = c.execute(
+                        'SELECT * FROM pack_jobs ORDER BY created DESC LIMIT 50',
+                    ).fetchall()
+                else:
+                    rows = c.execute(
+                        'SELECT * FROM pack_jobs WHERE visitor=? ORDER BY created DESC LIMIT 50',
+                        (visitor,),
+                    ).fetchall()
+        if unauthed:
+            return h.send(200, {'enabled': is_on, 'is_admin': False, 'items': []})
         if is_on and any(r['state'] in ('queued', 'running') for r in rows):
             SYNC_WAKE.set()
         return h.send(200, {'enabled': is_on, 'is_admin': is_admin, 'items': [_row_out(r, is_admin) for r in rows]})
@@ -533,15 +564,18 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
     m_job = re.fullmatch(r'/api/packager/job/(pk-[a-f0-9]{16})', p)
     if m_job and h.command == 'GET':
         pack_id = m_job.group(1)
-        with db() as c:
+        with db_runtime.ro_ctx(data, db) as c:
             visitor = h.visitor(c)
             is_admin = visitor is None
             row = c.execute('SELECT * FROM pack_jobs WHERE id=?', (pack_id,)).fetchone()
             if not row or (visitor is not None and row['visitor'] != visitor):
                 fail(404, '未找到该精包装任务')
             rkey = _remote_key(row)
-            need_poll = is_on and row['state'] in ('queued', 'running') and bool(rkey) and (int(time.time()) - (row['updated'] or 0) >= 2)
+            is_active = is_on and row['state'] in ('queued', 'running')
+            need_poll = is_active and bool(rkey) and (int(time.time()) - (row['updated'] or 0) >= 15)
             sdrive = bool(row['save_to_drive'])
+        if is_active:
+            SYNC_WAKE.set()
         if need_poll:
             try:
                 code, remote = _svc_json(keys, 'GET', f'/api/pack/{rkey}', timeout=12)
@@ -556,7 +590,7 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
     m_media = re.fullmatch(r'/api/packager/media/(pk-[a-f0-9]{16})', p)
     if m_media and h.command in ('GET', 'HEAD'):
         pack_id = m_media.group(1)
-        with db() as c:
+        with db_runtime.ro_ctx(data, db) as c:
             visitor = h.visitor(c)
             row = c.execute('SELECT * FROM pack_jobs WHERE id=?', (pack_id,)).fetchone()
             if not row or (visitor is not None and row['visitor'] != visitor):
@@ -716,11 +750,10 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
             'ledger': save_to_drive,
             'drive_name': f'feimu-{slug}-{t}.mp4',
         }
-        threading.Thread(
-            target=_dispatch_job_async,
-            args=(local_id, db, data, keys, watch_token_fn, origin, prefix, src_dict, extra_dicts, outro_dict, payload_base),
-            daemon=True,
-        ).start()
+        _DISPATCH_POOL.submit(
+            _dispatch_job_async,
+            local_id, db, data, keys, watch_token_fn, origin, prefix, src_dict, extra_dicts, outro_dict, payload_base,
+        )
         return h.send(200, {'job': _row_out(row, is_admin)}, hdr=extra_hdr)
 
     fail(404, '无此接口')

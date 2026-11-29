@@ -245,12 +245,13 @@ def compute_bible_hash(bible):
     return hashlib.sha256(blob.encode('utf-8')).hexdigest()[:16]
 
 
-def compute_shot_hash(shot, bible=None):
+def compute_shot_hash(shot, bible=None, bible_hash=None):
     """SHA-256 hash over fields that drive rendering for a single shot (for fresh/stale detection)."""
     sh = shot if isinstance(shot, dict) else {}
     aud = sh.get('audio') if isinstance(sh.get('audio'), dict) else {}
+    bhash = bible_hash if bible_hash is not None else (compute_bible_hash(bible) if bible else '')
     core = {
-        'bible_hash': compute_bible_hash(bible) if bible else '',
+        'bible_hash': bhash,
         'seconds': sh.get('seconds'),
         'shot_size': sh.get('shot_size'),
         'angle': sh.get('angle'),
@@ -272,9 +273,9 @@ def compute_shot_hash(shot, bible=None):
     return hashlib.sha256(blob.encode('utf-8')).hexdigest()[:16]
 
 
-def derive_style_anchor(bible):
+def derive_style_anchor(bible, _normalized=False):
     """Synthesize a concise legacy styleAnchor line from structured Visual Bible for backward compatibility."""
-    b = normalize_bible(bible)
+    b = bible if (_normalized and isinstance(bible, dict)) else normalize_bible(bible)
     parts = [p for p in (
         b['location_time'],
         b['lighting_spec'],
@@ -313,9 +314,9 @@ def estimate_vo_seconds(text):
     return round(sec, 2)
 
 
-def compile_image_prompt(shot, bible=None, has_refs=False, end_frame=False, engine='auto', lang='zh'):
+def compile_image_prompt(shot, bible=None, has_refs=False, end_frame=False, engine='auto', lang='zh', _normalized=False):
     """Compile a structured shot + Visual Bible into a Nano Banana / OpenAI Image ready DP prompt."""
-    b = normalize_bible(bible) if bible else {}
+    b = (bible if (_normalized and isinstance(bible, dict)) else normalize_bible(bible)) if bible else {}
     sh = shot if isinstance(shot, dict) else {}
     parts = []
 
@@ -383,7 +384,7 @@ def compile_image_prompt(shot, bible=None, has_refs=False, end_frame=False, engi
     return compiled[:7800]
 
 
-def compile_video_prompt(shot, bible=None, mode='t2v', engine='flow', lang='zh'):
+def compile_video_prompt(shot, bible=None, mode='t2v', engine='flow', lang='zh', _normalized=False):
     """Compile a structured shot + Visual Bible into Flow/Veo 3.1 or MiniMax H3 native prompt.
 
     Implements:
@@ -392,7 +393,7 @@ def compile_video_prompt(shot, bible=None, mode='t2v', engine='flow', lang='zh')
     - Explicit Audio / SFX / Ambient / Dialogue cues with anti-subtitle burn guardrail
     - MiniMax H3 3-section multimodal format with exact official bracket camera commands
     """
-    b = normalize_bible(bible) if bible else {}
+    b = (bible if (_normalized and isinstance(bible, dict)) else normalize_bible(bible)) if bible else {}
     sh = shot if isinstance(shot, dict) else {}
     mode = str(mode or sh.get('gen_mode') or 't2v').strip().lower()
     is_i2v = mode in ('i2v', 'first_frame', 'first_last', 'frame')
