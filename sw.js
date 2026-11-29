@@ -6,8 +6,8 @@
  */
 'use strict';
 
-const SHELL_CACHE = 'feimu-shell-clean77';
-const THUMB_CACHE = 'feimu-thumb-v2';
+const SHELL_CACHE = 'feimu-shell-clean78';
+const THUMB_CACHE = 'feimu-thumb-v3';
 const THUMB_MAX = 120;
 
 const STATIC_RE = /^(?:css\/[a-z0-9_-]+\.css|js\/[a-z0-9_-]+\.js|(?:app|theme)\.js|logo\.png|studio-art\.svg|manifest\.json)$/;
@@ -41,9 +41,9 @@ async function prewarmShell() {
     while ((m = re.exec(html)) !== null) {
       urls.add(new URL(m[1], href).href);
     }
-    urls.add(new URL('js/modals-lazy.js?v=clean77', href).href);
-    urls.add(new URL('js/explore-sheet.js?v=clean77', href).href);
-    urls.add(new URL('css/sheet.css?v=clean77', href).href);
+    urls.add(new URL('js/modals-lazy.js?v=clean78', href).href);
+    urls.add(new URL('js/explore-sheet.js?v=clean78', href).href);
+    urls.add(new URL('css/sheet.css?v=clean78', href).href);
     await Promise.all([...urls].map(async u => {
       try {
         const r = await fetch(new Request(u, { cache: 'default' }));

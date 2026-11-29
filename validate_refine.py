@@ -455,17 +455,17 @@ def run():
             conn_75.request("GET", "/sw.js")
             r_sw = conn_75.getresponse(); b_sw = r_sw.read()
             assert r_sw.status == 200 and "javascript" in (r_sw.getheader("Content-Type") or "") and r_sw.getheader("Cache-Control") == "no-cache" and b"feimu-shell-" in b_sw
-            conn_75.request("GET", "/manifest.json?v=clean77")
+            conn_75.request("GET", "/manifest.json?v=clean78")
             r_mf = conn_75.getresponse(); b_mf = r_mf.read()
             mf_obj = json.loads(b_mf)
             assert r_mf.status == 200 and "manifest+json" in (r_mf.getheader("Content-Type") or "") and "immutable" in (r_mf.getheader("Cache-Control") or "") and mf_obj.get("short_name") == "飞幕"
-            conn_75.request("GET", "/js/modals-lazy.js?v=clean77")
+            conn_75.request("GET", "/js/modals-lazy.js?v=clean78")
             r_ml = conn_75.getresponse(); b_ml = r_ml.read()
             assert r_ml.status == 200 and "javascript" in (r_ml.getheader("Content-Type") or "") and "immutable" in (r_ml.getheader("Cache-Control") or "") and b"_openRefineModalImpl" in b_ml and b"_exportPitchHtmlImpl" in b_ml
-            conn_75.request("GET", "/js/explore-sheet.js?v=clean77")
+            conn_75.request("GET", "/js/explore-sheet.js?v=clean78")
             r_es = conn_75.getresponse(); b_es = r_es.read()
             assert r_es.status == 200 and "javascript" in (r_es.getheader("Content-Type") or "") and "immutable" in (r_es.getheader("Cache-Control") or "") and b"renderContactSheet" in b_es
-            conn_75.request("GET", "/css/sheet.css?v=clean77")
+            conn_75.request("GET", "/css/sheet.css?v=clean78")
             r_cs = conn_75.getresponse(); b_cs = r_cs.read()
             assert r_cs.status == 200 and "text/css" in (r_cs.getheader("Content-Type") or "") and "immutable" in (r_cs.getheader("Cache-Control") or "") and b"csPlate" in b_cs
             # clean77: GET /api/creation/<id> fast ETag + unchanged short-circuit

@@ -19,13 +19,13 @@ function loadExploreSheetLazy() {
     if (!cssDone) {
       const l = document.createElement('link');
       l.rel = 'stylesheet';
-      l.href = 'css/sheet.css?v=clean77';
+      l.href = 'css/sheet.css?v=clean78';
       l.onload = l.onerror = () => { cssDone = true; check(); };
       document.head.append(l);
     }
     if (!jsDone) {
       const s = document.createElement('script');
-      s.src = 'js/explore-sheet.js?v=clean77';
+      s.src = 'js/explore-sheet.js?v=clean78';
       s.async = true;
       s.onload = () => { jsDone = true; check(); };
       s.onerror = () => {

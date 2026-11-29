@@ -61,8 +61,16 @@ function stripUrl(j) {
 const PREVIEW_CACHE_MAX_BYTES = 1.5 * 1024 * 1024;
 const STREAM_DIRECT_BYTES = 360 * 1024;
 const IMAGE_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+let IMG_FETCH_ACCEPT = 'image/avif,image/webp,image/*,*/*;q=0.8';
+(() => {
+  try {
+    const probe = new Image();
+    probe.onerror = () => { IMG_FETCH_ACCEPT = 'image/webp,image/*,*/*;q=0.8'; };
+    probe.src = 'data:image/avif;base64,AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAADybWV0YQAAAAAAAAAoaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAGxpYmF2aWYAAAAADnBpdG0AAAAAAAEAAAAeaWxvYwAAAABEAAABAAEAAAABAAABGgAAAB0AAAAoaWluZgAAAAAAAQAAABppbmZlAgAAAAABAABhdjAxQ29sb3IAAAAAamlwcnAAAABLaXBjbwAAABRpc3BlAAAAAAAAAAEAAAABAAAAEHBpeGkAAAAAAwgICAAAAAxhdjFDgQ0MAAAAABNjb2xybmNseAABAA0ABoAAAAAXaXBtYQAAAAAAAAABAAEEAQKDBAAAACVtZGF0EgAKCBgANogQEAwgMg8f8D///8WfhwB8+ErK42A=';
+  } catch {}
+})();
 const PreviewCache = (() => {
-  const NAME = 'yingshi-preview-v2';
+  const NAME = 'yingshi-preview-v3';
   const MAX_DISK = 48;
   const MAX_MEM = 24;
   const mem = new Map();
@@ -157,7 +165,7 @@ function warmImagePreview(j) {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 10000);
       try {
-        const res = await fetch(thumbUrl(j, 'lg'), { credentials: 'same-origin', signal: ctrl.signal });
+        const res = await fetch(thumbUrl(j, 'lg'), { credentials: 'same-origin', headers: { Accept: IMG_FETCH_ACCEPT }, signal: ctrl.signal });
         if (!res.ok) return;
         const blob = await res.blob();
         if (blob.size > 0 && blob.size <= IMAGE_CACHE_MAX_BYTES) {
@@ -383,7 +391,7 @@ function renderPreview(j, forceReload = false) {
       const ctrl = new AbortController();
       previewAbort = ctrl;
       try {
-        const res = await fetch(lightUrl + (forceReload ? '&r=' + Date.now() : ''), { credentials: 'same-origin', signal: ctrl.signal });
+        const res = await fetch(lightUrl + (forceReload ? '&r=' + Date.now() : ''), { credentials: 'same-origin', headers: { Accept: IMG_FETCH_ACCEPT }, signal: ctrl.signal });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const blob = await res.blob();
         if (gen !== previewLoadGen || previewJob !== j.id) return;
