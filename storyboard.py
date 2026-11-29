@@ -596,7 +596,7 @@ def plan_storyboard(d, keys, data_dir, fail, on_event=None):
         'systemInstruction': {'parts': [{'text': sys_prompt}]},
         'contents': [{'role': 'user', 'parts': [*img_parts, {'text': json.dumps(ctx, ensure_ascii=False)}]}],
         'generationConfig': {
-            'maxOutputTokens': 12288 if max_n > 6 else 8192,
+            'maxOutputTokens': 16384,
             'temperature': 0.65,
             'responseMimeType': 'application/json',
             'responseSchema': {
