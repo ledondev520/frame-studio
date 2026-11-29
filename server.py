@@ -113,6 +113,9 @@ def setup():
   checkpoints.purge(c,DATA,days=3)
 VIDEO_ENGINES=('auto','flow','api','h3')
 IMAGE_ENGINES=('auto','flow','gemini','openai')
+FLOW_IMAGE_ASPECTS=('1:1','4:3','3:4','16:9','9:16')
+FLOW_VIDEO_ASPECTS=('16:9','9:16')
+FLOW_IMAGE_MODELS=('nano2','nano2.1','nano-pro','nano2-lite')
 class Problem(Exception):
  def __init__(self,code,msg):super().__init__(msg);self.code=code
 def fail(code,msg):raise Problem(code,msg)
@@ -505,7 +508,15 @@ class Handler(BaseHTTPRequestHandler):
   for k,v in {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://storage.googleapis.com; connect-src 'self' https://storage.googleapis.com; media-src 'self' blob: https://storage.googleapis.com; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",**(hdr or {})}.items():self.send_header(k,v)
   self.end_headers()
   if self.command!='HEAD': self.wfile.write(blob)
+ def admin_bearer(self):
+  auth=self.headers.get('Authorization','')
+  if not auth.startswith('Bearer ') or not 16<=len(auth)<=300:return False
+  p=KEYS/'admin-key'
+  if not p.is_file():return False
+  k=p.read_text().strip()
+  return bool(k) and hmac.compare_digest(auth[7:].encode(),k.encode())
  def session(self,c):
+  if self.admin_bearer():return 'admin-bearer'
   tok=next((a.strip()[7:] for a in self.headers.get('Cookie','').split(';') if a.strip().startswith('h3_sid=')),'')
   if not tok or not c.execute('SELECT 1 FROM sessions WHERE digest=? AND expiry>?',(digest(tok),now())).fetchone():fail(401,'请先解锁工作台')
   return digest(tok)
@@ -571,7 +582,7 @@ class Handler(BaseHTTPRequestHandler):
   if p=='/api/transcribe' and self.command=='POST':
    return openai_tools.handle_transcribe_http(self,db,fail,_throttle,valid_origin,MAX_IP_UPLOADS,usage_ledger)
   if p=='/api/upload' and self.command=='POST':
-   if not valid_origin(self.headers.get('Origin')):fail(403,'来源不匹配')
+   if not valid_origin(self.headers.get('Origin')) and not self.admin_bearer():fail(403,'来源不匹配')
    at_root=self.headers.get('X-Studio-Root')=='1' or self.headers.get('Origin')==PUBLIC_ORIGIN
    cookie_path='/' if at_root else f'{PREFIX}/'
    cookie_attr=f'; Path={cookie_path}; HttpOnly; SameSite=Strict'+('; Secure' if ORIGIN.startswith('https:') else '')
@@ -597,7 +608,7 @@ class Handler(BaseHTTPRequestHandler):
    return studio_routes.handle_pair_request(self,d,sys.modules[__name__])
   if p.startswith('/api/worker/'):
    return studio_routes.handle_worker(self,p,d,sys.modules[__name__])
-  if self.command=='POST' and not valid_origin(self.headers.get('Origin')):fail(403,'来源不匹配')
+  if self.command=='POST' and not valid_origin(self.headers.get('Origin')) and not self.admin_bearer():fail(403,'来源不匹配')
   if p=='/api/director' and self.command=='POST':
    return studio_routes.handle_director(self,d,sys.modules[__name__])
   if p in ('/api/inspire','/api/inspire/prompts','/api/inspire/safe-rewrite') and self.command=='POST':
@@ -702,7 +713,8 @@ class Handler(BaseHTTPRequestHandler):
     c.execute('INSERT INTO drafts VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated=excluded.updated',(pack(draft),now()));out={'ok':True}
    elif p=='/api/create' and self.command=='POST':
     kind=d.get('kind','video');aspect=d.get('aspect','landscape')
-    if kind not in ('video','image') or aspect not in ('auto',*image_director.SIZES):fail(400,'无效的创作类型或画幅')
+    valid_aspects=('auto',*image_director.SIZES,*(FLOW_IMAGE_ASPECTS if kind=='image' else FLOW_VIDEO_ASPECTS))
+    if kind not in ('video','image') or aspect not in valid_aspects:fail(400,'无效的创作类型或画幅')
     if kind=='video' and d.get('precision') not in (None,'quantized'):fail(400,'视频生成仅使用量化版模型')
     engine=d.get('engine') or 'auto'
     if engine not in (IMAGE_ENGINES if kind=='image' else VIDEO_ENGINES):fail(400,'无效的生成引擎')
@@ -751,7 +763,7 @@ class Handler(BaseHTTPRequestHandler):
      if frame or rl:
       if parent:fail(400,'续拍暂不支持参考图')
       if frame and (kind=='image' or rl):fail(400,'首帧图只用于视频，且不能与参考图同时使用')
-      if len(rl)>(7 if kind=='video' else 4) or not all(_ref_allowed(c,x,visitor) for x in [frame,*rl] if x):fail(400,'参考图无效或已过期，请重新上传')
+      if len(rl)>(7 if (kind=='video' or engine=='flow') else 4) or not all(_ref_allowed(c,x,visitor) for x in [frame,*rl] if x):fail(400,'参考图无效或已过期，请重新上传')
      has_shot_refs=bool(custom_shots and any(sh.get('frame') or sh.get('refs') for sh in custom_shots))
      if kind=='video' and engine=='h3' and (frame or rl or has_shot_refs):fail(400,'参考图不支持 H3 GPU，请改选「自动」、Flow 或 Gemini API。')
      rd=pick_renderer(c,kind,visitor,parent,engine)
@@ -771,12 +783,15 @@ class Handler(BaseHTTPRequestHandler):
      jid=uuid.uuid4().hex
      req_ip=self.headers.get('X-Real-IP') or self.client_address[0]
      job_slug=media.sanitize_slug(s(d.get('slug'),80)) or None
+     silent_arch=1 if (visitor is None and d.get('archived') is True) else 0
      c.execute("INSERT INTO jobs(precision,visitor,client_ip,id,request,parent,brief,prompt,seconds,state,progress,shots,message,created,updated) VALUES(?,?,?,?,?,?,?,?,?,'planning',0,'[]','已收到创意，等待编排',?,?)",(mode,visitor,req_ip,jid,req,parent,brief,prompt,sec,now(),now()))
-     c.execute('UPDATE jobs SET total_seconds=?,audio_mode=?,quality=?,aspect=?,renderer=?,engine=?,note=?,frame=?,refs=?,slug=? WHERE id=?',(total,raw_am,explicit_q,aspect,rd,engine,note,frame,pack(rl) if rl else None,job_slug,jid))
+     c.execute('UPDATE jobs SET total_seconds=?,audio_mode=?,quality=?,aspect=?,renderer=?,engine=?,note=?,frame=?,refs=?,slug=?,archived=? WHERE id=?',(total,raw_am,explicit_q,aspect,rd,engine,note,frame,pack(rl) if rl else None,job_slug,silent_arch,jid))
      if kind=='image' and (rl or d.get('direct') is True):
-      eff_asp=aspect if aspect in image_director.SIZES else ('portrait' if re.search(r'9:16|3:4|竖屏|竖图|竖版|抖音|小红书|portrait',brief,re.I) else ('square' if re.search(r'1:1|方图|方形|square',brief,re.I) else 'landscape'))
+      eff_asp=aspect if aspect in (*image_director.SIZES,*FLOW_IMAGE_ASPECTS) else ('portrait' if re.search(r'9:16|3:4|竖屏|竖图|竖版|抖音|小红书|portrait',brief,re.I) else ('square' if re.search(r'1:1|方图|方形|square',brief,re.I) else 'landscape'))
       wmsg='等待 ' + ({'gemini':'Gemini API','openai':'OpenAI','flow':'Flow'}.get(engine,'OpenAI' if fs['image_openai'] else 'Gemini API' if fs['image_gemini'] else 'Flow')) + ' 生成'
-      c.execute("UPDATE jobs SET state='queued',route='image',aspect=?,shots=?,message=? WHERE id=?",(eff_asp,pack([{'prompt':brief,'h3_prompt':brief,'seconds':0}]),wmsg,jid))
+      img_mod=s(d.get('model'),40) if engine=='flow' else ''
+      img_shot={'prompt':brief,'h3_prompt':brief,'seconds':0,**({'model':img_mod} if img_mod in FLOW_IMAGE_MODELS else {})}
+      c.execute("UPDATE jobs SET state='queued',route='image',aspect=?,shots=?,message=? WHERE id=?",(eff_asp,pack([img_shot]),wmsg,jid))
      elif custom_shots:
       if frame and not custom_shots[0].get('frame'):custom_shots[0]['frame']=frame
       if rl:

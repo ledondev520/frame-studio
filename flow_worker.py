@@ -42,7 +42,7 @@ MAX_RATE_RETRIES = 10                          # confirmed pre-charge 429/5xx ta
 LENGTHS = {'omni-1.2-flash': range(3, 16), 'omni-1.2': range(3, 16), 'omni-flash': (4, 6, 8, 10)}  # others (Veo): 4/6/8
 NAMES = {'omni-1.2-flash': 'Omni 1.2 Flash', 'omni-1.2': 'Omni 1.2', 'omni-flash': 'Omni Flash', 'nano2.1': 'Nano Banana 2.1', 'nano2': 'Nano Banana 2.1', 'nano-pro': 'Nano Banana Pro'}
 VIDEO_NAME, IMAGE_NAME = (f'Flow {NAMES.get(m, m)}' for m in (MODEL, IMAGE_MODEL))   # what the site displays; never a choice
-RATIOS = {'square': '1:1', 'landscape': '4:3', 'portrait': '3:4'}
+RATIOS = {'square': '1:1', 'landscape': '4:3', 'portrait': '3:4', '1:1': '1:1', '4:3': '4:3', '3:4': '3:4', '16:9': '16:9', '9:16': '9:16'}
 AUTH_EVERY, SIGNED_OUT_EVERY = 600, 30        # seconds between session probes (a probe is a cookie check: no browser, no credits)
 CREDITS_EVERY, CREDITS_RETRY = 600, 300       # seconds between free Flow credit balance refreshes
 RENEW_EVERY, RENEW_RETRY = 6 * 3600, 1800     # healthy sessions are refreshed this often; a failing one is retried this often
@@ -482,7 +482,7 @@ def process_video(job, scratch, profile=None, home=None, force_api=False, overfl
             if tmp: Path(tmp).unlink(missing_ok=True)
     eng = job_engine(job)
     raw_aspect = ((job['aspect'] if 'aspect' in job.keys() else None) or '').strip().lower()
-    aspect = '9:16' if raw_aspect == 'portrait' else ('16:9' if raw_aspect == 'landscape' else ('9:16' if re.search(r'竖屏|竖版|9:16|抖音|小红书|portrait', job['brief'] or job['prompt'], re.I) else '16:9'))
+    aspect = '9:16' if raw_aspect in ('portrait', '9:16') else ('16:9' if raw_aspect in ('landscape', '16:9') else ('9:16' if re.search(r'竖屏|竖版|9:16|抖音|小红书|portrait', job['brief'] or job['prompt'], re.I) else '16:9'))
     upscaled_any = False
     for ix, shot in enumerate(shots):
         clip = checkpoints.path(server.DATA, jid, ix, fp)
@@ -559,9 +559,10 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
             beat(job, 10, 'Flow 正在生成图片')
             requested = scratch / 'flow.png'
             t_fimg = time.monotonic()
-            source = render(job, image_args(aspect, requested, files, profile=profile) + ['--', prompt], requested, '图片生成', profile=profile, home=home)
+            img_mod = shot.get('model') if shot.get('model') in ('nano2', 'nano2.1', 'nano-pro', 'nano2-lite') else None
+            source = render(job, image_args(aspect, requested, files, profile=profile, model=img_mod) + ['--', prompt], requested, '图片生成', profile=profile, home=home)
             imgapi.save_png(source, out)
-            _record_usage(job, action='render_image', provider='flow', model=IMAGE_MODEL, key_label=profile or PROFILE, image_count=1,
+            _record_usage(job, action='render_image', provider='flow', model=img_mod or IMAGE_MODEL, key_label=profile or PROFILE, image_count=1,
                           elapsed_ms=int((time.monotonic() - t_fimg) * 1000))
         except LeaseLost: raise
         except Exception as e:
@@ -673,7 +674,7 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
                 only = " AND ((COALESCE(precision,'quantized')!='image-bf16' AND COALESCE(engine,'auto') IN ('auto','flow')) OR (precision='image-bf16' AND (engine='flow' OR (COALESCE(engine,'auto')='auto' AND COALESCE(quality,'') IN ('refine_pro','refine_upscale')))))"
             else:
                 only = " AND COALESCE(engine,'auto') IN ('auto','flow')"
-        order = "COALESCE(precision,'quantized')='image-bf16' ASC,COALESCE(queue_at,created),id" if (flow_only and FLOW_VIDEO_ONLY) else "precision='image-bf16' DESC,COALESCE(queue_at,created),id"
+        order = "COALESCE(archived,0) ASC," + ("COALESCE(precision,'quantized')='image-bf16' ASC,COALESCE(queue_at,created),id" if (flow_only and FLOW_VIDEO_ONLY) else "precision='image-bf16' DESC,COALESCE(queue_at,created),id")
         rows = c.execute("SELECT * FROM jobs WHERE state='queued' AND renderer='flow'" + only + " ORDER BY " + order + " LIMIT 16").fetchall()
         r = None
         for cand in rows:

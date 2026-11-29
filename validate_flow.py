@@ -815,6 +815,44 @@ def run():
             assert [l for l, _ in imgapi.openai_keys(_dt(2026, 12, 7, 1, 0, tzinfo=_cst))] == ['primary', 'secondary']
             imgapi.OPENAI_ENV = str(root / 'o.env')
             (root / 'g.env').write_text('GEMINI_MODEL=whatever\nexport GEMINI_API_KEY="from-file-key"\n'); imgapi.GEMINI_ENV = str(root / 'g.env'); assert imgapi.gemini_key() == 'from-file-key'
+            # Shared admin Bearer Flow-only pool: no Origin/cookie required, archived=1 hidden from web gallery,
+            # yields priority to interactive (archived=0) jobs, never claimed by api_only, and preserves exact aspects + model.
+            (server.KEYS / 'admin-key').write_text('admin-shared-flow-token-0123456789\n')
+            fw.set_auth(True); mode('ok')
+            bad_req = urllib.request.Request(base + 'admin/me', headers={'Authorization': 'Bearer wrong-token-00000000'})
+            try:
+                urllib.request.urlopen(bad_req, timeout=5); raise AssertionError('wrong bearer must 401')
+            except urllib.error.HTTPError as he:
+                assert he.code == 401
+            ok_me = json.loads(urllib.request.urlopen(urllib.request.Request(base + 'admin/me', headers={'Authorization': 'Bearer admin-shared-flow-token-0123456789'}), timeout=5).read())
+            assert ok_me.get('ok') is True and ok_me.get('role') == 'owner', ok_me
+            up_req = urllib.request.Request(base + 'upload', data=png, method='POST', headers={'Authorization': 'Bearer admin-shared-flow-token-0123456789', 'Content-Type': 'image/png'})
+            up_ref = json.loads(urllib.request.urlopen(up_req, timeout=5).read())['id']
+            def admin_post(path, payload):
+                rq = urllib.request.Request(base + path, data=json.dumps(payload).encode(), method='POST', headers={'Authorization': 'Bearer admin-shared-flow-token-0123456789', 'Content-Type': 'application/json'})
+                return json.loads(urllib.request.urlopen(rq, timeout=5).read())
+            # Queue archived CLI image (16:9, nano-pro, flow-only) and archived CLI 5s i2v video (16:9, flow-only)
+            cli_img = admin_post('create', {'kind': 'image', 'engine': 'flow', 'direct': True, 'aspect': '16:9', 'model': 'nano-pro', 'archived': True, 'slug': 'flow-cli-img', 'prompt': 'cat banner', 'refs': [up_ref], 'request_id': 'cli-flow-img-00000001'})['job']
+            cli_vid = admin_post('create', {'kind': 'video', 'engine': 'flow', 'aspect': '16:9', 'archived': True, 'slug': 'flow-cli-vid', 'prompt': 'cat wave', 'shots': [{'prompt': 'cat waves paw', 'seconds': 5, 'frame': up_ref}], 'request_id': 'cli-flow-vid-00000001'})['job']
+            assert cli_img['state'] == 'queued' and cli_img['aspect'] == '16:9' and cli_img['engine'] == 'flow'
+            assert cli_vid['state'] == 'queued' and cli_vid['aspect'] == '16:9' and cli_vid['seconds'] == 5 and cli_vid['engine'] == 'flow'
+            st_chk = json.loads(api('state'))
+            assert cli_img['id'] not in {j['id'] for j in st_chk['jobs']} and cli_vid['id'] not in {j['id'] for j in st_chk['jobs']}, 'archived CLI jobs must stay out of main gallery'
+            assert fw.claim(api_only=True, allow_overflow=True) is None, 'api_only must never claim engine=flow CLI jobs'
+            # Interactive web job (archived=0) submitted AFTER CLI jobs must jump ahead in flow_only claim priority!
+            web_vid = json.loads(api('create', {'kind': 'video', 'engine': 'flow', 'aspect': '16:9', 'prompt': 'web priority', 'shots': [{'prompt': 'tea pour', 'seconds': 5}], 'request_id': 'web-prio-vid-00000001'}))['job']
+            c1 = fw.claim(flow_only=True); assert c1 and c1['id'] == web_vid['id'], f'web job should preempt archived CLI jobs, got {c1 and c1["id"]}'
+            fw.work(c1)
+            c2 = fw.claim(flow_only=True); assert c2 and c2['id'] in (cli_img['id'], cli_vid['id']); fw.work(c2)
+            c3 = fw.claim(flow_only=True); assert c3 and c3['id'] in (cli_img['id'], cli_vid['id']) and c3['id'] != c2['id']; fw.work(c3)
+            assert row(cli_img['id'])['state'] == 'done' and row(cli_vid['id'])['state'] == 'done'
+            cr_img = json.loads(urllib.request.urlopen(urllib.request.Request(base + 'creation/' + cli_img['id'], headers={'Authorization': 'Bearer admin-shared-flow-token-0123456789'}), timeout=5).read())['job']
+            assert cr_img['state'] == 'done' and cr_img['watch_token']
+            png_bytes = urllib.request.urlopen(urllib.request.Request(base + 'media/' + cli_img['id'] + '?download=1', headers={'Authorization': 'Bearer admin-shared-flow-token-0123456789'}), timeout=5).read()
+            assert png_bytes.startswith(b'\x89PNG\r\n\x1a\n'), 'admin bearer can download archived CLI image directly'
+            logged = calls()
+            assert any(a[:2] == ['image', 'i2i'] and '--aspect' in a and a[a.index('--aspect') + 1] == '16:9' and '--model' in a and a[a.index('--model') + 1] == 'nano-pro' for a in logged), logged[-4:]
+            assert any(a[:2] == ['video', 'i2v'] and '--duration' in a and a[a.index('--duration') + 1] == '5' and '--aspect' in a and a[a.index('--aspect') + 1] == '16:9' for a in logged), logged[-4:]
         dump = json.dumps([list(map(str, x)) for x in sqlite3.connect(root / 'studio.sqlite').execute('SELECT * FROM jobs')], ensure_ascii=False)
         assert not any(k in dump for k in (GKEY, OKEY, OKEY2, VKEY, VTOK)), 'API keys never reach job rows'
         assert not any(k.encode() in p_.encode() for k in (GKEY, OKEY, OKEY2, VKEY, VTOK) for p_ in [x[0] for x in seen_req]), 'keys are never in a URL'
