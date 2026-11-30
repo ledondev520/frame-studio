@@ -656,9 +656,10 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
         except Exception:
             outro_sec = 4.0
 
-        at_root = h.headers.get('X-Studio-Root') == '1' or h.headers.get('Origin') == public_origin
-        cookie_path = '/' if at_root else f'{prefix}/'
-        cookie_attr = f'; Path={cookie_path}; HttpOnly; SameSite=Strict' + ('; Secure' if origin.startswith('https:') else '')
+        media_origin = public_origin or origin
+        clean_prefix = (prefix or '').rstrip('/')
+        cookie_path = f'{clean_prefix}/' if clean_prefix else '/'
+        cookie_attr = f'; Path={cookie_path}; HttpOnly; SameSite=Strict' + ('; Secure' if media_origin.startswith('https:') else '')
         extra_hdr = None
         req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
         local_id = 'pk-' + secrets.token_hex(8)
@@ -752,7 +753,7 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
         }
         _DISPATCH_POOL.submit(
             _dispatch_job_async,
-            local_id, db, data, keys, watch_token_fn, origin, prefix, src_dict, extra_dicts, outro_dict, payload_base,
+            local_id, db, data, keys, watch_token_fn, media_origin, clean_prefix, src_dict, extra_dicts, outro_dict, payload_base,
         )
         return h.send(200, {'job': _row_out(row, is_admin)}, hdr=extra_hdr)
 

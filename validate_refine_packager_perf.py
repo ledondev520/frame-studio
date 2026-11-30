@@ -109,7 +109,7 @@ def _test_packager():
             return packager.handle_http(
                 h, path, qs or {}, db_fn, data, keys, lambda c, m: (_ for _ in ()).throw(RuntimeError(f"HTTP {c}: {m}")),
                 lambda *a: None, lambda _o: True, lambda _j, _t: False, lambda _j: "tok",
-                "https://withkeya.com", "/h3-studio", "https://withkeya.com", server.digest,
+                "https://studio.withkeya.com", "", "https://studio.withkeya.com", server.digest,
             )
 
         with patch.object(db_runtime, "ro_ctx", side_effect=tracked_ro):
@@ -152,7 +152,7 @@ def _test_packager():
         body_sub = json.dumps({"source_job_id": "src001", "auto_plan": True}).encode()
         h_sub = FakeHandler(
             cmd="POST", cookie=f"h3_vid={vis_tok}",
-            headers={"Origin": "https://withkeya.com", "Content-Type": "application/json", "Content-Length": str(len(body_sub))},
+            headers={"Origin": "https://studio.withkeya.com", "Content-Type": "application/json", "Content-Length": str(len(body_sub))},
             body=body_sub,
         )
         with patch.object(packager._DISPATCH_POOL, "submit", side_effect=lambda *a, **k: submitted.append(a)), \

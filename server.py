@@ -22,9 +22,9 @@ from urllib.parse import parse_qs, urlsplit
 ROOT=Path(__file__).resolve().parent
 DATA=Path(os.environ.get("STUDIO_DATA","/var/lib/h3-studio"))
 KEYS=Path(os.environ.get("STUDIO_KEYS","/etc/h3-studio"))
-ORIGIN=os.environ.get("STUDIO_ORIGIN","https://withkeya.com")
-PREFIX=os.environ.get("STUDIO_PREFIX","/h3-studio")
-PUBLIC_ORIGIN=os.environ.get("STUDIO_PUBLIC_ORIGIN","https://studio.withkeya.com")
+ORIGIN=os.environ.get("STUDIO_ORIGIN","https://studio.withkeya.com")
+PREFIX=os.environ.get("STUDIO_PREFIX","").rstrip("/")
+PUBLIC_ORIGIN=os.environ.get("STUDIO_PUBLIC_ORIGIN",ORIGIN)
 ALLOWED_ORIGINS={o.strip() for o in os.environ.get("STUDIO_ALLOWED_ORIGINS",f"{ORIGIN},{PUBLIC_ORIGIN}").split(",") if o.strip()}
 PORT=int(os.environ.get("STUDIO_PORT","18763"))
 def valid_origin(o):return bool(o) and (o==ORIGIN or o in ALLOWED_ORIGINS)
@@ -620,8 +620,7 @@ class Handler(BaseHTTPRequestHandler):
    return openai_tools.handle_transcribe_http(self,db,fail,_throttle,valid_origin,MAX_IP_UPLOADS,usage_ledger)
   if p=='/api/upload' and self.command=='POST':
    if not valid_origin(self.headers.get('Origin')) and not self.admin_bearer():fail(403,'来源不匹配')
-   at_root=self.headers.get('X-Studio-Root')=='1' or self.headers.get('Origin')==PUBLIC_ORIGIN
-   cookie_path='/' if at_root else f'{PREFIX}/'
+   cookie_path=(PREFIX+'/') if PREFIX else '/'
    cookie_attr=f'; Path={cookie_path}; HttpOnly; SameSite=Strict'+('; Secure' if ORIGIN.startswith('https:') else '')
    extra_hdr=None
    with db() as c:
@@ -650,8 +649,7 @@ class Handler(BaseHTTPRequestHandler):
    return studio_routes.handle_director(self,d,sys.modules[__name__])
   if p in ('/api/inspire','/api/inspire/prompts','/api/inspire/safe-rewrite') and self.command=='POST':
    return studio_routes.handle_inspire(self,p,d,sys.modules[__name__])
-  at_root=self.headers.get('X-Studio-Root')=='1' or self.headers.get('Origin')==PUBLIC_ORIGIN
-  cookie_path='/' if at_root else f'{PREFIX}/'
+  cookie_path=(PREFIX+'/') if PREFIX else '/'
   cookie_attr=f'; Path={cookie_path}; HttpOnly; SameSite=Strict'+('; Secure' if ORIGIN.startswith('https:') else '')
   if p.startswith('/api/storyboard'):
    return storyboard.handle_http(self,p,qs,d,cookie_attr,sys.modules[__name__])
@@ -758,7 +756,7 @@ class Handler(BaseHTTPRequestHandler):
    elif p=='/api/devices/link' and self.command=='POST':
     token=secrets.token_urlsafe(36);exp=now()+600
     c.execute('DELETE FROM activations WHERE expiry<=?',(now(),));c.execute('INSERT INTO activations VALUES(?,?)',(digest(token),exp))
-    base_url=PUBLIC_ORIGIN if at_root else (ORIGIN+PREFIX)
+    base_url=PUBLIC_ORIGIN if not PREFIX else (ORIGIN+PREFIX)
     out={'url':base_url+'/#activate='+token,'expires_at':exp}
    elif p=='/api/pair/approve' and self.command=='POST':
     code=s(d.get('code'),20).replace('-','').upper()

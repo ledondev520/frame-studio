@@ -119,10 +119,11 @@ def run():
                     assert exc.code in (401, 404), (bad_asset, exc.code)
             with urllib.request.urlopen(f'http://127.0.0.1:{http.server_port}/index.html', timeout=10) as r:
                 assert r.headers['Cache-Control'] == 'no-cache'
-            # studio.withkeya.com subdomain origin & root cookie path are accepted cleanly.
-            _, sub_hdr = request('state', headers={'X-Studio-Root': '1'})
+            # studio.withkeya.com canonical origin & default root cookie path (retired withkeya.com rejected).
+            _, sub_hdr = request('state')
             assert 'Path=/;' in sub_hdr['Set-Cookie']
-            assert server.valid_origin('https://studio.withkeya.com') and not server.valid_origin('https://evil.example')
+            assert server.valid_origin('https://studio.withkeya.com')
+            assert not server.valid_origin('https://withkeya.com') and not server.valid_origin('https://evil.example')
 
             assert server.media.run_preview_once(server.DATA, server.db)
             request('preview/22222222222222222222222222222222', headers={'X-H3-Watch-Token': server.watch_token('22222222222222222222222222222222')})

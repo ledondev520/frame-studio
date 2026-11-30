@@ -146,8 +146,8 @@ def run():
 
         os.environ['STUDIO_DATA'] = str(data_dir)
         os.environ['STUDIO_KEYS'] = str(keys_dir)
-        os.environ['STUDIO_ORIGIN'] = 'https://withkeya.com'
-        os.environ['STUDIO_PREFIX'] = '/h3-studio'
+        os.environ['STUDIO_ORIGIN'] = 'https://studio.withkeya.com'
+        os.environ['STUDIO_PREFIX'] = ''
         os.environ['H3_MAX_IP_PACKAGER'] = '2'
 
         import server
@@ -204,7 +204,7 @@ def run():
                     'save_to_drive': True,
                     'ledger': True,
                 },
-                headers={'Origin': 'https://withkeya.com', 'Cookie': f'h3_vid={vis_a_tok}', 'X-Real-IP': '203.0.113.10'},
+                headers={'Origin': 'https://studio.withkeya.com', 'Cookie': f'h3_vid={vis_a_tok}', 'X-Real-IP': '203.0.113.10'},
             )
             elapsed_ms = (time.monotonic() - t_sub) * 1000
             assert code == 200 and elapsed_ms < 500, (code, elapsed_ms, raw)
@@ -216,6 +216,7 @@ def run():
             assert received[-1]['save_to_drive'] is False and received[-1]['ledger'] is False
             assert received[-1]['auto_plan'] is True and received[-1]['bilingual'] is True
             assert len(received[-1]['video_urls']) == 2
+            assert all(u.startswith('https://studio.withkeya.com/api/media/') for u in received[-1]['video_urls']), received[-1]['video_urls']
 
             # 3) Background syncer updates SQLite without blocking /api/packager/list
             wait_remote_id(server.db, pj['id'])
@@ -261,7 +262,7 @@ def run():
             code, _, raw = req(
                 port, 'POST', '/api/packager/submit',
                 body={'source_job_id': job_id, 'auto_plan': True, 'save_to_drive': True},
-                headers={'Origin': 'https://withkeya.com', 'Cookie': f'h3_sid={admin_tok}'},
+                headers={'Origin': 'https://studio.withkeya.com', 'Cookie': f'h3_sid={admin_tok}'},
             )
             assert code == 200
             admin_pj = json.loads(raw)['job']
@@ -276,13 +277,13 @@ def run():
             code, _, _ = req(
                 port, 'POST', '/api/packager/submit',
                 body={'source_job_id': job_id, 'auto_plan': True},
-                headers={'Origin': 'https://withkeya.com', 'Cookie': f'h3_vid={vis_a_tok}', 'X-Real-IP': '203.0.113.10'},
+                headers={'Origin': 'https://studio.withkeya.com', 'Cookie': f'h3_vid={vis_a_tok}', 'X-Real-IP': '203.0.113.10'},
             )
             assert code == 200
             code, _, _ = req(
                 port, 'POST', '/api/packager/submit',
                 body={'source_job_id': job_id, 'auto_plan': True},
-                headers={'Origin': 'https://withkeya.com', 'Cookie': f'h3_vid={vis_a_tok}', 'X-Real-IP': '203.0.113.10'},
+                headers={'Origin': 'https://studio.withkeya.com', 'Cookie': f'h3_vid={vis_a_tok}', 'X-Real-IP': '203.0.113.10'},
             )
             assert code == 429
 
