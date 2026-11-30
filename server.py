@@ -93,6 +93,7 @@ def setup():
   c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_claim_ready ON jobs(renderer,precision,queue_at,created,id) WHERE state='queued'")
   c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_h3_queued ON jobs(created,id) WHERE state='queued' AND renderer='h3'")
   c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_gcs_unsynced ON jobs(id) WHERE state='done' AND gcs_synced_at IS NULL")
+  db_runtime.migrate_jobs_media_flags(c)
   c.execute('PRAGMA synchronous=NORMAL')
   c.execute('ANALYZE')
   # The GPU image path is gone: unfinished image jobs from it are rendered by Flow now.
@@ -842,7 +843,7 @@ class Handler(BaseHTTPRequestHandler):
       prior=c.execute('SELECT * FROM jobs WHERE id=? AND (? IS NULL OR visitor=?)',(parent,visitor,visitor)).fetchone()
       if not prior:fail(404,'上一版记录不存在')
       if prior['precision']=='image-bf16':fail(400,'图片不能作为续拍原片')
-      if prior['state']!='done' or not media.ready(DATA,prior):fail(409,'原片尚未就绪，请在成片同步后续拍。')
+      if prior['state']!='done' or not media.ready(DATA,prior,KEYS):fail(409,'原片尚未就绪，请在成片同步后续拍。')
       total=(prior['total_seconds'] or prior['seconds'])+sec
       prompt='仅编排原片之后新增的 '+str(sec)+' 秒。第一镜从原片最后一帧继续，保持角色、机位和画幅。原片背景：'+prior['prompt'][-3000:]+'。接下来发生：'+brief
      jid=uuid.uuid4().hex

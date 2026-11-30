@@ -84,6 +84,8 @@ import wave
 
 import numpy as np
 
+os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+
 SR = 48000
 HOP = 480   # 10 ms per analysis frame
 NEG = r'(?:不需要|不想要|不要|不能有|不加|不带|不含|不用|不配|没有|无需|不许|无|禁止|去除|去掉|避免|排除|禁用|取消|去掉所有)(?:任何|一切|额外|背景|原创|明显|额外的|任何形式的|任何的|的|\s)*'
@@ -322,6 +324,20 @@ else:
     _comfy_fut=_boot_pool.submit(_prep_comfy)
     _turbo_fut=_boot_pool.submit(_prep_turbo)
     files = {'diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors': 20970379616, 'text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors': 15687142551, 'vae/minimax_h3_audio_vae_fp32.safetensors': 605254808, 'vae/minimax_h3_video_vae_int8_convrot.safetensors': 2811065184}
+    _quant_files = files
+    if '_preparation' not in globals():
+        from concurrent.futures import ThreadPoolExecutor
+        def _download_quant_weight(pair):
+            name, size = pair
+            path = models / name
+            if path.is_file() and path.stat().st_size == size:
+                print('复用：', name)
+                return
+            hf_hub_download(**{'repo_id': 'Comfy-Org/MiniMax-H3', 'revision': '54472221d27c695fca9621b0c3ed52f06c4af707', 'filename': name, 'local_dir': str(models), 'force_download': path.exists(), 'token': False})
+            if path.stat().st_size != size: raise AssertionError(name)
+        with ThreadPoolExecutor(max_workers=4) as _downloads:
+            list(_downloads.map(_download_quant_weight, _quant_files.items()))
+        files = {}
     _preparation.weights(models,files)
     def prepare_model(pair):
         name, size = pair
@@ -340,6 +356,7 @@ else:
         list(downloads.map(prepare_model, files.items()))
     print('四个文件已就绪')
     _preparation.stage('environment')
+    files = _quant_files
     try:
         _comfy_fut.result()
         _turbo_fut.result()
@@ -647,6 +664,44 @@ def render_job(job):
     pending=restore_pieces(job,pieces,update)
     width,height=dimensions(job)
     is_hd=job.get('quality') in ('hd','hd_fast')
+    if (pending and globals().get('PRECISION')=='bf16' and job.get('precision')=='bf16'
+            and not job.get('parallel_cuts') and 'h3_bf16' in globals() and 'bf16_runtime' in globals()):
+        def _shot_prev(ix):
+            cut=ix>0 and shots[ix].get('cut') is True and job.get('route')!='continuous'
+            return last if not ix else (None if cut else pieces[ix-1])
+        indep=[ix for ix in sorted(pending) if _shot_prev(ix) is None]
+        if len(indep)>=2:
+            dep=[ix for ix in sorted(pending) if _shot_prev(ix) is not None]
+            done_count=[len(shots)-len(pending)]
+            def _batched_upd(state,_p,msg):
+                return update(state,int(4+85*done_count[0]/len(shots)),msg)
+            specs=[{
+                'ix':ix,'piece':pieces[ix],'previous':_shot_prev(ix),
+                'seed':int.from_bytes(hashlib.sha256((ident+str(ix)).encode()).digest()[:6],'big'),
+                'update':_batched_upd,
+            } for ix in (indep+dep)]
+            def _before_shot(spec):
+                import json as _json
+                ix,piece=spec['ix'],spec['piece']
+                if checkpoint_piece(job,ix,piece):
+                    pending.discard(ix);done_count[0]=len(shots)-len(pending);return True
+                marker=piece.with_suffix('.checkpoint.json')
+                if piece.is_file() and piece.stat().st_size>0 and marker.is_file():
+                    try: mspec=_json.loads(marker.read_text()).get('spec')
+                    except Exception: mspec=None
+                    if mspec==job['checkpoint_spec']:
+                        checkpoint_piece(job,ix,piece,True)
+                        pending.discard(ix);done_count[0]=len(shots)-len(pending);return True
+                durable(marker,{'spec':job['checkpoint_spec']})
+                return False
+            def _after_shot(spec,_res):
+                ix,piece=spec['ix'],spec['piece']
+                checkpoint_piece(job,ix,piece,True)
+                pending.discard(ix);done_count[0]=len(shots)-len(pending)
+            h3_bf16.render_shots_batched(
+                bf16_runtime,job,specs,_batched_upd,(width,height),
+                before_shot=_before_shot,after_shot=_after_shot,
+            )
     while pending:
         pct=int(4+85*(len(shots)-len(pending))/len(shots))
         for ix in sorted(pending):
@@ -665,10 +720,6 @@ def render_job(job):
             update('running',pct,'等待独立分镜交回')
             time.sleep(5)
     update('running',92,'拼接视频，校正音轨响度')
-    cmd=[];filters=[]
-    for i,(v,d) in enumerate(zip(pieces,durations)):
-        cmd+=['-i',v]
-        filters.append(f'[{i}:v]trim=duration={d},setpts=PTS-STARTPTS[v{i}];[{i}:a]aresample=48000,apad,atrim=duration={d},asetpts=PTS-STARTPTS[a{i}]')
     use_music,why=h3_music_policy(job['prompt'],job.get('audio_mode','original'),[sh['prompt'] for sh in shots])
     music_ok=False
     if len(pieces)>1 and use_music:
@@ -679,14 +730,77 @@ def render_job(job):
             music_ok=True
         except ValueError as exc:
             durable(path/'music-report.json',{'fallback':'original','reason':str(exc)[:240]})
-    if music_ok:
-        cmd+=['-i',score]
-        filters=[f'[{i}:v]trim=duration={d},setpts=PTS-STARTPTS[v{i}]' for i,d in enumerate(durations)]
-        filters.append(''.join(f'[v{i}]' for i in range(len(pieces)))+f'concat=n={len(pieces)}:v=1:a=0[v];[{len(pieces)}:a]loudnorm=I=-16:TP=-1.5:LRA=8,aresample=48000[a]')
+    def _probe_piece(v):
+        import json as _json, subprocess as _sp
+        try:
+            info=_json.loads(_sp.check_output(
+                ['ffprobe','-v','error',
+                 '-show_entries','stream=codec_type,codec_name,profile,pix_fmt,width,height,r_frame_rate,time_base:format=duration',
+                 '-of','json',str(v)],timeout=15))
+            streams=info.get('streams') or []
+            vs=next((s for s in streams if s.get('codec_type')=='video'),None)
+            if not vs:return None
+            return {
+                'codec_name':vs.get('codec_name'),'profile':vs.get('profile'),'pix_fmt':vs.get('pix_fmt'),
+                'width':vs.get('width'),'height':vs.get('height'),'r_frame_rate':vs.get('r_frame_rate'),
+                'time_base':vs.get('time_base'),'duration':float(info['format']['duration']),
+                'has_audio':any(s.get('codec_type')=='audio' for s in streams),
+            }
+        except Exception:
+            return None
+    probes=[_probe_piece(v) for v in pieces]
+    def _can_copy_concat():
+        if not all(probes):return False
+        sigs=[];durs=[]
+        for pr,d in zip(probes,durations):
+            if pr['codec_name']!='h264' or pr['pix_fmt']!='yuv420p' or abs(pr['duration']-d)>0.08:return False
+            durs.append(pr['duration'])
+            sigs.append((pr['codec_name'],pr['profile'],pr['pix_fmt'],pr['width'],pr['height'],pr['r_frame_rate'],pr['time_base']))
+        return len(set(sigs))==1 and abs(sum(durs)-sum(durations))<=0.12
+    tmp=path/'delivery.tmp.mp4'
+    if len(pieces)==1:
+        p0=probes[0]
+        vcodec=['-c:v','copy'] if (p0 and p0['codec_name']=='h264' and p0['pix_fmt']=='yuv420p') else ['-c:v','libx264','-preset','veryfast','-crf','15' if is_hd else '17','-pix_fmt','yuv420p']
+        if p0 and p0['has_audio']:
+            af=f'[0:a]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={durations[0]},asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-1.5:LRA=8,aresample=48000[a]'
+        else:
+            af=f'anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={durations[0]},asetpts=PTS-STARTPTS[a]'
+        ff('-i',pieces[0],'-filter_complex',af,'-map','0:v:0','-map','[a]',*vcodec,'-c:a','aac','-b:a','192k','-t',durations[0],'-movflags','+faststart',tmp)
+    elif _can_copy_concat():
+        clist=path/'concat.txt'
+        clist.write_text(''.join("file '"+str(p.resolve()).replace("'","'\\''")+"'\n" for p in pieces),encoding='utf-8')
+        if music_ok:
+            ff('-f','concat','-safe','0','-i',clist,'-i',score,'-filter_complex','[1:a]loudnorm=I=-16:TP=-1.5:LRA=8,aresample=48000[a]','-map','0:v:0','-map','[a]','-c:v','copy','-c:a','aac','-b:a','192k','-t',sum(durations),'-movflags','+faststart',tmp)
+        else:
+            acmd=[];afilters=[];any_a=False
+            for i,(v,d,pr) in enumerate(zip(pieces,durations,probes)):
+                if pr and pr['has_audio']:
+                    in_idx=1+len(acmd)//2;acmd+=['-i',v];any_a=True
+                    afilters.append(f'[{in_idx}:a]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={d},asetpts=PTS-STARTPTS[a{i}]')
+                else:
+                    afilters.append(f'anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={d},asetpts=PTS-STARTPTS[a{i}]')
+            tail='[raw];[raw]loudnorm=I=-16:TP=-1.5:LRA=8,aresample=48000[a]' if any_a else '[a]'
+            afilters.append(''.join(f'[a{i}]' for i in range(len(pieces)))+f'concat=n={len(pieces)}:v=0:a=1{tail}')
+            ff('-f','concat','-safe','0','-i',clist,*acmd,'-filter_complex',';'.join(afilters),'-map','0:v:0','-map','[a]','-c:v','copy','-c:a','aac','-b:a','192k','-t',sum(durations),'-movflags','+faststart',tmp)
     else:
-        inputs=''.join(f'[v{i}][a{i}]' for i in range(len(pieces)))
-        filters.append(inputs+f'concat=n={len(pieces)}:v=1:a=1[v][raw];[raw]loudnorm=I=-16:TP=-1.5:LRA=8,aresample=48000[a]')
-    tmp=path/'delivery.tmp.mp4';ff(*cmd,'-filter_complex',';'.join(filters),'-map','[v]','-map','[a]','-c:v','libx264','-preset','veryfast','-crf','15' if is_hd else '17','-pix_fmt','yuv420p','-c:a','aac','-b:a','192k','-t',sum(durations),'-movflags','+faststart',tmp)
+        cmd=[];filters=[];any_a=False
+        for i,(v,d,pr) in enumerate(zip(pieces,durations,probes)):
+            cmd+=['-i',v]
+            if music_ok:
+                filters.append(f'[{i}:v]trim=duration={d},setpts=PTS-STARTPTS,format=yuv420p[v{i}]')
+            elif pr and pr['has_audio']:
+                any_a=True
+                filters.append(f'[{i}:v]trim=duration={d},setpts=PTS-STARTPTS,format=yuv420p[v{i}];[{i}:a]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={d},asetpts=PTS-STARTPTS[a{i}]')
+            else:
+                filters.append(f'[{i}:v]trim=duration={d},setpts=PTS-STARTPTS,format=yuv420p[v{i}];anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={d},asetpts=PTS-STARTPTS[a{i}]')
+        if music_ok:
+            cmd+=['-i',score]
+            filters.append(''.join(f'[v{i}]' for i in range(len(pieces)))+f'concat=n={len(pieces)}:v=1:a=0[v];[{len(pieces)}:a]loudnorm=I=-16:TP=-1.5:LRA=8,aresample=48000[a]')
+        else:
+            inputs=''.join(f'[v{i}][a{i}]' for i in range(len(pieces)))
+            tail='[raw];[raw]loudnorm=I=-16:TP=-1.5:LRA=8,aresample=48000[a]' if any_a else '[a]'
+            filters.append(inputs+f'concat=n={len(pieces)}:v=1:a=1[v]{tail}')
+        ff(*cmd,'-filter_complex',';'.join(filters),'-map','[v]','-map','[a]','-c:v','libx264','-preset','veryfast','-crf','15' if is_hd else '17','-pix_fmt','yuv420p','-c:a','aac','-b:a','192k','-t',sum(durations),'-movflags','+faststart',tmp)
     if src:
         joined=path/'joined.tmp.mp4';append_video(src,tmp,joined,job['original_geometry']);joined.replace(final)
     else:tmp.replace(final)

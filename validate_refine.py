@@ -3,6 +3,7 @@ import base64
 import hashlib
 import http.client
 import json
+import os
 import sqlite3
 import struct
 import subprocess
@@ -437,20 +438,33 @@ def run():
                 row_a = c_av.execute("SELECT * FROM jobs WHERE id='clipA'").fetchone()
             sha_a = row_a["media_sha"]
             conn_75 = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
-            # Before .avif exists, Accept: image/avif falls back cleanly to WebP without blocking & sets short max-age
-            conn_75.request("GET", f"/api/thumb/clipA?size=sm&v={sha_a[:12]}", headers={**hdr_a, "Accept": "image/avif,image/webp,image/*"})
-            r_av_fb = conn_75.getresponse(); b_av_fb = r_av_fb.read()
-            assert r_av_fb.status == 200 and r_av_fb.getheader("Content-Type") == "image/webp" and "max-age=60" in (r_av_fb.getheader("Cache-Control") or "") and b_av_fb[:4] == b"RIFF"
-            # Pre-bake AVIF in background helper (when ffmpeg has libsvtav1) and verify direct + X-Accel-Redirect serving
-            av_file = media.make_thumb(root, row_a, "sm", "avif")
-            if av_file is not None:
-                assert av_file.is_file() and av_file.stat().st_size > 100
-                conn_75.request("GET", f"/api/thumb/clipA?size=sm&v={sha_a[:12]}", headers={**hdr_a, "Accept": "image/avif,image/webp"})
-                r_av = conn_75.getresponse(); b_av = r_av.read()
-                assert r_av.status == 200 and r_av.getheader("Content-Type") == "image/avif" and r_av.getheader("Vary") == "Accept" and "immutable" in (r_av.getheader("Cache-Control") or "") and b"ftyp" in b_av[:32]
-                conn_75.request("GET", f"/api/thumb/clipA?size=sm&v={sha_a[:12]}", headers={**hdr_a, "Accept": "image/avif", "X-H3-Accel-Local": "1"})
-                r_av_acc = conn_75.getresponse(); b_av_acc = r_av_acc.read()
-                assert r_av_acc.status == 200 and r_av_acc.getheader("Content-Type") == "image/avif" and (r_av_acc.getheader("X-Accel-Redirect") or "").endswith("-thumb-sm.avif") and r_av_acc.getheader("Vary") == "Accept" and b_av_acc == b""
+            # With H3_THUMB_AVIF off by default, Accept: image/avif gets immutable WebP without 60s cache downgrade.
+            prev_avif_env = os.environ.get("H3_THUMB_AVIF")
+            try:
+                if prev_avif_env != "1":
+                    conn_75.request("GET", f"/api/thumb/clipA?size=sm&v={sha_a[:12]}", headers={**hdr_a, "Accept": "image/avif,image/webp,image/*"})
+                    r_av_off = conn_75.getresponse(); b_av_off = r_av_off.read()
+                    assert r_av_off.status == 200 and r_av_off.getheader("Content-Type") == "image/webp" and "immutable" in (r_av_off.getheader("Cache-Control") or "") and b_av_off[:4] == b"RIFF"
+                # With H3_THUMB_AVIF=1 and before .avif exists, Accept: image/avif falls back cleanly to WebP with short max-age
+                os.environ["H3_THUMB_AVIF"] = "1"
+                conn_75.request("GET", f"/api/thumb/clipA?size=sm&v={sha_a[:12]}", headers={**hdr_a, "Accept": "image/avif,image/webp,image/*"})
+                r_av_fb = conn_75.getresponse(); b_av_fb = r_av_fb.read()
+                assert r_av_fb.status == 200 and r_av_fb.getheader("Content-Type") == "image/webp" and "max-age=60" in (r_av_fb.getheader("Cache-Control") or "") and b_av_fb[:4] == b"RIFF"
+                # Pre-bake AVIF in background helper (when ffmpeg has libsvtav1) and verify direct + X-Accel-Redirect serving
+                av_file = media.make_thumb(root, row_a, "sm", "avif")
+                if av_file is not None:
+                    assert av_file.is_file() and av_file.stat().st_size > 100
+                    conn_75.request("GET", f"/api/thumb/clipA?size=sm&v={sha_a[:12]}", headers={**hdr_a, "Accept": "image/avif,image/webp"})
+                    r_av = conn_75.getresponse(); b_av = r_av.read()
+                    assert r_av.status == 200 and r_av.getheader("Content-Type") == "image/avif" and r_av.getheader("Vary") == "Accept" and "immutable" in (r_av.getheader("Cache-Control") or "") and b"ftyp" in b_av[:32]
+                    conn_75.request("GET", f"/api/thumb/clipA?size=sm&v={sha_a[:12]}", headers={**hdr_a, "Accept": "image/avif", "X-H3-Accel-Local": "1"})
+                    r_av_acc = conn_75.getresponse(); b_av_acc = r_av_acc.read()
+                    assert r_av_acc.status == 200 and r_av_acc.getheader("Content-Type") == "image/avif" and (r_av_acc.getheader("X-Accel-Redirect") or "").endswith("-thumb-sm.avif") and r_av_acc.getheader("Vary") == "Accept" and b_av_acc == b""
+            finally:
+                if prev_avif_env is None:
+                    os.environ.pop("H3_THUMB_AVIF", None)
+                else:
+                    os.environ["H3_THUMB_AVIF"] = prev_avif_env
             # SW & Manifest & lazy chunks routes (clean75-77)
             conn_75.request("GET", "/sw.js")
             r_sw = conn_75.getresponse(); b_sw = r_sw.read()
@@ -475,7 +489,7 @@ def run():
             code_ce2, raw_ce2 = req(port, "GET", f"/api/creation/{old_id_hex}?etag={ce1['etag']}", headers=hdr_a)
             ce2 = json.loads(raw_ce2)
             assert code_ce2 == 200 and ce2.get("unchanged") is True and ce2.get("etag") == ce1["etag"], ce2
-            # clean77: cross-process wake signal + image sm/lg AVIF+WebP background backfill
+            # clean77: cross-process wake signal + image sm/lg WebP background backfill (AVIF opt-in via H3_THUMB_AVIF=1)
             media.signal_preview_wake(root)
             assert (root / "previews" / ".wake").is_file()
             with server.ro_db() as c_im:
@@ -486,8 +500,18 @@ def run():
                 if not media.run_preview_once(root, server.db):
                     break
             assert media.thumb_path(root, row_img, "sm", "webp").is_file() and media.thumb_path(root, row_img, "lg", "webp").is_file(), "image sm+lg webp must be backfilled"
+            if prev_avif_env != "1":
+                assert not media.thumb_path(root, row_img, "lg", "avif").is_file(), "image lg avif must stay skipped when H3_THUMB_AVIF!=1"
             if av_file is not None:
-                assert media.thumb_path(root, row_img, "lg", "avif").is_file(), "image lg avif must be backfilled"
+                os.environ["H3_THUMB_AVIF"] = "1"
+                try:
+                    media.make_thumbs_batch(root, row_img, sizes=("sm", "lg"), include_avif=True)
+                    assert media.thumb_path(root, row_img, "lg", "avif").is_file(), "image lg avif must be backfilled when H3_THUMB_AVIF=1"
+                finally:
+                    if prev_avif_env is None:
+                        os.environ.pop("H3_THUMB_AVIF", None)
+                    else:
+                        os.environ["H3_THUMB_AVIF"] = prev_avif_env
             conn_75.close()
             # ro_db() thread-local pool reuses same connection on same DB inode and stays read-only
             with server.ro_db() as c_p1:

@@ -601,20 +601,25 @@ const TopicStore = (() => {
     }
     return localRead('topics', null);
   }
+  function _stripBase64Thumb(val) {
+    return typeof val === 'string' && !val.startsWith('data:') ? val : '';
+  }
   async function persist(payload) {
-    // Strip heavy thumbs only for localStorage fallback if quota is tight; IndexedDB keeps full payload.
-    try {
-      localStorage.setItem('frame-room:topics', JSON.stringify(payload));
-    } catch {
-      const slim = {
-        activeId: payload.activeId,
-        topics: payload.topics.map(t => ({
-          ...t,
-          refs: (t.refs || []).map(r => ({ id: r.id, thumb: '' }))
-        }))
-      };
-      localWrite('topics', slim);
-    }
+    // Always strip base64 thumbs before synchronous localStorage serialization; IndexedDB keeps full payload.
+    const list = Array.isArray(payload?.topics) ? payload.topics : [];
+    const slim = {
+      ...payload,
+      topics: list.map(t => {
+        if (!t || typeof t !== 'object') return t;
+        const refs = Array.isArray(t.refs)
+          ? t.refs.map(r => (r && typeof r === 'object' ? { ...r, thumb: _stripBase64Thumb(r.thumb) } : r))
+          : t.refs;
+        const copy = { ...t, refs };
+        if (typeof copy.thumb === 'string' && copy.thumb.startsWith('data:')) copy.thumb = '';
+        return copy;
+      })
+    };
+    localWrite('topics', slim);
     const db = await openDb();
     if (!db) return;
     await new Promise(resolve => {

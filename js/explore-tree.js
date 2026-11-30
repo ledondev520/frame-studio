@@ -36,7 +36,7 @@ function loadStoryboardLazy() {
     }
     if (!pipeDone) {
       const sp = document.createElement('script');
-      sp.src = 'js/storyboard-pipeline.js?v=clean82';
+      sp.src = 'js/storyboard-pipeline.js?v=clean83';
       sp.async = true;
       sp.onload = () => { pipeDone = true; check(); };
       sp.onerror = () => { _storyboardLazyPromise = null; reject(new Error('Failed to load storyboard pipeline')); };

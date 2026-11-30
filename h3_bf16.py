@@ -13,7 +13,9 @@ FILES = {"LICENSE", "model_index.json", "modular_model_index.json"}
 COPY_BUF_BYTES = 8 * 1024 * 1024
 DEFAULT_PINNED_BUDGET_GB = 24.0
 DEFAULT_FRAME_CHUNK = 12
+DEFAULT_FF_CHUNK = 4096
 MAX_PROMPT_CACHE = 32
+_NET_FUSE_FS = frozenset({"fuse", "gcsfuse", "nfs", "nfs4", "cifs", "smb", "smb3", "smbfs", "sshfs", "davfs", "9p"})
 
 _WORKER_LOCK = threading.Lock()
 _WORKERS = {}
@@ -67,7 +69,40 @@ def copy_file_atomic(src_path, dst_path, expected_size=None, buf_size=COPY_BUF_B
         raise
 
 
-def parallel_stage_weights(src_dir, dst_dir, manifest, max_workers=8):
+def _ff_chunk_size(env=None):
+    raw = (os.environ if env is None else env).get("H3_BF16_FF_CHUNK", "").strip()
+    return int(raw) if raw.isdigit() and int(raw) > 0 else DEFAULT_FF_CHUNK
+
+
+def _is_network_or_fuse_mount(path, mounts_file="/proc/mounts"):
+    """Detect whether path resides on Google Drive / FUSE / network filesystem."""
+    cands = [os.path.normpath(str(path)), os.path.abspath(str(path))]
+    try:
+        cands.append(str(Path(path).resolve()))
+    except OSError:
+        pass
+    if any(c == "/content/drive" or c.startswith("/content/drive/") for c in cands):
+        return True
+    mp_path = Path(mounts_file)
+    if not mp_path.is_file():
+        return False
+    try:
+        lines = mp_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    best_len, best_fs = -1, ""
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mp = os.path.normpath(parts[1].replace("\\040", " ").replace("\\011", "\t"))
+        fs = parts[2].lower()
+        if len(mp) > best_len and any(c == mp or mp == "/" or c.startswith(mp + "/") for c in cands):
+            best_len, best_fs = len(mp), fs
+    return best_fs in _NET_FUSE_FS or best_fs.startswith("fuse.")
+
+
+def parallel_stage_weights(src_dir, dst_dir, manifest, max_workers=None):
     src_dir, dst_dir = Path(src_dir), Path(dst_dir)
     todo = [
         f for f, sz in manifest.items()
@@ -76,7 +111,11 @@ def parallel_stage_weights(src_dir, dst_dir, manifest, max_workers=8):
     ]
     if not todo:
         return []
-    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(todo)))) as pool:
+    if isinstance(max_workers, int) and not isinstance(max_workers, bool) and max_workers > 0:
+        workers = max_workers
+    else:
+        workers = 8 if _is_network_or_fuse_mount(src_dir) else 2
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(todo)))) as pool:
         list(pool.map(lambda f: copy_file_atomic(src_dir / f, dst_dir / f, manifest[f], skip_existing=True), todo))
     return todo
 
@@ -141,7 +180,7 @@ def prepare(progress=None):
                 raise RuntimeError("本地暂存盘空间不足")
             if progress:
                 progress.weights(src, manifest, "copying")
-            parallel_stage_weights(data, src, reusable, max_workers=8)
+            parallel_stage_weights(data, src, reusable)
             missing = pending(src)
 
     if missing:
@@ -201,16 +240,22 @@ def _has_audio_stream(path):
         return False
 
 
+def _build_timeline_filters(seconds, native, target_frames, has_audio=True, fps=24, audio_input_idx=0):
+    ratio = max(1.0, float(target_frames) / max(1, int(native)))
+    vf = (
+        f"[0:v:0]setpts=PTS*{ratio:.8f},fps={int(fps)},"
+        f"tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={int(target_frames)},setpts=PTS-STARTPTS[v]"
+    )
+    if not has_audio:
+        return vf, ["-map", "[v]"]
+    af = f"[{int(audio_input_idx)}:a:0]atempo={1.0 / ratio:.8f},apad=pad_dur=1,atrim=end={float(seconds):.6f},asetpts=PTS-STARTPTS[a]"
+    return f"{vf};{af}", ["-map", "[v]", "-map", "[a]"]
+
+
 def build_single_pass_mux_cmd(base, film, seconds, native, target_frames, has_audio: bool = True):
     """Single combined ffmpeg filtergraph pass with bounded finite video and optional audio streams."""
-    ratio = max(1.0, target_frames / native)
-    vf = f"[0:v:0]setpts=PTS*{ratio:.8f},fps=24,tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={int(target_frames)},setpts=PTS-STARTPTS[v]"
-    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(base)]
-    if has_audio:
-        af = f"[0:a:0]atempo={1.0 / ratio:.8f},apad=pad_dur=1,atrim=end={float(seconds):.6f},asetpts=PTS-STARTPTS[a]"
-        cmd += ["-filter_complex", f"{vf};{af}", "-map", "[v]", "-map", "[a]"]
-    else:
-        cmd += ["-filter_complex", vf, "-map", "[v]"]
+    flt, maps = _build_timeline_filters(seconds, native, target_frames, has_audio=has_audio, fps=24, audio_input_idx=0)
+    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(base), "-filter_complex", flt, *maps]
     cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p"]
     if has_audio:
         cmd += ["-c:a", "aac", "-b:a", "192k"]
@@ -237,40 +282,38 @@ def _write_audio_wav(audio, sample_rate, wav_path):
             wf.writeframes(np.rint(np.clip(data[i:i + step], -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
 
 
+def _frame0_view(arr):
+    """Return frame-0 slice after inspecting actual tensor/ndarray dimensionality."""
+    ndim = getattr(arr, "ndim", 0)
+    if ndim >= 5:
+        return arr[0, :, 0] if (arr.shape[1] in (3, 4) and arr.shape[-1] not in (3, 4)) else arr[0, 0]
+    return arr[0] if ndim == 4 else arr
+
+
 def _detect_neg1_1(frames):
-    """Determine once globally whether float frames are in [-1, 1] without materializing copies."""
+    """Sample only frame 0 to decide whether float frames are in [-1, 1] without full-clip GPU sync."""
     import numpy as np
+    if not hasattr(frames, "detach") and not isinstance(frames, np.ndarray):
+        frames = frames[0] if isinstance(frames, (list, tuple)) and frames else next(iter(frames), None)
+    if frames is None or (hasattr(frames, "mode") and hasattr(frames, "size")):
+        return False
     if hasattr(frames, "detach"):
         import torch
-        if frames.dtype == torch.uint8:
+        if frames.dtype == torch.uint8 or frames.numel() == 0:
             return False
-        t = frames.detach()
-        return float(t[0].min().item()) < -0.05 or float(t.min().item()) < -0.05
-    if isinstance(frames, np.ndarray):
-        if frames.dtype == np.uint8:
-            return False
-        return float(frames[0].min()) < -0.05 or float(frames.min()) < -0.05
-    for frame in frames:
-        if hasattr(frame, "detach"):
-            import torch
-            if frame.dtype == torch.uint8:
-                return False
-            if float(frame.detach().min().item()) < -0.05:
-                return True
-        elif hasattr(frame, "mode") and hasattr(frame, "size"):
-            return False
-        else:
-            a = np.asarray(frame)
-            if a.dtype == np.uint8:
-                return False
-            if float(a.min()) < -0.05:
-                return True
-    return False
+        sample = _frame0_view(frames.detach())
+        return bool(sample.numel()) and float(sample.min().item()) < -0.05
+    arr = frames if isinstance(frames, np.ndarray) else np.asarray(frames)
+    if arr.dtype == np.uint8 or arr.size == 0:
+        return False
+    sample = _frame0_view(arr)
+    return bool(sample.size) and float(sample.min()) < -0.05
 
 
 def encode_frames_chunked(frames, output_path, fps=24, audio=None, audio_sample_rate=None,
-                          chunk_size=DEFAULT_FRAME_CHUNK, value_range="auto"):
-    """Stream uint8 frame chunks to ffmpeg stdin with a single global value-range decision."""
+                          chunk_size=DEFAULT_FRAME_CHUNK, value_range="auto",
+                          seconds=None, native_frames=None, target_frames=None):
+    """Stream uint8 frame chunks to ffmpeg stdin; optional timeline filtergraph enables true single-pass H.264."""
     import numpy as np
     if value_range not in ("auto", "neg1_1", "0_1"):
         raise ValueError(f"不支持的 value_range: {value_range!r}")
@@ -316,37 +359,50 @@ def encode_frames_chunked(frames, output_path, fps=24, audio=None, audio_sample_
     try:
         cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
                "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "pipe:0"]
-        if audio is not None and audio_sample_rate:
+        has_audio = audio is not None and bool(audio_sample_rate)
+        if has_audio:
             fd, audio_wav = tempfile.mkstemp(suffix=".wav", dir=str(Path(output_path).parent))
             os.close(fd)
             _write_audio_wav(audio, audio_sample_rate, audio_wav)
-            cmd += ["-i", audio_wav, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"]
-        cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path)]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            proc.stdin.write(memoryview(first).cast("B"))
-            for start in range(first.shape[0], total, chunk_size):
-                proc.stdin.write(memoryview(to_u8(grab(start, min(total, start + chunk_size)))).cast("B"))
-            proc.stdin.close()
-        except BrokenPipeError:
-            pass
-        err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-        if proc.wait() != 0:
-            raise RuntimeError("chunked ffmpeg encode failed: " + err[-300:])
+            cmd += ["-i", audio_wav]
+        if seconds is not None or target_frames is not None:
+            plan_native, plan_target = frame_plan(float(seconds)) if seconds is not None else (total, int(target_frames))
+            eff_native = int(native_frames) if native_frames else plan_native
+            eff_target = int(target_frames) if target_frames else plan_target
+            eff_seconds = float(seconds) if seconds is not None else (eff_target / float(fps))
+            flt, maps = _build_timeline_filters(eff_seconds, eff_native, eff_target, has_audio=has_audio, fps=fps, audio_input_idx=1)
+            cmd += ["-filter_complex", flt, *maps]
+        elif has_audio:
+            cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+        cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p"]
+        if has_audio:
+            cmd += ["-c:a", "aac", "-b:a", "192k"]
+        cmd += ["-movflags", "+faststart", str(output_path)]
+        with tempfile.TemporaryFile(mode="w+b") as err_fp:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=err_fp)
+            try:
+                try:
+                    proc.stdin.write(memoryview(first).cast("B"))
+                    for start in range(first.shape[0], total, chunk_size):
+                        proc.stdin.write(memoryview(to_u8(grab(start, min(total, start + chunk_size)))).cast("B"))
+                except BrokenPipeError:
+                    pass
+                finally:
+                    try: proc.stdin.close()
+                    except OSError: pass
+                rc = proc.wait()
+            except BaseException:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try: proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                raise
+            if rc != 0:
+                err_fp.seek(0, os.SEEK_END); err_fp.seek(max(0, err_fp.tell() - 4096))
+                raise RuntimeError("chunked ffmpeg encode failed: " + err_fp.read().decode(errors="replace")[-300:])
     finally:
         if audio_wav:
             Path(audio_wav).unlink(missing_ok=True)
-
-
-def _maybe_enable_fastsafetensors():
-    if os.environ.get("H3_BF16_FASTSAFETENSORS", "1") == "0" or importlib.util.find_spec("fastsafetensors") is None:
-        return False
-    try:
-        import fastsafetensors  # noqa: F401
-        print("[h3_bf16] fastsafetensors detected; fast parallel tensor staging available", file=sys.stderr, flush=True)
-        return True
-    except Exception:
-        return False
 
 
 def _has_group_offloading():
@@ -360,32 +416,31 @@ def _has_group_offloading():
 def _configure_offload(pipe, mode, torch_mod):
     """Opt-in stream-overlapped group offload; strictly mutually exclusive with ComponentsManager auto-offload."""
     opt_in = bool(mode.get("group_offload")) if "group_offload" in mode else (os.environ.get("H3_BF16_GROUP_OFFLOAD", "0") == "1")
-    transformer = getattr(pipe, "transformer", None)
-    cm = getattr(pipe, "components_manager", None)
-    if not opt_in or transformer is None or getattr(transformer, "_h3_group_offloaded", False):
-        return False
-    if getattr(cm, "_h3_auto_offload_enabled", False):
+    transformer, cm = getattr(pipe, "transformer", None), getattr(pipe, "components_manager", None)
+    if not opt_in or transformer is None or getattr(transformer, "_h3_group_offloaded", False) or getattr(cm, "_h3_auto_offload_enabled", False):
         return False
     try:
         from diffusers.hooks import apply_group_offloading
     except Exception:
         return False
-    host_gib = 145.0
     try:
         import psutil
         host_gib = psutil.virtual_memory().total / 2**30
     except Exception:
-        pass
+        host_gib = 145.0
     budget_gb = compute_pinned_ring_budget_gb(host_gib, mode.get("pinned_budget_gb", DEFAULT_PINNED_BUDGET_GB))
     sig = inspect.signature(apply_group_offloading)
     kwargs = {"onload_device": "cuda", "offload_device": "cpu", "offload_type": "block_level"}
-    for key, val in (("num_blocks_per_group", 1), ("use_stream", True), ("non_blocking", True),
-                     ("record_stream", True), ("low_cpu_mem_usage", True)):
+    for key, val in (("num_blocks_per_group", 1), ("use_stream", True), ("non_blocking", True), ("record_stream", True), ("low_cpu_mem_usage", True)):
         if key in sig.parameters:
             kwargs[key] = val
+    budget_key = next((k for k in ("pinned_memory_budget_gb", "max_pinned_memory_gb", "pinned_budget_gb") if k in sig.parameters), None)
+    if budget_key:
+        kwargs[budget_key] = budget_gb
     apply_group_offloading(transformer, **kwargs)
     transformer._h3_group_offloaded = True
-    print(f"[h3_bf16] stream-overlapped group offload enabled (pinned ring budget <= {budget_gb:.1f} GiB)", file=sys.stderr, flush=True)
+    detail = f"{budget_key}={budget_gb:.1f} GiB" if budget_key else f"block_level, num_blocks_per_group={kwargs.get('num_blocks_per_group', 1)}"
+    print(f"[h3_bf16] stream-overlapped group offload enabled ({detail})", file=sys.stderr, flush=True)
     return True
 
 
@@ -496,7 +551,6 @@ class ResidentH3Session:
         self._prompt_cache = collections.OrderedDict()
         self._active_step_file = None
         self._active_counter = 0
-        self._fast_st = _maybe_enable_fastsafetensors()
 
     def _make_manager(self):
         from diffusers import ComponentsManager
@@ -522,9 +576,10 @@ class ResidentH3Session:
         return m
 
     @staticmethod
-    def _chunk_ff(fn):
+    def _chunk_ff(fn, chunk_size=None):
+        step = int(chunk_size) if (isinstance(chunk_size, int) and chunk_size > 0) else _ff_chunk_size()
         def forward(x):
-            for span in x.split(1024, dim=-2):
+            for span in x.split(step, dim=-2):
                 span.copy_(fn(span))
             return x
         return forward
@@ -666,15 +721,21 @@ class ResidentH3Session:
             audio_clip = audio_val[0] if (audio_val is not None and len(audio_val) > 0) else None
             sample_rate = result.get("sampling_rate")
             has_audio = audio_clip is not None and bool(sample_rate)
+            sec, tgt = cfg.get("seconds"), cfg.get("target_frames")
+            single_pass = bool((sec is not None or tgt is not None) and shutil.which("ffmpeg") is not None)
             encode_frames_chunked(
                 result["videos"][0], output_path=cfg["output"], fps=24,
                 audio=audio_clip if has_audio else None,
                 audio_sample_rate=sample_rate if has_audio else None,
+                seconds=sec,
+                native_frames=cfg.get("frames") if (sec is not None or tgt is not None) else None,
+                target_frames=tgt,
             )
         finally:
             self._active_step_file = None
             self._clear_cuda()
-        return {"ok": True, "output": cfg["output"], "load_count": self.load_count, "workflow": workflow, "has_audio": has_audio}
+        return {"ok": True, "output": cfg["output"], "load_count": self.load_count, "workflow": workflow,
+                "has_audio": has_audio, "single_pass": single_pass}
 
 
 def generate(cfg):
@@ -756,43 +817,45 @@ class _PersistentWorker:
         except OSError as exc:
             self.close(force=True)
             raise _WorkerCrashError(f"BF16 常驻工作进程写入失败: {exc}", oom=True) from exc
-        fd = self.proc.stdout.fileno()
-        while True:
-            if not select.select([fd], [], [], tick_seconds)[0]:
-                if on_tick:
-                    on_tick()
-                if self.proc.poll() is not None:
-                    rc = self.proc.returncode
-                    self.close()
-                    raise _WorkerCrashError(f"BF16 常驻工作进程意外退出 (rc={rc})", oom=True)
-                continue
-            line = self.proc.stdout.readline()
-            if not line:
-                rc = "timeout"
-                timed_out = False
+        completed = False
+        try:
+            fd = self.proc.stdout.fileno()
+            while True:
+                if not select.select([fd], [], [], tick_seconds)[0]:
+                    if on_tick:
+                        on_tick()
+                    if self.proc.poll() is not None:
+                        rc = self.proc.returncode
+                        self.close()
+                        raise _WorkerCrashError(f"BF16 常驻工作进程意外退出 (rc={rc})", oom=True)
+                    continue
+                line = self.proc.stdout.readline()
+                if not line:
+                    rc, timed_out = "timeout", False
+                    try:
+                        rc = self.proc.wait(timeout=self._WAIT_TIMEOUT)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                    finally:
+                        self.close(force=timed_out)
+                    raise _WorkerCrashError(f"BF16 常驻工作进程中断 (rc={rc})", oom=True)
                 try:
-                    rc = self.proc.wait(timeout=self._WAIT_TIMEOUT)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                finally:
-                    self.close(force=timed_out)
-                raise _WorkerCrashError(f"BF16 常驻工作进程中断 (rc={rc})", oom=True)
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError as exc:
-                self.close(force=True)
-                raise _WorkerCrashError(f"BF16 常驻工作进程 IPC 损坏: {exc}", oom=True) from exc
-            if msg.get("event") == "done":
-                return msg
-            if msg.get("event") == "error":
-                oom = bool(msg.get("oom"))
-                if oom:
-                    self.close()
-                raise _WorkerCrashError(msg.get("error", "BF16 生成失败"), oom=oom)
+                    msg = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    self.close(force=True)
+                    raise _WorkerCrashError(f"BF16 常驻工作进程 IPC 损坏: {exc}", oom=True) from exc
+                if msg.get("event") == "done":
+                    completed = True; return msg
+                if msg.get("event") == "error":
+                    completed = True; oom = bool(msg.get("oom"))
+                    if oom: self.close()
+                    raise _WorkerCrashError(msg.get("error", "BF16 生成失败"), oom=oom)
+        except BaseException:
+            if not completed: self.close(force=True)
+            raise
 
     def close(self, force=False):
-        proc, self.proc = self.proc, None
-        log_fp, self._log_fp = self._log_fp, None
+        proc, self.proc, log_fp, self._log_fp = self.proc, None, self._log_fp, None
         try:
             if proc is not None:
                 try:
@@ -807,9 +870,9 @@ class _PersistentWorker:
                             try: proc.wait(timeout=10)
                             except subprocess.TimeoutExpired: proc.kill(); proc.wait()
                 finally:
-                    for stream in (proc.stdin, proc.stdout):
-                        if stream:
-                            try: stream.close()
+                    for s in (proc.stdin, proc.stdout):
+                        if s:
+                            try: s.close()
                             except OSError: pass
         finally:
             if log_fp is not None:
@@ -855,7 +918,8 @@ def render(runtime, job, ix, piece, previous, update, size, seed):
         elif previous:
             subprocess.run(["ffmpeg", "-loglevel", "error", "-sseof", "-0.18", "-i", str(previous), "-frames:v", "1", str(first)], check=True)
         cfg = dict(weights=runtime[1], first=str(first) if previous else None, seed=seed, frames=native,
-                   prompt=job["shots"][ix]["prompt"], width=size[0], height=size[1], step_file=str(steps), output=str(base))
+                   seconds=seconds, target_frames=n, prompt=job["shots"][ix]["prompt"],
+                   width=size[0], height=size[1], step_file=str(steps), output=str(base))
         total_shots = len(job["shots"])
 
         def on_tick():
@@ -878,6 +942,9 @@ def render(runtime, job, ix, piece, previous, update, size, seed):
                     continue
                 raise RuntimeError(f"BF16 生成失败，详见执行端日志: {exc}") from exc
 
+        if isinstance(result, dict) and result.get("single_pass") and base.is_file():
+            copy_file_atomic(base, piece)
+            return result
         film = tmp / "shot.mp4"
         has_audio = bool(result.get("has_audio")) if (isinstance(result, dict) and "has_audio" in result) else True
         if has_audio and shutil.which("ffprobe") is not None:
@@ -887,27 +954,34 @@ def render(runtime, job, ix, piece, previous, update, size, seed):
         return result
 
 
-def render_shots_batched(runtime, job, shot_specs, update, size):
+def render_shots_batched(runtime, job, shot_specs, update, size, before_shot=None, after_shot=None):
     """Cross-shot stage-batched execution with immediate per-shot checkpointing and OOM resume."""
     if job.get("precision") != "bf16":
         raise ValueError("BF16 执行端拒绝其他模型任务")
     worker = _get_worker(runtime)
     independent_prompts = [
         job["shots"][spec["ix"]]["prompt"] for spec in shot_specs
-        if not spec.get("previous") and not Path(spec["piece"]).is_file()
+        if not spec.get("previous") and (before_shot is not None or not (Path(spec["piece"]).is_file() and Path(spec["piece"]).stat().st_size > 0))
     ]
     if len(independent_prompts) > 1:
+        def _pre_tick():
+            if update:
+                update("running", 4, f"BF16 · 预编码 {len(independent_prompts)} 个独立分镜提示词")
+        _pre_tick()
         try:
-            worker.request({"cmd": "pre_encode", "weights": runtime[1], "prompts": independent_prompts})
+            worker.request({"cmd": "pre_encode", "weights": runtime[1], "prompts": independent_prompts}, on_tick=_pre_tick, tick_seconds=25.0)
         except _WorkerCrashError:
             worker.close()
     results = []
     for spec in shot_specs:
         piece = Path(spec["piece"])
-        if piece.is_file() and piece.stat().st_size > 0:
+        skip = bool(before_shot(spec)) if before_shot is not None else (piece.is_file() and piece.stat().st_size > 0)
+        if skip:
             results.append({"ok": True, "skipped": True, "ix": spec["ix"], "piece": str(piece)})
             continue
-        res = render(runtime, job, spec["ix"], piece, spec.get("previous"), update, size, spec["seed"])
+        res = render(runtime, job, spec["ix"], piece, spec.get("previous"), spec.get("update") or update, size, spec["seed"])
+        if after_shot:
+            after_shot(spec, res)
         results.append({**(res or {}), "ix": spec["ix"], "piece": str(piece)})
     return results
 

@@ -66,10 +66,14 @@ async function _planStoryboardStream(payload, onEvent, signal) {
   return finalData;
 }
 
+function _isSettledJob(j) {
+  return Boolean(j && !isActiveState(j.state) && (j.state !== 'done' || j.media_ready));
+}
+
 async function _pollOneJobFresh(jid) {
   if (!jid) return null;
   const cached = findJobById(jid);
-  if (cached && !isActiveState(cached.state)) return cached;
+  if (_isSettledJob(cached)) return cached;
   const tok = cached?.watch_token || jobToken(jid);
   try {
     const r = await api(`creation/${encodeURIComponent(jid)}${tok ? `?token=${encodeURIComponent(tok)}` : ''}`);
@@ -79,6 +83,56 @@ async function _pollOneJobFresh(jid) {
     }
   } catch {}
   return cached;
+}
+
+async function _pollJobsFreshBatch(jids) {
+  const ordered = Array.isArray(jids) ? jids.filter(Boolean) : [];
+  if (!ordered.length) return [];
+  const byId = new Map();
+  const need = [];
+  for (const id of ordered) {
+    if (byId.has(id)) continue;
+    const cached = findJobById(id);
+    if (_isSettledJob(cached)) {
+      byId.set(id, cached);
+    } else {
+      byId.set(id, cached || null);
+      need.push(id);
+    }
+  }
+  if (need.length) {
+    const missing = [];
+    for (let i = 0; i < need.length; i += 32) {
+      const chunk = need.slice(i, i + 32);
+      try {
+        const r = await api(`jobs?ids=${chunk.map(encodeURIComponent).join(',')}`);
+        if (!r || !Array.isArray(r.jobs)) {
+          missing.push(...chunk);
+          continue;
+        }
+        const got = new Set();
+        for (const job of r.jobs) {
+          if (job?.id) {
+            _cacheOneJob(job);
+            byId.set(job.id, job);
+            got.add(job.id);
+          }
+        }
+        for (const id of chunk) {
+          if (!got.has(id)) missing.push(id);
+        }
+      } catch {
+        missing.push(...chunk);
+      }
+    }
+    if (missing.length) {
+      const fallbacks = await Promise.all(missing.map(_pollOneJobFresh));
+      missing.forEach((id, idx) => {
+        if (fallbacks[idx]) byId.set(id, fallbacks[idx]);
+      });
+    }
+  }
+  return ordered.map(id => byId.get(id) || null);
 }
 
 async function _submitKeyframesParallel(dir, tasks) {
@@ -252,7 +306,7 @@ async function _runAutoProduceSmart(stage) {
         if (al?.job_id && !al.ref_id) kfIdsToPoll.push(al.job_id);
       }
       if (kfIdsToPoll.length) {
-        await Promise.all([...new Set(kfIdsToPoll)].map(_pollOneJobFresh));
+        await _pollJobsFreshBatch([...new Set(kfIdsToPoll)]);
       }
       if (pipe.stop) return;
 
@@ -323,7 +377,7 @@ async function _runAutoProduceSmart(stage) {
       const curShots = shotsNow();
       const vids = curShots.map(s => s.video_job_id).filter(Boolean);
       if (!vids.length) break;
-      const polled = await Promise.all(vids.map(_pollOneJobFresh));
+      const polled = await _pollJobsFreshBatch(vids);
       if (pipe.stop) return;
       const doneCount = polled.filter(j => j && j.state === 'done' && j.media_ready).length;
       const failCount = polled.filter(j => j && (j.state === 'failed' || j.state === 'cancelled')).length;

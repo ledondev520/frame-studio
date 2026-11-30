@@ -15,7 +15,7 @@ Quote only:   python3 flow_worker.py quote [seconds] [t2v|i2v|r2v]   (free: cap 
 import hashlib, json, os, re, secrets, shutil, signal, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
-import checkpoints, db_runtime, director, imgapi, media, refine, refs, server, usage_ledger, videoapi
+import checkpoints, db_runtime, director, flow_parallel, imgapi, media, refine, refs, server, usage_ledger, videoapi
 
 _venv = Path('/opt/h3-studio/flow-venv/bin/gflow')
 BIN = os.environ.get('H3_FLOW_BIN') or (str(_venv) if _venv.is_file() else 'gflow')   # deploy/install-flow.sh puts it in the venv
@@ -101,14 +101,15 @@ def _pace_video_api(job):
 
 class LeaseLost(Exception): pass
 class ClipError(Exception):
-    def __init__(self, msg, requeue=False, pre_charge=False, auth_lost=False, retry_after=0):
+    def __init__(self, msg, requeue=False, pre_charge=False, auth_lost=False, retry_after=0, profile=None, home=None):
         super().__init__(msg)
         self.requeue, self.pre_charge, self.auth_lost, self.retry_after = requeue, pre_charge, auth_lost, retry_after
+        self.profile, self.home = profile, home
 
 class FlowUnavailable(ClipError):
     """Flow confirmed a service failure before charging this shot."""
-    def __init__(self, msg, requeue=False):
-        super().__init__(msg, requeue=requeue, pre_charge=True, auth_lost=requeue)
+    def __init__(self, msg, requeue=False, profile=None, home=None):
+        super().__init__(msg, requeue=requeue, pre_charge=True, auth_lost=requeue, profile=profile, home=home)
 
 class ClipDeliveryError(ClipError):
     """A generated clip exists in Flow; do not submit another render."""
@@ -125,8 +126,8 @@ def beat(job=None, pct=None, msg=None):
     with server.db() as c:
         c.execute("INSERT INTO flow_status(id,seen,auth,model,image_model,cap,video_api,image_gemini,image_openai) VALUES(1,?,0,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET seen=excluded.seen,model=excluded.model,image_model=excluded.image_model,cap=excluded.cap,video_api=excluded.video_api,image_gemini=excluded.image_gemini,image_openai=excluded.image_openai",
                   (t, VIDEO_NAME, IMAGE_NAME, CAP, int(videoapi.available()), int(bool(imgapi.has_vertex_image() or imgapi.gemini_key())), int(bool(imgapi.openai_keys()))))
-        if job and not c.execute("UPDATE jobs SET deadline=?,updated=?,progress=COALESCE(?,progress),message=COALESCE(?,message) WHERE id=? AND lease=? AND state='running'",
-                                 (t + 900, t, pct, msg, job['id'], job['lease'])).rowcount:
+        if job and not c.execute("UPDATE jobs SET deadline=?,updated=?,progress=CASE WHEN ? IS NULL THEN progress ELSE MAX(COALESCE(progress,0), ?) END,message=COALESCE(?,message) WHERE id=? AND lease=? AND state='running'",
+                                 (t + 900, t, pct, pct, msg, job['id'], job['lease'])).rowcount:
             raise LeaseLost()
 
 def set_auth(ok, msg=''):
@@ -268,11 +269,11 @@ def render(job, args, out, what, profile=None, home=None):
                 r'|migrated host reported status \d+',
                 r, re.I,
             ) for r in reasons):
-                raise FlowUnavailable(f'Flow 已确认生成失败（{detail}）')
+                raise FlowUnavailable(f'Flow 已确认生成失败（{detail}）', profile=profile, home=home)
             raise ClipDeliveryError(f'Flow 未能生成这个镜头（{detail}），请核对生成记录')
         if code == 45: raise ClipError(f"单镜报价 {e.get('quoted')} 积分，超过上限 {CAP}，未扣积分：{why}", pre_charge=True)
         if code in (3, 8, 12, 14) or nxt == 'reauth':
-            if charged == 'no': raise FlowUnavailable('Google Flow 登录已失效，服务端正在恢复，稍后自动重试', requeue=True)
+            if charged == 'no': raise FlowUnavailable('Google Flow 登录已失效，服务端正在恢复，稍后自动重试', requeue=True, profile=profile, home=home)
         elif charged == 'no' and nxt in ('retry', 'retry_after') and attempt < 2:
             time.sleep(RETRY_DELAY * (attempt + 1)); continue
         if args[0] == 'video':
@@ -281,7 +282,7 @@ def render(job, args, out, what, profile=None, home=None):
             if nxt in ('retry', 'retry_after') or code == 31 or e.get('class') in (
                 'BrowserEngineUnavailableError', 'VideoModelSelectionError', 'ProfileAccessError', 'ConfigurationError',
             ):
-                raise FlowUnavailable(f'Flow 未能生成视频：{why}')
+                raise FlowUnavailable(f'Flow 未能生成视频：{why}', profile=profile, home=home)
             raise ClipError(f'Flow {what}失败（退出码 {code}，扣费状态 {charged}）：{why}', pre_charge=True)
         # Never re-run a paid generation that might already be billed.
         raise ClipError(f'Flow {what}失败（退出码 {code}，扣费状态 {charged}）：{why}', pre_charge=(charged == 'no'))
@@ -394,7 +395,9 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
                       elapsed_ms=int((time.monotonic() - t_flow) * 1000))
         return
     except ClipError as exc:
-        if exc.auth_lost and not profile: set_auth(False, str(exc))
+        if exc.auth_lost:
+            if exc.profile is None and exc.home is None and (profile is not None or home is not None): exc.profile, exc.home = profile, home
+            _mark_auth_lost(exc)
         if eng != 'auto' or isinstance(exc, ClipDeliveryError) or not exc.pre_charge:
             raise
         if job['parent'] or end_frame or not videoapi.available():
@@ -473,7 +476,15 @@ def continues(job, shots, ix):
     """Same continuity rule as the GPU worker: a shot that is not a cut (and has no pinned frame) continues from the previous shot's last frame."""
     return ix > 0 and not shots[ix].get('frame') and not (shots[ix].get('cut') is True and job['route'] != 'continuous')
 
+def _prefix_shot_err(exc, ix, total):
+    if total <= 1 or str(exc).startswith(f'第 {ix + 1}/{total} 镜'): return exc
+    p = f'第 {ix + 1}/{total} 镜：'
+    if isinstance(exc, FlowUnavailable): return FlowUnavailable(p + str(exc), requeue=exc.requeue, profile=exc.profile, home=exc.home)
+    if isinstance(exc, ClipDeliveryError): return ClipDeliveryError(p + str(exc), profile=exc.profile, home=exc.home)
+    return ClipError(p + str(exc), requeue=exc.requeue, pre_charge=exc.pre_charge, auth_lost=exc.auth_lost, retry_after=exc.retry_after, profile=exc.profile, home=exc.home)
+
 def process_video(job, scratch, profile=None, home=None, force_api=False, overflow_reason=''):
+    global _video_api_inflight
     jid, shots, fp = job['id'], json.loads(job['shots']), checkpoints.spec(job)
     qual = (job['quality'] if 'quality' in job.keys() else '') or ''
     if qual == 'refine_upscale':
@@ -490,37 +501,55 @@ def process_video(job, scratch, profile=None, home=None, force_api=False, overfl
         except Exception as exc: raise ClipDeliveryError(str(exc)[:320]) from exc
         finally:
             if tmp: Path(tmp).unlink(missing_ok=True)
-    eng = job_engine(job)
+    eng = job_engine(job); is_api = (eng == 'api' or force_api)
     raw_aspect = ((job['aspect'] if 'aspect' in job.keys() else None) or '').strip().lower()
     aspect = '9:16' if raw_aspect in ('portrait', '9:16') else ('16:9' if raw_aspect in ('landscape', '16:9') else ('9:16' if re.search(r'竖屏|竖版|9:16|抖音|小红书|portrait', job['brief'] or job['prompt'], re.I) else '16:9'))
-    upscaled_any = False
-    for ix, shot in enumerate(shots):
+    chains = flow_parallel.partition_shot_chains(job, shots, continues)
+    extra_slots, extra_api, slot_bindings, workers = [], 0, None, 1
+    cap = flow_parallel.shot_concurrency_limit()
+    if len(chains) >= 2 and cap > 1:
+        if is_api:
+            with _api_state_lock:
+                avail = max(1, VIDEO_API_MAX - max(0, _video_api_inflight - 1))
+                workers = flow_parallel.resolve_shot_concurrency(chains, is_api=True, video_api_max=avail)
+                extra_api = max(0, workers - 1); _video_api_inflight += extra_api
+        else:
+            extra_slots = flow_parallel.acquire_extra_slots(_live_slots, _slots_lock, profile or PROFILE, home or HOME, min(cap, len(chains)) - 1)
+            workers = flow_parallel.resolve_shot_concurrency(chains, is_api=False, extra_slots=len(extra_slots))
+            if workers > 1: slot_bindings = [(profile, home), *((s.name, s.home) for s in extra_slots[:workers - 1])]
+    tracker = flow_parallel.ProgressTracker(len(shots), beat, job)
+    def _run_shot(ix, s_prof, s_home):
         if _stopping.is_set(): raise SystemExit(0)
-        clip = checkpoints.path(server.DATA, jid, ix, fp)
+        shot, clip = shots[ix], checkpoints.path(server.DATA, jid, ix, fp)
         if have(job, ix, clip):
-            beat(job, int(4 + 85 * (ix + 1) / len(shots)), f'已有第 {ix + 1}/{len(shots)} 镜，无需重新生成')
-            continue
-        label = ('Vertex AI' if imgapi.has_vertex_video() else 'Gemini API') if (eng == 'api' or force_api) else 'Flow'
-        beat(job, int(4 + 85 * ix / len(shots)), f'{label} 正在生成第 {ix + 1}/{len(shots)} 镜')
+            tracker.report(f'已有第 {ix + 1}/{len(shots)} 镜，无需重新生成', advance=True); return False
+        label = ('Vertex AI' if imgapi.has_vertex_video() else 'Gemini API') if is_api else 'Flow'
+        tracker.report(f'{label} 正在生成第 {ix + 1}/{len(shots)} 镜')
         frame = ref_files([shot['frame']])[0] if shot.get('frame') else None
         if frame is None and continues(job, shots, ix):
             frame = scratch / f'{ix}.png'; last_frame(checkpoints.path(server.DATA, jid, ix - 1, fp), frame)
         out = scratch / f'{ix}.mp4'
-        try:
-            render_clip(job, ix, fp, shot, out, aspect, frame, profile=profile, home=home, force_api=force_api, overflow_reason=overflow_reason)
+        ep, eh = (s_prof if s_prof is not None else profile), (s_home if s_home is not None else home)
+        try: render_clip(job, ix, fp, shot, out, aspect, frame, profile=ep, home=eh, force_api=force_api, overflow_reason=overflow_reason)
         except ClipError as exc:
-            if len(shots) > 1 and not str(exc).startswith(f'第 {ix + 1}/{len(shots)} 镜'):
-                prefix = f'第 {ix + 1}/{len(shots)} 镜：'
-                if isinstance(exc, FlowUnavailable): raise FlowUnavailable(prefix + str(exc), requeue=exc.requeue) from exc
-                if isinstance(exc, ClipDeliveryError): raise ClipDeliveryError(prefix + str(exc)) from exc
-                raise ClipError(prefix + str(exc), requeue=exc.requeue, pre_charge=exc.pre_charge, auth_lost=exc.auth_lost, retry_after=exc.retry_after) from exc
-            raise
-        if qual == 'refine_pro' and not force_api and eng != 'api':
-            upscaled_any = refine.maybe_upscale_pro_clip(job, jid, ix, len(shots), out, scratch, run, beat, profile or PROFILE, home or HOME) or upscaled_any
-        keep(job, ix, out)
+            if exc.profile is None and exc.home is None and (ep is not None or eh is not None): exc.profile, exc.home = ep, eh
+            raise _prefix_shot_err(exc, ix, len(shots)) from exc
+        up = bool(qual == 'refine_pro' and not is_api and refine.maybe_upscale_pro_clip(job, jid, ix, len(shots), out, scratch, run, beat, ep or PROFILE, eh or HOME))
+        keep(job, ix, out); tracker.report(f'已完成第 {ix + 1}/{len(shots)} 镜', advance=True)
+        return up
+    try:
+        res_flags = flow_parallel.execute_shot_chains(
+            chains, _run_shot, max_workers=workers, slot_bindings=slot_bindings, stopping=_stopping,
+            on_thread_exit=db_runtime.close_thread_connections,
+            error_rank=lambda e: 0 if isinstance(e, (SystemExit, KeyboardInterrupt)) else 1 if isinstance(e, LeaseLost) else 2 if isinstance(e, ClipDeliveryError) else 3,
+        )
+    finally:
+        if extra_api:
+            with _api_state_lock: _video_api_inflight = max(0, _video_api_inflight - extra_api)
+        flow_parallel.release_extra_slots(extra_slots, _slots_lock)
     beat(job, 95, '正在拼接成片')
     stitch(job, fp, shots)
-    if qual == 'refine_pro' and upscaled_any:
+    if qual == 'refine_pro' and any(res_flags):
         with server.db() as c: c.execute("UPDATE jobs SET gpu='Flow 1080p 高阶精修' WHERE id=? AND state='done'", (jid,))
 
 def signed_in():
@@ -579,7 +608,9 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
         except Exception as e:
             if eng == 'flow': raise
             why = str(e) if isinstance(e, ClipError) else f'渲染出错 {type(e).__name__}'
-            if isinstance(e, ClipError) and e.auth_lost and not profile: set_auth(False, why)
+            if isinstance(e, ClipError) and e.auth_lost:
+                if e.profile is None and e.home is None and (profile is not None or home is not None): e.profile, e.home = profile, home
+                _mark_auth_lost(e)
             out.unlink(missing_ok=True)
             beat(job, 30, 'Flow 不可用，改用图像 API 生成')
             try:
@@ -736,7 +767,7 @@ def check_auth(profile=None, home=None, update_db=True, slot=None):
         ok, why = probe(prof, home)
         if ok is None: return None
     if slot is not None:
-        slot.signed_in, slot.msg = ok, why
+        with _slots_lock: slot.signed_in, slot.msg = ok, why
     if update_db:
         set_auth(ok, why)
     return ok
@@ -762,9 +793,7 @@ def work(job, profile=None, home=None, force_api=False, overflow_reason='', slot
         with _api_state_lock: _rate_retries.pop(job['id'], None)
         release(job, 'failed', str(e))
     except ClipError as e:
-        if e.auth_lost:
-            if slot is not None: slot.signed_in, slot.msg = False, str(e)
-            else: set_auth(False, str(e))
+        if e.auth_lost: _mark_auth_lost(e, fallback_slot=slot, fallback_global=(slot is None))
         if e.requeue and not e.auth_lost and eng == 'auto':
             with _api_state_lock:
                 n = _rate_retries.get(job['id'], 0) + 1
@@ -793,39 +822,18 @@ def work(job, profile=None, home=None, force_api=False, overflow_reason='', slot
         elif video: fall_back(job, f'渲染出错 {type(e).__name__}')
         else: release(job, 'failed', 'Flow 渲染失败，请稍后重新提交。')
 
-class FlowSlot:
-    def __init__(self, name, home):
-        self.name, self.home = name, home
-        self.signed_in, self.busy, self.credits, self.msg, self.renewed = False, False, None, '', float('-inf')
+FlowSlot = flow_parallel.FlowSlot
 
 def discover_slots():
-    """Primary Flow profile plus any extra profiles from H3_FLOW_PROFILES or <HOME>/accounts/<name>/."""
-    specs = []
-    seen = set()
-    def add(name, home):
-        name, home = name.strip(), str(home).strip()
-        if not name or (name, home) in seen: return
-        seen.add((name, home)); specs.append((name, home))
-    if PROFILES_ENV:
-        for tok in PROFILES_ENV.split(','):
-            tok = tok.strip()
-            if not tok: continue
-            if '@' in tok:
-                n, h = tok.split('@', 1); add(n, h)
-            else:
-                h = HOME if tok == PROFILE else str(Path(HOME) / 'accounts' / tok)
-                add(tok, h)
-    else:
-        add(PROFILE, HOME)
-    acct_root = Path(HOME) / 'accounts'
-    if acct_root.is_dir():
-        for d in sorted(acct_root.iterdir()):
-            if not d.is_dir() or d.name.startswith('.'): continue
-            if (d / f'profile_{d.name}').is_dir() or any(d.glob('profile_*')):
-                add(d.name, str(d))
-    return specs
+    return flow_parallel.discover_slots(PROFILE, HOME, PROFILES_ENV)
 
 _slots_lock = threading.Lock()
+_live_slots = []
+
+def _mark_auth_lost(exc, fallback_slot=None, fallback_global=False):
+    if not flow_parallel.mark_slot_auth_lost(_live_slots, _slots_lock, exc.profile, exc.home, str(exc), fallback_slot):
+        if (fallback_global and not _live_slots) or (fallback_slot is None and exc.profile is None and exc.home is None):
+            set_auth(False, str(exc))
 
 def sync_slots(slots):
     with _slots_lock:
@@ -865,37 +873,29 @@ def main():
     signal.signal(signal.SIGTERM, _on_term); signal.signal(signal.SIGINT, _on_term)
     beat()
 
+    global _live_slots
     slots, slot_keys, threads = [], set(), []
+    _live_slots = slots
 
     def all_flow_busy():
         with _slots_lock:
             signed = [s for s in slots if s.signed_in]
-            return (not signed) or all(s.busy for s in signed)
+            return (not signed) or all(s.busy and not getattr(s, 'claiming', False) for s in signed)
 
     def flow_slot_loop(slot):
         next_auth, next_credits = 0.0, 0.0
         while not stopping.is_set():
+            did_work = False
             try:
-                now_m = time.monotonic()
-                if now_m >= next_auth:
-                    res = check_auth(slot.name, slot.home, update_db=False, slot=slot)
-                    if res is not None: sync_slots(slots)
-                    next_auth = time.monotonic() + (AUTH_EVERY if slot.signed_in else SIGNED_OUT_EVERY)
-                if not stopping.is_set() and slot.signed_in and time.monotonic() >= next_credits:
-                    got = check_credits(slot.name, slot.home, update_db=False)
-                    if got is not None: slot.credits = got; sync_slots(slots)
-                    next_credits = time.monotonic() + (CREDITS_EVERY if got is not None else CREDITS_RETRY)
-                if not stopping.is_set() and slot.signed_in:
-                    job = claim(wid=f'flow:{slot.name}', flow_only=True)
-                    if job:
-                        slot.busy = True
-                        try: work(job, profile=slot.name, home=slot.home, slot=slot)
-                        finally: slot.busy = False; sync_slots(slots)
-                        if slot.signed_in and job['precision'] != 'image-bf16': next_credits = 0.0
-                        continue
+                did_work, next_auth, next_credits = flow_parallel.run_slot_tick(
+                    slot, slots, _slots_lock, stopping=stopping, next_auth=next_auth, next_credits=next_credits,
+                    auth_every=AUTH_EVERY, signed_out_every=SIGNED_OUT_EVERY, credits_every=CREDITS_EVERY,
+                    credits_retry=CREDITS_RETRY, check_auth_fn=check_auth, check_credits_fn=check_credits,
+                    claim_fn=claim, work_fn=work, sync_slots_fn=sync_slots,
+                )
             except Exception as exc:
                 print(f'flow slot {slot.name} error:', type(exc).__name__, imgapi.scrub(exc), flush=True)
-            wake.wait(5.0)
+            if not did_work: wake.wait(5.0)
 
     def api_loop(idx):
         global _video_api_inflight, _api_active
@@ -948,7 +948,8 @@ def main():
         if time.monotonic() >= next_scan: ensure_slots(); next_scan = time.monotonic() + 30
         if Path(sys.argv[0]).resolve().parent != RELEASE:
             with _api_state_lock: api_idle = (_api_active == 0)
-            if not any(s.busy for s in slots) and api_idle: stopping.set(); break
+            with _slots_lock: flow_idle = not any(s.busy for s in slots)
+            if flow_idle and api_idle: stopping.set(); break
         until = time.monotonic() + 5.0
         while not stopping.is_set() and time.monotonic() < until:
             time.sleep(min(0.2, max(0.0, until - time.monotonic())))

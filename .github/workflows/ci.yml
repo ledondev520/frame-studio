@@ -46,6 +46,8 @@ jobs:
           python3 validate_p5_perf.py
           python3 validate_clean80_perf.py
           python3 validate_refine_packager_perf.py
+          python3 validate_perf_v3_workers.py
+          python3 validate_perf_v3_server.py
           python3 validate_previews.py
           python3 validate_pool.py
           python3 validate_preparation.py

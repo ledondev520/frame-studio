@@ -265,6 +265,7 @@ def run():
             os.utime(media.path(root, j2), (time.time() - 60, time.time() - 60))
             j3 = 'cccccccccccccccccccccccccccccccc'
             with server.db() as c:
+                c.execute("UPDATE jobs SET preview_done=1, thumbs_done=1 WHERE id IN (?,?)", (j1, j2))
                 c.execute("INSERT INTO jobs(id,state,shots,seconds,visitor,renderer,media_sha,created) VALUES(?,'done','[]',1,?,'flow',?,3)",
                           (j3, server.digest(v1), sha))
             media.path(root, j3).write_bytes(mp4)

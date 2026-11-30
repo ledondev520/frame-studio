@@ -268,6 +268,7 @@ def rw_db(path, timeout=10.0, strict_nesting=False):
         if depth == 0:
             if conn.in_transaction:
                 conn.execute('COMMIT')
+            STATE_CACHE.bump(abs_path)
         else:
             conn.execute(f'RELEASE SAVEPOINT {sp}')
     except BaseException:
@@ -311,10 +312,13 @@ class DataVersionCache:
         pid = os.getpid()
         pkey = (pid, abs_path)
         gen = _get_gen(abs_path)
+        fsig = _file_sig(abs_path)
         item = self._probes.get(pkey)
-        if item is not None and item[1] != gen:
+        if item is not None and (item[1] != gen or item[2] != fsig):
             self._probes.pop(pkey, None)
             _close_quiet(item[0])
+            for ek in [k for k in self._entries if k[0] == abs_path]:
+                self._entries.pop(ek, None)
             item = None
         if item is None:
             if not os.path.exists(abs_path):
@@ -325,11 +329,11 @@ class DataVersionCache:
                 if len(self._probes) >= _MAX_THREAD_CONNS:
                     old_k = next(iter(self._probes))
                     _close_quiet(self._probes.pop(old_k)[0])
-                self._probes[pkey] = (c, gen, dv)
+                self._probes[pkey] = (c, gen, fsig, dv)
                 return (gen, dv, self._epochs.get(abs_path, 0))
             except sqlite3.Error:
                 return (gen, -1, self._epochs.get(abs_path, 0))
-        c, _, last_dv = item
+        c, _, _, last_dv = item
         try:
             dv = c.execute('PRAGMA data_version').fetchone()[0]
         except sqlite3.Error:
@@ -337,7 +341,7 @@ class DataVersionCache:
             _close_quiet(c)
             return (gen, -1, self._epochs.get(abs_path, 0))
         if dv != last_dv:
-            self._probes[pkey] = (c, gen, dv)
+            self._probes[pkey] = (c, gen, fsig, dv)
             for ek in [k for k in self._entries if k[0] == abs_path]:
                 self._entries.pop(ek, None)
         return (gen, dv, self._epochs.get(abs_path, 0))
@@ -388,15 +392,15 @@ class DataVersionCache:
     def invalidate(self, db_path=None):
         with self._lock:
             if db_path is None:
-                for conn, _, _ in self._probes.values():
-                    _close_quiet(conn)
+                for item in self._probes.values():
+                    _close_quiet(item[0])
                 self._probes.clear()
                 self._entries.clear()
             else:
                 abs_path = _canon(db_path)
                 for pk in [k for k in self._probes if k[1] == abs_path]:
-                    conn, _, _ = self._probes.pop(pk)
-                    _close_quiet(conn)
+                    item = self._probes.pop(pk)
+                    _close_quiet(item[0])
                 for ek in [k for k in self._entries if k[0] == abs_path]:
                     self._entries.pop(ek, None)
 
@@ -817,3 +821,98 @@ def gcs_mark_synced(db, ids):
     ts = time.time()
     with db() as c:
         c.executemany('UPDATE jobs SET gcs_synced_at=? WHERE id=?', [(ts, j) for j in ids])
+
+
+def migrate_jobs_media_flags(c):
+    """Idempotently add preview_done/thumbs_done columns, partial indexes, and media_sha reset trigger."""
+    cols = {r[1] for r in c.execute('PRAGMA table_info(jobs)')}
+    if 'preview_done' not in cols:
+        c.execute('ALTER TABLE jobs ADD COLUMN preview_done INTEGER DEFAULT 0')
+    if 'thumbs_done' not in cols:
+        c.execute('ALTER TABLE jobs ADD COLUMN thumbs_done INTEGER DEFAULT 0')
+    c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_preview_pending ON jobs(updated) WHERE state='done' AND preview_done=0")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_thumbs_pending ON jobs(updated) WHERE state='done' AND thumbs_done=0")
+    c.execute(
+        "CREATE TRIGGER IF NOT EXISTS trg_jobs_media_reset "
+        "AFTER UPDATE OF media_sha ON jobs "
+        "WHEN NEW.media_sha IS NOT OLD.media_sha AND NEW.media_sha IS NOT NULL "
+        "BEGIN UPDATE jobs SET preview_done=0, thumbs_done=0 WHERE id=NEW.id; END"
+    )
+
+
+def _fetch_pending_paged(data_dir, db, cols, idx_name, flag_cond, fallback_cond, limit=32, cursor=None, fallback_cols=None):
+    fb_cols = fallback_cols or cols
+    with ro_ctx(data_dir, db) as c:
+        def _run(use_idx):
+            hint = f'INDEXED BY {idx_name} ' if use_idx else ''
+            sel = cols if use_idx else fb_cols
+            where = flag_cond if use_idx else fallback_cond
+            if cursor is not None and cursor[0] is None:
+                return c.execute(
+                    f'SELECT {sel} FROM jobs {hint}WHERE {where} AND updated IS NULL AND rowid>? ORDER BY rowid ASC LIMIT ?',
+                    (cursor[1], limit),
+                ).fetchall()
+            if cursor is None:
+                rows = c.execute(
+                    f'SELECT {sel} FROM jobs {hint}WHERE {where} AND updated IS NOT NULL ORDER BY updated DESC, rowid DESC LIMIT ?',
+                    (limit,),
+                ).fetchall()
+            else:
+                cu, cr = cursor
+                rows = c.execute(
+                    f'SELECT {sel} FROM jobs {hint}WHERE {where} AND (updated,rowid)<(?,?) ORDER BY updated DESC, rowid DESC LIMIT ?',
+                    (cu, cr, limit),
+                ).fetchall()
+            if len(rows) < limit:
+                rows += c.execute(
+                    f'SELECT {sel} FROM jobs {hint}WHERE {where} AND updated IS NULL ORDER BY rowid ASC LIMIT ?',
+                    (limit - len(rows),),
+                ).fetchall()
+            return rows
+
+        try:
+            return _run(True)
+        except Exception:
+            return _run(False)
+
+
+def fetch_pending_previews(data_dir, db, limit=32, cursor=None):
+    """Fetch done jobs needing video preview via idx_jobs_preview_pending (O(1) when caught up)."""
+    return _fetch_pending_paged(
+        data_dir, db,
+        'rowid,id,media_sha,precision,seconds,result,state,updated',
+        'idx_jobs_preview_pending',
+        "state='done' AND preview_done=0 AND media_sha IS NOT NULL",
+        "state='done' AND media_sha IS NOT NULL AND COALESCE(precision,'quantized')!='image-bf16'",
+        limit=limit, cursor=cursor,
+    )
+
+
+def fetch_pending_thumbs(data_dir, db, limit=32, cursor=None):
+    """Fetch done jobs needing thumbnails/strip via idx_jobs_thumbs_pending (O(1) when caught up)."""
+    return _fetch_pending_paged(
+        data_dir, db,
+        'rowid,id,media_sha,precision,seconds,result,state,updated,preview_done',
+        'idx_jobs_thumbs_pending',
+        "state='done' AND thumbs_done=0 AND media_sha IS NOT NULL",
+        "state='done' AND media_sha IS NOT NULL",
+        limit=limit, cursor=cursor,
+        fallback_cols='rowid,id,media_sha,precision,seconds,result,state,updated,0 AS preview_done',
+    )
+
+
+def mark_jobs_media_done(db, preview_ids=None, thumbs_ids=None):
+    if db is None:
+        return
+    p_ids = list(dict.fromkeys(preview_ids or ()))
+    t_ids = list(dict.fromkeys(thumbs_ids or ()))
+    if not p_ids and not t_ids:
+        return
+    try:
+        with db() as c:
+            if p_ids:
+                c.executemany('UPDATE jobs SET preview_done=1 WHERE id=?', [(j,) for j in p_ids])
+            if t_ids:
+                c.executemany('UPDATE jobs SET thumbs_done=1 WHERE id=?', [(j,) for j in t_ids])
+    except Exception:
+        pass

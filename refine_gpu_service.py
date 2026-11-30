@@ -7,30 +7,14 @@ Runs on the studio server as h3-refine-gpu.service:
 - Transfers media over Google backbone via GCS V4 Signed URLs (falls back to RuntimeFiles when GCS is disabled).
 - Never falls back to remaster or fake FFmpeg interpolation; never interferes with h3-autowake (h3-*) runtimes.
 """
-import hashlib
-import json
-import os
-import re
-import secrets
-import signal
-import subprocess
-import sys
-import tempfile
-import threading
-import time
-import uuid
+import hashlib, json, os, re, secrets, signal, subprocess, sys, tempfile, threading, time, uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "autowake"))
 
-import db_runtime
-import gcs_store
-import media
-import server
-import stream_opt
-import usage_ledger
+import db_runtime, gcs_store, media, server, stream_opt, usage_ledger
 
 DATA = Path(os.environ.get("STUDIO_DATA", "/var/lib/h3-studio"))
 KEYS = Path(os.environ.get("STUDIO_KEYS", "/etc/h3-studio"))
@@ -53,8 +37,18 @@ MODEL_4K = os.environ.get("H3_REFINE_MODEL_4K", "span_4x")
 MODEL_IMG = os.environ.get("H3_REFINE_MODEL_IMG", "nomos8k_sc")
 HEARTBEAT_SEC = float(os.environ.get("H3_REFINE_HEARTBEAT_SEC", "30"))
 WAKE_WAIT_SEC = float(os.environ.get("H3_REFINE_WAKE_WAIT_SEC", "30"))
+RESIDENT_QUEUE_DIR = "/content/refine_queue"
+RESIDENT_IDLE_EXIT = int(os.environ.get("H3_REFINE_DAEMON_IDLE", str(max(IDLE_TTL + 300, 900))))
 ERROR_RESET_TOKENS = ("404", "connection", "timeout", "超时", "launch", "未回报", "cuda", "out of memory")
 WID = "refine-gpu"
+
+
+def resident_enabled():
+    return os.environ.get("H3_REFINE_RESIDENT", "1").strip() != "0"
+
+
+def preview_stage_object(jid):
+    return f"previews/{hashlib.sha256(jid.encode()).hexdigest()}-cloud-v2.mp4"
 
 
 def db():
@@ -201,22 +195,78 @@ def fail_or_requeue(jid, lease, err_msg, retryable=True):
             )
 
 
-def finish_job(jid, lease, is_img, tmp_file, gcs_uri, target_res, meta, elapsed_ms):
-    n = tmp_file.stat().st_size
-    with tmp_file.open("rb") as f:
-        ok = media.png_file(f, n) if is_img else media.video_file(f, n)
-        if not ok:
-            raise RuntimeError("精修输出文件校验失败（结构损坏）")
-        f.seek(0)
-        sha = hashlib.file_digest(f, "sha256").hexdigest()
-        os.fsync(f.fileno())
-    dest = media.path(DATA, jid, is_img)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(tmp_file, dest)
+def _make_preview_poster(data, jid, sha, pv_path):
+    """Best-effort extract sm JPEG poster from the local 360p preview so VPS never pulls 4K master for thumbs."""
+    dest = media.thumb_path(data, {"id": jid, "media_sha": sha}, "sm", "jpg")
+    if dest.is_file():
+        return dest
+    tmp = None
     try:
-        os.chmod(dest, 0o640)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".part", delete=False) as f:
+            tmp = Path(f.name)
+        vf = "scale='min(iw,560)':'min(ih,560)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+        with media.FFMPEG_SLOTS:
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(pv_path),
+                 "-frames:v", "1", "-vf", vf, "-q:v", "6", "-f", "image2", "-vcodec", "mjpeg", str(tmp)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+            )
+        if tmp.is_file() and tmp.stat().st_size > 0:
+            os.replace(tmp, dest)
+            try:
+                os.chmod(dest, 0o640)
+            except OSError:
+                pass
+            return dest
+    except Exception:
+        pass
+    finally:
+        if tmp:
+            tmp.unlink(missing_ok=True)
+    return None
+
+
+def finish_job(jid, lease, is_img, tmp_file, gcs_uri, target_res, meta, elapsed_ms, remote_sha="", preview_tmp=None):
+    installed = None
+    if tmp_file is not None:
+        n = tmp_file.stat().st_size
+        with tmp_file.open("rb") as f:
+            ok = media.png_file(f, n) if is_img else media.video_file(f, n)
+            if not ok:
+                raise RuntimeError("精修输出文件校验失败（结构损坏）")
+            f.seek(0)
+            sha = hashlib.file_digest(f, "sha256").hexdigest()
+            os.fsync(f.fileno())
+        dest = media.path(DATA, jid, is_img)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(tmp_file, dest)
+        installed = dest
+    else:
+        sha = str(remote_sha or "").strip().lower()
+        if is_img or not gcs_uri or not re.fullmatch(r"[0-9a-f]{64}", sha) or preview_tmp is None:
+            raise RuntimeError("云端精修回传元信息不完整")
+        n = preview_tmp.stat().st_size
+        with preview_tmp.open("rb") as f:
+            if not media.video_file(f, n):
+                raise RuntimeError("云端 360p 预览文件校验失败（结构损坏）")
+            os.fsync(f.fileno())
+        dest = media.preview_path(DATA, {"id": jid, "media_sha": sha})
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(preview_tmp, dest)
+        dest.with_suffix(".failed").unlink(missing_ok=True)
+        installed = dest
+    try:
+        os.chmod(installed, 0o640)
     except OSError:
         pass
+    poster_created = None
+    if tmp_file is None:
+        poster_dest = media.thumb_path(DATA, {"id": jid, "media_sha": sha}, "sm", "jpg")
+        had_poster = poster_dest.is_file()
+        made_poster = _make_preview_poster(DATA, jid, sha, installed)
+        if made_poster is not None and not had_poster:
+            poster_created = made_poster
     if gcs_uri:
         media._mark_synced(DATA, media.media_object(jid, is_img))
 
@@ -231,7 +281,9 @@ def finish_job(jid, lease, is_img, tmp_file, gcs_uri, target_res, meta, elapsed_
     with db() as c:
         row = c.execute("SELECT state, lease, visitor, client_ip FROM jobs WHERE id=?", (jid,)).fetchone()
         if not row or row["state"] != "running" or row["lease"] != lease:
-            dest.unlink(missing_ok=True)
+            installed.unlink(missing_ok=True)
+            if poster_created is not None:
+                poster_created.unlink(missing_ok=True)
             return False
         c.execute(
             "UPDATE jobs SET state='done', progress=100, media_sha=?, result=?, gpu=?, message=?, lease=NULL, deadline=NULL, updated=? WHERE id=? AND lease=?",
@@ -252,6 +304,8 @@ def finish_job(jid, lease, is_img, tmp_file, gcs_uri, target_res, meta, elapsed_
             )
         except Exception:
             pass
+    if gcs_uri and tmp_file is None:
+        media.GCS_SYNC_WAKE.set()
     media.signal_preview_wake(DATA)
     return True
 
@@ -365,7 +419,10 @@ class ColabRefinePool:
         if not base_url:
             return
         sess = self._http_session()
-        for name in (f"in_{jid}{ext}", f"out_{jid}{ext}", f"job_{jid}.json", f"refine_status_{jid}.json", f"refine_{jid}.log"):
+        for name in (
+            f"in_{jid}{ext}", f"out_{jid}{ext}", f"job_{jid}.json",
+            f"refine_queue/pending/job_{jid}.json", f"refine_status_{jid}.json", f"refine_{jid}.log",
+        ):
             try:
                 sess.delete(f"{base_url}/api/contents/content/{name}", headers=hdr, timeout=(5, 10))
             except Exception:
@@ -470,16 +527,107 @@ class ColabRefinePool:
             rf.upload(str(REMOTE_SCRIPT), "feimu_refine_remote.py")
             self.script_sha_uploaded = sha
 
-    def _launch_remote(self, job_json_name, log_name, prewarm=False):
-        arg = "'--prewarm'" if prewarm else f"'/content/{job_json_name}'"
-        launcher = (
-            "import subprocess, sys\n"
-            f"log = open('/content/{log_name}', 'wb')\n"
-            f"subprocess.Popen([sys.executable, '-u', '/content/feimu_refine_remote.py', {arg}], "
-            "stdout=log, stderr=subprocess.STDOUT, start_new_session=True, cwd='/content', stdin=subprocess.DEVNULL)\n"
-            "log.close()\n"
-            "print('REFINE_LAUNCHED')\n"
+    def _check_daemon_ready(self, base_url, hdr, want_sha):
+        if not base_url or not want_sha:
+            return False
+        try:
+            r = self._http_session().get(
+                f"{base_url}/api/contents/content/refine_queue/daemon.json",
+                headers=hdr, params={"content": "1", "format": "text"}, timeout=(5, 10),
+            )
+            if r.status_code != 200:
+                return False
+            info = json.loads(r.json().get("content") or "{}")
+            return (
+                info.get("status") in ("ready", "starting", "busy")
+                and info.get("script_sha") == want_sha
+                and abs(time.time() - float(info.get("ts") or 0)) < 90.0
+            )
+        except Exception:
+            return False
+
+    def _probe_resident_fallback(self, base_url, hdr, job_name):
+        """Delete pending file and check processing dir before one-shot fallback ('clear'|'claimed'|'unknown')."""
+        sess = self._http_session()
+        try:
+            dr = sess.delete(f"{base_url}/api/contents/content/refine_queue/pending/{job_name}", headers=hdr, timeout=(5, 10))
+            if getattr(dr, "status_code", 204) not in (200, 204, 404):
+                return "unknown"
+            pr = sess.get(f"{base_url}/api/contents/content/refine_queue/processing/{job_name}", headers=hdr, params={"content": "0"}, timeout=(5, 10))
+            return "claimed" if pr.status_code == 200 else ("clear" if pr.status_code == 404 else "unknown")
+        except Exception:
+            return "unknown"
+
+    def _delete_gcs_object_quiet(self, obj):
+        if not obj:
+            return
+        try:
+            del_url = gcs_store.sign_url(obj, method="DELETE", expires=300, keys=KEYS)
+            if self._http is not None:
+                self._http.delete(del_url, timeout=(5, 15))
+            else:
+                import requests
+                requests.delete(del_url, timeout=(5, 15))
+        except Exception:
+            pass
+
+    def _upload_json_file(self, rf, payload, remote_name):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", dir=STATE_DIR, delete=False) as jf:
+            json.dump(payload, jf, ensure_ascii=False)
+            jp = Path(jf.name)
+        try:
+            rf.upload(str(jp), remote_name)
+        finally:
+            jp.unlink(missing_ok=True)
+
+    @staticmethod
+    def _build_daemon_launcher(log_name, queue_dir=None, idle_exit=None, remote_script="/content/feimu_refine_remote.py", log_dir="/content", term_wait=5.0):
+        qdir = str(RESIDENT_QUEUE_DIR if queue_dir is None else queue_dir)
+        idle = str(RESIDENT_IDLE_EXIT if idle_exit is None else idle_exit)
+        log_path = str(Path(log_dir) / log_name)
+        return (
+            "import json, os, signal, subprocess, sys, time\nfrom pathlib import Path\n"
+            f"q = Path({qdir!r}); (q / 'pending').mkdir(parents=True, exist_ok=True); (q / 'processing').mkdir(parents=True, exist_ok=True)\n"
+            "df = q / 'daemon.json'\n"
+            "if df.is_file():\n"
+            "    try:\n"
+            "        pid = int(json.loads(df.read_text()).get('pid') or 0)\n"
+            "        if pid > 1 and pid != os.getpid():\n"
+            "            os.kill(pid, signal.SIGTERM)\n"
+            f"            dl = time.monotonic() + {float(term_wait)!r}\n"
+            "            while time.monotonic() < dl:\n"
+            "                try: os.kill(pid, 0)\n"
+            "                except (ProcessLookupError, PermissionError): break\n"
+            "                time.sleep(0.1)\n"
+            "            else:\n"
+            "                try:\n"
+            "                    os.kill(pid, signal.SIGKILL)\n"
+            "                    kd = time.monotonic() + 2.0\n"
+            "                    while time.monotonic() < kd:\n"
+            "                        os.kill(pid, 0); time.sleep(0.1)\n"
+            "                except (ProcessLookupError, PermissionError): pass\n"
+            "    except Exception: pass\n"
+            "    df.unlink(missing_ok=True)\n"
+            "(q / 'stop').unlink(missing_ok=True)\n"
+            f"log = open({log_path!r}, 'wb')\n"
+            f"subprocess.Popen([sys.executable, '-u', {str(remote_script)!r}, '--daemon', '--queue-dir', {qdir!r}, '--idle-exit', {idle!r}], "
+            f"stdout=log, stderr=subprocess.STDOUT, start_new_session=True, cwd={str(log_dir)!r}, stdin=subprocess.DEVNULL)\n"
+            "log.close(); print('REFINE_LAUNCHED')\n"
         )
+
+    def _launch_remote(self, job_json_name, log_name, prewarm=False, daemon=False):
+        if daemon:
+            launcher = self._build_daemon_launcher(log_name)
+        else:
+            arg = "'--prewarm'" if prewarm else f"'/content/{job_json_name}'"
+            launcher = (
+                "import subprocess, sys\n"
+                f"log = open('/content/{log_name}', 'wb')\n"
+                f"subprocess.Popen([sys.executable, '-u', '/content/feimu_refine_remote.py', {arg}], "
+                "stdout=log, stderr=subprocess.STDOUT, start_new_session=True, cwd='/content', stdin=subprocess.DEVNULL)\n"
+                "log.close()\n"
+                "print('REFINE_LAUNCHED')\n"
+            )
         with tempfile.NamedTemporaryFile("w", suffix=".py", dir=STATE_DIR, delete=False) as tf:
             tf.write(launcher)
             lp = Path(tf.name)
@@ -495,6 +643,20 @@ class ColabRefinePool:
                 raise RuntimeError(f"remote launch failed ({p.returncode}): {(p.stdout + p.stderr)[-300:]}")
         finally:
             lp.unlink(missing_ok=True)
+
+    def _dispatch_remote_job(self, rf, base_url, hdr, payload, job_name, jid):
+        if resident_enabled() and self.script_sha_uploaded:
+            try:
+                reused = self._check_daemon_ready(base_url, hdr, self.script_sha_uploaded)
+                if not reused:
+                    self._launch_remote(None, "refine_daemon.log", daemon=True)
+                self._upload_json_file(rf, payload, f"refine_queue/pending/{job_name}")
+                return "resident", reused
+            except Exception as dexc:
+                print(f"[refine-gpu] job={jid} resident dispatch fallback to one-shot: {type(dexc).__name__} {str(dexc)[:140]}", flush=True)
+        self._upload_json_file(rf, payload, job_name)
+        self._launch_remote(job_name, f"refine_{jid}.log")
+        return "oneshot", False
 
     def run_job(self, job):
         import requests
@@ -539,6 +701,7 @@ class ColabRefinePool:
         base_url = ""
         hdr = {}
         remote_touched = False
+        preview_stage_obj = ""
         try:
             machine, st, colab_rest = self.ensure_runtime(beat)
             self.cache["prewarm_only"] = False
@@ -549,7 +712,7 @@ class ColabRefinePool:
             self._upload_remote_script(rf)
 
             use_gcs = gcs_store.enabled(KEYS)
-            src_url = dst_url = gcs_uri = ""
+            src_url = dst_url = gcs_uri = preview_dst_url = ""
             local_in = local_out = ""
             if use_gcs:
                 beat(8, f"正在同步源素材至云端高速通道（{res_tag}）")
@@ -561,6 +724,11 @@ class ColabRefinePool:
                 src_url = gcs_store.sign_url(src_obj, method="GET", expires=3600, keys=KEYS)
                 dst_url = gcs_store.sign_url(dst_obj, method="PUT", expires=3600, content_type=ctype, keys=KEYS)
                 gcs_uri = f"gcs://{gcs_store.bucket_name(KEYS)}/{dst_obj}"
+                if not is_img:
+                    preview_stage_obj = preview_stage_object(jid)
+                    preview_dst_url = gcs_store.sign_url(
+                        preview_stage_obj, method="PUT", expires=3600, content_type="video/mp4", keys=KEYS
+                    )
             else:
                 beat(8, "正在上传源素材至云端 GPU")
                 rf.upload(str(src_local), f"in_{jid}{ext}")
@@ -576,6 +744,7 @@ class ColabRefinePool:
                 "target_res": target_res,
                 "src_url": src_url,
                 "dst_url": dst_url,
+                "preview_dst_url": preview_dst_url,
                 "ctype": ctype,
                 "local_in": local_in,
                 "local_out": local_out,
@@ -584,18 +753,11 @@ class ColabRefinePool:
                 "model_4k": MODEL_4K,
                 "model_img": MODEL_IMG,
             }
-            with tempfile.NamedTemporaryFile("w", suffix=".json", dir=STATE_DIR, delete=False) as jf:
-                json.dump(payload, jf, ensure_ascii=False)
-                jp = Path(jf.name)
-            try:
-                rf.upload(str(jp), job_name)
-                remote_touched = True
-            finally:
-                jp.unlink(missing_ok=True)
-
             if not beat(10, f"已连接云端 {machine.accelerator.value} GPU，正在启动 {res_tag} 无损精修"):
                 return
-            self._launch_remote(job_name, f"refine_{jid}.log")
+            dispatch_mode, reused_daemon = self._dispatch_remote_job(rf, base_url, hdr, payload, job_name, jid)
+            remote_touched = True
+            resident_retried = False
 
             # Poll status JSON every 2.5s until done/failed/cancelled/timeout
             sess = self._http_session()
@@ -628,7 +790,22 @@ class ColabRefinePool:
                         print(f"[refine-gpu] job {jid} cancelled while starting; releasing runtime", flush=True)
                         self.release("cancelled")
                         return
-                    if time.monotonic() - missing_status_since > 120:
+                    elapsed_miss = time.monotonic() - missing_status_since
+                    if dispatch_mode == "resident" and reused_daemon and not resident_retried and elapsed_miss > 20:
+                        if not self._check_daemon_ready(base_url, hdr, self.script_sha_uploaded):
+                            fb_state = self._probe_resident_fallback(base_url, hdr, job_name)
+                            if fb_state == "clear":
+                                print(f"[refine-gpu] job={jid} resident daemon silent; falling back to one-shot", flush=True)
+                                self._upload_json_file(rf, payload, job_name)
+                                self._launch_remote(job_name, f"refine_{jid}.log")
+                                resident_retried = True
+                                missing_status_since = time.monotonic()
+                                continue
+                            if fb_state == "claimed":
+                                print(f"[refine-gpu] job={jid} already in processing; skipping one-shot fallback", flush=True)
+                                resident_retried = True
+                                continue
+                    if elapsed_miss > 120:
                         raise RuntimeError("云端精修脚本未回报状态")
                     continue
                 if r.status_code in (401, 403):
@@ -637,6 +814,7 @@ class ColabRefinePool:
                     st = self._register_cli(machine)
                     hdr = {"X-Colab-Runtime-Proxy-Token": st.token}
                     base_url = st.url.rstrip("/")
+                    rf = colab_rest.RuntimeFiles(st)
                     continue
                 r.raise_for_status()
                 raw_txt = r.json().get("content") or ""
@@ -657,26 +835,54 @@ class ColabRefinePool:
                     raise RuntimeError(st_obj.get("error") or st_obj.get("msg") or "云端精修进程异常")
 
             beat(96, f"正在校验并入库 {res_tag} 无损成品", force=True)
-            tmp_dir = DATA / "media"
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(prefix=f"put-rf-{jid[:8]}-", suffix=".part", dir=tmp_dir, delete=False) as tf:
-                tmp_out = Path(tf.name)
-            try:
-                if use_gcs:
-                    gcs_store.download_to(media.media_object(jid, is_img), tmp_out, keys=KEYS, timeout=300)
-                else:
-                    _download_runtime_file(sess, base_url, hdr, Path(local_out).name, tmp_out, prefer_mp4=not is_img)
-                ok = finish_job(jid, lease, is_img, tmp_out, gcs_uri, target_res, last_meta, (time.monotonic() - t_start) * 1000)
-                self.cache["last_use"] = time.time()
-                self._persist()
-                print(
-                    f"[refine-gpu] DONE job={jid} res={res_tag} img={is_img} ok={ok} "
-                    f"dim={last_meta.get('width')}x{last_meta.get('height')} gpu={last_meta.get('gpu')} "
-                    f"elapsed={time.monotonic()-t_start:.1f}s",
-                    flush=True,
-                )
-            finally:
-                tmp_out.unlink(missing_ok=True)
+            remote_sha = str(last_meta.get("media_sha") or "").strip().lower()
+            cloud_pv_ok = (
+                use_gcs and not is_img and bool(gcs_uri) and bool(preview_stage_obj)
+                and bool(last_meta.get("preview_uploaded"))
+                and bool(re.fullmatch(r"[0-9a-f]{64}", remote_sha))
+            )
+            cloud_pv_used = False
+            ok = False
+            if cloud_pv_ok:
+                pv_dir = DATA / "previews"
+                pv_dir.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(prefix=f"pv-rf-{jid[:8]}-", suffix=".part", dir=pv_dir, delete=False) as pvf:
+                    tmp_pv = Path(pvf.name)
+                try:
+                    gcs_store.download_to(preview_stage_obj, tmp_pv, keys=KEYS, timeout=180)
+                    ok = finish_job(
+                        jid, lease, False, None, gcs_uri, target_res, last_meta,
+                        (time.monotonic() - t_start) * 1000, remote_sha=remote_sha, preview_tmp=tmp_pv,
+                    )
+                    cloud_pv_used = True
+                except Exception as pv_exc:
+                    print(f"[refine-gpu] job={jid} cloud preview fast-path fallback: {type(pv_exc).__name__} {str(pv_exc)[:160]}", flush=True)
+                finally:
+                    tmp_pv.unlink(missing_ok=True)
+                    self._delete_gcs_object_quiet(preview_stage_obj)
+                    preview_stage_obj = ""
+            if not cloud_pv_used:
+                tmp_dir = DATA / "media"
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(prefix=f"put-rf-{jid[:8]}-", suffix=".part", dir=tmp_dir, delete=False) as tf:
+                    tmp_out = Path(tf.name)
+                try:
+                    if use_gcs:
+                        gcs_store.download_to(media.media_object(jid, is_img), tmp_out, keys=KEYS, timeout=300)
+                    else:
+                        _download_runtime_file(sess, base_url, hdr, Path(local_out).name, tmp_out, prefer_mp4=not is_img)
+                    ok = finish_job(jid, lease, is_img, tmp_out, gcs_uri, target_res, last_meta, (time.monotonic() - t_start) * 1000)
+                finally:
+                    tmp_out.unlink(missing_ok=True)
+            self.cache["last_use"] = time.time()
+            self._persist()
+            print(
+                f"[refine-gpu] DONE job={jid} res={res_tag} img={is_img} ok={ok} mode={dispatch_mode} "
+                f"enc={last_meta.get('encoder') or '-'} cloud_pv={cloud_pv_used} "
+                f"dim={last_meta.get('width')}x{last_meta.get('height')} gpu={last_meta.get('gpu')} "
+                f"elapsed={time.monotonic()-t_start:.1f}s",
+                flush=True,
+            )
         except Exception as exc:
             msg = str(exc)[:300]
             print(f"[refine-gpu] job={jid} failed: {type(exc).__name__} {msg}", flush=True)
@@ -685,6 +891,8 @@ class ColabRefinePool:
                 self.release("error-reset")
             fail_or_requeue(jid, lease, f"云端 GPU {res_tag} 无损精修失败：{msg}", retryable=True)
         finally:
+            if preview_stage_obj and remote_touched:
+                self._delete_gcs_object_quiet(preview_stage_obj)
             if remote_touched and self.cache.get("endpoint"):
                 self._cleanup_remote_job(base_url, hdr, jid, ext)
 
@@ -725,7 +933,7 @@ def main():
     pool = ColabRefinePool()
     try:
         pool.sweep_orphans()
-        print(f"[refine-gpu] started order={GPU_ORDER} idle={IDLE_TTL}s m2k={MODEL_2K} m4k={MODEL_4K} gcs={gcs_store.enabled(KEYS)}", flush=True)
+        print(f"[refine-gpu] started order={GPU_ORDER} idle={IDLE_TTL}s m2k={MODEL_2K} m4k={MODEL_4K} gcs={gcs_store.enabled(KEYS)} resident={resident_enabled()}", flush=True)
 
         last_sweep = time.monotonic()
         while not stopping.is_set():

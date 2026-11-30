@@ -1,8 +1,8 @@
 """Private MP4 and PNG copies with optional GCS Signed URL offload and ZIP bundling."""
-import contextlib, hashlib, json, os, re, shutil, subprocess, tempfile, threading, time, zipfile, zlib
+import contextlib, fractions, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time, zipfile, zlib
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-import db_runtime, gcs_store
+import db_runtime, gcs_store, media_thumbs
 
 MAX=512*1024*1024
 HOT_CACHE_MAX=int(os.environ.get('H3_LOCAL_CACHE_MAX_BYTES',str(10*1024**3)))
@@ -236,109 +236,12 @@ def make_strip(data,r):
  try:return _MEDIA_SF.do(f'strip:{dest.name}',dest,_produce,lock_dir=dest.parent,mode=0o640)
  except (OSError,ValueError,subprocess.SubprocessError):return None
 
-def make_thumb(data,r,size='sm',fmt='jpg'):
- sz='lg' if size=='lg' else 'sm';edge=1080 if sz=='lg' else 560;qv='5' if sz=='lg' else '6'
- fmt_norm='avif' if fmt=='avif' else ('webp' if fmt=='webp' else 'jpg')
- source=path(data,r['id'],image_job(r))
- if fmt_norm!='jpg' and not source.is_file():
-  jpg_fb=thumb_path(data,r,sz,'jpg')
-  if jpg_fb.is_file():source=jpg_fb
- dest=thumb_path(data,r,sz,fmt_norm)
- if dest.is_file():return dest
- if not source.is_file():return None
- vf=f"scale='min(iw,{edge})':'min(ih,{edge})':force_original_aspect_ratio=decrease:force_divisible_by=2"
- def _produce(tmp):
-  if fmt_norm=='avif':
-   cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),'-frames:v','1','-vf',vf,'-c:v','libsvtav1','-crf','34' if sz=='lg' else '36','-preset','8','-still-picture','1','-f','avif',str(tmp)]
-  elif fmt_norm=='webp':
-   cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),'-frames:v','1','-vf',vf,'-c:v','libwebp','-quality','75' if sz=='lg' else '64','-compression_level','4','-f','webp',str(tmp)]
-  else:
-   cmd=['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-i',str(source),'-frames:v','1','-vf',vf,'-q:v',qv,'-f','image2','-vcodec','mjpeg',str(tmp)]
-  with FFMPEG_SLOTS:
-   subprocess.run(cmd,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=30)
-  return tmp.is_file() and tmp.stat().st_size>0
- try:return _MEDIA_SF.do(f'thumb:{dest.name}',dest,_produce,lock_dir=dest.parent,mode=0o640)
- except (OSError,ValueError,subprocess.SubprocessError):return None
-
-def make_preview(data,r,db=None):
- source=path(data,r['id']);dest=preview_path(data,r);tmp=None
- try:
-  if shutil.disk_usage(data).free<3*1024**3+source.stat().st_size:raise OSError('Preview storage low')
-  with tempfile.NamedTemporaryFile(dir=dest.parent,suffix='.part',delete=False) as f:tmp=Path(f.name)
-  with FFMPEG_SLOTS:
-   subprocess.run(['nice','-n','10','ffmpeg','-nostdin','-v','error','-y','-threads','4','-i',str(source),
-    '-map','0:v:0','-map','0:a:0?','-map_metadata','-1','-filter_threads','2','-vf',
-    "scale=w='if(gte(iw,ih),min(iw,640),min(iw,360))':h='if(gte(iw,ih),min(ih,360),min(ih,640))':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
-    '-c:v','libx264','-preset','veryfast','-crf','31','-maxrate','380k','-bufsize','760k',
-    '-threads','4','-pix_fmt','yuv420p','-force_key_frames','expr:gte(t,n_forced*2)',
-    '-c:a','aac','-b:a','48k','-movflags','+faststart','-f','mp4',str(tmp)],
-    check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=900)
-  with tmp.open('rb') as f:
-   if not video_file(f,tmp.stat().st_size):raise ValueError('Invalid preview')
-  # Already-small originals should never become larger just for previewing.
-  if tmp.stat().st_size>=source.stat().st_size:shutil.copyfile(source,tmp)
-  with tmp.open('rb') as f:os.fsync(f.fileno())
-  os.replace(tmp,dest);_chmod_group(dest)
-  dest.with_suffix('.failed').unlink(missing_ok=True)
-  # Pre-warm poster (JPEG + WebP + AVIF) and 6-frame storyboard strip in background so first visitor hits disk cache.
-  make_thumb(data,r,'sm','jpg');make_thumb(data,r,'sm','webp');make_thumb(data,r,'sm','avif');make_strip(data,r)
-  db_runtime.clear_gcs_synced(data,r['id'],db=db)
-  GCS_SYNC_WAKE.set()
- except (OSError,ValueError,subprocess.SubprocessError) as e:
-  dest.with_suffix('.failed').touch()
-  print('preview failed job=%s type=%s'%(r['id'],type(e).__name__),flush=True)
- finally:
-  if tmp:tmp.unlink(missing_ok=True)
-
-def run_preview_once(data,db):
- with db_runtime.ro_ctx(data,db) as c:
-  rows=c.execute("SELECT id,media_sha,precision,seconds FROM jobs WHERE state='done' AND media_sha IS NOT NULL AND COALESCE(precision,'quantized')!='image-bf16' ORDER BY created DESC,rowid").fetchall()
- for r in rows:
-  if not ready(data,r):continue
-  dest=preview_path(data,r);failed=dest.with_suffix('.failed')
-  if dest.is_file() or (failed.exists() and time.time()-failed.stat().st_mtime<300):continue
-  with _PREVIEW_LOCK:
-   if r['id'] in _PREVIEW_ACTIVE:continue
-   _PREVIEW_ACTIVE.add(r['id'])
-  try:make_preview(data,r,db=db)
-  finally:
-   with _PREVIEW_LOCK:_PREVIEW_ACTIVE.discard(r['id'])
-  return True
- # Backfill missing thumb/strip for historical videos that already have a preview file.
- for r in rows:
-  if not ready(data,r) or not preview_path(data,r).is_file():continue
-  with _PREVIEW_LOCK:
-   if r['id'] in _PREVIEW_ACTIVE:continue
-   _PREVIEW_ACTIVE.add(r['id'])
-  try:
-   did=False
-   if not thumb_path(data,r,'sm','jpg').is_file() and make_thumb(data,r,'sm','jpg') is not None:did=True
-   if not thumb_path(data,r,'sm','webp').is_file() and make_thumb(data,r,'sm','webp') is not None:did=True
-   if not thumb_path(data,r,'sm','avif').is_file() and make_thumb(data,r,'sm','avif') is not None:did=True
-   if not strip_path(data,r).is_file() and make_strip(data,r) is not None:did=True
-   if did:db_runtime.clear_gcs_synced(data,r['id'],db=db);GCS_SYNC_WAKE.set()
-  finally:
-   with _PREVIEW_LOCK:_PREVIEW_ACTIVE.discard(r['id'])
-  if did:return True
- # Backfill sm + lg (JPEG + WebP + AVIF) thumbnails for completed images so lightbox opens never block on ffmpeg.
- with db_runtime.ro_ctx(data,db) as c:
-  irows=c.execute("SELECT id,media_sha,precision,seconds FROM jobs WHERE state='done' AND media_sha IS NOT NULL AND precision='image-bf16' ORDER BY created DESC,rowid").fetchall()
- for r in irows:
-  if not ready(data,r):continue
-  if all(thumb_path(data,r,sz,fmt).is_file() for sz in ('sm','lg') for fmt in ('webp','avif')):continue
-  with _PREVIEW_LOCK:
-   if r['id'] in _PREVIEW_ACTIVE:continue
-   _PREVIEW_ACTIVE.add(r['id'])
-  try:
-   did=False
-   for sz in ('sm','lg'):
-    for fmt in ('jpg','webp','avif'):
-     if not thumb_path(data,r,sz,fmt).is_file() and make_thumb(data,r,sz,fmt) is not None:did=True
-   if did:db_runtime.clear_gcs_synced(data,r['id'],db=db);GCS_SYNC_WAKE.set()
-  finally:
-   with _PREVIEW_LOCK:_PREVIEW_ACTIVE.discard(r['id'])
-  if did:return True
- return False
+def thumb_avif_enabled():return media_thumbs.thumb_avif_enabled()
+def make_thumb(data,r,size='sm',fmt='jpg'):return media_thumbs.make_thumb(sys.modules[__name__],data,r,size=size,fmt=fmt)
+def make_thumbs_batch(data,r,sizes=('sm','lg'),include_avif=None):return media_thumbs.make_thumbs_batch(sys.modules[__name__],data,r,sizes=sizes,include_avif=include_avif)
+def make_preview(data,r,db=None):return media_thumbs.make_preview(sys.modules[__name__],data,r,db=db)
+def run_thumbs_once(data,db):return media_thumbs.run_thumbs_once(sys.modules[__name__],data,db)
+def run_preview_once(data,db):return media_thumbs.run_preview_once(sys.modules[__name__],data,db)
 
 def _chmod_group(p):
  try:os.chmod(p,0o640)
@@ -452,7 +355,7 @@ def put(h,jid,data,db,worker,fail):
     if row['media_sha']!=got:fail(409,'这个任务已经同步了不同内容，请保留 Drive 原件')
    else:
     dst_put=path(data,jid,is_image);os.replace(tmp,dst_put);_chmod_group(dst_put)
-    c.execute('UPDATE jobs SET media_sha=?,gcs_synced_at=NULL WHERE id=?',(got,jid))
+    c.execute('UPDATE jobs SET media_sha=?,gcs_synced_at=NULL,preview_done=0,thumbs_done=0 WHERE id=?',(got,jid))
     PREVIEW_WAKE.set();GCS_SYNC_WAKE.set()
   return h.send(200,{'ok':True,'bytes':n,'sha256':got})
  finally:
@@ -526,7 +429,7 @@ def run_gcs_sync_once(data,db,keys=None):
     if not (png_file(f,n) if is_img else video_file(f,n)):raise ValueError('Invalid GCS media')
     f.seek(0);sha=hashlib.file_digest(f,'sha256').hexdigest()
    with db() as c:
-    c.execute("UPDATE jobs SET media_sha=? WHERE id=? AND media_sha IS NULL",(sha,r['id']))
+    c.execute("UPDATE jobs SET media_sha=?,preview_done=0,thumbs_done=0 WHERE id=? AND media_sha IS NULL",(sha,r['id']))
    _mark_synced(data,obj)
    PREVIEW_WAKE.set()
    return True
@@ -546,7 +449,8 @@ def run_gcs_sync_once(data,db,keys=None):
    pv=preview_path(data,r);items.append((pv,'previews/'+pv.name,'video/mp4'))
    st=strip_path(data,r);items.append((st,'previews/'+st.name,'image/jpeg'))
   for sz in ('sm','lg'):
-   tb=thumb_path(data,r,sz);items.append((tb,'previews/'+tb.name,'image/jpeg'))
+   for fmt,ctype in (('jpg','image/jpeg'),('webp','image/webp'),('avif','image/avif')):
+    tb=thumb_path(data,r,sz,fmt);items.append((tb,'previews/'+tb.name,ctype))
   pending=[(fp,obj,ctype) for fp,obj,ctype in items if fp.is_file() and not gcs_ready(data,obj,keys)]
   if not pending:
    if any(gcs_ready(data,obj,keys) for _,obj,_ in items):synced_ids.append(r['id'])
@@ -567,7 +471,7 @@ def run_gcs_sync_once(data,db,keys=None):
  return bool(synced_ids) and len(rows)==20
 
 def evict_local_cache(data,db,keys=None,max_bytes=None):
- """Keep local media+previews hot cache bounded when GCS backup is active; never evict unsynced or active-job files."""
+ """Keep local media+previews hot cache bounded when GCS backup is active; evict synced files and regenerable thumb variants."""
  if not gcs_store.enabled(keys):return 0
  cap=HOT_CACHE_MAX if max_bytes is None else int(max_bytes)
  if cap<=0:return 0
@@ -576,21 +480,25 @@ def evict_local_cache(data,db,keys=None,max_bytes=None):
   folder=data/sub
   if not folder.is_dir():continue
   for fp in folder.iterdir():
-   if not fp.is_file() or fp.name.endswith('.part'):continue
+   if not fp.is_file() or fp.name.startswith('.') or fp.name.endswith(('.part','.failed')):continue
    try:st=fp.stat()
    except OSError:continue
    total+=st.st_size
-   files.append((max(st.st_atime,st.st_mtime),st.st_size,f'{sub}/{fp.name}',fp))
+   files.append((max(st.st_atime,st.st_mtime),st.st_size,sub,f'{sub}/{fp.name}',fp))
  if total<=cap:return 0
  with db_runtime.ro_ctx(data,db) as c:
-  active={hashlib.sha256(r['id'].encode()).hexdigest() for r in c.execute("SELECT id FROM jobs WHERE state IN ('planning','queued','running')")}
+  active={hashlib.sha256(r['id'].encode()).hexdigest() for r in c.execute("SELECT id FROM jobs WHERE state IN ('planning','queued','running') OR (state='done' AND (COALESCE(preview_done,0)=0 OR COALESCE(thumbs_done,0)=0))")}
+ with _PREVIEW_LOCK:
+  active.update(hashlib.sha256(j.encode()).hexdigest() for j in _PREVIEW_ACTIVE)
  target=int(cap*0.9);evicted=0
- for _,sz,obj,fp in sorted(files,key=lambda x:x[0]):
+ for _,sz,sub,obj,fp in sorted(files,key=lambda x:x[0]):
   if total<=target:break
-  if fp.name[:64] in active or not gcs_ready(data,obj,keys):continue
+  is_regen_thumb=(sub=='previews' and fp.suffix in ('.webp','.avif'))
+  if fp.name[:64] in active or (not is_regen_thumb and not gcs_ready(data,obj,keys)):continue
   try:
    fp.unlink(missing_ok=True);total-=sz;evicted+=1
   except OSError:pass
+ if evicted:media_thumbs.record_previews_dir_stat(data)
  return evicted
 
 def run_gcs_sync(data,db,keys=None):
@@ -752,12 +660,18 @@ def serve_thumb(h,jid,data,db,fail,watch_ok=False,size='sm',ver='',keys=None):
   av=thumb_path(data,r,sz,'avif')
   if _file_exists_fast(av):
    target=av;ctype='image/avif';etag='"'+r['media_sha']+'-thumb-'+sz+'-avif"'
-  else:
+  elif thumb_avif_enabled():
    PREVIEW_WAKE.set()
    cc='private, max-age=60'
  if target is None and want_webp:
-  wp=thumb_path(data,r,sz,'webp')
-  if not _file_exists_fast(wp):wp=make_thumb(data,r,sz,'webp')
+  wp_p=thumb_path(data,r,sz,'webp')
+  wp=wp_p if _file_exists_fast(wp_p) else make_thumb(data,r,sz,'webp')
+  if wp is None and gcs_store.enabled(keys):
+   wp_obj='previews/'+wp_p.name
+   if gcs_ready(data,wp_obj,keys):
+    if _serve_gcs(h,wp_obj,keys=keys,cc=cc):return
+    gcs_store.download_to(wp_obj,wp_p,keys=keys)
+    wp=wp_p if wp_p.is_file() else None
   if wp is not None and wp.is_file():
    target=wp;ctype='image/webp';etag='"'+r['media_sha']+'-thumb-'+sz+'-webp"'
  if _etag_match(h.headers.get('If-None-Match'),etag):
@@ -829,12 +743,58 @@ def _probe(path,entries,stream):
  o=subprocess.run(['ffprobe','-v','error','-select_streams',stream,'-show_entries',entries,'-of','default=nw=1:nk=1',str(path)],capture_output=True,text=True,check=True).stdout.split()
  return o
 
+def _try_stitch_copy(clips,dest):
+ """Fast lossless video concat (-c:v copy) for hard-cut CFR clips with identical video stream specs."""
+ try:sigs=[_stream_sig(p) for p in clips]
+ except Exception:return None
+ v0=sigs[0]['v'] if sigs else ()
+ if not sigs or not v0[0] or sigs[0]['w']<=0 or sigs[0]['h']<=0 or not v0[3] or not v0[4] or len(v0)<7 or not v0[6] or v0[6]=='0/0':return None
+ if any(s.get('vfr') for s in sigs) or not all(s['v']==v0 for s in sigs[1:]):return None
+ times=[];cur=0.0
+ for i,s in enumerate(sigs):
+  if i>0:times.append(cur)
+  cur+=s['vdur']
+ dst=Path(dest);lst=dst.with_name(f'{dst.name}.{os.getpid()}.{threading.get_ident()}.concat.txt')
+ try:
+  lst.write_text(''.join("file '"+str(Path(p).resolve()).replace("'","'\\''")+"'\n" for p in clips),encoding='utf-8')
+  if len(clips)==1 and sigs[0]['a'] is not None:
+   cmd=['ffmpeg','-y','-nostdin','-loglevel','error','-f','concat','-safe','0','-i',str(lst),
+        '-map','0:v:0','-map','0:a:0','-c:v','copy','-c:a','copy','-movflags','+faststart','-f','mp4',str(dst)]
+  else:
+   cmd=['ffmpeg','-y','-nostdin','-loglevel','error','-f','concat','-safe','0','-i',str(lst)]
+   for p in clips:cmd+=['-i',str(p)]
+   aparts=[];alabels=[];extra=1+len(clips)
+   for i,s in enumerate(sigs):
+    vdur=max(0.05,s['vdur'])
+    if s['a'] is None:
+     cmd+=['-f','lavfi','-t',f'{vdur:.3f}','-i','anullsrc=r=48000:cl=stereo'];asrc=extra;extra+=1
+    else:asrc=1+i
+    fd=min(EDGE_FADE,vdur*0.25)
+    aparts.append(f'[{asrc}:a:0]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=end={vdur:.6f},afade=t=in:d={fd:.4f},afade=t=out:st={max(vdur-fd,0):.6f}:d={fd:.4f}[a{i}]')
+    alabels.append(f'[a{i}]')
+   if len(clips)==1:a_out='[a0]'
+   else:aparts.append(f'{"".join(alabels)}concat=n={len(clips)}:v=0:a=1[aout]');a_out='[aout]'
+   cmd+=['-filter_complex',';'.join(aparts),'-map','0:v:0','-map',a_out,'-c:v','copy','-c:a','aac','-b:a','192k','-movflags','+faststart','-f','mp4',str(dst)]
+  r=subprocess.run(cmd,capture_output=True,timeout=120)
+  if r.returncode==0 and dst.is_file() and dst.stat().st_size>1024:
+   with dst.open('rb') as f:
+    if video_file(f,dst.stat().st_size):return times
+  dst.unlink(missing_ok=True)
+ except (OSError,subprocess.SubprocessError):
+  dst.unlink(missing_ok=True)
+ finally:
+  lst.unlink(missing_ok=True)
+ return None
+
 def stitch(clips,dest,continued):
  """Join clips in order into one MP4 with no visible or audible seam.
  On a continuous join (continued[i]), clip i opens with a copy of clip i-1's last frame, so we overlap that
  single frame via synchronized xfade + triangular acrossfade (melting tiny VAE exposure shifts & removing any
  audio silence dip while preserving exact total duration and A/V sync). Non-continued joins use a crisp cut
- with 15ms audio edge fade. Returns the join times (s)."""
+ with 15ms audio edge fade (preferring -c:v copy when all hard-cut clips share identical video specs). Returns the join times (s)."""
+ if clips and not any(continued[1:]):
+  fast_times=_try_stitch_copy(clips,dest)
+  if fast_times is not None:return fast_times
  w,h=[int(x) for x in _probe(clips[0],'stream=width,height','v:0')[:2]]
  cmd=['ffmpeg','-y','-nostdin','-loglevel','error'];parts=[];times=[];durs=[];extra=len(clips)
  for p in clips:cmd+=['-i',str(p)]
@@ -911,20 +871,38 @@ def extract_last_frame(mp4_path):
   thumb_b64='data:image/jpeg;base64,'+base64.b64encode(tr.stdout).decode('ascii')
  return png_bytes,thumb_b64
 
+def _parse_rate(raw):
+ try:
+  s=str(raw or '').strip()
+  if not s or s=='0/0':return None
+  if '/' in s:
+   n,d=s.split('/',1)
+   ni,di=int(n),int(d)
+   return fractions.Fraction(ni,di) if ni>0 and di>0 else None
+  f=fractions.Fraction(s)
+  return f if f>0 else None
+ except Exception:return None
+
 def _stream_sig(p):
  r=subprocess.run(
   ['ffprobe','-v','error','-show_entries',
-   'format=duration:stream=codec_type,codec_name,width,height,pix_fmt,r_frame_rate,sample_rate,channels',
+   'format=duration:stream=codec_type,codec_name,profile,width,height,pix_fmt,r_frame_rate,avg_frame_rate,time_base,sample_rate,channels,duration',
    '-of','json',str(p)],
   capture_output=True,text=True,check=True,timeout=20)
  d=json.loads(r.stdout)
  vs=next((s for s in d.get('streams',[]) if s.get('codec_type')=='video'),{})
  au=next((s for s in d.get('streams',[]) if s.get('codec_type')=='audio'),None)
  dur=float((d.get('format') or {}).get('duration') or 0)
+ vdur=float(vs.get('duration') or dur or 0)
+ rf,af=_parse_rate(vs.get('r_frame_rate')),_parse_rate(vs.get('avg_frame_rate'))
+ prof,tb=vs.get('profile') or '',vs.get('time_base') or ''
+ vfr=(rf is None or af is None or rf!=af)
+ rfs=f'{rf.numerator}/{rf.denominator}' if rf else ''
  return {
-  'v':(vs.get('codec_name'),int(vs.get('width') or 0),int(vs.get('height') or 0),vs.get('pix_fmt'),vs.get('r_frame_rate')),
+  'v':(vs.get('codec_name'),int(vs.get('width') or 0),int(vs.get('height') or 0),vs.get('pix_fmt'),rfs,prof,tb),
   'a':(au.get('codec_name'),str(au.get('sample_rate') or ''),int(au.get('channels') or 0)) if au else None,
-  'w':int(vs.get('width') or 0),'h':int(vs.get('height') or 0),'dur':dur,
+  'w':int(vs.get('width') or 0),'h':int(vs.get('height') or 0),'dur':dur,'vdur':vdur,
+  'profile':prof,'time_base':tb,'vfr':vfr,
  }
 
 def stitch_lossless(clips,dest,crossfade=False):
@@ -932,7 +910,7 @@ def stitch_lossless(clips,dest,crossfade=False):
  otherwise visually lossless CRF 15 master at the highest clip resolution with 15ms audio micro-fades."""
  sigs=[_stream_sig(p) for p in clips]
  total_dur=sum(s['dur'] for s in sigs)
- same_spec=len(clips)>=2 and all(s['v']==sigs[0]['v'] and s['a']==sigs[0]['a'] for s in sigs[1:]) and sigs[0]['w']>0
+ same_spec=len(clips)>=2 and sigs[0]['w']>0 and len(sigs[0]['v'])>=7 and bool(sigs[0]['v'][6]) and sigs[0]['v'][6]!='0/0' and not any(s.get('vfr') for s in sigs) and all(s['v']==sigs[0]['v'] and s['a']==sigs[0]['a'] for s in sigs[1:])
  if same_spec and not crossfade:
   lst=Path(dest).with_suffix('.concat.txt')
   try:
