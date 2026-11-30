@@ -12,7 +12,7 @@ fcntl.flock(_managed_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
 def exchange(name):
     return next((p/name for p in (Path('/content'),Path('/'),Path.cwd()) if (p/name).is_file()),None)
 config=json.loads(exchange('h3managedidentity.json').read_text())
-token=config['worker_key'];did=config['worker_id'];BASE='https://withkeya.com/h3-studio'
+token=config['worker_key'];did=config['worker_id'];BASE='https://studio.withkeya.com'
 gpu_present=subprocess.check_output(['nvidia-smi','--query-gpu=name','--format=csv,noheader'],text=True).strip()
 if not re.search(r'\\b(?:[AH]100|G4|RTX\\s+PRO\\s+6000\\s+Blackwell)\\b',gpu_present): raise RuntimeError('unsupported GPU')
 ROOT=root=(Path('/mnt/local-scratch') if Path('/mnt/local-scratch').is_mount() else Path('/content'))/'h3-managed-data';root.mkdir(parents=True,exist_ok=True)

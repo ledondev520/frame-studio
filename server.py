@@ -613,7 +613,7 @@ class Handler(BaseHTTPRequestHandler):
    name='index.html' if p in ('/','/index.html') else ('admin.html' if p in ('/admin','/admin.html') else ('voice.html' if p in ('/voice','/voice.html') else p[1:]))
    cc='no-cache' if name in ('index.html','admin.html','voice.html','sw.js') else ('public, max-age=31536000, immutable' if qver else 'public, max-age=3600')
    return self.send(200,(ROOT/name).read_bytes(),{'html':'text/html; charset=utf-8','js':'application/javascript; charset=utf-8','css':'text/css; charset=utf-8','json':'application/manifest+json; charset=utf-8','svg':'image/svg+xml','png':'image/png'}[name.split('.')[-1]],{'Cache-Control':cc})
-  if p=='/api/health' and self.command in ('GET','HEAD'):return self.send(200,{'ok':True,'service':'minimax-h3-studio','flow':flow_health(),'gcs':gcs_store.enabled(KEYS),'packager':packager.enabled(KEYS)})
+  if p=='/api/health' and self.command in ('GET','HEAD'):return self.send(200,{'ok':True,'service':'feimu-studio','flow':flow_health(),'gcs':gcs_store.enabled(KEYS),'packager':packager.enabled(KEYS)})
   if p.startswith('/api/packager/'):
    return packager.handle_http(self,p,qs,db,DATA,KEYS,fail,_throttle,valid_origin,valid_watch,watch_token,ORIGIN,PREFIX,PUBLIC_ORIGIN,digest)
   if p=='/api/transcribe' and self.command=='POST':

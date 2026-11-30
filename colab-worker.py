@@ -197,7 +197,7 @@ if not Path('/content/drive/MyDrive').is_dir(): drive.mount('/content/drive')
 ROOT=Path('/content/drive/MyDrive/MiniMax-H3')
 ROOT.mkdir(exist_ok=True)
 CFG=ROOT/'studio-device.json'
-BASE='https://withkeya.com/h3-studio'
+BASE='https://studio.withkeya.com'
 if not CFG.exists():
     import secrets
     cfg={'worker_key':secrets.token_urlsafe(32),'worker_id':'h3-'+uuid.uuid4().hex[:18]}
