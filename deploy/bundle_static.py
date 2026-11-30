@@ -171,8 +171,9 @@ def bundle(root: Path) -> None:
         css_out = root / "css" / "studio-bundle.css"
         css_out.write_text("".join(css_parts), encoding="utf-8")
         css_min = _minify_file(css_out, "css")
+        css_tag = f"{css_ver}-{hashlib.sha256(css_out.read_bytes()).hexdigest()[:8]}"
         out_lines = [
-            f'<link rel="stylesheet" href="css/studio-bundle.css?v={css_ver}">\n' if l == "__CSS_BUNDLE_SLOT__\n" else l
+            f'<link rel="stylesheet" href="css/studio-bundle.css?v={css_tag}">\n' if l == "__CSS_BUNDLE_SLOT__\n" else l
             for l in out_lines
         ]
     else:
@@ -186,8 +187,9 @@ def bundle(root: Path) -> None:
         js_min = _minify_file(js_out, "js")
         if shutil.which("node"):
             subprocess.run(["node", "--check", str(js_out)], check=True)
+        js_tag = f"{js_ver}-{hashlib.sha256(js_out.read_bytes()).hexdigest()[:8]}"
         out_lines = [
-            f'<script src="js/studio-bundle.js?v={js_ver}" defer></script>\n' if l == "__JS_BUNDLE_SLOT__\n" else l
+            f'<script src="js/studio-bundle.js?v={js_tag}" defer></script>\n' if l == "__JS_BUNDLE_SLOT__\n" else l
             for l in out_lines
         ]
     else:

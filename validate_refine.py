@@ -539,6 +539,9 @@ def run():
                 (broot / sub / fp.name).write_bytes(fp.read_bytes())
         bundle_static.bundle(broot)
         b_idx = (broot / "index.html").read_text(encoding="utf-8")
+        js_bhash = hashlib.sha256((broot / "js" / "studio-bundle.js").read_bytes()).hexdigest()[:8]
+        css_bhash = hashlib.sha256((broot / "css" / "studio-bundle.css").read_bytes()).hexdigest()[:8]
+        assert f"-{css_bhash}\"" in b_idx and f"-{js_bhash}\"" in b_idx, "bundled assets must carry content hash"
         assert "css/studio-bundle.css?v=" in b_idx and "js/studio-bundle.js?v=" in b_idx, "bundled index.html"
         assert "css/sheet.css" not in b_idx and "js/explore-sheet.js" not in b_idx, "sheet assets must stay lazy-loaded"
         assert 'src="theme.js' not in b_idx and "<script>" in b_idx, "theme.js must be inlined into bundled index.html"
