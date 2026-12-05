@@ -15,7 +15,7 @@ Quote only:   python3 flow_worker.py quote [seconds] [t2v|i2v|r2v]   (free: cap 
 import hashlib, json, os, re, secrets, shutil, signal, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
-import checkpoints, db_runtime, director, flow_parallel, imgapi, media, refine, refs, server, usage_ledger, videoapi
+import checkpoints, db_runtime, director, flow_pacing, flow_parallel, imgapi, media, refine, refs, server, usage_ledger, videoapi
 
 _venv = Path('/opt/h3-studio/flow-venv/bin/gflow')
 BIN = os.environ.get('H3_FLOW_BIN') or (str(_venv) if _venv.is_file() else 'gflow')   # deploy/install-flow.sh puts it in the venv
@@ -32,6 +32,8 @@ VIDEO_API_RPM = max(0, int(os.environ.get('H3_VIDEO_API_RPM', '8')))
 OVERFLOW_IMAGE = os.environ.get('H3_FLOW_OVERFLOW_IMAGE', '1') != '0'
 OVERFLOW_VIDEO = os.environ.get('H3_FLOW_OVERFLOW_VIDEO', '1') != '0'
 FLOW_VIDEO_ONLY = os.environ.get('H3_FLOW_VIDEO_ONLY', '1') != '0'
+FLOW_COOLDOWN_OVERFLOW = os.environ.get('H3_FLOW_COOLDOWN_OVERFLOW', '1') != '0'
+PACER = flow_pacing.FlowPacer()
 _cap = os.environ.get('H3_FLOW_MAX_CREDITS_PER_CLIP', '100')
 CAP = int(_cap) if _cap.isdigit() else 0      # per-video-clip ceiling, enforced by gflow against Flow's own quote; 0 = refuse to render video
 CLIP_TIMEOUT = int(os.environ.get('H3_FLOW_CLIP_TIMEOUT', '900'))
@@ -111,6 +113,11 @@ class FlowUnavailable(ClipError):
     def __init__(self, msg, requeue=False, profile=None, home=None):
         super().__init__(msg, requeue=requeue, pre_charge=True, auth_lost=requeue, profile=profile, home=home)
 
+class FlowWafRefusal(ClipError):
+    """Flow refused submit with UNUSUAL_ACTIVITY; triggers slot cooldown without invalidating login."""
+    def __init__(self, msg, pre_charge=True, profile=None, home=None):
+        super().__init__(msg, requeue=False, pre_charge=pre_charge, auth_lost=False, profile=profile, home=home)
+
 class ClipDeliveryError(ClipError):
     """A generated clip exists in Flow; do not submit another render."""
 
@@ -138,24 +145,7 @@ def set_credits(amount):
     with server.db() as c:
         c.execute('UPDATE flow_status SET credits=?,credits_seen=? WHERE id=1', (int(amount), server.now()))
 
-def _parse_credits(text):
-    raw = str(text or '').strip()
-    if not raw: return None
-    try:
-        d = json.loads(raw)
-        if isinstance(d, dict):
-            candidates = [d, d.get('data'), d.get('result'), d.get('profile')]
-            if isinstance(d.get('profiles'), list) and d['profiles']: candidates.append(d['profiles'][0])
-            for obj in candidates:
-                if not isinstance(obj, dict): continue
-                for k in ('credits', 'balance', 'remaining_credits', 'credit_balance'):
-                    v = obj.get(k)
-                    if type(v) is int and v >= 0: return v
-                    if isinstance(v, str) and re.fullmatch(r'[0-9][0-9,]*', v.strip()): return int(v.replace(',', ''))
-    except ValueError:
-        pass
-    m = re.search(r'(?i)\bcredits?\s*[:=]\s*([0-9][0-9,]*)', raw)
-    return int(m.group(1).replace(',', '')) if m else None
+_parse_credits = flow_pacing.parse_credits
 
 def check_credits(profile=None, home=None, update_db=True):
     """Read Flow's current credit balance via gflow (spends nothing) and persist it for the studio UI."""
@@ -249,12 +239,20 @@ def render(job, args, out, what, profile=None, home=None):
         if code == 0:
             for candidate in outputs:
                 if candidate.is_file():
+                    PACER.note_call(profile or PROFILE)
                     return candidate
             if args[0] == 'video': raise ClipDeliveryError('Flow 已结束但没有交付视频文件，请核对原片')
             raise ClipError(f'Flow {what}已结束，但没有找到输出文件')
         e = envelope(o)
         charged, nxt = e.get('charged', 'maybe'), e.get('next_action', 'none')
         why = imgapi.scrub(str(e.get('detail') or e.get('title') or err.strip()[-160:] or '未知错误'))[:200]
+        if flow_pacing.is_waf_refusal(code, e, why):
+            delay = PACER.note_waf(profile or PROFILE)
+            print(f'flow waf cooldown slot={profile or PROFILE} delay={int(delay)}s detail={why[:120]}', flush=True)
+            db_runtime.notify_wake(server.DATA, 'flow')
+            if args[0] == 'video' and charged != 'no':
+                raise ClipDeliveryError(f'Flow 结果待核对（扣费状态 {charged}）：{why}')
+            raise FlowWafRefusal(f'Flow 触发风控进入冷却（{max(1, int(delay // 60))} 分钟，扣费状态 {charged}）：{why}', pre_charge=(charged == 'no'), profile=profile, home=home)
         if args[0] == 'video' and e.get('type') == 'https://gflow-cli.dev/errors/media-download' and charged == 'yes':
             return recover_clip(job, e.get('operation_id'), out, profile=profile, home=home)
         if args[0] == 'video' and e.get('type') == 'https://gflow-cli.dev/errors/content-policy':
@@ -398,7 +396,8 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
         if exc.auth_lost:
             if exc.profile is None and exc.home is None and (profile is not None or home is not None): exc.profile, exc.home = profile, home
             _mark_auth_lost(exc)
-        if eng != 'auto' or isinstance(exc, ClipDeliveryError) or not exc.pre_charge:
+        allow_fb = (eng == 'auto') or (eng == 'flow' and isinstance(exc, FlowWafRefusal) and FLOW_COOLDOWN_OVERFLOW)
+        if (not allow_fb) or isinstance(exc, ClipDeliveryError) or not exc.pre_charge:
             raise
         if job['parent'] or end_frame or not videoapi.available():
             raise
@@ -515,7 +514,7 @@ def process_video(job, scratch, profile=None, home=None, force_api=False, overfl
                 workers = flow_parallel.resolve_shot_concurrency(chains, is_api=True, video_api_max=avail)
                 extra_api = max(0, workers - 1); _video_api_inflight += extra_api
         else:
-            extra_slots = flow_parallel.acquire_extra_slots(_live_slots, _slots_lock, profile or PROFILE, home or HOME, min(cap, len(chains)) - 1)
+            extra_slots = flow_parallel.acquire_extra_slots(_live_slots, _slots_lock, profile or PROFILE, home or HOME, min(cap, len(chains)) - 1, can_claim_fn=lambda s: PACER.can_claim(s.name))
             workers = flow_parallel.resolve_shot_concurrency(chains, is_api=False, extra_slots=len(extra_slots))
             if workers > 1: slot_bindings = [(profile, home), *((s.name, s.home) for s in extra_slots[:workers - 1])]
     tracker = flow_parallel.ProgressTracker(len(shots), beat, job)
@@ -578,7 +577,7 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
         if u_meta:
             _note_api_ok('image'); _record_usage(job, action='render_image', **u_meta)
     elif eng in ('gemini', 'openai') or force_api:
-        providers = (eng,) if eng in ('gemini', 'openai') else ('openai', 'vertex', 'gemini')
+        providers = (eng,) if eng in ('gemini', 'openai') else (('vertex', 'gemini', 'openai') if eng == 'flow' else ('openai', 'vertex', 'gemini'))
         msg = overflow_reason or f'正在通过 {imgapi.NAMES.get(eng, imgapi.NAMES[providers[0]])} 生成图片'
         beat(job, 25, msg)
         try:
@@ -588,7 +587,7 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
             u = imgapi.pop_usage() or {'provider': providers[0], 'model': imgapi.OPENAI_MODEL if providers[0] == 'openai' else imgapi.GEMINI_MODEL, 'image_count': 1}
             _record_usage(job, action='render_image', elapsed_ms=int((time.monotonic() - t_img) * 1000), **u)
         except imgapi.Failed as f:
-            if eng == 'auto' and getattr(f, 'retryable', False):
+            if (eng == 'auto' or (eng == 'flow' and force_api)) and getattr(f, 'retryable', False):
                 delay = _note_api_backoff('image', f.code, f.retry_after)
                 raise ClipError(f'图像 API 繁忙，已自动排回队尾重试：{f}'[:340], requeue=True, pre_charge=True, auth_lost=False, retry_after=delay)
             raise ClipError(str(f)[:340])
@@ -607,21 +606,23 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
                           elapsed_ms=int((time.monotonic() - t_fimg) * 1000))
         except LeaseLost: raise
         except Exception as e:
-            if eng == 'flow': raise
+            waf_fb = isinstance(e, FlowWafRefusal) and FLOW_COOLDOWN_OVERFLOW and e.pre_charge and bool(imgapi.has_vertex_image() or imgapi.gemini_key() or imgapi.openai_keys())
+            if eng == 'flow' and not waf_fb: raise
             why = str(e) if isinstance(e, ClipError) else f'渲染出错 {type(e).__name__}'
             if isinstance(e, ClipError) and e.auth_lost:
                 if e.profile is None and e.home is None and (profile is not None or home is not None): e.profile, e.home = profile, home
                 _mark_auth_lost(e)
             out.unlink(missing_ok=True)
-            beat(job, 30, 'Flow 不可用，改用图像 API 生成')
+            beat(job, 30, 'Flow 风控冷却，自动切换图像 API 生成' if waf_fb else 'Flow 不可用，改用图像 API 生成')
             try:
                 t_fb = time.monotonic()
-                name, trail = imgapi.render(prompt, aspect, files, out)
+                fb_provs = ('vertex', 'gemini', 'openai') if eng == 'flow' else ('openai', 'vertex', 'gemini')
+                name, trail = imgapi.render(prompt, aspect, files, out, providers=fb_provs)
                 _note_api_ok('image')
-                u = imgapi.pop_usage() or {'provider': 'gemini', 'model': imgapi.GEMINI_MODEL, 'image_count': 1}
+                u = imgapi.pop_usage() or {'provider': fb_provs[0], 'model': imgapi.GEMINI_MODEL, 'image_count': 1}
                 _record_usage(job, action='render_image', elapsed_ms=int((time.monotonic() - t_fb) * 1000), **u)
             except imgapi.Failed as f:
-                if eng == 'auto' and getattr(f, 'retryable', False):
+                if (eng == 'auto' or waf_fb) and getattr(f, 'retryable', False):
                     delay = _note_api_backoff('image', f.code, f.retry_after)
                     raise ClipError(f'Flow 失败（{why[:100]}）；{f}'[:340], requeue=True, pre_charge=True, auth_lost=False, retry_after=delay)
                 raise ClipError(f'Flow 失败（{why[:100]}）；{f}'[:340])
@@ -679,7 +680,7 @@ def _video_refs_ok_for_api(job):
             return False
     return True
 
-def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, allow_overflow=False, allow_video=True, allow_image=True):
+def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, allow_overflow=False, allow_cooldown_overflow=False, allow_video=True, allow_image=True):
     t = server.now()
     worker_id = wid or ('flow:api' if api_only else WID)
     # Images are quick and cost nothing, so they go first; Flow profiles run 1 job per profile while API pool runs in parallel.
@@ -693,6 +694,8 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             img_engs = [e for e, ok in (('gemini', has_v_img or has_gem), ('openai', has_oai)) if ok]
             if (FLOW_VIDEO_ONLY or (allow_overflow and OVERFLOW_IMAGE)) and has_img_api:
                 img_engs.append('auto')
+            if allow_cooldown_overflow and FLOW_COOLDOWN_OVERFLOW and has_img_api:
+                img_engs.append('flow')
             if img_engs:
                 parts.append(f"(precision='image-bf16' AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in img_engs)}) AND COALESCE(quality,'') NOT IN ('refine_pro','refine_upscale'))")
                 parts.append(f"(precision='image-bf16' AND COALESCE(quality,'') IN ('refine_pro','refine_upscale') AND COALESCE(engine,'auto') IN ('gemini','openai'))")
@@ -700,6 +703,8 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             vid_engs = ['api'] if has_vid_api else []
             if allow_overflow and OVERFLOW_VIDEO and has_vid_api:
                 vid_engs.append('auto')
+            if allow_cooldown_overflow and FLOW_COOLDOWN_OVERFLOW and has_vid_api:
+                vid_engs.append('flow')
             if vid_engs:
                 parts.append(f"(COALESCE(precision,'quantized')!='image-bf16' AND parent IS NULL AND COALESCE(quality,'') NOT IN ('refine_upscale','refine_pro') AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in vid_engs)}))")
         if not parts: return None
@@ -733,8 +738,9 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             else: c.execute(TO_GPU + 'WHERE id=?', (n + '，已自动回退 H3 GPU', n + '，已自动回退 H3 GPU', t, r['id']))
             return None
         vid_api_name = videoapi.VERTEX_NAME if has_v_vid else videoapi.NAME
-        if api_only and eng == 'auto':
-            gpu_label = (imgapi.NAMES['openai'] if has_oai else imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini']) if r['precision'] == 'image-bf16' else vid_api_name
+        if api_only and eng in ('auto', 'flow'):
+            img_lbl = (imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini'] if has_gem else imgapi.NAMES['openai']) if eng == 'flow' else (imgapi.NAMES['openai'] if has_oai else imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini'])
+            gpu_label = img_lbl if r['precision'] == 'image-bf16' else vid_api_name
         else:
             gpu_label = (imgapi.NAMES[eng] if eng in ('gemini', 'openai') else IMAGE_NAME) if r['precision'] == 'image-bf16' else (vid_api_name if eng == 'api' else VIDEO_NAME)
         return c.execute(
@@ -788,6 +794,7 @@ def work(job, profile=None, home=None, force_api=False, overflow_reason='', slot
         process(job, profile=profile, home=home, force_api=force_api, overflow_reason=overflow_reason)
         with _api_state_lock: _rate_retries.pop(job['id'], None)
         print(f'flow job done id={job["id"][:8]} kind={kind} slot={profile or ("api" if force_api else PROFILE)} dur={time.monotonic() - t_job:.1f}s', flush=True)
+        if slot is not None and not force_api: db_runtime.notify_wake(server.DATA, 'flow')
     except LeaseLost:
         print('lease lost', job['id'], flush=True)
     except ClipDeliveryError as e:
@@ -795,7 +802,7 @@ def work(job, profile=None, home=None, force_api=False, overflow_reason='', slot
         release(job, 'failed', str(e))
     except ClipError as e:
         if e.auth_lost: _mark_auth_lost(e, fallback_slot=slot, fallback_global=(slot is None))
-        if e.requeue and not e.auth_lost and eng == 'auto':
+        if e.requeue and not e.auth_lost and (eng == 'auto' or (eng == 'flow' and force_api)):
             with _api_state_lock:
                 n = _rate_retries.get(job['id'], 0) + 1
                 _rate_retries[job['id']] = n
@@ -843,7 +850,14 @@ def sync_slots(slots):
     msgs = [m for _, ok, _, m in snap if not ok and m]
     known = [cr for _, ok, cr, _ in snap if ok and cr is not None]
     total_cr = sum(known) if known else None
-    accts = [{'name': n, 'online': ok, 'credits': cr} for n, ok, cr, _ in snap]
+    accts = []
+    for n, ok, cr, _ in snap:
+        ps = PACER.slot_status(n)
+        item = {'name': n, 'online': ok, 'credits': cr, 'hourly_used': ps['hourly_used'], 'hourly_limit': ps['hourly_limit']}
+        if ps['cooling_until']:
+            item['cooling_until'] = ps['cooling_until']
+            item['cooldown_reason'] = ps['reason']
+        accts.append(item)
     t = server.now()
     with server.db() as c:
         c.execute(
@@ -866,6 +880,7 @@ def main():
     imgapi.hold_keys()   # the API keys stay in this process only: gflow, Chromium and ffmpeg children never inherit them
     lock_home()
     server.setup()
+    PACER.seed_from_db(server.ro_db, PROFILE)
     wake_path = db_runtime.wake_socket_path(server.DATA, 'flow')
     wake = db_runtime.WakeHub(wake_path, stop_event=stopping).start()
     _sig_once = [False]
@@ -878,11 +893,6 @@ def main():
     slots, slot_keys, threads = [], set(), []
     _live_slots = slots
 
-    def all_flow_busy():
-        with _slots_lock:
-            signed = [s for s in slots if s.signed_in]
-            return (not signed) or all(s.busy and not getattr(s, 'claiming', False) for s in signed)
-
     def flow_slot_loop(slot):
         next_auth, next_credits = 0.0, 0.0
         while not stopping.is_set():
@@ -893,6 +903,7 @@ def main():
                     auth_every=AUTH_EVERY, signed_out_every=SIGNED_OUT_EVERY, credits_every=CREDITS_EVERY,
                     credits_retry=CREDITS_RETRY, check_auth_fn=check_auth, check_credits_fn=check_credits,
                     claim_fn=claim, work_fn=work, sync_slots_fn=sync_slots,
+                    can_claim_fn=lambda s: PACER.can_claim(s.name),
                 )
             except Exception as exc:
                 print(f'flow slot {slot.name} error:', type(exc).__name__, imgapi.scrub(exc), flush=True)
@@ -903,18 +914,14 @@ def main():
         wid = f'flow:api-{idx}'
         while not stopping.is_set():
             try:
-                overflow = all_flow_busy()
+                overflow, cooling, cool_reason = PACER.pool_state(slots, _slots_lock)
                 with _api_state_lock:
                     vid_ok = (not (time.monotonic() < _api_cooldown['video'])) and (_video_api_inflight < VIDEO_API_MAX)
                     img_ok = not (time.monotonic() < _api_cooldown['image'])
-                job = claim(wid=wid, api_only=True, allow_overflow=overflow, allow_video=vid_ok, allow_image=img_ok)
+                job = claim(wid=wid, api_only=True, allow_overflow=overflow, allow_cooldown_overflow=cooling, allow_video=vid_ok, allow_image=img_ok)
                 if job:
-                    eng = job_engine(job); is_img = job['precision'] == 'image-bf16'; force = (eng == 'auto')
-                    reason = (
-                        '' if (force and is_img and FLOW_VIDEO_ONLY)
-                        else 'Flow 正忙，已并行走图像 API 极速生成' if (force and is_img)
-                        else ('Flow 正忙，已并行走 Vertex AI 视频极速生成' if imgapi.has_vertex_video() else 'Flow 正忙，已并行走 Gemini 视频 API 极速生成') if force else ''
-                    )
+                    eng = job_engine(job); is_img = job['precision'] == 'image-bf16'; force = eng in ('auto', 'flow')
+                    reason = flow_pacing.overflow_note(eng, is_img, force, cool_reason, FLOW_VIDEO_ONLY, imgapi.has_vertex_video())
                     with _api_state_lock:
                         _api_active += 1
                         if not is_img: _video_api_inflight += 1
@@ -941,7 +948,7 @@ def main():
     for i in range(API_WORKERS):
         t = threading.Thread(target=api_loop, args=(i + 1,), name=f'api-{i + 1}', daemon=True)
         t.start(); threads.append(t)
-    print(f'flow worker: video={MODEL} cap={CAP}/clip image={IMAGE_MODEL} slots={[s.name for s in slots]} api_workers={API_WORKERS} video_api_max={VIDEO_API_MAX} video_api_rpm={VIDEO_API_RPM} vertex_img={imgapi.has_vertex_image()} vertex_vid={imgapi.has_vertex_video()} gemini_keys={len(imgapi.gemini_keys())} openai_keys={len(imgapi.openai_keys())} overflow_img={OVERFLOW_IMAGE} overflow_vid={OVERFLOW_VIDEO} flow_video_only={FLOW_VIDEO_ONLY}', flush=True)
+    print(f'flow worker: video={MODEL} cap={CAP}/clip image={IMAGE_MODEL} slots={[s.name for s in slots]} api_workers={API_WORKERS} video_api_max={VIDEO_API_MAX} video_api_rpm={VIDEO_API_RPM} vertex_img={imgapi.has_vertex_image()} vertex_vid={imgapi.has_vertex_video()} gemini_keys={len(imgapi.gemini_keys())} openai_keys={len(imgapi.openai_keys())} overflow_img={OVERFLOW_IMAGE} overflow_vid={OVERFLOW_VIDEO} flow_video_only={FLOW_VIDEO_ONLY} flow_max_hr={PACER.max_per_hour} flow_gap={PACER.min_gap_sec}s waf_cool={PACER.waf_cooldown_sec}s cool_ov={FLOW_COOLDOWN_OVERFLOW}', flush=True)
 
     next_scan = time.monotonic() + 30
     while not stopping.is_set():

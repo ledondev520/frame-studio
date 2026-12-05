@@ -102,7 +102,7 @@ def resolve_shot_concurrency(chains, *, is_api, video_api_max=1, extra_slots=0, 
     return max(1, min(cap, avail, len(chains)))
 
 
-def acquire_extra_slots(slots, slots_lock, primary_profile, primary_home, max_extra):
+def acquire_extra_slots(slots, slots_lock, primary_profile, primary_home, max_extra, can_claim_fn=None):
     """Atomically borrow up to max_extra idle signed-in FlowSlot objects distinct from the primary slot."""
     if max_extra <= 0 or not slots:
         return []
@@ -110,7 +110,7 @@ def acquire_extra_slots(slots, slots_lock, primary_profile, primary_home, max_ex
     with slots_lock:
         for slot in slots:
             key = (slot.name, slot.home)
-            if slot.signed_in and not slot.busy and key not in used:
+            if slot.signed_in and not slot.busy and key not in used and (can_claim_fn is None or can_claim_fn(slot)):
                 slot.busy = True
                 used.add(key)
                 taken.append(slot)
@@ -152,7 +152,7 @@ def mark_slot_auth_lost(slots, slots_lock, profile, home, msg, fallback_slot=Non
 def run_slot_tick(slot, slots, slots_lock, *, stopping, next_auth, next_credits,
                   auth_every, signed_out_every, credits_every, credits_retry,
                   check_auth_fn, check_credits_fn, claim_fn, work_fn, sync_slots_fn,
-                  monotonic=time.monotonic):
+                  can_claim_fn=None, monotonic=time.monotonic):
     """Execute one locked tick for a FlowSlot loop without racing borrowed profile users."""
     with slots_lock:
         if slot.busy:
@@ -173,21 +173,32 @@ def run_slot_tick(slot, slots, slots_lock, *, stopping, next_auth, next_credits,
                 sync_slots_fn(slots)
             next_credits = monotonic() + (credits_every if got is not None else credits_retry)
         if not stopping.is_set() and slot.signed_in:
-            with slots_lock:
-                slot.claiming = True
-            try:
-                job = claim_fn(wid=f'flow:{slot.name}', flow_only=True)
-            finally:
-                with slots_lock:
-                    slot.claiming = False
-            if job:
-                did_work = True
-                try:
-                    work_fn(job, profile=slot.name, home=slot.home, slot=slot)
-                finally:
+            ready = can_claim_fn is None or can_claim_fn(slot)
+            prev_cool = getattr(slot, '_cooling', False)
+            if not ready:
+                slot._cooling = True
+                if not prev_cool:
                     sync_slots_fn(slots)
-                if slot.signed_in and job['precision'] != 'image-bf16':
-                    next_credits = 0.0
+            else:
+                if prev_cool:
+                    slot._cooling = False
+                    sync_slots_fn(slots)
+                with slots_lock:
+                    slot.claiming = True
+                try:
+                    job = claim_fn(wid=f'flow:{slot.name}', flow_only=True)
+                finally:
+                    with slots_lock:
+                        slot.claiming = False
+                if job:
+                    did_work = True
+                    try:
+                        work_fn(job, profile=slot.name, home=slot.home, slot=slot)
+                    finally:
+                        slot._cooling = not (can_claim_fn is None or can_claim_fn(slot))
+                        sync_slots_fn(slots)
+                    if slot.signed_in and job['precision'] != 'image-bf16':
+                        next_credits = 0.0
     finally:
         with slots_lock:
             slot.busy = False

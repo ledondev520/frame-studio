@@ -48,6 +48,7 @@ if mode == 'migrated-i2v-4' and a[0] == 'video' and a[1] == 'i2v':
 if mode == 'policy': fail(4, type='https://gflow-cli.dev/errors/content-policy', charged='maybe', next_action='fix_input')
 if mode == 'maybe': fail(9, charged='maybe', next_action='reconcile', detail='poll timed out')
 if mode == 'auth': fail(3, charged='no', next_action='reauth', detail='session expired')
+if mode == 'waf': fail(10, charged='no', next_action='wait', detail='Flow refused 2 submit attempts: PUBLIC_ERROR_UNUSUAL_ACTIVITY')
 if mode == 'garbage': print('boom'); sys.exit(1)
 if mode == 'transient-once':
     open(os.environ['FAKE_MODE'], 'w').write('ok'); fail(6, charged='no', next_action='retry', detail='network')
@@ -883,6 +884,76 @@ def run():
             logged = calls()
             assert any(a[:2] == ['image', 'i2i'] and '--aspect' in a and a[a.index('--aspect') + 1] == '16:9' and '--model' in a and a[a.index('--model') + 1] == 'nano-pro' for a in logged), logged[-4:]
             assert any(a[:2] == ['video', 'i2v'] and '--duration' in a and a[a.index('--duration') + 1] == '5' and '--aspect' in a and a[a.index('--aspect') + 1] == '16:9' for a in logged), logged[-4:]
+            # Gentle Flow pacing, WAF cooldown, and automatic API overflow during cooldown (including engine='flow').
+            import flow_pacing, flow_parallel
+            clk = [10000.0]
+            pc = flow_pacing.FlowPacer(max_per_hour=2, min_gap_sec=180, waf_cooldown_sec=2400, waf_cooldown_max_sec=3600, now_fn=lambda: clk[0])
+            assert pc.can_claim('xmj') and pc.slot_status('xmj')['hourly_used'] == 0
+            pc.note_call('xmj')
+            assert not pc.can_claim('xmj') and pc.slot_status('xmj')['reason'] == '轻缓间隔冷却中'
+            clk[0] += 181.0
+            assert pc.can_claim('xmj')
+            pc.note_call('xmj')
+            clk[0] += 200.0
+            st_hr = pc.slot_status('xmj')
+            assert not st_hr['ready'] and '小时限频冷却中(2/2)' in st_hr['reason'], st_hr
+            clk[0] += 3400.0
+            assert pc.can_claim('xmj')
+            assert pc.note_waf('xmj') == 2400 and not pc.can_claim('xmj') and pc.slot_status('xmj')['reason'] == '风控冷却中'
+            clk[0] += 2500.0
+            assert pc.can_claim('xmj') and pc.note_waf('xmj') == 3600   # repeat WAF within 2h escalates to 60m
+            clk[0] += 3601.0; pc.note_call('xmj'); clk[0] += 181.0
+            assert pc.note_waf('xmj') == 2400   # healthy call resets WAF streak
+            ps = fw.FlowSlot('xmj', str(root)); ps.signed_in = True; plock = threading.Lock()
+            assert pc.pool_state([ps], plock)[:2] == (True, True)
+            clk[0] += 2401.0; ps.busy = True
+            assert pc.pool_state([ps], plock) == (True, False, '')   # running normally != cooling
+            ps.busy = False; assert pc.pool_state([ps], plock) == (False, False, '')
+            # run_slot_tick skips Flow claiming while cooling and syncs cooldown status to flow_status.accounts.
+            pc.note_waf('xmj'); claim_hits = []
+            with patch.object(fw, 'PACER', pc):
+                did_c, _, _ = flow_parallel.run_slot_tick(
+                    ps, [ps], plock, stopping=threading.Event(), next_auth=9e18, next_credits=9e18,
+                    auth_every=600, signed_out_every=30, credits_every=600, credits_retry=300,
+                    check_auth_fn=lambda *a, **k: True, check_credits_fn=lambda *a, **k: 24000,
+                    claim_fn=lambda **k: claim_hits.append(k) or None, work_fn=lambda *a, **k: None,
+                    sync_slots_fn=fw.sync_slots, can_claim_fn=lambda s: pc.can_claim(s.name),
+                )
+            assert not did_c and not claim_hits
+            ac0 = json.loads(api('state'))['flow']['accounts'][0]
+            assert ac0['cooldown_reason'] == '风控冷却中' and ac0['cooling_until'] > 0, ac0
+            # End-to-end WAF refusal & cooldown API overflow for engine='flow' image (Vertex-first preserves 16:9!) and video.
+            imgapi.VERTEX_KEYS_DIR = str(vdir); imgapi.VERTEX_SA_FILE = ''; imgapi._vertex_tok.update(token='', exp=0.0, src='')
+            os.environ['GEMINI_API_KEY'] = GKEY; am.update(vertex='ok', gemini='ok', openai='ok', vvideo='ok', video='ok', vtok='ok')
+            fw.PACER.reset(); fw.set_auth(True); mode('waf'); seen_req.clear()
+            img('waf-flow-img', engine='flow', aspect='16:9')
+            j_wi = fw.claim(flow_only=True); assert j_wi and j_wi['id'] == 'waf-flow-img'
+            fw.work(j_wi)
+            r_wi = row('waf-flow-img')
+            assert r_wi['state'] == 'done' and 'Vertex AI' in (r_wi['gpu'] or '') and '风控' in (r_wi['note'] or ''), dict(r_wi)
+            assert not any(x[0].endswith('/images/generations') for x in seen_req), 'engine=flow image overflow uses Vertex before OpenAI to keep 16:9'
+            assert fw.signed_in() is True and not fw.PACER.can_claim(fw.PROFILE), 'WAF cooldown keeps login valid while pausing Flow slot'
+            fw.PACER.reset(); add('waf-flow-vid', 'flow', [{'seconds': 10, 'prompt': 'lantern rain'}]); colset('waf-flow-vid', engine='flow')
+            j_wv = fw.claim(flow_only=True); assert j_wv and j_wv['id'] == 'waf-flow-vid'
+            fw.work(j_wv)
+            r_wv = row('waf-flow-vid')
+            assert r_wv['state'] == 'done' and fw.videoapi.VERTEX_NAME in (r_wv['gpu'] or '') and not fw.PACER.can_claim(fw.PROFILE), dict(r_wv)
+            # Cooldown overflow claims queued engine='flow' image & video without touching gflow.
+            img('cool-flow-img', engine='flow', aspect='16:9')
+            add('cool-flow-vid', 'flow', [{'seconds': 10, 'prompt': 'bamboo mist'}]); colset('cool-flow-vid', engine='flow')
+            assert fw.claim(api_only=True, allow_overflow=True, allow_cooldown_overflow=False) is None
+            j_ci = fw.claim(api_only=True, allow_overflow=True, allow_cooldown_overflow=True)
+            assert j_ci and j_ci['id'] == 'cool-flow-img'; fw.work(j_ci, force_api=True, overflow_reason='Flow 风控冷却中，已自动转 Vertex AI / 图像 API 生成')
+            assert row('cool-flow-img')['state'] == 'done' and 'Vertex AI' in (row('cool-flow-img')['gpu'] or '')
+            j_cv = fw.claim(api_only=True, allow_overflow=True, allow_cooldown_overflow=True)
+            assert j_cv and j_cv['id'] == 'cool-flow-vid'; fw.work(j_cv, force_api=True, overflow_reason='Flow 风控冷却中，已自动转 Vertex AI 视频生成')
+            assert row('cool-flow-vid')['state'] == 'done' and fw.videoapi.VERTEX_NAME in (row('cool-flow-vid')['gpu'] or '')
+            # seed_from_db restores recent 1h Flow calls and ignores stale WAF older than latest OK.
+            pc_seed = flow_pacing.FlowPacer(max_per_hour=8, min_gap_sec=180, waf_cooldown_sec=2400)
+            pc_seed.seed_from_db(server.ro_db, fw.PROFILE)
+            assert pc_seed.slot_status(fw.PROFILE)['hourly_used'] >= 1
+            imgapi.VERTEX_KEYS_DIR = str(root / 'no-vertex'); imgapi.VERTEX_SA_FILE = str(root / 'no-sa.json'); imgapi._vertex_tok.update(token='', exp=0.0, src='')
+            os.environ.pop('GEMINI_API_KEY', None); fw.PACER.reset()
         dump = json.dumps([list(map(str, x)) for x in sqlite3.connect(root / 'studio.sqlite').execute('SELECT * FROM jobs')], ensure_ascii=False)
         assert not any(k in dump for k in (GKEY, OKEY, OKEY2, VKEY, VKEY2, VTOK)), 'API keys never reach job rows'
         assert not any(k.encode() in p_.encode() for k in (GKEY, OKEY, OKEY2, VKEY, VKEY2, VTOK) for p_ in [x[0] for x in seen_req]), 'keys are never in a URL'
