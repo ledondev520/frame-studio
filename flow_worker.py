@@ -103,10 +103,10 @@ def _pace_video_api(job):
 
 class LeaseLost(Exception): pass
 class ClipError(Exception):
-    def __init__(self, msg, requeue=False, pre_charge=False, auth_lost=False, retry_after=0, profile=None, home=None):
+    def __init__(self, msg, requeue=False, pre_charge=False, auth_lost=False, retry_after=0, profile=None, home=None, failover=False):
         super().__init__(msg)
         self.requeue, self.pre_charge, self.auth_lost, self.retry_after = requeue, pre_charge, auth_lost, retry_after
-        self.profile, self.home = profile, home
+        self.profile, self.home, self.failover = profile, home, failover
 
 class FlowUnavailable(ClipError):
     """Flow confirmed a service failure before charging this shot."""
@@ -116,7 +116,7 @@ class FlowUnavailable(ClipError):
 class FlowWafRefusal(ClipError):
     """Flow refused submit with UNUSUAL_ACTIVITY; triggers slot cooldown without invalidating login."""
     def __init__(self, msg, pre_charge=True, profile=None, home=None):
-        super().__init__(msg, requeue=False, pre_charge=pre_charge, auth_lost=False, profile=profile, home=home)
+        super().__init__(msg, requeue=False, pre_charge=pre_charge, auth_lost=False, profile=profile, home=home, failover=pre_charge)
 
 class ClipDeliveryError(ClipError):
     """A generated clip exists in Flow; do not submit another render."""
@@ -281,9 +281,9 @@ def render(job, args, out, what, profile=None, home=None):
                 'BrowserEngineUnavailableError', 'VideoModelSelectionError', 'ProfileAccessError', 'ConfigurationError',
             ):
                 raise FlowUnavailable(f'Flow 未能生成视频：{why}', profile=profile, home=home)
-            raise ClipError(f'Flow {what}失败（退出码 {code}，扣费状态 {charged}）：{why}', pre_charge=True)
+            raise ClipError(f'Flow {what}失败（退出码 {code}，扣费状态 {charged}）：{why}', pre_charge=True, failover=flow_pacing.is_precharge_ui_fail(code, charged, why))
         # Never re-run a paid generation that might already be billed.
-        raise ClipError(f'Flow {what}失败（退出码 {code}，扣费状态 {charged}）：{why}', pre_charge=(charged == 'no'))
+        raise ClipError(f'Flow {what}失败（退出码 {code}，扣费状态 {charged}）：{why}', pre_charge=(charged == 'no'), failover=flow_pacing.is_precharge_ui_fail(code, charged, why))
 
 def ref_files(ids):
     """Uploaded reference ids -> files. A purged or missing file is an error, never a silent fall back to text-only."""
@@ -396,7 +396,7 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
         if exc.auth_lost:
             if exc.profile is None and exc.home is None and (profile is not None or home is not None): exc.profile, exc.home = profile, home
             _mark_auth_lost(exc)
-        allow_fb = (eng == 'auto') or (eng == 'flow' and isinstance(exc, FlowWafRefusal) and FLOW_COOLDOWN_OVERFLOW)
+        allow_fb = (eng == 'auto') or (eng == 'flow' and exc.failover and FLOW_COOLDOWN_OVERFLOW)
         if (not allow_fb) or isinstance(exc, ClipDeliveryError) or not exc.pre_charge:
             raise
         if job['parent'] or end_frame or not videoapi.available():
@@ -610,7 +610,7 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
                           elapsed_ms=int((time.monotonic() - t_fimg) * 1000))
         except LeaseLost: raise
         except Exception as e:
-            waf_fb = isinstance(e, FlowWafRefusal) and FLOW_COOLDOWN_OVERFLOW and e.pre_charge and bool(imgapi.has_vertex_image() or imgapi.gemini_key() or imgapi.openai_keys())
+            waf_fb = isinstance(e, ClipError) and e.failover and FLOW_COOLDOWN_OVERFLOW and e.pre_charge and bool(imgapi.has_vertex_image() or imgapi.gemini_key() or imgapi.openai_keys())
             if eng == 'flow' and not waf_fb: raise
             why = str(e) if isinstance(e, ClipError) else f'渲染出错 {type(e).__name__}'
             if isinstance(e, ClipError) and e.auth_lost:

@@ -49,6 +49,8 @@ if mode == 'policy': fail(4, type='https://gflow-cli.dev/errors/content-policy',
 if mode == 'maybe': fail(9, charged='maybe', next_action='reconcile', detail='poll timed out')
 if mode == 'auth': fail(3, charged='no', next_action='reauth', detail='session expired')
 if mode == 'waf': fail(10, charged='no', next_action='wait', detail='Flow refused 2 submit attempts: PUBLIC_ERROR_UNUSUAL_ACTIVITY')
+if mode == 'exit27': fail(27, charged='no', next_action='fix_input', detail='migrated host: upload-terms dialog opened')
+if mode == 'exit37': fail(37, charged='no', next_action='fix_input', detail='migrated host: insufficient-credits warning')
 if mode == 'garbage': print('boom'); sys.exit(1)
 if mode == 'transient-once':
     open(os.environ['FAKE_MODE'], 'w').write('ok'); fail(6, charged='no', next_action='retry', detail='network')
@@ -938,6 +940,13 @@ def run():
             fw.work(j_wv)
             r_wv = row('waf-flow-vid')
             assert r_wv['state'] == 'done' and fw.videoapi.VERTEX_NAME in (r_wv['gpu'] or '') and not fw.PACER.can_claim(fw.PROFILE), dict(r_wv)
+            # Pre-charge Flow UI/migrated-host exit 27 (image) & exit 37 (video) fail over to API without triggering WAF cooldown or auth loss.
+            fw.PACER.reset(); mode('exit27'); img('e27-flow-img', engine='flow', aspect='16:9')
+            fw.work(fw.claim(flow_only=True))
+            assert row('e27-flow-img')['state'] == 'done' and 'Vertex AI' in (row('e27-flow-img')['gpu'] or '') and fw.PACER.can_claim(fw.PROFILE) and fw.signed_in()
+            mode('exit37'); add('e37-flow-vid', 'flow', [{'seconds': 10, 'prompt': 'harbor dusk'}]); colset('e37-flow-vid', engine='flow')
+            fw.work(fw.claim(flow_only=True))
+            assert row('e37-flow-vid')['state'] == 'done' and fw.videoapi.VERTEX_NAME in (row('e37-flow-vid')['gpu'] or '') and fw.PACER.can_claim(fw.PROFILE) and fw.signed_in()
             # Cooldown overflow claims queued engine='flow' image & video without touching gflow.
             img('cool-flow-img', engine='flow', aspect='16:9')
             add('cool-flow-vid', 'flow', [{'seconds': 10, 'prompt': 'bamboo mist'}]); colset('cool-flow-vid', engine='flow')

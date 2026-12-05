@@ -33,6 +33,16 @@ def is_waf_refusal(code, envelope, detail):
     return code == 10 and 'FLOW REFUSED' in up
 
 
+def is_precharge_ui_fail(code, charged, detail):
+    """True when gflow confirms charged='no' before submit due to Flow UI/migrated-host/credit blocker (safe API failover)."""
+    if charged != 'no' or code in (3, 4, 8, 12, 14, 45):
+        return False
+    if code in (23, 27, 37):
+        return True
+    lo = str(detail or '').lower()
+    return 'migrated host' in lo or 'cdk-overlay-backdrop' in lo or 'insufficient-credits' in lo
+
+
 class FlowPacer:
     """Thread-safe rolling hourly budget, minimum inter-call gap, and WAF cooldown per Flow account slot."""
 
