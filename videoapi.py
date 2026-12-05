@@ -121,7 +121,7 @@ def _post_and_stream_mp4(url, headers, payload, out_p):
 
 
 def render(prompt, seconds, aspect, resolution, frame, references, out):
-    vslots = imgapi.vertex_video_slots()
+    vslots = imgapi.vertex_video_slots() if imgapi.has_vertex_video() else []
     keys = imgapi.rotated_gemini_keys()
     if not vslots and not keys:
         raise imgapi.Unavailable('未配置 Vertex / Gemini 视频 API')

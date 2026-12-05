@@ -352,7 +352,7 @@ def post(url, headers, body, ctype='application/json', *, attempts=2, timeout=TI
 
 def vertex_image(prompt, aspect, refs, model=None, image_size=None):
     """Vertex AI image via ordered vertex_slots (per-slot api-key header first, SA OAuth2 fallback, then next slot)."""
-    slots = vertex_image_slots()
+    slots = vertex_image_slots() if has_vertex_image() else []
     if not slots:
         raise Unavailable('未配置 Vertex 图像 API')
     mod = model or GEMINI_MODEL
