@@ -436,7 +436,7 @@ def run():
                 if self.path.endswith('/interactions'):
                     is_v = '/projects/' in self.path
                     vm = am.get('vvideo') if is_v else am.get('video')
-                    if isinstance(vm, dict): vm = vm.get(self.headers.get('x-goog-api-key', ''), 'ok')
+                    if isinstance(vm, dict): vm = vm.get(self.headers.get('x-goog-user-project', '') if is_v else self.headers.get('x-goog-api-key', ''), 'ok')
                     if vm == 'timeout': return send(504, {'error': {'message': 'timeout'}})
                     if vm == 'quota': return send(429, {'error': {'message': 'quota'}})
                     if vm == '400': return send(400, {'error': {'message': 'safety filter blocked'}})
@@ -445,8 +445,9 @@ def run():
                         {'type': 'video', 'mime_type': 'video/mp4', 'data': base64.b64encode((root / 'base.mp4').read_bytes()).decode()}]}]})
                 kind_ = 'vertex' if ('/projects/' in self.path and 'generateContent' in self.path) else ('gemini' if 'generateContent' in self.path else 'openai')
                 m_ = am[kind_]
-                if isinstance(m_, dict): m_ = m_.get(self.headers.get('Authorization', '').split(' ')[-1], 'ok')   # per-key behaviour for the two OpenAI keys
-                echo = VKEY if kind_ == 'vertex' else (GKEY if kind_ == 'gemini' else (self.headers.get('Authorization', '').split(' ')[-1] or OKEY))
+                if isinstance(m_, dict):
+                    m_ = m_.get(self.path.split('/projects/')[1].split('/')[0], 'ok') if kind_ == 'vertex' else m_.get(self.headers.get('Authorization', '').split(' ')[-1], 'ok')
+                echo = (self.headers.get('x-goog-api-key', '') or VKEY) if kind_ == 'vertex' else (GKEY if kind_ == 'gemini' else (self.headers.get('Authorization', '').split(' ')[-1] or OKEY))
                 if m_ == 'redirect': self.send_response(302); self.send_header('Location', 'http://127.0.0.1:%d/captured' % fake.server_port); self.send_header('Content-Length', '0'); self.end_headers(); return
                 if m_ == 'quota': return send(429, {'error': {'code': 'insufficient_quota', 'message': 'You exceeded your current quota'}})
                 if m_ in ('401', '403'): return send(int(m_), {'error': {'code': 'invalid_api_key', 'message': 'Incorrect API key provided: ' + echo}})
@@ -790,6 +791,35 @@ def run():
             add('v-vid-504', 'flow', [{'seconds': 10, 'prompt': 'mist'}]); seen_req.clear(); am.update(vvideo='timeout', video='ok')
             j_v5 = fw.claim(api_only=True, allow_overflow=True); fw.work(j_v5, force_api=True); r = row('v-vid-504')
             assert r['state'] == 'failed' and not any(x[0] == '/v1beta/interactions' for x in seen_req), (dict(r), [x[0] for x in seen_req])
+            # Multi-slot Vertex cascade pool (vertex-pool.json): vertex (slot 1) -> vertex2 (slot 2) -> Gemini API.
+            VKEY2 = 'AQ.Ab8R-vtx2-secret-key-9876543210'
+            (vdir / 'vertex-api-key-2').write_text(VKEY2 + '\n')
+            (vdir / 'vertex-sa-2.json').write_text(json.dumps({'type': 'service_account', 'project_id': 'demo-vertex-proj-2', 'client_email': 'sa2@demo2.iam.gserviceaccount.com', 'private_key': _pem}))
+            (vdir / 'vertex-pool.json').write_text(json.dumps([
+                {'label': 'vertex', 'project': 'demo-vertex-proj', 'api_key_file': 'vertex-api-key', 'sa_file': 'gcs-sa.json'},
+                {'label': 'vertex2', 'project': 'demo-vertex-proj-2', 'api_key_file': 'vertex-api-key-2', 'sa_file': 'vertex-sa-2.json'},
+            ]))
+            imgapi._vertex_tok.update(token='', exp=0.0, src='')
+            assert [s['label'] for s in imgapi.vertex_video_slots()] == ['vertex', 'vertex2']
+            assert imgapi.scrub(VKEY2).strip() == '***'
+            # Video cascade: slot 1 hits 429 -> slot 2 succeeds cleanly without touching Gemini API, recording key_label='vertex2'.
+            add('v-vid-p2', 'flow', [{'seconds': 10, 'prompt': 'amber tea'}]); seen_req.clear(); am.update(vvideo={'demo-vertex-proj': 'quota', 'demo-vertex-proj-2': 'ok'}, video='ok')
+            j_vp2 = fw.claim(api_only=True, allow_overflow=True); fw.work(j_vp2, force_api=True); r = row('v-vid-p2')
+            assert r['state'] == 'done' and r['gpu'] == fw.videoapi.VERTEX_NAME + ' · vertex2', dict(r)
+            assert [x[0] for x in seen_req if x[0].endswith('/interactions')] == ['/v1beta1/projects/demo-vertex-proj/locations/global/interactions', '/v1beta1/projects/demo-vertex-proj-2/locations/global/interactions'], seen_req
+            with server.db() as c:
+                assert tuple(c.execute("SELECT provider, key_label FROM usage_events WHERE job_id='v-vid-p2'").fetchone()) == ('vertex', 'vertex2')
+            # Image cascade: OpenAI fails & slot 1 hits 429 -> slot 2 succeeds without touching Gemini API, recording key_label='vertex2'.
+            am.update(openai='error', vertex={'demo-vertex-proj': 'quota', 'demo-vertex-proj-2': 'ok'}, gemini='ok')
+            img('v-img-p2', refs_=[a_id]); mode('maybe'); seen_req.clear(); fw.work(fw.claim(api_only=True, allow_overflow=False), force_api=True); r = row('v-img-p2')
+            assert r['state'] == 'done' and r['gpu'] == 'Vertex AI · Nano Banana 2.1 · vertex2', dict(r)
+            assert not any('/v1beta/models/' in x[0] for x in seen_req), seen_req
+            with server.db() as c:
+                assert tuple(c.execute("SELECT provider, key_label FROM usage_events WHERE job_id='v-img-p2'").fetchone()) == ('vertex', 'vertex2')
+            # Both Vertex slots hit 429 -> video falls back to Gemini Developer API cleanly.
+            add('v-vid-pfb', 'flow', [{'seconds': 10, 'prompt': 'rain glass'}]); seen_req.clear(); am.update(vvideo={'demo-vertex-proj': 'quota', 'demo-vertex-proj-2': 'quota'}, video='ok')
+            j_vpf = fw.claim(api_only=True, allow_overflow=True); fw.work(j_vpf, force_api=True); r = row('v-vid-pfb')
+            assert r['state'] == 'done' and r['gpu'] == fw.videoapi.NAME and any(x[0] == '/v1beta/interactions' for x in seen_req), dict(r)
             imgapi.VERTEX_KEYS_DIR = str(root / 'no-vertex'); imgapi.VERTEX_SA_FILE = str(root / 'no-sa.json'); imgapi._vertex_tok.update(token='', exp=0.0, src='')
             os.environ.pop('GEMINI_API_KEY', None)
             # children never inherit the keys; the saved Google session is owner-only
@@ -854,8 +884,8 @@ def run():
             assert any(a[:2] == ['image', 'i2i'] and '--aspect' in a and a[a.index('--aspect') + 1] == '16:9' and '--model' in a and a[a.index('--model') + 1] == 'nano-pro' for a in logged), logged[-4:]
             assert any(a[:2] == ['video', 'i2v'] and '--duration' in a and a[a.index('--duration') + 1] == '5' and '--aspect' in a and a[a.index('--aspect') + 1] == '16:9' for a in logged), logged[-4:]
         dump = json.dumps([list(map(str, x)) for x in sqlite3.connect(root / 'studio.sqlite').execute('SELECT * FROM jobs')], ensure_ascii=False)
-        assert not any(k in dump for k in (GKEY, OKEY, OKEY2, VKEY, VTOK)), 'API keys never reach job rows'
-        assert not any(k.encode() in p_.encode() for k in (GKEY, OKEY, OKEY2, VKEY, VTOK) for p_ in [x[0] for x in seen_req]), 'keys are never in a URL'
+        assert not any(k in dump for k in (GKEY, OKEY, OKEY2, VKEY, VKEY2, VTOK)), 'API keys never reach job rows'
+        assert not any(k.encode() in p_.encode() for k in (GKEY, OKEY, OKEY2, VKEY, VKEY2, VTOK) for p_ in [x[0] for x in seen_req]), 'keys are never in a URL'
         http.shutdown()
     print('PASS engine picker + Flow->API->H3 auto chain, no-login uploads/refs/inspire/custom shots, capped clips, continuity, resume without re-billing, session renew/health, media served by media.py')
 

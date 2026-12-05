@@ -84,7 +84,7 @@ def _pace_video_api(job):
     """Smooth video API submission spacing to stay within Tier-1 RPM (scales with configured Vertex/Gemini slots)."""
     global _video_next_launch
     if VIDEO_API_RPM <= 0: return
-    key_n = max(1, len(imgapi.gemini_keys()) + (1 if imgapi.has_vertex_video() else 0))
+    key_n = max(1, len(imgapi.gemini_keys()) + len(imgapi.vertex_video_slots()))
     interval = 60.0 / max(1, VIDEO_API_RPM * key_n)
     with _api_state_lock:
         now_m = time.monotonic()
@@ -466,7 +466,8 @@ def stitch(job, fp, shots):
             cur_row = c.execute('SELECT gpu FROM jobs WHERE id=?', (jid,)).fetchone()
         name = VIDEO_NAME
         if api_count:
-            api_name = cur_row['gpu'] if (cur_row and cur_row['gpu'] in (videoapi.VERTEX_NAME, videoapi.NAME)) else videoapi.NAME
+            gname = str((cur_row['gpu'] if cur_row else '') or '')
+            api_name = gname if (gname.startswith(videoapi.VERTEX_NAME) or gname == videoapi.NAME) else videoapi.NAME
             name = api_name if api_count == len(shots) else f'{VIDEO_NAME} + {api_name}'
         finish(job, tmp, sha, note=note, name=name, by=name if api_count else 'Google Flow')
     finally:

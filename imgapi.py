@@ -40,6 +40,7 @@ _gemini_rr = 0
 _gemini_cool = {}
 _vertex_tok_lock = threading.Lock()
 _vertex_tok = {'token': '', 'exp': 0.0, 'src': ''}
+_vertex_toks = {}
 _usage_tls = threading.local()
 
 def _set_usage(info):
@@ -136,73 +137,137 @@ def openai_keys(now_dt=None):
         items.sort(key=lambda x: (_days_until_reset(x[3], now_dt), x[0]))
     return [(label, k) for _, label, k, _ in items]
 
-def _vertex_sa_path():
-    if VERTEX_SA_FILE:
-        p = Path(VERTEX_SA_FILE)
-        return p if p.is_file() else None
-    for name in ('vertex-sa.json', 'gcs-sa.json'):
-        p = Path(VERTEX_KEYS_DIR) / name
-        if p.is_file():
-            return p
-    return None
-
-def vertex_sa_data():
-    p = _vertex_sa_path()
-    if not p:
+def _read_sa_file(p):
+    if not p or not Path(p).is_file():
         return None
     try:
-        d = json.loads(p.read_text())
+        d = json.loads(Path(p).read_text())
         if d.get('client_email') and d.get('private_key'):
             return d
     except (OSError, ValueError):
         pass
     return None
 
-def vertex_project():
+def _resolve_key_file(kdir, rel):
+    if not rel:
+        return None
+    p = Path(rel)
+    return p if p.is_absolute() else Path(kdir) / p
+
+def _vertex_sa_path(keys_dir=None):
+    if VERTEX_SA_FILE and keys_dir is None:
+        p = Path(VERTEX_SA_FILE)
+        return p if p.is_file() else None
+    kdir = Path(keys_dir or VERTEX_KEYS_DIR)
+    for name in ('vertex-sa.json', 'gcs-sa.json'):
+        p = kdir / name
+        if p.is_file():
+            return p
+    return None
+
+def vertex_sa_data(keys_dir=None):
+    return _read_sa_file(_vertex_sa_path(keys_dir))
+
+def vertex_project(keys_dir=None):
     for v in (os.environ.get('H3_GCP_PROJECT'), os.environ.get('GOOGLE_CLOUD_PROJECT')):
         if v and v.strip() and v.strip() != 'YOUR_GOOGLE_CLOUD_PROJECT':
             return v.strip()
     try:
-        p = Path(VERTEX_KEYS_DIR) / 'gcp-project'
+        p = Path(keys_dir or VERTEX_KEYS_DIR) / 'gcp-project'
         if p.is_file():
             t = p.read_text().strip()
             if t and t != 'YOUR_GOOGLE_CLOUD_PROJECT':
                 return t
     except OSError:
         pass
-    sa = vertex_sa_data()
+    sa = vertex_sa_data(keys_dir)
     return str((sa or {}).get('project_id') or '').strip()
 
-def vertex_api_key():
-    if _held.get('H3_VERTEX_API_KEY'):
-        return _held['H3_VERTEX_API_KEY']
-    if os.environ.get('H3_VERTEX_API_KEY', '').strip():
-        return os.environ['H3_VERTEX_API_KEY'].strip()
+def vertex_api_key(keys_dir=None):
+    if keys_dir is None:
+        if _held.get('H3_VERTEX_API_KEY'):
+            return _held['H3_VERTEX_API_KEY']
+        if os.environ.get('H3_VERTEX_API_KEY', '').strip():
+            return os.environ['H3_VERTEX_API_KEY'].strip()
     try:
-        p = Path(VERTEX_KEYS_DIR) / 'vertex-api-key'
+        p = Path(keys_dir or VERTEX_KEYS_DIR) / 'vertex-api-key'
         if p.is_file():
             return p.read_text().strip()
     except OSError:
         pass
     return ''
 
+def vertex_slots(keys_dir=None, *, need_sa=False, need_key=False):
+    """Ordered Vertex AI slots from optional vertex-pool.json (filenames only, no inline secrets), falling back to legacy single slot."""
+    kdir = Path(keys_dir or VERTEX_KEYS_DIR)
+    slots = []
+    pool_p = kdir / 'vertex-pool.json'
+    if pool_p.is_file():
+        try:
+            raw = json.loads(pool_p.read_text())
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, list):
+            seen = set()
+            for idx, item in enumerate(raw):
+                if not isinstance(item, dict):
+                    continue
+                kp = _resolve_key_file(kdir, item.get('api_key_file'))
+                vkey = ''
+                if kp and kp.is_file():
+                    try: vkey = kp.read_text().strip()
+                    except OSError: vkey = ''
+                sa = _read_sa_file(_resolve_key_file(kdir, item.get('sa_file')))
+                proj = str(item.get('project') or (sa or {}).get('project_id') or '').strip()
+                if not proj or proj == 'YOUR_GOOGLE_CLOUD_PROJECT' or not (vkey or sa):
+                    continue
+                sig = (proj, vkey, (sa or {}).get('client_email', ''))
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                label = str(item.get('label') or ('vertex' if idx == 0 else f'vertex{idx + 1}')).strip()[:32]
+                slots.append({'label': label, 'project': proj, 'api_key': vkey, 'api_key_path': kp if vkey else None, 'sa': sa})
+    if not slots:
+        proj = vertex_project(keys_dir)
+        vkey = vertex_api_key(keys_dir)
+        sa = vertex_sa_data(keys_dir)
+        kp = kdir / 'vertex-api-key'
+        if proj and (vkey or sa):
+            slots.append({'label': 'vertex', 'project': proj, 'api_key': vkey, 'api_key_path': kp if kp.is_file() else None, 'sa': sa})
+    if need_sa:
+        slots = [s for s in slots if s['sa']]
+    if need_key:
+        slots = [s for s in slots if s['api_key']]
+    return slots
+
+def vertex_image_slots(keys_dir=None):
+    return vertex_slots(keys_dir)
+
+def vertex_video_slots(keys_dir=None):
+    return vertex_slots(keys_dir, need_sa=True)
+
 def has_vertex_image():
-    return bool(vertex_project() and (vertex_api_key() or vertex_sa_data()))
+    return bool(vertex_image_slots())
 
 def has_vertex_video():
-    return bool(vertex_project() and vertex_sa_data())
+    return bool(vertex_video_slots())
 
 def _b64u(b):
     return base64.urlsafe_b64encode(b).rstrip(b'=').decode('ascii')
 
-def vertex_access_token():
+def vertex_access_token(sa=None):
     """Mint and cache a GCP OAuth2 Bearer token from the configured service account JSON (stdlib + cryptography)."""
-    sa = vertex_sa_data()
+    sa = sa or vertex_sa_data()
     if not sa:
         raise Unavailable('未配置 Vertex Service Account')
     src = f"{sa['client_email']}|{VERTEX_TOKEN_URL}"
     now_t = time.time()
     with _vertex_tok_lock:
+        if not _vertex_tok['token'] and not _vertex_tok['src']:
+            _vertex_toks.clear()
+        cached = _vertex_toks.get(src)
+        if cached and cached[0] and cached[1] > now_t + 120:
+            return cached[0]
         if _vertex_tok['token'] and _vertex_tok['src'] == src and _vertex_tok['exp'] > now_t + 120:
             return _vertex_tok['token']
     from cryptography.hazmat.primitives import hashes, serialization
@@ -225,6 +290,7 @@ def vertex_access_token():
         raise Failed('Vertex OAuth2 未返回 access_token', code=401, retryable=True)
     exp = now_t + max(300, int(d.get('expires_in') or 3600))
     with _vertex_tok_lock:
+        _vertex_toks[src] = (tok, exp)
         _vertex_tok.update(token=tok, exp=exp, src=src)
     return tok
 
@@ -234,7 +300,12 @@ def scrub(text):
     known = [*(k for _, k in gemini_keys()), *(k for _, k in openai_keys())]
     vk = vertex_api_key()
     if vk: known.append(vk)
-    if _vertex_tok.get('token'): known.append(_vertex_tok['token'])
+    for s in vertex_slots():
+        if s['api_key']: known.append(s['api_key'])
+    with _vertex_tok_lock:
+        if _vertex_tok.get('token'): known.append(_vertex_tok['token'])
+        for tok, _ in _vertex_toks.values():
+            if tok: known.append(tok)
     for k in known:
         if k: text = text.replace(k, '***')
     return re.sub(r'\b(?:sk-[A-Za-z0-9_*-]{4,}|AIza[0-9A-Za-z_*-]{8,}|AQ\.[A-Za-z0-9_*-]{8,}|ya29\.[A-Za-z0-9._-]{8,})', '***', text)   # OpenAI/Google key/token prefixes
@@ -280,11 +351,9 @@ def post(url, headers, body, ctype='application/json', *, attempts=2, timeout=TI
             raise Failed(scrub(type(e).__name__), retryable=True)
 
 def vertex_image(prompt, aspect, refs, model=None, image_size=None):
-    """Vertex AI image via project global endpoint (vertex-api-key header first, SA OAuth2 fallback)."""
-    proj = vertex_project()
-    vkey = vertex_api_key()
-    has_sa = bool(vertex_sa_data())
-    if not proj or not (vkey or has_sa):
+    """Vertex AI image via ordered vertex_slots (per-slot api-key header first, SA OAuth2 fallback, then next slot)."""
+    slots = vertex_image_slots()
+    if not slots:
         raise Unavailable('未配置 Vertex 图像 API')
     mod = model or GEMINI_MODEL
     img_cfg = {'aspectRatio': aspect, **({'imageSize': image_size} if image_size else {})}
@@ -297,15 +366,19 @@ def vertex_image(prompt, aspect, refs, model=None, image_size=None):
         b']}],"generationConfig":', gcfg_b, b'}',
     ])
     req_body = payload if bundle else payload.to_bytes()
-    url = f'{VERTEX_BASE}/v1/projects/{proj}/locations/global/publishers/google/models/{mod}:generateContent'
-    auth_modes = []
-    if vkey: auth_modes.append(('api-key', {'X-goog-api-key': vkey}))
-    if has_sa: auth_modes.append(('sa', None))
+    attempts = []
+    for slot in slots:
+        if slot['api_key']:
+            attempts.append((slot, 'api-key', {'X-goog-api-key': slot['api_key']}))
+        if slot['sa']:
+            attempts.append((slot, 'sa', None))
     notes = []
-    for n, (label, hdrs) in enumerate(auth_modes):
+    for n, (slot, mode, hdrs) in enumerate(attempts):
+        proj = slot['project']
+        url = f'{VERTEX_BASE}/v1/projects/{proj}/locations/global/publishers/google/models/{mod}:generateContent'
         try:
             if bundle: payload.reset()
-            h = hdrs if hdrs is not None else {'Authorization': 'Bearer ' + vertex_access_token(), 'x-goog-user-project': proj}
+            h = hdrs if hdrs is not None else {'Authorization': 'Bearer ' + vertex_access_token(slot['sa']), 'x-goog-user-project': proj}
             d = post(url, h, req_body)
             for cand in d.get('candidates') or []:
                 for part in (cand.get('content') or {}).get('parts') or []:
@@ -314,17 +387,18 @@ def vertex_image(prompt, aspect, refs, model=None, image_size=None):
                         um = d.get('usageMetadata') if isinstance(d.get('usageMetadata'), dict) else {}
                         in_tok = int(um.get('promptTokenCount') or 0)
                         _set_usage({
-                            'provider': 'vertex', 'model': mod, 'key_label': 'vertex',
+                            'provider': 'vertex', 'model': mod, 'key_label': slot['label'],
                             'input_tokens': in_tok,
                             'cached_input_tokens': min(in_tok, max(0, int(um.get('cachedContentTokenCount') or 0))),
                             'output_tokens': int(um.get('candidatesTokenCount') or 0) + int(um.get('thoughtsTokenCount') or 0),
                             'image_count': 1,
                         })
-                        return base64.b64decode(inline['data']), '', notes
+                        return base64.b64decode(inline['data']), ('' if slot['label'] == 'vertex' else slot['label']), notes
             raise Failed('没有返回图片（可能被安全策略拦截）')
         except Failed as e:
-            notes.append(f'{label} 失败（{e}）' if len(auth_modes) > 1 else str(e))
-            if n + 1 == len(auth_modes) or not (e.code in (401, 403, 429) or re.search(r'quota|billing|insufficient|resource_exhausted', f'{e.reason} {e}', re.I)):
+            tag = mode if len(slots) == 1 else f"{slot['label']}/{mode}"
+            notes.append(f'{tag} 失败（{e}）' if len(attempts) > 1 else str(e))
+            if n + 1 == len(attempts) or not (e.code in (401, 403, 429) or re.search(r'quota|billing|insufficient|resource_exhausted', f'{e.reason} {e}', re.I)):
                 raise Failed('；'.join(notes), code=e.code, reason=e.reason, retry_after=e.retry_after, retryable=e.retryable)
 
 def gemini_once(key, prompt, aspect, refs, key_label='primary', model=None, image_size=None, _media_bundle=None):

@@ -121,9 +121,9 @@ def _post_and_stream_mp4(url, headers, payload, out_p):
 
 
 def render(prompt, seconds, aspect, resolution, frame, references, out):
-    has_vertex = imgapi.has_vertex_video()
+    vslots = imgapi.vertex_video_slots()
     keys = imgapi.rotated_gemini_keys()
-    if not has_vertex and not keys:
+    if not vslots and not keys:
         raise imgapi.Unavailable('未配置 Vertex / Gemini 视频 API')
     if len(references) > 6:
         raise imgapi.Unavailable('Vertex / Gemini 视频 API 最多支持 6 张参考图')
@@ -133,11 +133,13 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
 
     vresp = None
     vertex_fb = ''
-    if has_vertex:
-        proj = imgapi.vertex_project()
+    for v_idx, vslot in enumerate(vslots):
+        proj = vslot['project']
+        vlabel = vslot['label']
+        has_more = (v_idx + 1 < len(vslots)) or bool(keys)
         submitted = False
         try:
-            tok = imgapi.vertex_access_token()
+            tok = imgapi.vertex_access_token(vslot['sa'])
             payload = _build_payload(bundle, prompt, seconds, aspect, resolution, bool(frame))
             submitted = True
             ok, vresp = _post_and_stream_mp4(
@@ -147,18 +149,19 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
                 out_p,
             )
             if ok:
-                return {'provider': 'vertex', 'model': MODEL, 'key_label': 'vertex',
-                        'duration_sec': int(seconds), 'renderer_name': VERTEX_NAME}
-            if not (keys and isinstance(vresp, dict) and vresp.get('status') in ('failed', 'cancelled')):
+                rname = VERTEX_NAME if vlabel == 'vertex' else f'{VERTEX_NAME} · {vlabel}'
+                return {'provider': 'vertex', 'model': MODEL, 'key_label': vlabel,
+                        'duration_sec': int(seconds), 'renderer_name': rname}
+            if not (has_more and isinstance(vresp, dict) and vresp.get('status') in ('failed', 'cancelled')):
                 raise imgapi.Failed(_fail_msg('Vertex AI 未交付有效 MP4', vresp))
-            vertex_fb = _fail_msg('Vertex AI 失败', vresp)
-            print('videoapi vertex->gemini fallback:', vertex_fb, flush=True)
+            vertex_fb = _fail_msg(f'Vertex AI ({vlabel}) 失败', vresp)
+            print('videoapi vertex fallback:', vertex_fb, flush=True)
         except imgapi.Failed as exc:
-            # Fall back to Gemini Developer API only when rejected pre-charge (or token mint failed before POST).
-            if not (keys and (not submitted or exc.code in (400, 401, 403, 404, 429, 500, 502, 503))):
+            # Fall back to next Vertex slot / Gemini Developer API only when rejected pre-charge (or token mint failed before POST).
+            if not (has_more and (not submitted or exc.code in (400, 401, 403, 404, 429, 500, 502, 503))):
                 raise
-            vertex_fb = imgapi.scrub(f'HTTP {exc.code}: {exc}')[:140]
-            print('videoapi vertex->gemini fallback:', vertex_fb, flush=True)
+            vertex_fb = imgapi.scrub(f'{vlabel} HTTP {exc.code}: {exc}')[:140]
+            print('videoapi vertex fallback:', vertex_fb, flush=True)
 
     if not keys:
         raise imgapi.Failed(_fail_msg('Vertex AI 未交付有效 MP4', vresp))

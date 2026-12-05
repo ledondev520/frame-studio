@@ -186,7 +186,7 @@ def _model_from_url(url, default=MODEL):
     m = re.search(r'/models/([^:/?]+)', str(url or ''))
     return m.group(1) if m else default
 
-def generate(url, key_path, body, emit):
+def generate(url, key_path, body, emit, key_label='vertex'):
     if emit:url=url.replace(':generateContent',':streamGenerateContent?alt=sse')
     req=urllib.request.Request(url, data=json.dumps(body).encode(),
         headers={'Content-Type':'application/json','X-goog-api-key':key_path.read_text().strip()})
@@ -197,43 +197,47 @@ def generate(url, key_path, body, emit):
             text,finish=_inspect_event(event)
             if finish=='MAX_TOKENS':raise TruncatedError('MAX_TOKENS')
             if not (event.get('candidates') or []) and not text.strip():raise BlockedError('EMPTY_CANDIDATES')
-            _set_usage('vertex', model_name, 'vertex', event.get('usageMetadata'))
+            _set_usage('vertex', model_name, key_label, event.get('usageMetadata'))
             return text
         meta={}
         chunk_cb = _make_array_chunk_cb(emit)
         _reset_chunk_cb(chunk_cb)
         out = _stream_sse(r, on_chunk=chunk_cb, usage_out=meta)
-        _set_usage('vertex', model_name, 'vertex', meta)
+        _set_usage('vertex', model_name, key_label, meta)
         return out
 
-def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought=None, with_thinking=False, location='global', thinking_level='LOW', stream_timeout=60, on_chunk=None):
+def _call_vertex_model(proj, key_path, model_name, body, on_raw=None, on_thought=None, with_thinking=False, location='global', thinking_level='LOW', stream_timeout=60, on_chunk=None, key_label='vertex'):
     host = 'aiplatform.googleapis.com' if location == 'global' else f'{location}-aiplatform.googleapis.com'
     url = f'https://{host}/v1/projects/{proj}/locations/{location}/publishers/google/models/{model_name}:generateContent'
     gcfg = {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}
     if with_thinking:
         tcfg = {'thinkingLevel': thinking_level}
-        if on_thought:
-            tcfg['includeThoughts'] = True
+        if on_thought: tcfg['includeThoughts'] = True
         gcfg['thinkingConfig'] = tcfg
     req_body = {**body, 'generationConfig': gcfg}
     if not on_raw and not on_chunk:
-        return generate(url, key_path, req_body, None)
+        out = generate(url, key_path, req_body, None)
+        if key_label != 'vertex' and isinstance(getattr(_usage_tls, 'last', None), dict): _usage_tls.last['key_label'] = key_label
+        return out
     _reset_chunk_cb(on_chunk)
     surl = url.replace(':generateContent', ':streamGenerateContent?alt=sse')
-    req = urllib.request.Request(
-        surl,
-        data=json.dumps(req_body).encode(),
-        headers={'Content-Type': 'application/json', 'X-goog-api-key': key_path.read_text().strip()},
-    )
+    req = urllib.request.Request(surl, data=json.dumps(req_body).encode(), headers={'Content-Type': 'application/json', 'X-goog-api-key': key_path.read_text().strip()})
     meta = {}
     with urllib.request.urlopen(req, timeout=stream_timeout) as r:
         out = _stream_sse(r, on_raw, on_thought, usage_out=meta, on_chunk=on_chunk)
-        _set_usage('vertex', model_name, 'vertex', meta)
+        _set_usage('vertex', model_name, key_label, meta)
         return out
+
+def _vertex_key_slots(keys):
+    import imgapi
+    slots = [s for s in imgapi.vertex_slots(keys, need_key=True) if s.get('api_key_path')]
+    if slots: return slots
+    kp, proj = Path(keys) / 'vertex-api-key', _resolve_project(keys)
+    return [{'label': 'vertex', 'project': proj, 'api_key_path': kp}] if (kp.is_file() and proj and proj != DEFAULT_PROJECT) else []
 
 def _call_vertex_fallbacks(keys, body, on_raw=None, on_thought=None, preferred_model=None, thinking_level=None, on_chunk=None):
     # First try the exact same Gemini 4 model on Gemini Developer API (sticky key preserves implicit prefix cache)
-    # before downgrading quality to Gemini 3.x fallback models on Vertex.
+    # and secondary Vertex slots before downgrading quality to Gemini 3.x fallback models on Vertex.
     if preferred_model:
         try:
             _reset_chunk_cb(on_chunk)
@@ -242,13 +246,19 @@ def _call_vertex_fallbacks(keys, body, on_raw=None, on_thought=None, preferred_m
                 return same
         except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
             pass
-    key_path = Path(keys) / 'vertex-api-key'
-    proj = _resolve_project(keys)
-    if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
+    vslots = _vertex_key_slots(keys)
+    if preferred_model and len(vslots) > 1:
+        for slot in vslots[1:]:
+            try:
+                _reset_chunk_cb(on_chunk)
+                return _call_vertex_model(slot['project'], slot['api_key_path'], preferred_model, body, on_raw, on_thought, with_thinking=bool(thinking_level), location='global', thinking_level=thinking_level or 'LOW', on_chunk=on_chunk, key_label=slot['label'])
+            except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
+                continue
+    for slot in vslots:
         for loc, fb_model, use_thinking in VERTEX_FALLBACKS:
             try:
                 _reset_chunk_cb(on_chunk)
-                return _call_vertex_model(proj, key_path, fb_model, body, on_raw, on_thought, with_thinking=use_thinking, location=loc, thinking_level=thinking_level or 'LOW', on_chunk=on_chunk)
+                return _call_vertex_model(slot['project'], slot['api_key_path'], fb_model, body, on_raw, on_thought, with_thinking=use_thinking, location=loc, thinking_level=thinking_level or 'LOW', on_chunk=on_chunk, key_label=slot['label'])
             except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
                 continue
     _reset_chunk_cb(on_chunk)
@@ -473,7 +483,7 @@ def plan(d, keys, fail, emit=None, data=None):
                         except OSError:pass
                         if e.code==400 and re.search(r'safety|prohibited|blocked|policy|recitation',detail,re.I):
                             raise BlockedError('HTTP_400_SAFETY')
-                        if e.code == 429:
+                        if e.code in (401,403,429):
                             _cool_vertex(MODEL, 60)
                             try:
                                 _reset_chunk_cb(chunk_cb)
@@ -484,7 +494,7 @@ def plan(d, keys, fail, emit=None, data=None):
                             wait=e.headers.get('Retry-After','') if e.headers else ''
                             delay=min(30,int(wait)) if wait.isdigit() else (4,12)[retry]
                             time.sleep(max(1,delay));continue
-                        if e.code in (429,500,502,503,504):
+                        if e.code in (401,403,429,500,502,503,504):
                             try:
                                 _reset_chunk_cb(chunk_cb)
                                 fb=_call_vertex_fallbacks(keys,body,preferred_model=MODEL,thinking_level='MEDIUM',on_chunk=chunk_cb)
@@ -625,7 +635,7 @@ def _call_text_model(keys, body, on_raw=None, on_thought=None, on_chunk=None):
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 _cool_vertex(INSPIRE_MODEL, 180)
-            if e.code in (429, 500, 502, 503, 504):
+            if e.code in (401, 403, 429, 500, 502, 503, 504):
                 _reset_chunk_cb(on_chunk)
                 fb = _call_vertex_fallbacks(keys, body, on_raw, on_thought, preferred_model=INSPIRE_MODEL, thinking_level=INSPIRE_THINKING, on_chunk=on_chunk)
                 if fb is not None:
@@ -659,11 +669,8 @@ def _call_text_model(keys, body, on_raw=None, on_thought=None, on_chunk=None):
 
 
 def has_text_key(keys=None):
-    if keys:
-        kp = Path(keys) / 'vertex-api-key'
-        proj = _resolve_project(keys)
-        if kp.is_file() and proj and proj != DEFAULT_PROJECT:
-            return True
+    if keys and _vertex_key_slots(keys):
+        return True
     try:
         import imgapi
         return bool(imgapi.rotated_gemini_keys())
@@ -685,28 +692,27 @@ def make_english_slug(brief, keys=None):
     }
     try:
         raw = ''
-        if keys:
-            kp = Path(keys) / 'vertex-api-key'
-            proj = _resolve_project(keys)
-            if kp.is_file() and proj and proj != DEFAULT_PROJECT:
-                for loc, fb_model, _ in VERTEX_FALLBACKS:
-                    try:
-                        host = 'aiplatform.googleapis.com' if loc == 'global' else f'{loc}-aiplatform.googleapis.com'
-                        url = f'https://{host}/v1/projects/{proj}/locations/{loc}/publishers/google/models/{fb_model}:generateContent'
-                        req = urllib.request.Request(
-                            url,
-                            data=json.dumps(body).encode(),
-                            headers={'Content-Type': 'application/json', 'X-goog-api-key': kp.read_text().strip()},
-                        )
-                        with urllib.request.urlopen(req, timeout=12) as r:
-                            ev = json.load(r)
-                            raw, _ = _inspect_event(ev)
-                            if raw:
-                                _set_usage('vertex', fb_model, 'vertex', ev.get('usageMetadata'))
+        for slot in (_vertex_key_slots(keys) if keys else ()):
+            for loc, fb_model, _ in VERTEX_FALLBACKS:
+                try:
+                    host = 'aiplatform.googleapis.com' if loc == 'global' else f'{loc}-aiplatform.googleapis.com'
+                    url = f"https://{host}/v1/projects/{slot['project']}/locations/{loc}/publishers/google/models/{fb_model}:generateContent"
+                    req = urllib.request.Request(
+                        url,
+                        data=json.dumps(body).encode(),
+                        headers={'Content-Type': 'application/json', 'X-goog-api-key': slot['api_key_path'].read_text().strip()},
+                    )
+                    with urllib.request.urlopen(req, timeout=12) as r:
+                        ev = json.load(r)
+                        raw, _ = _inspect_event(ev)
                         if raw:
-                            break
-                    except Exception:
-                        continue
+                            _set_usage('vertex', fb_model, slot['label'], ev.get('usageMetadata'))
+                    if raw:
+                        break
+                except Exception:
+                    continue
+            if raw:
+                break
         if not raw:
             import imgapi
             gkeys = imgapi.rotated_gemini_keys()

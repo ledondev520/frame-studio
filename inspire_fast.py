@@ -61,26 +61,26 @@ def _call_fast_json(
     t0 = time.monotonic()
     h = hedger or _FLASH_HEDGER
     gkeys = imgapi.sticky_gemini_keys()
-    key_path = Path(keys) / 'vertex-api-key' if keys else None
-    proj = director._resolve_project(keys)
-    has_vertex = bool(key_path and key_path.is_file() and proj and proj != director.DEFAULT_PROJECT)
+    vslots = imgapi.vertex_slots(keys, need_key=True) if keys else []
     if len(gkeys) >= 2:
         off = _next_rot(len(gkeys))
         gkeys = gkeys[off:] + gkeys[:off]
 
+    def _add_vertex(model_name):
+        for s in vslots:
+            if not director._vertex_cooled(model_name) and not director._vertex_cooled((s['label'], model_name)):
+                attempts.append(('vertex', model_name, s['label'], (s['project'], s['api_key'])))
+
     attempts = []
     if len(gkeys) >= 2:
         attempts.extend(('gemini', preferred_model, label, gkey) for label, gkey in gkeys)
-        if has_vertex and not director._vertex_cooled(preferred_model):
-            attempts.append(('vertex', preferred_model, 'vertex', None))
+        _add_vertex(preferred_model)
     else:
-        if has_vertex and not director._vertex_cooled(preferred_model):
-            attempts.append(('vertex', preferred_model, 'vertex', None))
+        _add_vertex(preferred_model)
         attempts.extend(('gemini', preferred_model, label, gkey) for label, gkey in gkeys)
     if preferred_model != FAST_MODEL:
         attempts.extend(('gemini', FAST_MODEL, label, gkey) for label, gkey in gkeys[:2])
-        if has_vertex and not director._vertex_cooled(FAST_MODEL):
-            attempts.append(('vertex', FAST_MODEL, 'vertex', None))
+        _add_vertex(FAST_MODEL)
     if not attempts:
         return None, None
 
@@ -107,8 +107,9 @@ def _call_fast_json(
         att_t0 = time.monotonic()
         try:
             if prov == 'vertex':
-                url = f'https://aiplatform.googleapis.com/v1/projects/{proj}/locations/global/publishers/google/models/{model_name}:generateContent'
-                hdr = {'Content-Type': 'application/json', 'X-goog-api-key': key_path.read_text().strip()}
+                vproj, vkey = gkey
+                url = f'https://aiplatform.googleapis.com/v1/projects/{vproj}/locations/global/publishers/google/models/{model_name}:generateContent'
+                hdr = {'Content-Type': 'application/json', 'X-goog-api-key': vkey}
             else:
                 url = f'{imgapi.GEMINI_BASE}/models/{model_name}:generateContent'
                 hdr = {'Content-Type': 'application/json', 'x-goog-api-key': gkey}
@@ -129,15 +130,15 @@ def _call_fast_json(
         except urllib.error.HTTPError as e:
             if cancel_ev is not None and cancel_ev.is_set(): return None, None
             if e.code == 429: h.record_rate_limit(429)
-            if prov == 'vertex' and e.code in (429, 500, 502, 503, 504):
-                director._cool_vertex(model_name, 120 if e.code == 429 else 30)
+            if prov == 'vertex' and e.code in (401, 403, 429, 500, 502, 503, 504):
+                director._cool_vertex((label, model_name) if len(vslots) > 1 else model_name, 120 if e.code in (401, 403, 429) else 30)
             elif prov == 'gemini' and e.code in (401, 403, 429, 500, 502, 503, 504):
                 imgapi.cool_gemini_key(label, 300 if e.code in (401, 403) else (60 if e.code == 429 else 20))
             return None, None
         except (TimeoutError, urllib.error.URLError):
             if cancel_ev is not None and cancel_ev.is_set(): return None, None
             h.record_timeout()
-            if prov == 'vertex': director._cool_vertex(model_name, 120)
+            if prov == 'vertex': director._cool_vertex((label, model_name) if len(vslots) > 1 else model_name, 120)
             else: imgapi.cool_gemini_key(label, 20)
             return None, None
         except Exception:
