@@ -438,6 +438,10 @@ def finish(job, tmp, sha, image=False, note='', by='Google Flow', name=None):
         try: os.chmod(dst, 0o640)
         except OSError: pass
         media.signal_preview_wake(server.DATA)
+    try:
+        server.decision_qa.schedule_job(server.db, server.ro_db, server.DATA, job['id'])
+    except Exception:
+        pass
 
 def sha_of(f):
     f.seek(0); return hashlib.file_digest(f, 'sha256').hexdigest()

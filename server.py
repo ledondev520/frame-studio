@@ -12,7 +12,7 @@ import director
 import image_director
 import sampling
 import preparation
-import shot_tasks, fleet, shot_relay, usage_ledger, openai_tools, packager, refine, studio_routes, studio_query, storyboard
+import shot_tasks, fleet, shot_relay, usage_ledger, openai_tools, packager, refine, studio_routes, studio_query, storyboard, decision_qa
 import base64, contextlib, hashlib, hmac, json, os, re, secrets, sqlite3, sys, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -75,7 +75,7 @@ def setup():
   c.execute(sampling.TABLE)
   c.execute(preparation.TABLE)
   c.execute(shot_tasks.TABLE)
-  fleet.setup(c);shot_relay.setup(c);usage_ledger.setup(c);packager.setup(c);storyboard.setup(c)
+  fleet.setup(c);shot_relay.setup(c);usage_ledger.setup(c);packager.setup(c);storyboard.setup(c);decision_qa.setup(c)
   cols={r[1] for r in c.execute('PRAGMA table_info(jobs)')}
   if 'total_seconds' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN total_seconds INTEGER')
   if 'queue_at' not in cols:c.execute('ALTER TABLE jobs ADD COLUMN queue_at INTEGER')
@@ -231,6 +231,7 @@ def jobrow(r,internal=False,c=None,slim=False,fleet_ctx=None,now_ts=None):
  x['route']=r['route'];x['model']=r['director_model'];x['renderer']=r['renderer'] if r['renderer'] in ('flow','refine_gpu') else ('flow' if x['kind']=='image' else 'h3')
  x['engine']=(r['engine'] if 'engine' in r.keys() else None) or 'auto'
  x['note']=r['note'] or '';x['frame']=bool(r['frame']);x['refs']=len(json.loads(r['refs'] or '[]'))
+ x['qa']=decision_qa.parse_qa(r['qa_json']) if 'qa_json' in r.keys() else None
  x['can_upscale']=refine.source_can_upscale(r)
  x['refine_mode']='upscale' if x['quality'] in ('refine_upscale','refine_2k','refine_4k') else ('remaster' if x['quality']=='refine_pro' else '')
  x['refine_res']='4k' if x['quality']=='refine_4k' else ('2k' if x['quality']=='refine_2k' else '')
@@ -673,6 +674,8 @@ class Handler(BaseHTTPRequestHandler):
    return studio_routes.handle_job_archive(self,d,sys.modules[__name__])
   if p=='/api/jobs/archive-batch' and self.command=='POST':
    return studio_routes.handle_job_archive_batch(self,d,sys.modules[__name__])
+  if p=='/api/jobs/qa' and self.command=='POST':
+   return studio_routes.handle_job_qa(self,d,sys.modules[__name__])
   mc=re.fullmatch(r'/api/creation/([a-f0-9]{32})',p)
   if mc and self.command=='GET':
    _maybe_cleanup_ro()
@@ -684,7 +687,7 @@ class Handler(BaseHTTPRequestHandler):
     if not r or (not watch_creation and visitor and r['visitor']!=visitor):fail(404,'没有此任务')
     cr_ready=media.ready(DATA,r,KEYS)
     cr_prev=media.preview_status(DATA,r,KEYS)
-    cr_sig=(r['state'],r['progress'],r['updated'],r['media_sha'],r['message'],r['note'],r['gpu'],cr_ready,cr_prev,len(r['shots'] or ''))
+    cr_sig=(r['state'],r['progress'],r['updated'],r['media_sha'],r['message'],r['note'],r['gpu'],cr_ready,cr_prev,len(r['shots'] or ''),r['qa_json'] if 'qa_json' in r.keys() else '')
     cr_etag='j1-'+hashlib.sha256(pack(cr_sig).encode()).hexdigest()[:16]
     if req_cetag and req_cetag==cr_etag:
      return self.send(200,{'unchanged':True,'etag':cr_etag})

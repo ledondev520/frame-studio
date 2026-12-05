@@ -839,3 +839,30 @@ def handle_job_archive_batch(h, d, srv):
     if not changed:
         srv.fail(409, '所选作品均不可归档或无权操作')
     return h.send(200, {'ok': True, 'ids': changed, 'skipped': skipped, 'archived': bool(archived)})
+
+
+def handle_job_qa(h, d, srv):
+    """Run or return Gemini Decisions multimodal QA for a completed job."""
+    jid = srv.s(d.get('id'), 100)
+    if not jid:
+        srv.fail(400, '请指定作品编号')
+    wtok = srv.s(d.get('watch_token'), 64) or h.headers.get('X-H3-Watch-Token', '')
+    watch_ok = srv.valid_watch(jid, wtok)
+    with srv.ro_db() as c:
+        visitor = None if watch_ok else h.visitor(c)
+        r = c.execute('SELECT id, visitor, state FROM jobs WHERE id=?', (jid,)).fetchone()
+        if not r or (not watch_ok and visitor and r['visitor'] != visitor):
+            srv.fail(404, '没有此作品任务')
+        if r['state'] != 'done':
+            srv.fail(409, '仅已完成作品支持自动质检')
+    res = srv.decision_qa.evaluate_job(
+        srv.db,
+        srv.ro_db,
+        srv.DATA,
+        jid,
+        force=bool(d.get('force')),
+        resolution=srv.s(d.get('resolution'), 16) or 'low',
+    )
+    if not res.get('ok'):
+        srv.fail(503, f"质检暂不可用：{res.get('skipped') or res.get('error') or 'unknown'}")
+    return h.send(200, {'ok': True, 'id': jid, 'cached': bool(res.get('cached')), 'qa': res.get('qa')})
