@@ -676,6 +676,8 @@ class Handler(BaseHTTPRequestHandler):
    return studio_routes.handle_job_archive_batch(self,d,sys.modules[__name__])
   if p=='/api/jobs/qa' and self.command=='POST':
    return studio_routes.handle_job_qa(self,d,sys.modules[__name__])
+  if p=='/api/jobs/qa-backfill' and self.command=='POST':
+   return studio_routes.handle_job_qa_backfill(self,d,sys.modules[__name__])
   mc=re.fullmatch(r'/api/creation/([a-f0-9]{32})',p)
   if mc and self.command=='GET':
    _maybe_cleanup_ro()

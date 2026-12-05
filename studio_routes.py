@@ -866,3 +866,39 @@ def handle_job_qa(h, d, srv):
     if not res.get('ok'):
         srv.fail(503, f"质检暂不可用：{res.get('skipped') or res.get('error') or 'unknown'}")
     return h.send(200, {'ok': True, 'id': jid, 'cached': bool(res.get('cached')), 'qa': res.get('qa')})
+
+
+def handle_job_qa_backfill(h, d, srv):
+    """Owner/admin batch backfill of Gemini Decisions visual QA on recent unscored completed jobs."""
+    with srv.ro_db() as c:
+        h.session(c)
+        lim = max(1, min(20, int(d.get('limit') or 12)))
+        rows = c.execute(
+            "SELECT id FROM jobs WHERE state='done' AND COALESCE(archived,0)=0 AND qa_json IS NULL "
+            "ORDER BY created DESC LIMIT ?",
+            (lim,),
+        ).fetchall()
+    res_mode = srv.s(d.get('resolution'), 16) or 'low'
+    items, counts, total_usd = [], {'PASS': 0, 'REVIEW': 0, 'REJECT': 0}, 0.0
+    stopped = ''
+    for r in rows:
+        ev = srv.decision_qa.evaluate_job(srv.db, srv.ro_db, srv.DATA, r['id'], resolution=res_mode)
+        if not ev.get('ok'):
+            if ev.get('skipped') == 'daily_cap_reached':
+                stopped = 'daily_cap_reached'
+                break
+            continue
+        qa = ev.get('qa') or {}
+        v = str(qa.get('verdict') or 'PASS')
+        if v in counts:
+            counts[v] += 1
+        total_usd += float(qa.get('cost_usd') or 0.0)
+        items.append({'id': r['id'], 'verdict': v, 'score': qa.get('score'), 'flags': qa.get('flags') or []})
+    return h.send(200, {
+        'ok': True,
+        'evaluated': len(items),
+        'counts': counts,
+        'total_cost_usd': round(total_usd, 6),
+        'stopped': stopped,
+        'items': items,
+    })

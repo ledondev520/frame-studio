@@ -602,6 +602,14 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
                     cand_path = media.path(srv.DATA, job_id, image=media.image_job(jr))
         mp_to_check = cand_path if (cand_path and cand_path.is_file()) else None
         media_qc = sb_exp.run_media_qc(mp_to_check) if mp_to_check else None
-        return h.send(200, {'lint': lint, 'media_qc': media_qc})
+        visual_qa = None
+        if job_id and d.get('visual_qa', True) and srv.decision_qa.enabled():
+            try:
+                v_res = srv.decision_qa.evaluate_job(srv.db, srv.ro_db, srv.DATA, job_id)
+                if v_res.get('ok'):
+                    visual_qa = v_res.get('qa')
+            except Exception:
+                visual_qa = None
+        return h.send(200, {'lint': lint, 'media_qc': media_qc, 'visual_qa': visual_qa})
 
     srv.fail(404, '未找到分镜接口')
