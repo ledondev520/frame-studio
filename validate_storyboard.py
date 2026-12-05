@@ -13,11 +13,15 @@ sys.path.insert(0, str(ROOT))
 
 import flow_worker
 import h3_guidance
+import imgapi
 import inspire_fast
 import prompt_compiler as pc
 import server
 import storyboard
 import storyboard_export as sb_exp
+
+# Never read live host keys or hit external Vertex/Gemini endpoints during on-host pre-deploy checks.
+imgapi.VERTEX_KEYS_DIR = imgapi.VERTEX_SA_FILE = imgapi.GEMINI_ENV = imgapi.OPENAI_ENV = '/nonexistent'
 
 
 def test_prompt_compiler():
