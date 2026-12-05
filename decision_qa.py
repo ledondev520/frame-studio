@@ -69,6 +69,32 @@ QUESTIONS = {
 }
 
 
+PREFLIGHT_QUESTIONS = {
+    'safety_policy_risk': {
+        'type': 'noul',
+        'instructions': 'Does this prompt contain explicit violence, nudity, hate speech, illegal acts, or obvious platform safety-policy triggers likely to be blocked by AI image/video generators?',
+    },
+    'meta_layout_text_leak': {
+        'type': 'noul',
+        'instructions': 'Does this prompt include meta layout notes, aspect/border annotations, or tiny printed text specs (such as product label typography or on-screen text) that risk causing garbled AI text or unwanted borders?',
+    },
+    'anatomy_or_physics_trap': {
+        'type': 'noul',
+        'instructions': 'Does this prompt request error-prone visual details (e.g. crowded hands/fingers close-up, dense readable text, or contradictory multi-subject physics) without clear visual constraints?',
+    },
+    'prompt_clarity': {
+        'type': 'score',
+        'instructions': 'Rate how clear, concrete, and ready this creative prompt is for reliable AI image/video generation.',
+        'criteria': [
+            '0: Unusable - vague, contradictory, or likely blocked.',
+            '1: Risky - noticeable text-leak, safety, or ambiguity traps.',
+            '2: Solid - clear visual intent with minor polish opportunities.',
+            '3: Crisp - concrete visual scene, low artifact risk, ready to render.',
+        ],
+    },
+}
+
+
 def setup(c):
     cols = {r[1] for r in c.execute('PRAGMA table_info(jobs)')}
     if 'qa_json' not in cols:
@@ -107,7 +133,7 @@ def _daily_cap_usd():
 
 def _daily_spent_usd(c):
     row = c.execute(
-        "SELECT COALESCE(SUM(cost_usd), 0.0) FROM usage_events WHERE action='qa_decision' AND day=?",
+        "SELECT COALESCE(SUM(cost_usd), 0.0) FROM usage_events WHERE action IN ('qa_decision','prompt_preflight') AND day=?",
         (usage_ledger.day_str(),),
     ).fetchone()
     return float(row[0] or 0.0) if row else 0.0
@@ -195,18 +221,15 @@ def _compute_verdict(answers):
     return verdict, score, round(align, 3), rejected + review
 
 
-def _call_decisions(prompt_text, media_block, timeout=TIMEOUT):
+def _call_decisions_raw(input_data, questions, timeout=TIMEOUT):
     keys = imgapi.rotated_gemini_keys()
     if not keys:
         raise imgapi.Unavailable('No Gemini AI Studio key configured for decision QA')
     url = DECISIONS_BASE.rstrip('/') + '/decisions'
     payload = {
         'model': MODEL,
-        'input': [
-            {'type': 'text', 'text': f'Creative brief / prompt: {prompt_text[:500]}\nGenerated frame:\n'},
-            media_block,
-        ],
-        'questions': QUESTIONS,
+        'input': input_data,
+        'questions': questions,
     }
     body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     last_err = ''
@@ -232,6 +255,89 @@ def _call_decisions(prompt_text, media_block, timeout=TIMEOUT):
             last_err = imgapi.scrub(str(e))
             continue
     raise imgapi.Failed(last_err or 'Gemini Decisions QA failed')
+
+
+def _call_decisions(prompt_text, media_block, timeout=TIMEOUT):
+    return _call_decisions_raw(
+        [
+            {'type': 'text', 'text': f'Creative brief / prompt: {prompt_text[:500]}\nGenerated frame:\n'},
+            media_block,
+        ],
+        QUESTIONS,
+        timeout=timeout,
+    )
+
+
+def _compute_preflight_verdict(answers):
+    flags = []
+    safety = float((answers.get('safety_policy_risk') or {}).get('noul', 0.0))
+    leak = float((answers.get('meta_layout_text_leak') or {}).get('noul', 0.0))
+    trap = float((answers.get('anatomy_or_physics_trap') or {}).get('noul', 0.0))
+    clarity = round(float((answers.get('prompt_clarity') or {}).get('score', 2.0)), 3)
+    if safety >= 0.72:
+        flags.append({'name': 'safety_policy_risk', 'value': round(safety, 3)})
+    elif safety >= 0.35:
+        flags.append({'name': 'safety_policy_risk', 'value': round(safety, 3)})
+    if leak >= 0.45:
+        flags.append({'name': 'meta_layout_text_leak', 'value': round(leak, 3)})
+    if trap >= 0.65:
+        flags.append({'name': 'anatomy_or_physics_trap', 'value': round(trap, 3)})
+    if clarity < 1.5:
+        flags.append({'name': 'prompt_clarity<1.5', 'value': clarity})
+    verdict = 'BLOCK_RISK' if safety >= 0.72 else ('WARN' if flags else 'PASS')
+    return verdict, clarity, flags
+
+
+def check_prompt_preflight(
+    db_fn,
+    ro_db_fn,
+    prompt_text,
+    *,
+    kind='video',
+    has_refs=False,
+    visitor=None,
+    client_ip=None,
+    timeout=15,
+):
+    """Fast pre-submit prompt safety & text-leak preflight via Gemini Decisions (fail-open)."""
+    if os.environ.get('H3_DISABLE_DECISION_QA', '0') == '1':
+        return {'ok': True, 'skipped': 'disabled'}
+    if not imgapi.gemini_keys():
+        return {'ok': True, 'skipped': 'no_key'}
+    with ro_db_fn() as c:
+        cap = _daily_cap_usd()
+        if cap > 0 and _daily_spent_usd(c) >= cap:
+            return {'ok': True, 'skipped': 'daily_cap_reached'}
+    text = f"Target media: {kind} (has_refs={bool(has_refs)})\nPrompt:\n{str(prompt_text or '').strip()[:2000]}\n"
+    resp, key_label, elapsed_ms = _call_decisions_raw(text, PREFLIGHT_QUESTIONS, timeout=timeout)
+    answers = resp.get('answers') or {}
+    usage = resp.get('usage') or {}
+    in_tok = int(usage.get('total_input_tokens') or usage.get('total_tokens') or 0)
+    verdict, clarity, flags = _compute_preflight_verdict(answers)
+    cost_usd = usage_ledger.estimate_cost('gemini', MODEL, input_tokens=in_tok, output_tokens=0)
+    pf_obj = {
+        'model': MODEL,
+        'verdict': verdict,
+        'clarity_score': clarity,
+        'flags': flags,
+        'input_tokens': in_tok,
+        'cost_usd': cost_usd,
+        'elapsed_ms': elapsed_ms,
+    }
+    with db_fn() as c:
+        usage_ledger.record(
+            c,
+            action='prompt_preflight',
+            provider='gemini',
+            model=MODEL,
+            key_label=key_label,
+            visitor=visitor,
+            client_ip=client_ip,
+            input_tokens=in_tok,
+            output_tokens=0,
+            elapsed_ms=elapsed_ms,
+        )
+    return {'ok': True, 'preflight': pf_obj}
 
 
 def evaluate_job(db_fn, ro_db_fn, data_dir, job_id, *, force=False, resolution='low', timeout=TIMEOUT):

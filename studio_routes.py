@@ -902,3 +902,39 @@ def handle_job_qa_backfill(h, d, srv):
         'stopped': stopped,
         'items': items,
     })
+
+
+def handle_prompt_preflight(h, d, srv):
+    """Fast pre-submit prompt safety & text-leak preflight via Gemini Decisions (fail-open)."""
+    prompt = srv.s(d.get('prompt'), 8000)
+    if not prompt:
+        srv.fail(400, '请输入待预检的提示词')
+    kind = d.get('kind') if d.get('kind') in ('video', 'image') else 'video'
+    req_ip = h.headers.get('X-Real-IP') or h.client_address[0]
+    is_admin = False
+    with srv.ro_db() as c:
+        try:
+            h.session(c)
+            visitor = None
+            is_admin = True
+        except srv.Problem:
+            try:
+                visitor = h.visitor(c)
+            except srv.Problem:
+                visitor = None
+    if not is_admin:
+        with srv.db() as c:
+            srv._throttle(c, 'preflight', req_ip, srv.MAX_IP_DIRECTOR * 4, '预检请求较频繁，请稍后再试。')
+    try:
+        res = srv.decision_qa.check_prompt_preflight(
+            srv.db,
+            srv.ro_db,
+            prompt,
+            kind=kind,
+            has_refs=bool(d.get('has_refs')),
+            visitor=visitor,
+            client_ip=req_ip,
+        )
+    except Exception as exc:
+        res = {'ok': True, 'skipped': f'error:{type(exc).__name__}'}
+    return h.send(200, res)

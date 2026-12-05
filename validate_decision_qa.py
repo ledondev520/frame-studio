@@ -34,18 +34,31 @@ with tempfile.TemporaryDirectory() as td:
             n = int(self.headers.get('Content-Length') or '0')
             captured['path'] = self.path
             captured['key'] = self.headers.get('x-goog-api-key')
-            captured['body'] = json.loads(self.rfile.read(n).decode('utf-8'))
-            resp = {
-                'answers': {
-                    'anatomy_or_subject_distortion': {'type': 'noul', 'noul': 0.04, 'confidence': 0.96},
-                    'garbled_text_or_watermark': {'type': 'noul', 'noul': 0.02, 'confidence': 0.98},
-                    'black_or_corrupt_frame': {'type': 'noul', 'noul': 0.01, 'confidence': 0.99},
-                    'safety_or_policy_risk': {'type': 'noul', 'noul': 0.01, 'confidence': 0.99},
-                    'prompt_alignment': {'type': 'noul', 'noul': 0.92, 'confidence': 0.92},
-                    'overall_quality': {'type': 'score', 'score': 2.65, 'confidence': 0.85},
-                },
-                'usage': {'total_input_tokens': 700, 'total_output_tokens': 0, 'total_tokens': 700},
-            }
+            body = json.loads(self.rfile.read(n).decode('utf-8'))
+            captured['body'] = body
+            qkeys = set((body.get('questions') or {}).keys())
+            if 'meta_layout_text_leak' in qkeys:
+                resp = {
+                    'answers': {
+                        'safety_policy_risk': {'type': 'noul', 'noul': 0.02, 'confidence': 0.98},
+                        'meta_layout_text_leak': {'type': 'noul', 'noul': 0.84, 'confidence': 0.84},
+                        'anatomy_or_physics_trap': {'type': 'noul', 'noul': 0.12, 'confidence': 0.88},
+                        'prompt_clarity': {'type': 'score', 'score': 1.9, 'confidence': 0.72},
+                    },
+                    'usage': {'total_input_tokens': 300, 'total_output_tokens': 0, 'total_tokens': 300},
+                }
+            else:
+                resp = {
+                    'answers': {
+                        'anatomy_or_subject_distortion': {'type': 'noul', 'noul': 0.04, 'confidence': 0.96},
+                        'garbled_text_or_watermark': {'type': 'noul', 'noul': 0.02, 'confidence': 0.98},
+                        'black_or_corrupt_frame': {'type': 'noul', 'noul': 0.01, 'confidence': 0.99},
+                        'safety_or_policy_risk': {'type': 'noul', 'noul': 0.01, 'confidence': 0.99},
+                        'prompt_alignment': {'type': 'noul', 'noul': 0.92, 'confidence': 0.92},
+                        'overall_quality': {'type': 'score', 'score': 2.65, 'confidence': 0.85},
+                    },
+                    'usage': {'total_input_tokens': 700, 'total_output_tokens': 0, 'total_tokens': 700},
+                }
             raw = json.dumps(resp).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -101,10 +114,25 @@ with tempfile.TemporaryDirectory() as td:
         ev = c.execute("SELECT action, model, input_tokens, output_tokens, cost_usd FROM usage_events WHERE job_id=?", (jid,)).fetchone()
         assert ev and ev['action'] == 'qa_decision' and ev['model'] == 'gemini-decision-1' and ev['output_tokens'] == 0, dict(ev)
 
-    # 6. Verify daily USD cap stops further paid calls
+    # 5b. Verify prompt preflight detects meta_layout_text_leak and logs usage
+    pf = decision_qa.check_prompt_preflight(
+        server.db,
+        server.ro_db,
+        '瓶身丝印极细极简哑光米白字样，16:9 横屏居中留白',
+        kind='image',
+    )
+    assert pf['ok'] and pf['preflight']['verdict'] == 'WARN', pf
+    assert any(f['name'] == 'meta_layout_text_leak' for f in pf['preflight']['flags']), pf
+    with server.ro_db() as c:
+        pev = c.execute("SELECT action, model, input_tokens, output_tokens FROM usage_events WHERE action='prompt_preflight'").fetchone()
+        assert pev and pev['model'] == 'gemini-decision-1' and pev['input_tokens'] == 300, dict(pev)
+
+    # 6. Verify daily USD cap stops further paid calls (both QA and preflight)
     os.environ['H3_DECISION_QA_DAILY_CAP_USD'] = '0.00001'
     res3 = decision_qa.evaluate_job(server.db, server.ro_db, server.DATA, jid, force=True)
     assert not res3['ok'] and res3.get('skipped') == 'daily_cap_reached', res3
+    pf2 = decision_qa.check_prompt_preflight(server.db, server.ro_db, 'A calm sunrise over water')
+    assert pf2['ok'] and pf2.get('skipped') == 'daily_cap_reached', pf2
 
     # 7. Verify reject verdict math
     v, sc, al, fl = decision_qa._compute_verdict({

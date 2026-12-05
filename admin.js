@@ -24,7 +24,9 @@ const ACTION_LABELS = {
   transcribe: '音频转写',
   realtime: '实时语音',
   interview: '模拟面试',
-  packager: '精包装'
+  packager: '精包装',
+  qa_decision: 'AI 质检',
+  prompt_preflight: '提示词预检'
 };
 
 let currentDays = 7;
