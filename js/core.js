@@ -856,3 +856,47 @@ function showRole(value) {
   role = value;
   logged = true;
 }
+
+const QA_FLAG_ZH = {
+  anatomy_or_subject_distortion: '主体畸变',
+  garbled_text_or_watermark: '文字/水印',
+  black_or_corrupt_frame: '画面破损',
+  safety_or_policy_risk: '合规风险',
+  low_prompt_alignment: '偏离提示词',
+};
+
+function qaSummaryText(qa) {
+  if (!qa || !qa.verdict) return L('运行 AI 质检', 'Run AI QA');
+  const v = String(qa.verdict).toUpperCase();
+  const sc = typeof qa.score === 'number' ? qa.score.toFixed(2) + '/3' : '';
+  const fl = (qa.flags || [])
+    .map(f => QA_FLAG_ZH[f.name] || f.name)
+    .filter(Boolean)
+    .slice(0, 2)
+    .join('、');
+  const head = v === 'REJECT' ? L('疑似缺陷', 'Defect flagged') : (v === 'REVIEW' ? L('建议复核', 'Needs review') : L('质检通过', 'QA passed'));
+  return [head, sc, fl].filter(Boolean).join(' · ');
+}
+
+function qaBadgeEl(j) {
+  const qa = j && j.qa;
+  if (!qa || (qa.verdict !== 'REVIEW' && qa.verdict !== 'REJECT')) return null;
+  const el = tx('span', '', 'qaChip ' + (qa.verdict === 'REJECT' ? 'isReject' : 'isReview'));
+  const tip = qaSummaryText(qa);
+  el.title = tip;
+  el.setAttribute('aria-label', tip);
+  el.append(svgIcon('alert', 12));
+  if (typeof qa.score === 'number') el.append(document.createTextNode(qa.score.toFixed(1)));
+  return el;
+}
+
+async function runJobQa(j, opts = {}) {
+  const res = await api('/api/jobs/qa', {
+    id: j.id,
+    watch_token: j.watch_token || '',
+    force: Boolean(opts.force),
+    resolution: opts.resolution || 'low',
+  });
+  if (res && res.qa) j.qa = res.qa;
+  return res?.qa || null;
+}

@@ -531,6 +531,8 @@ function buildJobCard(j, cardIdx = 99) {
   const modelChip = modelBadgeEl(modelRaw, 'spec');
   if (modelChip) specs.append(modelChip);
   metaRow.append(specs);
+  const qaChip = qaBadgeEl(j);
+  if (qaChip) metaRow.append(qaChip);
 
   info.append(promptEl, head);
   watchTop.append(thumbBtn, info);

@@ -319,6 +319,38 @@ function syncPreviewChrome(j) {
     rt.setAttribute('aria-label', rTip);
     rt.replaceChildren(svgIcon('refresh', 15));
   }
+  const qaBtn = $('qaFromPreview');
+  if (qaBtn) {
+    const canQa = j.state === 'done' && j.media_ready;
+    qaBtn.hidden = !canQa;
+    qaBtn.classList.remove('qaPass', 'qaWarn', 'qaFail');
+    if (canQa) {
+      const v = j.qa?.verdict || '';
+      const iconName = v === 'PASS' ? 'check' : ((v === 'REVIEW' || v === 'REJECT') ? 'alert' : 'pulse');
+      if (v === 'PASS') qaBtn.classList.add('qaPass');
+      else if (v === 'REVIEW') qaBtn.classList.add('qaWarn');
+      else if (v === 'REJECT') qaBtn.classList.add('qaFail');
+      const tip = qaSummaryText(j.qa);
+      qaBtn.title = tip;
+      qaBtn.setAttribute('aria-label', tip);
+      qaBtn.replaceChildren(svgIcon(iconName, 15));
+      qaBtn.disabled = false;
+      qaBtn.onclick = async () => {
+        if (qaBtn.disabled) return;
+        qaBtn.disabled = true;
+        $('previewStatus').textContent = L('AI 质检中…', 'Running QA…');
+        try {
+          const qa = await runJobQa(j, { force: Boolean(j.qa) });
+          $('previewStatus').textContent = qaSummaryText(qa);
+          syncPreviewChrome(j);
+          if (typeof renderJobs === 'function') renderJobs();
+        } catch (err) {
+          $('previewStatus').textContent = err?.message || L('质检失败', 'QA failed');
+          qaBtn.disabled = false;
+        }
+      };
+    }
+  }
   if (typeof syncPreviewRefineBtn === 'function') syncPreviewRefineBtn(j);
   syncPreviewNav();
 }

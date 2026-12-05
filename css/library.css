@@ -261,6 +261,26 @@ html[data-theme="light"] .drWatchThumb::after {
   border-radius: 6px;
   white-space: nowrap;
 }
+.qaChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+.qaChip.isReview { color: #9a5b13; background: rgba(217, 119, 6, 0.12); }
+.qaChip.isReject { color: #b42318; background: rgba(220, 38, 38, 0.12); }
+html[data-theme="dark"] .qaChip.isReview { color: #f6c46a; background: rgba(245, 158, 11, 0.16); }
+html[data-theme="dark"] .qaChip.isReject { color: #fda29b; background: rgba(240, 68, 56, 0.18); }
+.downloadBtn.qaPass { color: var(--accent); }
+.downloadBtn.qaWarn { color: #b45309; }
+.downloadBtn.qaFail { color: #b42318; }
+html[data-theme="dark"] .downloadBtn.qaWarn { color: #f6c46a; }
+html[data-theme="dark"] .downloadBtn.qaFail { color: #fda29b; }
 .specGroup {
   display: inline-flex;
   align-items: center;
