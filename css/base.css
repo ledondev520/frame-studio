@@ -229,14 +229,25 @@ html:not([data-theme="light"]) .brandLogoNight { animation: sproutPop .24s var(-
 html[data-theme="light"] .pulse[data-online="1"] { background: #2d7a36; }
 
 .topToggleBtn { min-height: 32px; padding: 0 10px; }
-.themeToggleBtn,
-.githubBtn {
+.themeToggleBtn {
   width: 32px;
   height: 32px;
   padding: 0;
   justify-content: center;
   text-decoration: none;
 }
+.githubBtn {
+  height: 32px;
+  padding: 0 10px;
+  gap: 5px;
+  justify-content: center;
+  text-decoration: none;
+}
+.githubStarIcon { color: #e5b84b; transition: transform .18s ease, fill .18s ease, color .18s ease; }
+html[data-theme="light"] .githubStarIcon { color: #b87409; }
+.githubBtn:hover .githubStarIcon,
+.githubBtn:focus-visible .githubStarIcon { fill: currentColor; transform: scale(1.08); }
+.githubStarLabel { font-size: 12px; font-weight: 600; letter-spacing: 0.01em; line-height: 1; }
 .themeIcon { display: block; flex-shrink: 0; pointer-events: none; }
 html.isThemeSwitching *,
 html.isThemeSwitching *::before,
@@ -399,13 +410,16 @@ footer {
   .topPillBtn,
   .topend { height: 34px; min-height: 34px; padding: 0 10px; font-size: 12px; }
   .topend:has(#gpu:empty),
-  .themeToggleBtn,
-  .githubBtn { width: 34px; height: 34px; padding: 0; }
+  .themeToggleBtn { width: 34px; height: 34px; padding: 0; }
+  .githubBtn { height: 34px; padding: 0 9px; gap: 4px; }
   .langToggleBtn { min-width: 34px; padding: 0 8px; }
   .hero { min-height: 78px; margin-bottom: 12px; border-radius: 14px; }
   .heroText { padding: 14px 18px; }
   .hero h1 { font-size: 21px; margin-bottom: 2px; }
   .hero p { font-size: 12.5px; }
+}
+@media (max-width: 480px) {
+  .githubStarLabel { display: none; }
 }
 @media (max-width: 420px) {
   .top,
