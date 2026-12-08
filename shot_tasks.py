@@ -16,11 +16,11 @@ def offer(c, job):
     c.execute('DELETE FROM shot_tasks WHERE job_id=?',(job['id'],))
     shots=json.loads(job['shots'])
     if len(shots)<3 or job['route']=='continuous': return
-    for ix, shot in enumerate(shots):
-        if c.execute('SELECT 1 FROM shot_checkpoints WHERE job=? AND ix=? AND spec=?',(job['id'],ix,checkpoints.spec(job))).fetchone():continue
-        if ix and shot.get('cut') is True:
-            c.execute("INSERT INTO shot_tasks(job_id,epoch,ix,state) VALUES(?,?,?,'open')",
-                      (job['id'],job['lease'],ix))
+    spec=checkpoints.spec(job)
+    done_ix={r[0] for r in c.execute('SELECT ix FROM shot_checkpoints WHERE job=? AND spec=?',(job['id'],spec))}
+    to_insert=[(job['id'],job['lease'],ix) for ix,shot in enumerate(shots) if ix and shot.get('cut') is True and ix not in done_ix]
+    if to_insert:
+        c.executemany("INSERT INTO shot_tasks(job_id,epoch,ix,state) VALUES(?,?,?,'open')",to_insert)
 
 def busy(c, wid, t):
     return c.execute("""SELECT 1 FROM shot_tasks s JOIN jobs j ON j.id=s.job_id

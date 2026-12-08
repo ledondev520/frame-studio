@@ -170,6 +170,33 @@ class FlowPacer:
     def can_claim(self, slot_name):
         return self.slot_status(slot_name)['ready']
 
+    def next_ready_delay(self, slot_name):
+        """Exact remaining seconds until `slot_name` exits cooldown (0.0 if ready)."""
+        now = float(self._now())
+        with self._lock:
+            ent = self._entry(slot_name)
+            self._prune(ent, now)
+            used = len(ent['calls'])
+            waf_rem = max(0.0, ent['waf_until'] - now)
+            hour_rem = 0.0
+            if self.max_per_hour > 0 and used >= self.max_per_hour:
+                hour_rem = max(0.0, (ent['calls'][0] + HOUR_WINDOW_SEC) - now)
+            gap_rem = 0.0
+            if self.min_gap_sec > 0 and ent['last_done'] > 0:
+                gap_rem = max(0.0, (ent['last_done'] + self.min_gap_sec) - now)
+        return max(waf_rem, hour_rem, gap_rem)
+
+    def min_pool_cooldown(self, slots, slots_lock):
+        """Smallest positive cooldown seconds across signed-in slots, or None if none are cooling."""
+        with slots_lock:
+            names = [s.name for s in slots if s.signed_in]
+        rem = []
+        for name in names:
+            d = self.next_ready_delay(name)
+            if d > 0.0:
+                rem.append(d)
+        return min(rem) if rem else None
+
     def pool_state(self, slots, slots_lock):
         """Return (all_busy, all_cooling, cool_reason) across signed-in Flow slots."""
         with slots_lock:

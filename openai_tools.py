@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
+import http_pool
 import imgapi
 
 TTS_MODEL = os.environ.get('H3_OPENAI_TTS_MODEL', 'gpt-4o-mini-tts')
@@ -40,7 +41,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-OPENER = urllib.request.build_opener(_NoRedirect)
+OPENER = http_pool.PooledOpener()
 
 
 def _friendly_error(exc, prefix):

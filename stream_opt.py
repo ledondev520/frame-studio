@@ -4,8 +4,11 @@ Zero hard external dependencies: auto-uses `orjson` and `jiter` when installed, 
 """
 import base64, binascii, hashlib, hmac, json, math, os, re, threading, time, urllib.error, urllib.request, uuid
 from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
+
+import http_pool
 
 try: import orjson as _orjson
 except ImportError: _orjson = None
@@ -37,7 +40,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k): return None
 
 
-_DEFAULT_OPENER = urllib.request.build_opener(_NoRedirect).open
+_DEFAULT_OPENER = http_pool.open_request
 
 
 # ---- 1. TTFT-Adaptive Hedger (Sliding p90/p95 + 10-15% Token Bucket + 429/Timeout Circuit Breaker) ----
@@ -440,15 +443,31 @@ class SharedMediaBundle:
             if self._inline_json is None: self._inline_json = joined
             return self._inline_json
 
+    def has_large_media(self, min_bytes=None):
+        thresh = GeminiFileCache.DEFAULT_MIN_UPLOAD_BYTES if min_bytes is None else int(min_bytes)
+        for p, _ in self._specs:
+            try:
+                if p.stat().st_size >= thresh:
+                    return True
+            except OSError:
+                continue
+        return False
+
     def parts_json_for_key(self, api_key, base_url, *, file_cache=None, opener=None):
         if not self._specs: return b'', False
         fc = GEMINI_FILE_CACHE if file_cache is None else file_cache
         if api_key and base_url and fc.is_supported_base(base_url):
-            uris = []
-            for p, m in self._specs:
+            if len(self._specs) >= 2:
+                def _up(spec):
+                    p, m = spec
+                    return m, fc.get_or_upload(api_key, p, m, base_url, opener=opener)
+                with ThreadPoolExecutor(max_workers=min(4, len(self._specs))) as pool:
+                    results = list(pool.map(_up, self._specs))
+                uris = [(m, u) for m, u in results if u] if all(u for _, u in results) else None
+            else:
+                p, m = self._specs[0]
                 u = fc.get_or_upload(api_key, p, m, base_url, opener=opener)
-                if not u: uris = None; break
-                uris.append((m, u))
+                uris = [(m, u)] if u else None
             if uris:
                 if self._style == 'snake': fp = [{'file_data': {'mime_type': m, 'file_uri': u}} for m, u in uris]
                 elif self._style == 'interactions': fp = [{'type': 'image', 'mime_type': m, 'uri': u} for m, u in uris]

@@ -3,7 +3,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as Futur
 import hashlib, json, os, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
-import director, imgapi, media, refs as refs_mod, stream_opt, usage_ledger
+import director, http_pool, imgapi, media, refs as refs_mod, stream_opt, usage_ledger
 
 FAST_MODEL = 'gemini-3.8-flash'
 EXPAND_MODEL = 'gemini-3.8-flash'
@@ -53,9 +53,23 @@ def _next_rot(n):
     return off
 
 
+def _affinity_key_index(d, media_bundle, n_keys):
+    """Pin same-topic branches & ref-heavy runs to one sticky healthy key (maximizes FileCache & implicit prefix cache)."""
+    if n_keys <= 1:
+        return 0
+    has_branch = isinstance(d.get('parent_angle'), dict)
+    has_refs = bool(media_bundle)
+    if has_refs or has_branch:
+        brief = str(d.get('brief') or d.get('idea') or '').strip()[:500]
+        rids = ','.join(str(x).strip()[:32] for x in (d.get('refs') or [])[:4] if str(x).strip())
+        sig = f'{brief}|{rids}'.encode('utf-8')
+        return int.from_bytes(hashlib.sha256(sig).digest()[:4], 'big') % n_keys
+    return _next_rot(n_keys)
+
+
 def _call_fast_json(
     keys, body, preferred_model=FAST_MODEL, thinking_level='LOW', req_timeout=12, hedge=False,
-    *, media_bundle=None, system_text=None, shared_text_bytes=None, gen_cfg=None, hedger=None,
+    *, media_bundle=None, system_text=None, shared_text_bytes=None, gen_cfg=None, hedger=None, key_offset=None,
 ):
     """Run a quick non-streaming JSON call: 1 primary + TTFT-adaptive staggered backup hedge if slow."""
     t0 = time.monotonic()
@@ -63,7 +77,7 @@ def _call_fast_json(
     gkeys = imgapi.sticky_gemini_keys()
     vslots = imgapi.vertex_slots(keys, need_key=True) if keys else []
     if len(gkeys) >= 2:
-        off = _next_rot(len(gkeys))
+        off = (int(key_offset) % len(gkeys)) if key_offset is not None else _next_rot(len(gkeys))
         gkeys = gkeys[off:] + gkeys[:off]
 
     def _add_vertex(model_name):
@@ -114,7 +128,7 @@ def _call_fast_json(
                 url = f'{imgapi.GEMINI_BASE}/models/{model_name}:generateContent'
                 hdr = {'Content-Type': 'application/json', 'x-goog-api-key': gkey}
             req = stream_opt.request_with_body(url, _payload_for(prov, gkey), hdr)
-            with urllib.request.urlopen(req, timeout=req_timeout) as r:
+            with http_pool.urlopen(req, timeout=req_timeout) as r:
                 if resps_out is not None and resp_lock is not None:
                     with resp_lock:
                         if cancel_ev is not None and cancel_ev.is_set(): return None, None
@@ -186,7 +200,7 @@ def _aspect_instruction(req_aspect):
     return '未强制画幅，按产品与投放场景自主判定（手机单品/竖剧优先 9:16 竖屏，宽银幕叙事/空间纵深选 16:9 横屏），务必在 style_anchor 开头明确写清 9:16 或 16:9。'
 
 
-def fast_preview(d, keys, image_parts=None, *, media_bundle=None):
+def fast_preview(d, keys, image_parts=None, *, media_bundle=None, key_offset=None):
     """~2-3s TTFT-hedged Flash preview returning topic_title, diagnosis, and style_anchor without blocking Neon."""
     brief = str(d.get('brief') or d.get('idea') or '').strip()[:3000]
     parent = d.get('parent_angle') if isinstance(d.get('parent_angle'), dict) else None
@@ -223,11 +237,12 @@ def fast_preview(d, keys, image_parts=None, *, media_bundle=None):
         obj, usage = _call_fast_json(
             keys, None, preferred_model=FAST_MODEL, thinking_level='LOW', req_timeout=10, hedge=True,
             media_bundle=media_bundle, system_text=sys_prompt, shared_text_bytes=shared_text_b, gen_cfg=gcfg,
+            key_offset=key_offset,
         )
     else:
         parts = stream_opt.align_prefix_parts(image_parts or (), [json.dumps(ctx, ensure_ascii=False)])
         body = {'systemInstruction': {'parts': [{'text': sys_prompt}]}, 'contents': [{'role': 'user', 'parts': parts}], 'generationConfig': gcfg}
-        obj, usage = _call_fast_json(keys, body, preferred_model=FAST_MODEL, thinking_level='LOW', req_timeout=10, hedge=True)
+        obj, usage = _call_fast_json(keys, body, preferred_model=FAST_MODEL, thinking_level='LOW', req_timeout=10, hedge=True, key_offset=key_offset)
     if not obj: return None, None
     out = {
         'topic_title': str(obj.get('topic_title') or brief[:16] or ('New Topic' if lang == 'en' else '新创意主题')).strip()[:60],
@@ -540,7 +555,7 @@ def _stream_single_direction(
         meta = {}
         sent_label, last_meta = label, meta
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with http_pool.urlopen(req, timeout=60) as r:
                 if not register_resp(r): return None, _make_usage(label, meta, fallback_in=True)
                 raw = director._stream_sse(r, None, _on_thought, usage_out=meta, cancel_ev=cancel_ev, on_chunk=_on_chunk)
             if cancel_ev.is_set(): return None, _make_usage(label, meta, fallback_in=True)
@@ -662,6 +677,7 @@ def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, 
             })
             media_bundle = _load_media_bundle(d, data)
             shared_prefix = _build_shared_neon_prefix(d, lang)
+            aff_idx = _affinity_key_index(d, media_bundle, n_keys)
 
             state_lock, cancel_ev, done_3_ev = threading.Lock(), threading.Event(), threading.Event()
             open_resps, fast_ms_box, total_cost = [], [0], [0.0]
@@ -681,7 +697,7 @@ def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, 
             fast_fut = Future()
             def _run_fast_parallel():
                 try:
-                    fp, fu = fast_preview(d, keys, media_bundle=media_bundle)
+                    fp, fu = fast_preview(d, keys, media_bundle=media_bundle, key_offset=aff_idx)
                     if fu:
                         fast_ms_box[0] = fu.get('elapsed_ms', 0)
                         if db is not None:
@@ -765,8 +781,11 @@ def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, 
                         })
                 return should_prefetch
 
-            key_rot = _next_rot(n_keys)
-            keys_for = lambda i: gkeys[(key_rot + i) % n_keys:] + gkeys[:(key_rot + i) % n_keys]
+            def keys_for(i):
+                # Pin 3 primary tracks to the same healthy affinity key for FileCache + implicit prefix cache reuse;
+                # staggered hedges / replacements (i >= primary_n) fan out to distinct keys for tail-latency isolation.
+                off = aff_idx if i < primary_n else (aff_idx + 1 + (i - primary_n)) % n_keys
+                return gkeys[off:] + gkeys[:off]
             pool = ThreadPoolExecutor(max_workers=len(archetypes))
 
             def _submit_slot(idx):
@@ -829,9 +848,7 @@ def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, 
                 launched_n, hedged_n = primary_n + hedges_launched[0] + replacements_launched[0], hedges_launched[0]
 
             if len(winners) >= 2:
-                if not fast_fut.done():
-                    try: fast_fut.result(timeout=1.5)
-                    except Exception: pass
+                # Never block 'done' waiting for slow fast_preview once winners are ready.
                 enriched_dirs, prefilled = _merge_prefetched(win_ids, winners, pfuts_snap, wait_timeout=0)
                 with state_lock:
                     result = {'topic_title': meta['topic_title'], 'diagnosis': meta['diagnosis'], 'style_anchor': meta['style_anchor'], 'directions': enriched_dirs}

@@ -15,6 +15,8 @@ MODEL = 'gemini-omni-1.2-flash'
 VERTEX_NAME = 'Vertex AI · Omni 1.2 Flash'
 NAME = 'Gemini API · Omni 1.2 Flash'
 _UPLOAD_SEM = threading.BoundedSemaphore(max(1, int(os.environ.get('H3_VIDEO_UPLOAD_SLOTS', '4'))))
+_VIDEO_CONCURRENCY = max(1, int(os.environ.get('H3_FLOW_VIDEO_API_MAX', '8')))
+_GEN_SEM = threading.BoundedSemaphore(_VIDEO_CONCURRENCY)
 
 
 def available():
@@ -102,14 +104,32 @@ def _build_payload(bundle, prompt, seconds, aspect, resolution, has_frame, *, ap
 
 
 def _post_and_stream_mp4(url, headers, payload, out_p):
-    """Single-attempt streaming POST -> O(64 KiB) RAM base64-to-disk decode -> on-disk MP4 box check."""
+    """Single-attempt streaming POST -> upload-only semaphore -> full concurrency wait + O(64 KiB) MP4 decode."""
     tmp_p = out_p.with_name(f'.{out_p.name}.{uuid.uuid4().hex[:8]}.part')
+    upload_lock = threading.Lock()
+    upload_held = [False]
+
+    def _release_upload():
+        with upload_lock:
+            if upload_held[0]:
+                upload_held[0] = False
+                _UPLOAD_SEM.release()
+
     try:
-        with _UPLOAD_SEM:
-            with imgapi.open_post(url, headers, payload, attempts=1, timeout=300) as resp:
-                res = stream_opt.stream_extract_base64_to_file(
-                    resp, tmp_p, field_names=('data', 'bytesBase64Encoded'), prefer_mp4=True,
-                )
+        with _GEN_SEM:
+            _UPLOAD_SEM.acquire()
+            with upload_lock:
+                upload_held[0] = True
+            try:
+                with imgapi.open_post(
+                    url, headers, payload, attempts=1, timeout=300, on_request_sent=_release_upload,
+                ) as resp:
+                    _release_upload()
+                    res = stream_opt.stream_extract_base64_to_file(
+                        resp, tmp_p, field_names=('data', 'bytesBase64Encoded'), prefer_mp4=True,
+                    )
+            finally:
+                _release_upload()
         if res.extracted and _has_completed_video_part(res.meta) and _validate_mp4_on_disk(tmp_p):
             os.replace(tmp_p, out_p)
             return True, res.meta
@@ -121,8 +141,9 @@ def _post_and_stream_mp4(url, headers, payload, out_p):
 
 
 def render(prompt, seconds, aspect, resolution, frame, references, out):
-    vslots = imgapi.vertex_video_slots() if imgapi.has_vertex_video() else []
-    keys = imgapi.rotated_gemini_keys()
+    raw_vslots = imgapi.vertex_video_slots() if imgapi.has_vertex_video() else []
+    vslots = imgapi.ordered_vertex_slots(raw_vslots, scope='video')
+    keys = imgapi.healthy_rotated_gemini_keys()
     if not vslots and not keys:
         raise imgapi.Unavailable('未配置 Vertex / Gemini 视频 API')
     if len(references) > 6:
@@ -157,6 +178,8 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
             vertex_fb = _fail_msg(f'Vertex AI ({vlabel}) 失败', vresp)
             print('videoapi vertex fallback:', vertex_fb, flush=True)
         except imgapi.Failed as exc:
+            if exc.code in (401, 403, 429):
+                imgapi.cool_vertex_slot('video', vlabel, proj, 120 if exc.code in (401, 403) else 60)
             # Fall back to next Vertex slot / Gemini Developer API only when rejected pre-charge (or token mint failed before POST).
             if not (has_more and (not submitted or exc.code in (400, 401, 403, 404, 429, 500, 502, 503))):
                 raise
@@ -180,6 +203,8 @@ def render(prompt, seconds, aspect, resolution, frame, references, out):
             used_label = label
             break
         except imgapi.Failed as exc:
+            if len(keys) > 1 and exc.code in (401, 403, 429):
+                imgapi.cool_gemini_key(label, 300 if exc.code in (401, 403) else 60)
             # Rotate to the next project key only on confirmed pre-charge auth/quota rejection.
             if idx + 1 < len(keys) and exc.code in (401, 403, 429):
                 continue

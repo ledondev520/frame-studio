@@ -16,6 +16,9 @@ class FlowSlot:
         self.name, self.home = name, home
         self.signed_in, self.busy, self.claiming = False, False, False
         self.credits, self.msg, self.renewed = None, '', float('-inf')
+        self._credits_inflight = False
+        self._credits_next_due = None
+        self._credits_thread = None
 
 
 def discover_slots(profile, home, profiles_env=''):
@@ -153,25 +156,23 @@ def run_slot_tick(slot, slots, slots_lock, *, stopping, next_auth, next_credits,
                   auth_every, signed_out_every, credits_every, credits_retry,
                   check_auth_fn, check_credits_fn, claim_fn, work_fn, sync_slots_fn,
                   can_claim_fn=None, monotonic=time.monotonic):
-    """Execute one locked tick for a FlowSlot loop without racing borrowed profile users."""
+    """Execute one locked tick for a FlowSlot loop without blocking busy state on credit refresh."""
     with slots_lock:
         if slot.busy:
             return False, next_auth, next_credits
         slot.busy = True
+        retry_due = getattr(slot, '_credits_next_due', None)
+        if retry_due is not None:
+            next_credits = min(next_credits, retry_due)
+            slot._credits_next_due = None
     did_work = False
+    need_credits = False
     try:
         if monotonic() >= next_auth:
             res = check_auth_fn(slot.name, slot.home, update_db=False, slot=slot)
             if res is not None:
                 sync_slots_fn(slots)
             next_auth = monotonic() + (auth_every if slot.signed_in else signed_out_every)
-        if not stopping.is_set() and slot.signed_in and monotonic() >= next_credits:
-            got = check_credits_fn(slot.name, slot.home, update_db=False)
-            if got is not None:
-                with slots_lock:
-                    slot.credits = got
-                sync_slots_fn(slots)
-            next_credits = monotonic() + (credits_every if got is not None else credits_retry)
         if not stopping.is_set() and slot.signed_in:
             ready = can_claim_fn is None or can_claim_fn(slot)
             prev_cool = getattr(slot, '_cooling', False)
@@ -199,10 +200,47 @@ def run_slot_tick(slot, slots, slots_lock, *, stopping, next_auth, next_credits,
                         sync_slots_fn(slots)
                     if slot.signed_in and job['precision'] != 'image-bf16':
                         next_credits = 0.0
+        if not stopping.is_set() and slot.signed_in and monotonic() >= next_credits:
+            need_credits = True
     finally:
         with slots_lock:
             slot.busy = False
             slot.claiming = False
+
+    # Refresh credits strictly outside slot.busy=True so slow `gflow credits user` (3-30s)
+    # never stalls Flow claiming or tricks PACER.pool_state into overflowing auto jobs to paid APIs.
+    if need_credits and not stopping.is_set():
+        launch = False
+        with slots_lock:
+            if not getattr(slot, '_credits_inflight', False):
+                slot._credits_inflight = True
+                launch = True
+        if launch:
+            next_credits = monotonic() + credits_every
+
+            def _refresh_credits():
+                try:
+                    if stopping.is_set():
+                        return
+                    got = check_credits_fn(slot.name, slot.home, update_db=False)
+                    if got is not None:
+                        with slots_lock:
+                            slot.credits = got
+                            slot._credits_next_due = None
+                        sync_slots_fn(slots)
+                    else:
+                        with slots_lock:
+                            slot._credits_next_due = monotonic() + credits_retry
+                except Exception:
+                    with slots_lock:
+                        slot._credits_next_due = monotonic() + credits_retry
+                finally:
+                    with slots_lock:
+                        slot._credits_inflight = False
+
+            t = threading.Thread(target=_refresh_credits, name=f'flow-credits-{slot.name}', daemon=True)
+            slot._credits_thread = t
+            t.start()
     return did_work, next_auth, next_credits
 
 

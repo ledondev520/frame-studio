@@ -5,6 +5,8 @@ or Vertex pool), runs asynchronously after job completion with zero blocking on 
 enforces a daily USD guardrail, and records exact token usage in usage_ledger.
 """
 import base64
+import hashlib
+import io
 import json
 import os
 import subprocess
@@ -13,20 +15,38 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from pathlib import Path
 
+import http_pool
 import imgapi
 import media
 import usage_ledger
+
+try:
+    from PIL import Image as _PILImage
+except ImportError:
+    _PILImage = None
 
 MODEL = os.environ.get('H3_DECISION_QA_MODEL', 'gemini-decision-1')
 DECISIONS_BASE = os.environ.get('H3_DECISIONS_BASE', 'https://generativelanguage.googleapis.com/v1beta')
 DEFAULT_DAILY_CAP_USD = 0.50
 TIMEOUT = 25
+_LOW_RES_MAX_DIM = 768
+_LOW_RES_BYTES_THRESH = 262144
+_PREFLIGHT_CACHE_TTL = 1800
+_PREFLIGHT_CACHE_MAX = 256
 
 _SEM = threading.Semaphore(2)
 _LOCK = threading.Lock()
 _INFLIGHT = set()
+_PF_CACHE = OrderedDict()
+_PF_LOCK = threading.Lock()
+
+
+def clear_preflight_cache():
+    with _PF_LOCK:
+        _PF_CACHE.clear()
 
 DEFECT_KEYS = (
     'anatomy_or_subject_distortion',
@@ -139,15 +159,54 @@ def _daily_spent_usd(c):
     return float(row[0] or 0.0) if row else 0.0
 
 
+def _downscale_for_low_res(raw):
+    """Shrink large PNG/JPEG bytes in memory to <=768px JPEG for resolution='low' QA."""
+    if _PILImage is None or len(raw) <= _LOW_RES_BYTES_THRESH:
+        return None, None
+    try:
+        with _PILImage.open(io.BytesIO(raw)) as im:
+            im.load()
+            if im.mode not in ('RGB', 'L'):
+                im = im.convert('RGB')
+            im.thumbnail((_LOW_RES_MAX_DIM, _LOW_RES_MAX_DIM), _PILImage.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, format='JPEG', quality=82, optimize=True)
+            out = buf.getvalue()
+            if out and len(out) < len(raw):
+                return out, 'image/jpeg'
+    except Exception:
+        pass
+    return None, None
+
+
 def _read_media_block(data_dir, row, resolution='low'):
     """Return (image_block_dict, media_kind) or (None, reason)."""
     is_image = media.image_job(row)
     if is_image:
+        if resolution == 'low' and row['media_sha']:
+            for sz, fmt in (('lg', 'jpg'), ('lg', 'webp'), ('sm', 'jpg'), ('sm', 'webp')):
+                try:
+                    tp = media.thumb_path(data_dir, row, size=sz, fmt=fmt)
+                    if tp and tp.is_file() and tp.stat().st_size > 512:
+                        raw = tp.read_bytes()
+                        mime = 'image/webp' if fmt == 'webp' else 'image/jpeg'
+                        return {
+                            'type': 'image',
+                            'data': base64.b64encode(raw).decode('ascii'),
+                            'mime_type': mime,
+                            'resolution': resolution,
+                        }, 'image'
+                except Exception:
+                    pass
         p = media.path(data_dir, row['id'], image=True)
         if not p.is_file():
             return None, 'media_missing'
         raw = p.read_bytes()
         mime = 'image/jpeg' if raw[:3] == b'\xff\xd8\xff' else ('image/webp' if raw[:4] == b'RIFF' else 'image/png')
+        if resolution == 'low':
+            small, sm_mime = _downscale_for_low_res(raw)
+            if small is not None:
+                raw, mime = small, sm_mime
         return {
             'type': 'image',
             'data': base64.b64encode(raw).decode('ascii'),
@@ -222,7 +281,7 @@ def _compute_verdict(answers):
 
 
 def _call_decisions_raw(input_data, questions, timeout=TIMEOUT):
-    keys = imgapi.rotated_gemini_keys()
+    keys = imgapi.healthy_rotated_gemini_keys()
     if not keys:
         raise imgapi.Unavailable('No Gemini AI Studio key configured for decision QA')
     url = DECISIONS_BASE.rstrip('/') + '/decisions'
@@ -233,7 +292,8 @@ def _call_decisions_raw(input_data, questions, timeout=TIMEOUT):
     }
     body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     last_err = ''
-    for label, key in keys:
+    for idx, (label, key) in enumerate(keys):
+        has_next = idx + 1 < len(keys)
         req = urllib.request.Request(
             url,
             data=body,
@@ -242,17 +302,22 @@ def _call_decisions_raw(input_data, questions, timeout=TIMEOUT):
         )
         t0 = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with http_pool.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
             return data, label, int((time.monotonic() - t0) * 1000)
         except urllib.error.HTTPError as e:
             err_txt = imgapi.scrub(e.read().decode('utf-8', errors='replace'))
             last_err = f'HTTP {e.code}: {err_txt[:240]}'
-            if e.code in (429, 500, 502, 503, 504):
-                continue
+            if e.code in (401, 403, 429, 500, 502, 503, 504):
+                if len(keys) > 1:
+                    imgapi.cool_gemini_key(label, 300 if e.code in (401, 403) else (60 if e.code == 429 else 20))
+                if has_next or e.code in (429, 500, 502, 503, 504):
+                    continue
             raise imgapi.Failed(last_err, code=e.code)
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             last_err = imgapi.scrub(str(e))
+            if len(keys) > 1:
+                imgapi.cool_gemini_key(label, 20)
             continue
     raise imgapi.Failed(last_err or 'Gemini Decisions QA failed')
 
@@ -299,16 +364,39 @@ def check_prompt_preflight(
     client_ip=None,
     timeout=15,
 ):
-    """Fast pre-submit prompt safety & text-leak preflight via Gemini Decisions (fail-open)."""
+    """Fast pre-submit prompt safety & text-leak preflight via Gemini Decisions (fail-open + cache)."""
     if os.environ.get('H3_DISABLE_DECISION_QA', '0') == '1':
         return {'ok': True, 'skipped': 'disabled'}
     if not imgapi.gemini_keys():
         return {'ok': True, 'skipped': 'no_key'}
+    clean_prompt = str(prompt_text or '').strip()[:2000]
+    ck = 'pf:' + hashlib.sha256(
+        f'{MODEL}|{kind}|{int(bool(has_refs))}|{clean_prompt}'.encode('utf-8')
+    ).hexdigest()[:32]
+    now_m = time.monotonic()
+    with _PF_LOCK:
+        hit = _PF_CACHE.get(ck)
+        if hit is not None:
+            if hit[0] > now_m:
+                _PF_CACHE.move_to_end(ck)
+                return {'ok': True, 'cached': True, 'preflight': {**hit[1], 'cost_usd': 0.0, 'elapsed_ms': 0}}
+            _PF_CACHE.pop(ck, None)
     with ro_db_fn() as c:
+        try:
+            db_hit = usage_ledger.cache_peek(c, ck)
+        except Exception:
+            db_hit = None
+        if db_hit is not None and isinstance(db_hit[0], dict):
+            cached_pf = dict(db_hit[0])
+            with _PF_LOCK:
+                _PF_CACHE[ck] = (now_m + _PREFLIGHT_CACHE_TTL, cached_pf)
+                if len(_PF_CACHE) > _PREFLIGHT_CACHE_MAX:
+                    _PF_CACHE.popitem(last=False)
+            return {'ok': True, 'cached': True, 'preflight': {**cached_pf, 'cost_usd': 0.0, 'elapsed_ms': 0}}
         cap = _daily_cap_usd()
         if cap > 0 and _daily_spent_usd(c) >= cap:
             return {'ok': True, 'skipped': 'daily_cap_reached'}
-    text = f"Target media: {kind} (has_refs={bool(has_refs)})\nPrompt:\n{str(prompt_text or '').strip()[:2000]}\n"
+    text = f"Target media: {kind} (has_refs={bool(has_refs)})\nPrompt:\n{clean_prompt}\n"
     resp, key_label, elapsed_ms = _call_decisions_raw(text, PREFLIGHT_QUESTIONS, timeout=timeout)
     answers = resp.get('answers') or {}
     usage = resp.get('usage') or {}
@@ -324,6 +412,11 @@ def check_prompt_preflight(
         'cost_usd': cost_usd,
         'elapsed_ms': elapsed_ms,
     }
+    with _PF_LOCK:
+        _PF_CACHE[ck] = (time.monotonic() + _PREFLIGHT_CACHE_TTL, dict(pf_obj))
+        _PF_CACHE.move_to_end(ck)
+        if len(_PF_CACHE) > _PREFLIGHT_CACHE_MAX:
+            _PF_CACHE.popitem(last=False)
     with db_fn() as c:
         usage_ledger.record(
             c,
@@ -337,6 +430,10 @@ def check_prompt_preflight(
             output_tokens=0,
             elapsed_ms=elapsed_ms,
         )
+        try:
+            usage_ledger.cache_put(c, ck, 'prompt_preflight', pf_obj, est_saved_usd=cost_usd, ttl=_PREFLIGHT_CACHE_TTL)
+        except Exception:
+            pass
     return {'ok': True, 'preflight': pf_obj}
 
 

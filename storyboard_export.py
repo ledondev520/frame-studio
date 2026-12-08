@@ -3,6 +3,7 @@
 Pure Python stdlib implementation following the OpenTimelineIO (Apache-2.0) JSON schema
 so multi-shot storyboards import cleanly into DaVinci Resolve, Premiere Pro, and Final Cut Pro.
 """
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import shutil
@@ -282,7 +283,11 @@ def stitch_smooth_audio(clips, dest):
 
     if not shutil.which('ffmpeg'):
         return media_mod.stitch_lossless(clips, dest, crossfade=False)
-    sigs = [media_mod._stream_sig(p) for p in clips]
+    if len(clips) >= 2:
+        with ThreadPoolExecutor(max_workers=min(6, len(clips))) as pool:
+            sigs = list(pool.map(media_mod._stream_sig, clips))
+    else:
+        sigs = [media_mod._stream_sig(p) for p in clips]
     same_v = len(clips) >= 2 and all(s['v'] == sigs[0]['v'] for s in sigs[1:]) and sigs[0]['w'] > 0
     if not same_v:
         return _stitch_fallback_with_sigs(clips, dest, sigs, media_mod)
