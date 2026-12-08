@@ -103,11 +103,26 @@ class PublicColab:
         return self.req('DELETE','v1beta/'+name,params={'allowMissing':'true'})
 
 class RuntimeFiles:
-    def __init__(self,state):
+    def __init__(self,state,session=None):
         self.url=state.url.rstrip('/')
         self.headers={'X-Colab-Runtime-Proxy-Token':state.token}
+        self._session=session
+        self._owns_session=session is None
+    def _sess(self):
+        if self._session is None:
+            self._session=requests.Session()
+        return self._session
+    def close(self):
+        if self._owns_session and self._session is not None:
+            try:self._session.close()
+            except Exception:pass
+            self._session=None
+    def get(self,path,timeout=(5,15)):
+        getter=requests.get if getattr(requests.get,'__module__','')!='requests.api' else self._sess().get
+        return getter(self.url+path,headers=self.headers,timeout=timeout)
     def upload(self,local,name):
         remote='content/'+name
         body={'type':'file','format':'base64','content':base64.b64encode(Path(local).read_bytes()).decode()}
-        r=requests.put(self.url+'/api/contents/'+quote(remote,safe='/'),headers=self.headers,json=body,timeout=(10,45),allow_redirects=False)
+        put=requests.put if getattr(requests.put,'__module__','')!='requests.api' else self._sess().put
+        r=put(self.url+'/api/contents/'+quote(remote,safe='/'),headers=self.headers,json=body,timeout=(10,45),allow_redirects=False)
         r.raise_for_status()

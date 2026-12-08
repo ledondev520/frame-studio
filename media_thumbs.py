@@ -1,4 +1,4 @@
-"""Single-decode thumbnail generation, O(1) indexed preview/thumb workers, and GCS-eviction guards."""
+"""Single-decode thumbnail generation, fast/slow preview separation, and GCS-eviction guards."""
 import os
 import shutil
 import subprocess
@@ -182,6 +182,19 @@ def _save_ffmpeg_batch(media_mod, source, targets):
             tmp.unlink(missing_ok=True)
 
 
+def _select_video_thumb_source(media_mod, data, r, sizes):
+    """Prefer already-transcoded 360p preview for sm video thumbs to avoid re-decoding 1080p/4K originals."""
+    if tuple(sizes) == ('sm',):
+        pv = media_mod.preview_path(data, r)
+        if pv.is_file():
+            return pv
+    src = media_mod.path(data, r['id'], False)
+    if src.is_file():
+        return src
+    pv = media_mod.preview_path(data, r)
+    return pv if pv.is_file() else src
+
+
 def make_thumb(media_mod, data, r, size='sm', fmt='jpg'):
     sz = 'lg' if size == 'lg' else 'sm'
     edge = 1080 if sz == 'lg' else 560
@@ -189,15 +202,14 @@ def make_thumb(media_mod, data, r, size='sm', fmt='jpg'):
     if fmt_norm == 'avif' and not thumb_avif_enabled():
         return None
     is_img = media_mod.image_job(r)
-    source = media_mod.path(data, r['id'], is_img)
+    if is_img:
+        source = media_mod.path(data, r['id'], True)
+    else:
+        source = _select_video_thumb_source(media_mod, data, r, (sz,))
     if fmt_norm != 'jpg' and not source.is_file():
         jpg_fb = media_mod.thumb_path(data, r, sz, 'jpg')
         if jpg_fb.is_file():
             source = jpg_fb
-    if not is_img and not source.is_file():
-        pv = media_mod.preview_path(data, r)
-        if pv.is_file():
-            source = pv
     dest = media_mod.thumb_path(data, r, sz, fmt_norm)
     if dest.is_file():
         return dest
@@ -218,7 +230,7 @@ def make_thumb(media_mod, data, r, size='sm', fmt='jpg'):
         return tmp.is_file() and tmp.stat().st_size > 0
 
     try:
-        return media_mod._MEDIA_SF.do(f'thumb:{dest.name}', dest, _produce, lock_dir=dest.parent, mode=0o640)
+        return media_mod._MEDIA_SF.do(f'thumb:{dest.name}', dest, _produce, lock_dir=media_mod._locks_dir(data), mode=0o640)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
@@ -227,11 +239,7 @@ def make_thumbs_batch(media_mod, data, r, sizes=('sm', 'lg'), include_avif=None)
     """Single-decode batch generator for JPEG + WebP (and optional AVIF when H3_THUMB_AVIF=1)."""
     want_avif = thumb_avif_enabled() if include_avif is None else bool(include_avif)
     is_img = media_mod.image_job(r)
-    source = media_mod.path(data, r['id'], is_img)
-    if not is_img and not source.is_file():
-        pv = media_mod.preview_path(data, r)
-        if pv.is_file():
-            source = pv
+    source = media_mod.path(data, r['id'], True) if is_img else _select_video_thumb_source(media_mod, data, r, sizes)
     if not source.is_file():
         return False
 
@@ -269,6 +277,54 @@ def make_thumbs_batch(media_mod, data, r, sizes=('sm', 'lg'), include_avif=None)
     return written > 0
 
 
+def make_strip(media_mod, data, r):
+    if media_mod.image_job(r):
+        return None
+    dest = media_mod.strip_path(data, r)
+    if dest.is_file():
+        return dest
+    pv = media_mod.preview_path(data, r)
+    source = pv if pv.is_file() else media_mod.path(data, r['id'], False)
+    if not source.is_file():
+        return None
+
+    def _produce(tmp):
+        try:
+            dur = float((media_mod._probe(source, 'format=duration', 'v:0') or ['0'])[0])
+        except Exception:
+            dur = 0.0
+        if dur <= 0:
+            dur = float((r['seconds'] if 'seconds' in r.keys() and r['seconds'] else 5))
+        if dur >= 12.0:
+            vf_kf = "scale=224:126:force_original_aspect_ratio=decrease,pad=224:126:(ow-iw)/2:(oh-ih)/2:color=0x0d110d,tile=3x2"
+            try:
+                with media_mod.FFMPEG_SLOTS:
+                    media_mod.subprocess.run(
+                        ['nice', '-n', '10', 'ffmpeg', '-nostdin', '-v', 'error', '-y',
+                         '-skip_frame', 'nokey', '-i', str(source),
+                         '-frames:v', '1', '-vf', vf_kf, '-q:v', '8', '-f', 'image2', '-vcodec', 'mjpeg', str(tmp)],
+                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20,
+                    )
+                if tmp.is_file() and tmp.stat().st_size > 1000:
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                pass
+            tmp.unlink(missing_ok=True)
+        vf = f"fps={6.0 / max(dur * 0.96, 0.5):.4f},scale=224:126:force_original_aspect_ratio=decrease,pad=224:126:(ow-iw)/2:(oh-ih)/2:color=0x0d110d,tile=3x2"
+        with media_mod.FFMPEG_SLOTS:
+            media_mod.subprocess.run(
+                ['nice', '-n', '10', 'ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(source),
+                 '-frames:v', '1', '-vf', vf, '-q:v', '8', '-f', 'image2', '-vcodec', 'mjpeg', str(tmp)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30,
+            )
+        return tmp.is_file() and tmp.stat().st_size > 0
+
+    try:
+        return media_mod._MEDIA_SF.do(f'strip:{dest.name}', dest, _produce, lock_dir=media_mod._locks_dir(data), mode=0o640)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def make_preview(media_mod, data, r, db=None):
     source = media_mod.path(data, r['id'])
     dest = media_mod.preview_path(data, r)
@@ -280,20 +336,52 @@ def make_preview(media_mod, data, r, db=None):
             db_runtime.mark_jobs_media_done(db, preview_ids=[r['id']], thumbs_ids=[r['id']])
             return False
     tmp = None
+    thumb_tmps = []
     try:
         if shutil.disk_usage(data).free < 3 * 1024**3 + source.stat().st_size:
             raise OSError('Preview storage low')
         with tempfile.NamedTemporaryFile(dir=dest.parent, suffix='.part', delete=False) as f:
             tmp = Path(f.name)
+        scale_pv = (
+            "scale=w='if(gte(iw,ih),min(iw,640),min(iw,360))':h='if(gte(iw,ih),min(ih,360),min(ih,640))'"
+            ":force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
+        )
+        sm_targets = [
+            (fmt, media_mod.thumb_path(data, r, 'sm', fmt))
+            for fmt in ('jpg', 'webp')
+            if not media_mod.thumb_path(data, r, 'sm', fmt).is_file()
+        ]
+        pid, tid = os.getpid(), threading.get_ident()
+        pv_enc = [
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '31', '-maxrate', '380k', '-bufsize', '760k',
+            '-threads', '2', '-pix_fmt', 'yuv420p', '-force_key_frames', 'expr:gte(t,n_forced*2)',
+            '-c:a', 'aac', '-b:a', '48k', '-movflags', '+faststart', '-f', 'mp4', str(tmp),
+        ]
+        if sm_targets:
+            sm_scale = "scale='max(2,min(iw,560))':'max(2,min(ih,560))':force_original_aspect_ratio=decrease:force_divisible_by=2"
+            if len(sm_targets) == 1:
+                fg = f'[0:v]{scale_pv},split=2[vp][vt];[vt]{sm_scale}[t0]'
+                t_maps = [('[t0]', sm_targets[0][0], sm_targets[0][1])]
+            else:
+                outs = ''.join(f'[t{i}]' for i in range(len(sm_targets)))
+                fg = f'[0:v]{scale_pv},split=2[vp][vt];[vt]{sm_scale},split={len(sm_targets)}{outs}'
+                t_maps = [(f'[t{i}]', fmt, dst) for i, (fmt, dst) in enumerate(sm_targets)]
+            cmd = [
+                'nice', '-n', '10', 'ffmpeg', '-nostdin', '-v', 'error', '-y', '-threads', '2', '-i', str(source),
+                '-filter_threads', '2', '-filter_complex', fg,
+                '-map', '[vp]', '-map', '0:a:0?', '-map_metadata', '-1', *pv_enc,
+            ]
+            for lbl, fmt, dst in t_maps:
+                ttmp = dst.parent / f'.{dst.name}.tmp.{pid}.{tid}'
+                thumb_tmps.append((ttmp, dst))
+                cmd += ['-map', lbl, '-frames:v', '1', *_codec_args('sm', fmt), str(ttmp)]
+        else:
+            cmd = [
+                'nice', '-n', '10', 'ffmpeg', '-nostdin', '-v', 'error', '-y', '-threads', '2', '-i', str(source),
+                '-map', '0:v:0', '-map', '0:a:0?', '-map_metadata', '-1', '-filter_threads', '2', '-vf', scale_pv, *pv_enc,
+            ]
         with media_mod.FFMPEG_SLOTS:
-            media_mod.subprocess.run([
-                'nice', '-n', '10', 'ffmpeg', '-nostdin', '-v', 'error', '-y', '-threads', '4', '-i', str(source),
-                '-map', '0:v:0', '-map', '0:a:0?', '-map_metadata', '-1', '-filter_threads', '2', '-vf',
-                "scale=w='if(gte(iw,ih),min(iw,640),min(iw,360))':h='if(gte(iw,ih),min(ih,360),min(ih,640))':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
-                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '31', '-maxrate', '380k', '-bufsize', '760k',
-                '-threads', '4', '-pix_fmt', 'yuv420p', '-force_key_frames', 'expr:gte(t,n_forced*2)',
-                '-c:a', 'aac', '-b:a', '48k', '-movflags', '+faststart', '-f', 'mp4', str(tmp),
-            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900)
+            media_mod.subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900)
         with tmp.open('rb') as f:
             if not media_mod.video_file(f, tmp.stat().st_size):
                 raise ValueError('Invalid preview')
@@ -303,6 +391,10 @@ def make_preview(media_mod, data, r, db=None):
             os.fsync(f.fileno())
         os.replace(tmp, dest)
         media_mod._chmod_group(dest)
+        for ttmp, dst in thumb_tmps:
+            if ttmp.is_file() and ttmp.stat().st_size > 0:
+                media_mod._chmod_group(ttmp)
+                os.replace(ttmp, dst)
         dest.with_suffix('.failed').unlink(missing_ok=True)
         make_thumbs_batch(media_mod, data, r, sizes=('sm',))
         media_mod.make_strip(data, r)
@@ -324,6 +416,8 @@ def make_preview(media_mod, data, r, db=None):
     finally:
         if tmp:
             tmp.unlink(missing_ok=True)
+        for ttmp, _ in thumb_tmps:
+            ttmp.unlink(missing_ok=True)
 
 
 def _video_thumbs_complete(media_mod, data, r):
@@ -471,8 +565,8 @@ def _backfill_deleted_local_strip(media_mod, data, db):
     return False
 
 
-def run_preview_once(media_mod, data, db):
-    """O(1) indexed preview + thumbnail worker step."""
+def run_previews_only_once(media_mod, data, db):
+    """Process only pending video 360p previews (plus single-pass sm thumbs) without scanning thumb backfill."""
     cursor = None
     for _ in range(16):
         rows = db_runtime.fetch_pending_previews(data, db, limit=32, cursor=cursor)
@@ -512,6 +606,13 @@ def run_preview_once(media_mod, data, db):
         db_runtime.mark_jobs_media_done(db, preview_ids=p_done, thumbs_ids=t_done)
         if len(rows) < 32:
             break
+    return False
+
+
+def run_preview_once(media_mod, data, db):
+    """O(1) indexed preview + thumbnail worker step."""
+    if run_previews_only_once(media_mod, data, db):
+        return True
     if run_thumbs_once(media_mod, data, db):
         return True
     return _backfill_deleted_local_strip(media_mod, data, db)

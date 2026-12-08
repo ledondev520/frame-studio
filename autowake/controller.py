@@ -1,6 +1,7 @@
 """Bounded provisioning slots. Queue consumers never wait on these API calls."""
 import requests
-import contextlib,fcntl,hashlib,json,os,re,secrets,sqlite3,subprocess,sys,tempfile,time,uuid
+import contextlib,fcntl,hashlib,json,os,re,secrets,sqlite3,subprocess,sys,tempfile,threading,time,uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.credentials import Credentials
@@ -51,9 +52,20 @@ def database():
     return db_runtime.rw_db(DB,timeout=15.0)
 def ro_database():
     return db_runtime.ro_db(DB,timeout=5.0)
+_CREDS_LOCK=threading.Lock()
+_CREDS_CACHE={'key':None,'session':None}
+WAKE_NAME='autowake'
 def creds():
-    s=AuthorizedSession(Credentials.from_authorized_user_file(str(TOKEN)))
-    s.headers['X-Goog-User-Project']=PROJECT;return s
+    p=str(TOKEN)
+    try:st=os.stat(p);key=(p,st.st_mtime_ns,st.st_size)
+    except OSError:key=(p,0,0)
+    with _CREDS_LOCK:
+        if _CREDS_CACHE['key']==key and _CREDS_CACHE['session'] is not None:
+            return _CREDS_CACHE['session']
+        s=AuthorizedSession(Credentials.from_authorized_user_file(p))
+        s.headers['X-Goog-User-Project']=PROJECT
+        _CREDS_CACHE['key']=key;_CREDS_CACHE['session']=s
+        return s
 FOLDER_NAME='映室 H3 自动成片'
 def _folder_alive(auth,fid):
     if not fid or not re.fullmatch(r'[\w-]{10,160}',str(fid)):return False
@@ -138,11 +150,20 @@ class Slot:
         if not self.identity.exists():save(self.identity,{'worker_id':self.device,'worker_key':secrets.token_urlsafe(32)})
         ident=json.loads(self.identity.read_text());v=hashlib.sha256(ident['worker_key'].encode()).hexdigest()
         with database() as c:c.execute('insert or ignore into pairs(verifier,device,gpu,code,expiry,approved) values(?,?,?,NULL,0,1)',(v,self.device,s.accelerator))
-        fc=RuntimeFiles(s);fc.upload(str(self.identity),'h3managedidentity.json')
-        fc.upload(str(DIR/'preparation_client.py'),'h3_preparation.py')
-        fc.upload(str(DIR/('cold-bf16.py' if self.cache['mode']=='bf16' else 'cold-worker.py')),'h3managedworker.py')
-        response=requests.get(fc.url+'/api/kernels',headers=fc.headers,timeout=(5,15));response.raise_for_status()
-        kernels=response.json()
+        fc=RuntimeFiles(s)
+        try:
+            uploads=[
+                (str(self.identity),'h3managedidentity.json'),
+                (str(DIR/'preparation_client.py'),'h3_preparation.py'),
+                (str(DIR/('cold-bf16.py' if self.cache['mode']=='bf16' else 'cold-worker.py')),'h3managedworker.py'),
+            ]
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futs=[pool.submit(fc.upload,local,remote) for local,remote in uploads]
+                for f in futs:f.result()
+            response=fc.get('/api/kernels',timeout=(5,15));response.raise_for_status()
+            kernels=response.json()
+        finally:
+            fc.close()
         if any(k.get('execution_state')=='busy' for k in kernels):self.attach(s,kernels);return
         with database() as c:preparation.accept(c,self.device,self.cache['mode'],dict(stage='environment',bytes_done=0,bytes_total=0,files_done=0,files_total=0,reused_bytes=0),int(time.time()),lambda *a:None)
         # Keep provisioning responsive while the actual worker occupies its kernel.
@@ -310,28 +331,58 @@ class Slot:
                 a['launched']=time.time()-105;self.persist();raise
         if unsent:
             s=self.register(machine)
-            for job in unsent:
-                if not re.fullmatch('[0-9a-f]{32}',job):continue
-                payload=ticket(auth,job,self)
-                with tempfile.NamedTemporaryFile('w',dir=PRIVATE) as f:
-                    json.dump(payload,f);f.flush();RuntimeFiles(s).upload(f.name,'h3upload-'+job+'.json')
-                a['sent']=(a.get('sent',[])+[job])[-80:];self.persist()
-def loop(i):
+            fc=RuntimeFiles(s)
+            try:
+                for job in unsent:
+                    if not re.fullmatch('[0-9a-f]{32}',job):continue
+                    payload=ticket(auth,job,self)
+                    with tempfile.NamedTemporaryFile('w',dir=PRIVATE) as f:
+                        json.dump(payload,f);f.flush();fc.upload(f.name,'h3upload-'+job+'.json')
+                    a['sent']=(a.get('sent',[])+[job])[-80:];self.persist()
+            finally:
+                fc.close()
+def start_wake_relay(wake_path,wake_events,stop_evt,poll_sec=1.0):
+    ready=threading.Event()
+    def _run():
+        try:
+            with db_runtime.WakeChannel(wake_path) as ch:
+                ready.set()
+                while not stop_evt.is_set():
+                    if ch.wait(timeout=poll_sec):
+                        for ev in wake_events:
+                            ev.set()
+        except Exception:
+            ready.set()
+    t=threading.Thread(target=_run,name='autowake-uds',daemon=True)
+    t.start();ready.wait(timeout=2.0)
+    return t
+def loop(i,wake_evt=None,poll_sec=4.0):
     slot=Slot(i)
     while True:
         try:slot.step()
         except Exception as e:print(slot.name,type(e).__name__,flush=True)
-        time.sleep(4)
+        if wake_evt is not None:
+            if wake_evt.wait(timeout=poll_sec):
+                wake_evt.clear()
+        else:
+            time.sleep(poll_sec)
 def main():
     import multiprocessing
     os.umask(0o077);lock=open(PRIVATE/'pool.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     with database() as c:setup(c)
     db_runtime.close_thread_connections()
-    procs=[multiprocessing.Process(target=loop,args=(i,)) for i in range(fleet.MAX_CARDS)]
+    wake_events=[multiprocessing.Event() for _ in range(fleet.MAX_CARDS)]
+    stop_evt=threading.Event()
+    wake_path=db_runtime.wake_socket_path(DATA,WAKE_NAME)
+    procs=[multiprocessing.Process(target=loop,args=(i,wake_events[i])) for i in range(fleet.MAX_CARDS)]
     for p in procs:p.start()
+    relay=start_wake_relay(wake_path,wake_events,stop_evt)
     try:
         while all(p.is_alive() for p in procs):time.sleep(5)
     finally:
+        stop_evt.set()
+        db_runtime.notify_wake(wake_path)
+        relay.join(timeout=2.0)
         for p in procs:
             if p.is_alive():p.terminate()
         for p in procs:p.join()

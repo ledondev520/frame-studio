@@ -36,11 +36,11 @@ for d in (models,videos):d.mkdir(parents=True,exist_ok=True)
     info=json.loads(signal.read_text());url=info['url'];size=p.stat().st_size
     if url.startswith('https://storage.googleapis.com/') and info.get('gcs_uri'):
         with p.open('rb') as f:
-            r=requests.put(url,data=f,headers={'Content-Length':str(size),'Content-Type':'video/mp4'},timeout=(10,300),allow_redirects=False)
+            r=_http().put(url,data=f,headers={'Content-Length':str(size),'Content-Type':'video/mp4'},timeout=(10,300),allow_redirects=False)
         r.raise_for_status();return info['gcs_uri']
     if not url.startswith('https://www.googleapis.com/upload/') and not url.startswith('https://content.googleapis.com/upload/'):raise ValueError('invalid upload target')
     with p.open('rb') as f:
-        r=requests.put(url,data=f,headers={'Content-Length':str(size),'Content-Type':'video/mp4','Content-Range':f'bytes 0-{size-1}/{size}'},timeout=(10,300),allow_redirects=False)
+        r=_http().put(url,data=f,headers={'Content-Length':str(size),'Content-Type':'video/mp4','Content-Range':f'bytes 0-{size-1}/{size}'},timeout=(10,300),allow_redirects=False)
     r.raise_for_status();fid=r.json()['id'];out=link(fid);os.setxattr(p,'user.drive.id',fid.encode());return out
 '''+s[b:]
     assert s.count('drive_result(final)')==2
@@ -49,12 +49,11 @@ for d in (models,videos):d.mkdir(parents=True,exist_ok=True)
     s=s.replace('bf16_runtime=h3_bf16.prepare()','bf16_runtime=h3_bf16.prepare(_preparation)')
 
     download="        hf_hub_download(repo_id='Comfy-Org/MiniMax-H3'"
-    # shortcut: only pinned quantized video weights are cached; add a BF16 manifest before caching BF16.
+    # Private GCS cache first (Google backbone), falling back to HuggingFace when uncached or on error.
     assert s.count(download)==1
-    s=s.replace(download,"        try:\n    "+download)
+    s=s.replace(download,"        _cached=False\n        try:\n            _cached=bool(restore_cached_model(path, name, BASE, token, did, gpu_present))\n        except Exception as _ce:\n            print('持久缓存恢复失败，改用原始模型源：', name, type(_ce).__name__, flush=True)\n        if not _cached:\n    "+download)
     size_check='        assert path.stat().st_size == size, name'
     assert s.count(size_check)==1
-    s=s.replace(size_check,"            assert path.stat().st_size == size, name\n        except Exception:\n            if not restore_cached_model(path, name, BASE, token, did, gpu_present):\n                raise")
     assert s.count('    for name, size in files.items():')==1
     s=s.replace('    for name, size in files.items():','    _preparation.weights(models,files)\n    def prepare_model(pair):\n        name, size = pair')
     s=s.replace("            print('复用：', name)\n            continue","            print('复用：', name)\n            return")
@@ -70,9 +69,12 @@ if __name__=='__main__':
     defs=lambda src:{n.name for n in ast.parse(src).body if isinstance(n,ast.FunctionDef)}
     assert (defs(source)-defs(out)) <= {'check_gpu'}, 'rendering functions lost'
     if len(sys.argv)>3:
-        backend=Path(sys.argv[3]).read_text()
+        backend_path=Path(sys.argv[3]);backend=backend_path.read_text()
+        io_path=backend_path.with_name('h3_bf16_io.py')
+        io_stmt=("Path('/content/h3_bf16_io.py').write_text("+repr(io_path.read_text())+",encoding='utf-8')\n") if io_path.is_file() else ""
         out=("import os,sys\nfrom pathlib import Path\n"
              "os.environ['H3_BF16_MODEL_DIR']=str((Path('/mnt/local-scratch') if Path('/mnt/local-scratch').is_mount() else Path('/content'))/'h3-managed-bf16-models')\n"
+             +io_stmt+
              "Path('/content/h3_bf16.py').write_text("+repr(backend)+",encoding='utf-8')\n"
              "sys.path.insert(0,'/content')\nH3_STUDIO_MODEL='bf16'\n"+out)
     Path(sys.argv[2]).write_text(out)

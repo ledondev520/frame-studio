@@ -2,76 +2,88 @@ from h3_preparation import Preparation
 MODEL_CACHE_MANIFEST={'diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors': {'size': 20970379616, 'sha256': 'e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a'}, 'text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors': {'size': 15687142551, 'sha256': '35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6'}, 'vae/minimax_h3_audio_vae_fp32.safetensors': {'size': 605254808, 'sha256': '8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48'}, 'vae/minimax_h3_video_vae_int8_convrot.safetensors': {'size': 2811065184, 'sha256': '52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e'}}
 """Restore a pinned model from the private cache; incomplete files never replace models."""
 def restore_cached_model(path, name, base, worker_key, worker_id, gpu):
-    import hashlib
-    import time
-    import requests
+    import hashlib, time, requests
     meta = MODEL_CACHE_MANIFEST.get(name)
     if not meta:
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + '.cache.part')
-    for attempt in range(3):
-        start = partial.stat().st_size if partial.exists() else 0
-        if start > meta['size']:
-            partial.unlink(); start = 0
-        if start < meta['size']:
-            headers = {'Authorization': 'Bearer ' + worker_key, 'X-H3-Worker-ID': worker_id, 'X-H3-GPU': gpu}
-            if start:
-                headers['Range'] = f'bytes={start}-'
-            try:
-                with requests.get(base + '/api/worker/model-cache/' + meta['sha256'], headers=headers,
-                                  stream=True, timeout=(10, 60), allow_redirects=False) as response:
-                    if response.status_code == 404:
-                        return False
-                    if response.status_code in (429, 503):
-                        time.sleep(2 * (attempt + 1)); continue
-                    if response.status_code in (302, 307):
-                        loc = response.headers.get('Location', '')
-                        if not loc.startswith('https://storage.googleapis.com/'):
-                            raise ValueError('Unexpected cache redirect target')
-                        dl_headers = {'Range': f'bytes={start}-'} if start else {}
-                        with requests.get(loc, headers=dl_headers, stream=True, timeout=(10, 60), allow_redirects=False) as direct:
-                            if direct.status_code in (429, 503):
-                                time.sleep(2 * (attempt + 1)); continue
-                            direct.raise_for_status()
-                            if direct.status_code != (206 if start else 200):
-                                raise ValueError('Cache range not honored')
-                            if int(direct.headers.get('Content-Length', -1)) != meta['size'] - start:
+    size, expected_sha = meta['size'], meta['sha256']
+    def _seed_hash(p, limit):
+        h = hashlib.sha256()
+        if limit <= 0: return h
+        with p.open('rb') as src:
+            rem = limit
+            while rem > 0:
+                buf = src.read(min(4 * 1024 * 1024, rem))
+                if not buf: break
+                h.update(buf); rem -= len(buf)
+        return h
+    def _stream(resp, start, hasher):
+        if resp.status_code != (206 if start else 200):
+            raise ValueError('Cache range not honored')
+        if int(resp.headers.get('Content-Length', -1)) != size - start:
+            raise ValueError('Cache metadata mismatch')
+        count = start
+        with partial.open('ab' if start else 'wb') as out:
+            for chunk in resp.iter_content(1024 * 1024):
+                if not chunk: continue
+                count += len(chunk)
+                if count > size:
+                    raise ValueError('Cache response too long')
+                out.write(chunk); hasher.update(chunk)
+        return count
+    sess = requests.Session() if getattr(requests.get, '__module__', '') == 'requests.api' else None
+    getter = sess.get if sess is not None else requests.get
+    try:
+        for attempt in range(3):
+            start = partial.stat().st_size if partial.exists() else 0
+            if start > size:
+                partial.unlink(); start = 0
+            hasher = None
+            streamed_total = start
+            if start < size:
+                headers = {'Authorization': 'Bearer ' + worker_key, 'X-H3-Worker-ID': worker_id, 'X-H3-GPU': gpu}
+                if start: headers['Range'] = f'bytes={start}-'
+                try:
+                    with getter(base + '/api/worker/model-cache/' + expected_sha, headers=headers,
+                                stream=True, timeout=(10, 60), allow_redirects=False) as response:
+                        if response.status_code == 404: return False
+                        if response.status_code in (429, 503):
+                            time.sleep(2 * (attempt + 1)); continue
+                        if response.status_code in (302, 307):
+                            loc = response.headers.get('Location', '')
+                            if not loc.startswith('https://storage.googleapis.com/'):
+                                raise ValueError('Unexpected cache redirect target')
+                            dl_headers = {'Range': f'bytes={start}-'} if start else {}
+                            with getter(loc, headers=dl_headers, stream=True, timeout=(10, 60), allow_redirects=False) as direct:
+                                if direct.status_code in (429, 503):
+                                    time.sleep(2 * (attempt + 1)); continue
+                                direct.raise_for_status()
+                                hasher = _seed_hash(partial, start)
+                                streamed_total = _stream(direct, start, hasher)
+                        else:
+                            response.raise_for_status()
+                            if response.headers.get('X-Content-SHA256') != expected_sha:
                                 raise ValueError('Cache metadata mismatch')
-                            with partial.open('ab' if start else 'wb') as out:
-                                count = start
-                                for chunk in direct.iter_content(1024 * 1024):
-                                    count += len(chunk)
-                                    if count > meta['size']:
-                                        raise ValueError('Cache response too long')
-                                    out.write(chunk)
-                    else:
-                        response.raise_for_status()
-                        if response.status_code != (206 if start else 200):
-                            raise ValueError('Cache range not honored')
-                        if (response.headers.get('X-Content-SHA256') != meta['sha256']
-                                or int(response.headers.get('Content-Length', -1)) != meta['size'] - start):
-                            raise ValueError('Cache metadata mismatch')
-                        with partial.open('ab' if start else 'wb') as out:
-                            count = start
-                            for chunk in response.iter_content(1024 * 1024):
-                                count += len(chunk)
-                                if count > meta['size']:
-                                    raise ValueError('Cache response too long')
-                                out.write(chunk)
-            except requests.RequestException:
-                continue
-        if partial.exists() and partial.stat().st_size == meta['size']:
-            with partial.open('rb') as stream:
-                valid = hashlib.file_digest(stream, 'sha256').hexdigest() == meta['sha256']
-            if not valid:
-                partial.unlink()
-                raise ValueError('Model cache checksum mismatch')
-            partial.replace(path)
-            print('持久缓存已恢复：', name, flush=True)
-            return True
-    print('持久缓存暂不可用，改用原始模型源：', name, flush=True)
-    return False
+                            hasher = _seed_hash(partial, start)
+                            streamed_total = _stream(response, start, hasher)
+                except requests.RequestException:
+                    continue
+            if partial.exists() and partial.stat().st_size == size:
+                if hasher is None or streamed_total != size:
+                    hasher = _seed_hash(partial, size)
+                if hasher.hexdigest() != expected_sha:
+                    partial.unlink()
+                    raise ValueError('Model cache checksum mismatch')
+                partial.replace(path)
+                print('持久缓存已恢复：', name, flush=True)
+                return True
+        print('持久缓存暂不可用，改用原始模型源：', name, flush=True)
+        return False
+    finally:
+        if sess is not None:
+            sess.close()
 
 """Keep one instrumental bed across independently rendered H3 shots. Requires numpy and ffmpeg."""
 import math
@@ -265,6 +277,7 @@ def h3_continuous_music(pieces,durations,destination):
 from pathlib import Path
 import os, re, time, json, uuid, hashlib, threading, shutil, copy, subprocess, sys
 import requests
+_HTTP = requests.Session()
 import fcntl
 _managed_lock=open('/content/h3-managed.lock','a')
 fcntl.flock(_managed_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -345,12 +358,14 @@ else:
         if path.is_file() and path.stat().st_size == size:
             print('复用：', name)
             return
+        _cached=False
         try:
+            _cached=bool(restore_cached_model(path, name, BASE, token, did, gpu_present))
+        except Exception as _ce:
+            print('持久缓存恢复失败，改用原始模型源：', name, type(_ce).__name__, flush=True)
+        if not _cached:
             hf_hub_download(repo_id='Comfy-Org/MiniMax-H3', revision='54472221d27c695fca9621b0c3ed52f06c4af707', filename=name, local_dir=str(models), force_download=path.exists(), token=False)
-            assert path.stat().st_size == size, name
-        except Exception:
-            if not restore_cached_model(path, name, BASE, token, did, gpu_present):
-                raise
+        assert path.stat().st_size == size, name
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(4) as downloads:
         list(downloads.map(prepare_model, files.items()))
@@ -395,8 +410,10 @@ gpu_name = subprocess.check_output(['nvidia-smi','--query-gpu=name','--format=cs
 worker_id=config.get('worker_id','myles-colab-h3')
 ACTIVE_DIR=root/'studio-jobs'; ACTIVE_DIR.mkdir(exist_ok=True)
 runtime_id=hashlib.sha256(subprocess.check_output(['nvidia-smi','--query-gpu=uuid','--format=csv,noheader'])).hexdigest()[:24]
+def _http():
+    return globals().get('_HTTP') or requests
 def rpc(route, obj):
-    r=requests.post(BASE+route,headers={'Authorization':'Bearer '+token},json={'worker_id':worker_id,'gpu':gpu_name,'runtime_id':runtime_id,'precision':PRECISION,'shot_v1':True,'relay_v1':True,'append_v1':True,'turbo8':PRECISION=='quantized','hd_fast':PRECISION=='quantized','finish_v2':True,**obj},timeout=(8,25),allow_redirects=False)
+    r=_http().post(BASE+route,headers={'Authorization':'Bearer '+token},json={'worker_id':worker_id,'gpu':gpu_name,'runtime_id':runtime_id,'precision':PRECISION,'shot_v1':True,'relay_v1':True,'append_v1':True,'turbo8':PRECISION=='quantized','hd_fast':PRECISION=='quantized','finish_v2':True,**obj},timeout=(8,25),allow_redirects=False)
     r.raise_for_status()
     return r.json() if r.content else {}
 def durable(p,data):
@@ -417,17 +434,17 @@ def drive_result(p,ident):
     info=json.loads(signal.read_text());url=info['url'];size=p.stat().st_size
     if url.startswith('https://storage.googleapis.com/') and info.get('gcs_uri'):
         with p.open('rb') as f:
-            r=requests.put(url,data=f,headers={'Content-Length':str(size),'Content-Type':'video/mp4'},timeout=(10,300),allow_redirects=False)
+            r=_http().put(url,data=f,headers={'Content-Length':str(size),'Content-Type':'video/mp4'},timeout=(10,300),allow_redirects=False)
         r.raise_for_status();return info['gcs_uri']
     if not url.startswith('https://www.googleapis.com/upload/') and not url.startswith('https://content.googleapis.com/upload/'):raise ValueError('invalid upload target')
     with p.open('rb') as f:
-        r=requests.put(url,data=f,headers={'Content-Length':str(size),'Content-Type':'video/mp4','Content-Range':f'bytes 0-{size-1}/{size}'},timeout=(10,300),allow_redirects=False)
+        r=_http().put(url,data=f,headers={'Content-Length':str(size),'Content-Type':'video/mp4','Content-Range':f'bytes 0-{size-1}/{size}'},timeout=(10,300),allow_redirects=False)
     r.raise_for_status();fid=r.json()['id'];out=link(fid);os.setxattr(p,'user.drive.id',fid.encode());return out
 def source_for(job,path):
     src=path/'original.mp4'
     if not src.exists():
         tmp=src.with_suffix('.part')
-        with requests.post(BASE+'/api/worker/source',headers={'Authorization':'Bearer '+token},json={'id':job['id'],'lease_token':job['lease_token'],'worker_id':worker_id,'runtime_id':runtime_id,'gpu':gpu_name},timeout=(12,180),stream=True,allow_redirects=False) as r:
+        with _http().post(BASE+'/api/worker/source',headers={'Authorization':'Bearer '+token},json={'id':job['id'],'lease_token':job['lease_token'],'worker_id':worker_id,'runtime_id':runtime_id,'gpu':gpu_name},timeout=(12,180),stream=True,allow_redirects=False) as r:
             r.raise_for_status()
             with tmp.open('wb') as f:
                 for block in r.iter_content(262144):f.write(block)
@@ -468,13 +485,13 @@ def checkpoint_piece(job,ix,piece,upload=False):
         sha=file_digest(piece);headers.update({'Content-Type':'video/mp4','X-Content-SHA256':sha})
         for attempt in range(3):
             with piece.open('rb') as stream:
-                r=requests.put(url,headers=headers,data=stream,timeout=(10,90),allow_redirects=False)
+                r=_http().put(url,headers=headers,data=stream,timeout=(10,90),allow_redirects=False)
             if r.status_code not in (429,502,503,504) or attempt==2:break
             time.sleep(2*(attempt+1))
         r.raise_for_status();return True
     tmp=piece.with_suffix('.restore.part')
     try:
-        with requests.get(url,headers=headers,stream=True,timeout=(10,90),allow_redirects=False) as r:
+        with _http().get(url,headers=headers,stream=True,timeout=(10,90),allow_redirects=False) as r:
             if r.status_code==404:return False
             r.raise_for_status();sha=r.headers.get('X-Content-SHA256','');size=int(r.headers['Content-Length'])
             with tmp.open('wb') as f:
@@ -498,19 +515,20 @@ def restore_pieces(job,pieces,update):
         else:pending.add(ix)
     return pending
 
-def render_piece(job,ix,path,piece,previous,update):
-    if checkpoint_piece(job,ix,piece):return
+def render_piece(job,ix,path,piece,previous,update,skip_check=False,upload_fn=None):
+    if not skip_check and checkpoint_piece(job,ix,piece):return
     durable(piece.with_suffix('.checkpoint.json'),{'spec':job['checkpoint_spec']})
     _render_piece(job,ix,path,piece,previous,update)
-    checkpoint_piece(job,ix,piece,True)
+    if upload_fn is not None:upload_fn(ix,piece)
+    else:checkpoint_piece(job,ix,piece,True)
 
 def comfy_state(cid):
     def history():
-        r=requests.get(base+'/history/'+cid,timeout=20);r.raise_for_status()
+        r=_http().get(base+'/history/'+cid,timeout=20);r.raise_for_status()
         return r.json().get(cid)
     state=history()
     if state:return state,True
-    r=requests.get(base+'/queue',timeout=20);r.raise_for_status();queue=r.json()
+    r=_http().get(base+'/queue',timeout=20);r.raise_for_status();queue=r.json()
     if any(item[1]==cid for item in queue['queue_running']+queue['queue_pending']):return None,True
     # A prompt can finish between the history and queue reads.
     state=history()
@@ -554,7 +572,7 @@ def _render_piece(job,ix,path,piece,previous,update):
         cid=str(uuid.uuid4())
         # ComfyUI does not deduplicate IDs: persist before POST and only reattach after an uncertain reply.
         durable(track,{'id':cid})
-        response=requests.post(base+'/prompt',json={'prompt':g,'prompt_id':cid},timeout=30);response.raise_for_status()
+        response=_http().post(base+'/prompt',json={'prompt':g,'prompt_id':cid},timeout=30);response.raise_for_status()
         if response.json()['prompt_id']!=cid:raise RuntimeError('ComfyUI 返回的任务标识不一致，已停止重复提交')
     last=0;missing=0
     while True:
@@ -586,7 +604,7 @@ def take_assisted_piece(job,ix,path,piece,update):
         if reply.get('sha'):
             tmp=piece.with_suffix('.relay.part')
             try:
-                with requests.get(BASE+'/api/worker/media/shot/'+reply['ticket'],headers={**relay_headers(),'X-H3-Lease':job['lease_token']},stream=True,timeout=(8,45),allow_redirects=False) as response:
+                with _http().get(BASE+'/api/worker/media/shot/'+reply['ticket'],headers={**relay_headers(),'X-H3-Lease':job['lease_token']},stream=True,timeout=(8,45),allow_redirects=False) as response:
                     response.raise_for_status()
                     with tmp.open('wb') as f:
                         for chunk in response.iter_content(262144):f.write(chunk)
@@ -628,7 +646,7 @@ def render_assist(task):
         if task.get('relay'):
             pulse()
             with piece.open('rb') as f:
-                r=requests.put(BASE+'/api/worker/media/shot/'+ticket,data=f,headers={**relay_headers(),'Content-Type':'video/mp4','X-Content-SHA256':file_digest(piece)},timeout=(8,60),allow_redirects=False);r.raise_for_status()
+                r=_http().put(BASE+'/api/worker/media/shot/'+ticket,data=f,headers={**relay_headers(),'Content-Type':'video/mp4','X-Content-SHA256':file_digest(piece)},timeout=(8,60),allow_redirects=False);r.raise_for_status()
         rpc('/api/worker/shot/ready',{**args,'size':piece.stat().st_size})
         if task.get('relay'):
             piece.unlink(missing_ok=True);piece.with_suffix('.queue.json').unlink(missing_ok=True)
@@ -664,61 +682,87 @@ def render_job(job):
     pending=restore_pieces(job,pieces,update)
     width,height=dimensions(job)
     is_hd=job.get('quality') in ('hd','hd_fast')
-    if (pending and globals().get('PRECISION')=='bf16' and job.get('precision')=='bf16'
-            and not job.get('parallel_cuts') and 'h3_bf16' in globals() and 'bf16_runtime' in globals()):
-        def _shot_prev(ix):
-            cut=ix>0 and shots[ix].get('cut') is True and job.get('route')!='continuous'
-            return last if not ix else (None if cut else pieces[ix-1])
-        indep=[ix for ix in sorted(pending) if _shot_prev(ix) is None]
-        if len(indep)>=2:
-            dep=[ix for ix in sorted(pending) if _shot_prev(ix) is not None]
-            done_count=[len(shots)-len(pending)]
-            def _batched_upd(state,_p,msg):
-                return update(state,int(4+85*done_count[0]/len(shots)),msg)
-            specs=[{
-                'ix':ix,'piece':pieces[ix],'previous':_shot_prev(ix),
-                'seed':int.from_bytes(hashlib.sha256((ident+str(ix)).encode()).digest()[:6],'big'),
-                'update':_batched_upd,
-            } for ix in (indep+dep)]
-            def _before_shot(spec):
-                import json as _json
-                ix,piece=spec['ix'],spec['piece']
-                if checkpoint_piece(job,ix,piece):
-                    pending.discard(ix);done_count[0]=len(shots)-len(pending);return True
-                marker=piece.with_suffix('.checkpoint.json')
-                if piece.is_file() and piece.stat().st_size>0 and marker.is_file():
-                    try: mspec=_json.loads(marker.read_text()).get('spec')
-                    except Exception: mspec=None
-                    if mspec==job['checkpoint_spec']:
-                        checkpoint_piece(job,ix,piece,True)
+    import queue as _q, threading as _th, math as _math
+    _ck_q, _ck_err, _ck_t = _q.Queue(), [], [None]
+    def _ck_worker():
+        while True:
+            item = _ck_q.get()
+            if item is None: break
+            try: checkpoint_piece(job, item[0], item[1], True)
+            except Exception as exc: _ck_err.append(exc)
+    def _enqueue_ckpt(ix_u, p_u):
+        if _ck_t[0] is None:
+            _ck_t[0] = _th.Thread(target=_ck_worker, daemon=True); _ck_t[0].start()
+        _ck_q.put((ix_u, p_u))
+    def _flush_ckpts():
+        if _ck_t[0] is not None:
+            _ck_q.put(None); _ck_t[0].join(); _ck_t[0] = None
+        if _ck_err:
+            err = _ck_err.pop(0); _ck_err.clear(); raise err
+    try:
+        if (pending and globals().get('PRECISION')=='bf16' and job.get('precision')=='bf16'
+                and not job.get('parallel_cuts') and 'h3_bf16' in globals() and 'bf16_runtime' in globals()):
+            def _shot_prev(ix):
+                cut=ix>0 and shots[ix].get('cut') is True and job.get('route')!='continuous'
+                return last if not ix else (None if cut else pieces[ix-1])
+            indep=[ix for ix in sorted(pending) if _shot_prev(ix) is None]
+            if len(indep)>=2:
+                dep=[ix for ix in sorted(pending) if _shot_prev(ix) is not None]
+                done_count=[len(shots)-len(pending)]
+                def _batched_upd(state,_p,msg):
+                    return update(state,int(4+85*done_count[0]/len(shots)),msg)
+                specs=[{
+                    'ix':ix,'piece':pieces[ix],'previous':_shot_prev(ix),
+                    'seed':int.from_bytes(hashlib.sha256((ident+str(ix)).encode()).digest()[:6],'big'),
+                    'update':_batched_upd,
+                } for ix in (indep+dep)]
+                def _before_shot(spec):
+                    import json as _json
+                    ix,piece=spec['ix'],spec['piece']
+                    if checkpoint_piece(job,ix,piece):
                         pending.discard(ix);done_count[0]=len(shots)-len(pending);return True
-                durable(marker,{'spec':job['checkpoint_spec']})
-                return False
-            def _after_shot(spec,_res):
-                ix,piece=spec['ix'],spec['piece']
-                checkpoint_piece(job,ix,piece,True)
-                pending.discard(ix);done_count[0]=len(shots)-len(pending)
-            h3_bf16.render_shots_batched(
-                bf16_runtime,job,specs,_batched_upd,(width,height),
-                before_shot=_before_shot,after_shot=_after_shot,
-            )
-    while pending:
-        pct=int(4+85*(len(shots)-len(pending))/len(shots))
-        for ix in sorted(pending):
-            cut=ix>0 and shots[ix].get('cut') is True and job.get('route')!='continuous'
-            if not cut and ix-1 in pending:continue
-            assisted=False
-            if cut and job.get('parallel_cuts'):
-                assisted=take_assisted_piece(job,ix,path,pieces[ix],update)
-                if assisted is None:continue
-            if not assisted:
-                render_piece(job,ix,path,pieces[ix],last if not ix else (None if cut else pieces[ix-1]),
-                             lambda state,_graph_progress,msg:update(state,pct,msg))
-            pending.remove(ix)
-            break
-        else:
-            update('running',pct,'等待独立分镜交回')
-            time.sleep(5)
+                    marker=piece.with_suffix('.checkpoint.json')
+                    if piece.is_file() and piece.stat().st_size>0 and marker.is_file():
+                        try: mspec=_json.loads(marker.read_text()).get('spec')
+                        except Exception: mspec=None
+                        if mspec==job['checkpoint_spec']:
+                            _enqueue_ckpt(ix,piece)
+                            pending.discard(ix);done_count[0]=len(shots)-len(pending);return True
+                    durable(marker,{'spec':job['checkpoint_spec']})
+                    return False
+                def _after_shot(spec,_res):
+                    ix,piece=spec['ix'],spec['piece']
+                    _enqueue_ckpt(ix,piece)
+                    pending.discard(ix);done_count[0]=len(shots)-len(pending)
+                h3_bf16.render_shots_batched(
+                    bf16_runtime,job,specs,_batched_upd,(width,height),
+                    before_shot=_before_shot,after_shot=_after_shot,
+                )
+        while pending:
+            pct=int(4+85*(len(shots)-len(pending))/len(shots))
+            for ix in sorted(pending):
+                cut=ix>0 and shots[ix].get('cut') is True and job.get('route')!='continuous'
+                if not cut and ix-1 in pending:continue
+                assisted=False
+                if cut and job.get('parallel_cuts'):
+                    assisted=take_assisted_piece(job,ix,path,pieces[ix],update)
+                    if assisted is None:continue
+                if not assisted:
+                    try:
+                        render_piece(job,ix,path,pieces[ix],last if not ix else (None if cut else pieces[ix-1]),
+                                     lambda state,_graph_progress,msg:update(state,pct,msg),skip_check=True,upload_fn=_enqueue_ckpt)
+                    except TypeError:
+                        render_piece(job,ix,path,pieces[ix],last if not ix else (None if cut else pieces[ix-1]),
+                                     lambda state,_graph_progress,msg:update(state,pct,msg))
+                pending.remove(ix)
+                break
+            else:
+                update('running',pct,'等待独立分镜交回')
+                time.sleep(5)
+        _flush_ckpts()
+    finally:
+        if _ck_t[0] is not None:
+            _ck_q.put(None); _ck_t[0].join(); _ck_t[0] = None
     update('running',92,'拼接视频，校正音轨响度')
     use_music,why=h3_music_policy(job['prompt'],job.get('audio_mode','original'),[sh['prompt'] for sh in shots])
     music_ok=False
@@ -750,14 +794,21 @@ def render_job(job):
             return None
     probes=[_probe_piece(v) for v in pieces]
     def _can_copy_concat():
-        if not all(probes):return False
-        sigs=[];durs=[]
+        if not all(probes):return False,False
+        sigs=[];durs=[];exact_ok=True;grid_ok=True
         for pr,d in zip(probes,durations):
-            if pr['codec_name']!='h264' or pr['pix_fmt']!='yuv420p' or abs(pr['duration']-d)>0.08:return False
+            if pr['codec_name']!='h264' or pr['pix_fmt']!='yuv420p':return False,False
             durs.append(pr['duration'])
             sigs.append((pr['codec_name'],pr['profile'],pr['pix_fmt'],pr['width'],pr['height'],pr['r_frame_rate'],pr['time_base']))
-        return len(set(sigs))==1 and abs(sum(durs)-sum(durations))<=0.12
+            if abs(pr['duration']-d)>0.08:exact_ok=False
+            gd=(5+17*max(0,_math.ceil((d*24-5)/17)))/24.0
+            if d<3.0 or pr['duration']<d-0.05 or abs(pr['duration']-gd)>0.06:grid_ok=False
+        if len(set(sigs))!=1:return False,False
+        if exact_ok and abs(sum(durs)-sum(durations))<=0.12:return True,False
+        if grid_ok:return True,True
+        return False,False
     tmp=path/'delivery.tmp.mp4'
+    copy_ok,copy_outpoint=_can_copy_concat() if len(pieces)>1 else (False,False)
     if len(pieces)==1:
         p0=probes[0]
         vcodec=['-c:v','copy'] if (p0 and p0['codec_name']=='h264' and p0['pix_fmt']=='yuv420p') else ['-c:v','libx264','-preset','veryfast','-crf','15' if is_hd else '17','-pix_fmt','yuv420p']
@@ -766,9 +817,9 @@ def render_job(job):
         else:
             af=f'anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={durations[0]},asetpts=PTS-STARTPTS[a]'
         ff('-i',pieces[0],'-filter_complex',af,'-map','0:v:0','-map','[a]',*vcodec,'-c:a','aac','-b:a','192k','-t',durations[0],'-movflags','+faststart',tmp)
-    elif _can_copy_concat():
+    elif copy_ok:
         clist=path/'concat.txt'
-        clist.write_text(''.join("file '"+str(p.resolve()).replace("'","'\\''")+"'\n" for p in pieces),encoding='utf-8')
+        clist.write_text(''.join("file '"+str(p.resolve()).replace("'","'\\''")+"'\n"+(f"outpoint {d:.6f}\n" if copy_outpoint else '') for p,d in zip(pieces,durations)),encoding='utf-8')
         if music_ok:
             ff('-f','concat','-safe','0','-i',clist,'-i',score,'-filter_complex','[1:a]loudnorm=I=-16:TP=-1.5:LRA=8,aresample=48000[a]','-map','0:v:0','-map','[a]','-c:v','copy','-c:a','aac','-b:a','192k','-t',sum(durations),'-movflags','+faststart',tmp)
         else:
@@ -881,21 +932,28 @@ print('工作台已连接：',BASE,'·',gpu_name,'·',PRECISION)
 
 # H3_PRIVATE_PREVIEW_SYNC_V1
 _preview_wake=threading.Event()
+_DRIVE_ID_CACHE={}
 def _sync_private_previews_once():
     pending=rpc('/api/worker/media-pending',{}).get('jobs',[])
     if not pending:return
     by_id={}
+    live_keys=set()
     for p in videos.glob('*.mp4'):
         try:
-            if p.is_file() and not p.is_symlink():
-                by_id[os.getxattr(p,'user.drive.id').decode()]=p
+            if not p.is_file() or p.is_symlink():continue
+            st=p.stat();k=str(p);sig=(st.st_mtime_ns,st.st_size);live_keys.add(k)
+            hit=_DRIVE_ID_CACHE.get(k)
+            if hit is not None and hit[0]==sig:fid=hit[1]
+            else:fid=os.getxattr(p,'user.drive.id').decode();_DRIVE_ID_CACHE[k]=(sig,fid)
+            by_id[fid]=p
         except OSError:continue
+    for stale in [k for k in _DRIVE_ID_CACHE if k not in live_keys]:_DRIVE_ID_CACHE.pop(stale,None)
     for item in pending:
         jobid=str(item['id']); fid=str(item['drive_id'])
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,160}',jobid) or fid not in by_id:continue
         p=by_id[fid]
         with p.open('rb') as stream:
-            r=requests.put(BASE+'/api/worker/media/'+jobid,params={'drive_id':fid},data=stream,
+            r=_http().put(BASE+'/api/worker/media/'+jobid,params={'drive_id':fid},data=stream,
                headers={'Authorization':'Bearer '+token,'X-H3-Worker-ID':worker_id,'X-H3-GPU':gpu_name,'Content-Type':'video/mp4','Content-Length':str(p.stat().st_size)},
                timeout=(10,180),allow_redirects=False)
         if not r.ok:raise RuntimeError('同步预览 HTTP '+str(r.status_code))

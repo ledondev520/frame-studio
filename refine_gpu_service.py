@@ -7,14 +7,14 @@ Runs on the studio server as h3-refine-gpu.service:
 - Transfers media over Google backbone via GCS V4 Signed URLs (falls back to RuntimeFiles when GCS is disabled).
 - Never falls back to remaster or fake FFmpeg interpolation; never interferes with h3-autowake (h3-*) runtimes.
 """
-import hashlib, json, os, re, secrets, signal, subprocess, sys, tempfile, threading, time, uuid
+import hashlib, json, os, re, secrets, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "autowake"))
 
-import db_runtime, gcs_store, media, server, stream_opt, usage_ledger
+import db_runtime, gcs_store, media, refine_gpu_runtime, server, stream_opt, usage_ledger
 
 DATA = Path(os.environ.get("STUDIO_DATA", "/var/lib/h3-studio"))
 KEYS = Path(os.environ.get("STUDIO_KEYS", "/etc/h3-studio"))
@@ -310,7 +310,7 @@ def finish_job(jid, lease, is_img, tmp_file, gcs_uri, target_res, meta, elapsed_
     return True
 
 
-class ColabRefinePool:
+class ColabRefinePool(refine_gpu_runtime.ColabRefinePoolMixin):
     """Manages a single warm isolated Colab runtime (runtimes/rf-*) with 10-min idle auto-release."""
 
     def __init__(self):
@@ -324,339 +324,6 @@ class ColabRefinePool:
         self._auth_client_cached = None
         self._auth_token_mtime = None
         self._http = None
-
-    def _http_session(self):
-        if self._http is None:
-            import requests
-
-            self._http = requests.Session()
-        return self._http
-
-    def _close_http(self):
-        if self._http is not None:
-            try:
-                self._http.close()
-            except Exception:
-                pass
-            self._http = None
-
-    def _close_auth(self):
-        if self._auth_sess is not None:
-            try:
-                self._auth_sess.close()
-            except Exception:
-                pass
-            self._auth_sess = None
-            self._auth_client_cached = None
-            self._auth_token_mtime = None
-
-    def close(self):
-        self._close_http()
-        self._close_auth()
-
-    def _auth_client(self):
-        import colab_rest
-
-        if not TOKEN_PATH.is_file():
-            raise RuntimeError(f"Colab token missing: {TOKEN_PATH}")
-        mtime = TOKEN_PATH.stat().st_mtime_ns
-        if self._auth_client_cached is not None and self._auth_token_mtime == mtime:
-            return self._auth_client_cached, colab_rest
-        self._close_auth()
-        from google.auth.transport.requests import AuthorizedSession
-        from google.oauth2.credentials import Credentials
-
-        auth = AuthorizedSession(Credentials.from_authorized_user_file(str(TOKEN_PATH)))
-        auth.headers["X-Goog-User-Project"] = colab_rest.PROJECT
-        self._auth_sess = auth
-        self._auth_client_cached = colab_rest.PublicColab(auth)
-        self._auth_token_mtime = mtime
-        return self._auth_client_cached, colab_rest
-
-    def _register_cli(self, machine):
-        from colab_cli.state import StateStore, SessionState
-
-        info = machine.runtime_proxy_info
-        store = StateStore(path=self.cli_cfg)
-        st = SessionState(
-            name=self.sess_name,
-            endpoint=machine.endpoint,
-            token=info.token,
-            url=info.url,
-            accelerator=machine.accelerator.value,
-        )
-        st.token_expires_at = info.expires_at()
-        store.add(st)
-        return st
-
-    def _persist(self):
-        save_json(self.state_file, self.cache)
-
-    def clear_runtime(self):
-        self.cache.pop("endpoint", None)
-        self.cache.pop("accelerator", None)
-        self.cache.pop("last_use", None)
-        self.cache.pop("prewarm_only", None)
-        self.script_sha_uploaded = ""
-        self._close_http()
-        self._persist()
-
-    def release(self, reason="idle"):
-        ep = self.cache.get("endpoint")
-        if not ep:
-            return
-        try:
-            cl, _ = self._auth_client()
-            cl.unassign(ep)
-            print(f"[refine-gpu] released {ep} ({reason})", flush=True)
-        except Exception as exc:
-            print(f"[refine-gpu] release warn {ep}: {type(exc).__name__} {exc}", flush=True)
-        self.clear_runtime()
-        if reason == "error-reset":
-            self._close_auth()
-
-    def _cleanup_remote_job(self, base_url, hdr, jid, ext):
-        if not base_url:
-            return
-        sess = self._http_session()
-        for name in (
-            f"in_{jid}{ext}", f"out_{jid}{ext}", f"job_{jid}.json",
-            f"refine_queue/pending/job_{jid}.json", f"refine_status_{jid}.json", f"refine_{jid}.log",
-        ):
-            try:
-                sess.delete(f"{base_url}/api/contents/content/{name}", headers=hdr, timeout=(5, 10))
-            except Exception:
-                pass
-
-    def maybe_release_idle(self):
-        ep = self.cache.get("endpoint")
-        last = float(self.cache.get("last_use") or 0)
-        ttl = PREWARM_IDLE_TTL if self.cache.get("prewarm_only") else IDLE_TTL
-        if ep and last and (time.time() - last >= ttl):
-            self.release("prewarm-idle" if self.cache.get("prewarm_only") else "idle")
-
-    def prewarm(self):
-        """Allocate and warm deps + primary weights asynchronously when a user opens #refineModal."""
-        had_ep = bool(self.cache.get("endpoint"))
-        clear_prewarm_signal()
-        print("[refine-gpu] prewarm requested by modal open", flush=True)
-        machine, st, colab_rest = self.ensure_runtime(lambda _p, _m: True)
-        if not had_ep or self.cache.get("endpoint") != machine.endpoint or not self.script_sha_uploaded:
-            if not had_ep:
-                self.cache["prewarm_only"] = True
-                self._persist()
-            rf = colab_rest.RuntimeFiles(st)
-            self._upload_remote_script(rf)
-            self._launch_remote(None, "refine_prewarm.log", prewarm=True)
-            print(f"[refine-gpu] prewarm launched on {machine.endpoint} ({machine.accelerator.value})", flush=True)
-        else:
-            print(f"[refine-gpu] runtime already warm: {machine.endpoint} ({machine.accelerator.value})", flush=True)
-
-    def sweep_orphans(self):
-        try:
-            cl, _ = self._auth_client()
-            owned = self.cache.get("endpoint")
-            for a in cl.list_assignments():
-                if re.fullmatch(r"runtimes/rf-[0-9a-f]{16,24}", a.endpoint or "") and a.endpoint != owned:
-                    cl.unassign(a.endpoint)
-                    print(f"[refine-gpu] reclaimed orphan {a.endpoint}", flush=True)
-        except Exception:
-            pass
-
-    def ensure_runtime(self, beat_cb):
-        cl, colab_rest = self._auth_client()
-        ep = self.cache.get("endpoint")
-        if ep:
-            try:
-                machine = cl.get(ep)
-                self.cache["last_use"] = time.time()
-                self._persist()
-                return machine, self._register_cli(machine), colab_rest
-            except Exception as exc:
-                status = getattr(getattr(exc, "response", None), "status_code", None)
-                if status == 404:
-                    print(f"[refine-gpu] cached runtime {ep} expired (404), allocating fresh GPU", flush=True)
-                    self.clear_runtime()
-                else:
-                    raise
-
-        now = time.time()
-        ordered = [g for g in GPU_ORDER if self.sku_cooldown.get(g, 0) <= now]
-        ordered += [g for g in GPU_ORDER if g not in ordered]
-        last_err = "Colab GPU 暂无空闲资源"
-        for acc in ordered:
-            rt_name = "rf-" + uuid.uuid4().hex[:18]
-            beat_cb(5, f"正在向云端申请 {acc} GPU 精修节点")
-            try:
-                op = cl.op(
-                    cl.req(
-                        "POST",
-                        "v1beta/runtimes",
-                        params={"runtimeId": rt_name, "requestId": str(uuid.uuid4())},
-                        json={"runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": acc, "shape": "SHAPE_STANDARD"}},
-                    )
-                )
-                if op.get("error"):
-                    err = op["error"]
-                    reason = next((d.get("reason") for d in err.get("details", []) if d.get("reason")), str(err.get("code")))
-                    print(f"[refine-gpu] {acc} refused: {reason}", flush=True)
-                    self.sku_cooldown[acc] = time.time() + SKU_COOLDOWN_SEC
-                    last_err = f"云端 {acc} 暂满（{reason}）"
-                    time.sleep(3)
-                    continue
-                machine = cl.get("runtimes/" + rt_name)
-                self.cache.update(endpoint=machine.endpoint, accelerator=machine.accelerator.value, last_use=time.time())
-                self.script_sha_uploaded = ""
-                self._persist()
-                print(f"[refine-gpu] allocated {machine.endpoint} ({machine.accelerator.value})", flush=True)
-                return machine, self._register_cli(machine), colab_rest
-            except Exception as exc:
-                code = getattr(getattr(exc, "response", None), "status_code", None)
-                print(f"[refine-gpu] {acc} alloc error ({code}): {type(exc).__name__} {str(exc)[:140]}", flush=True)
-                if code == 429:
-                    time.sleep(6)
-                else:
-                    self.sku_cooldown[acc] = time.time() + SKU_COOLDOWN_SEC
-                    time.sleep(2)
-                last_err = f"云端 {acc} 申请受限（{code or type(exc).__name__}）"
-        raise RuntimeError(last_err)
-
-    def _upload_remote_script(self, rf):
-        sha = hashlib.sha256(REMOTE_SCRIPT.read_bytes()).hexdigest()
-        if self.script_sha_uploaded != sha:
-            rf.upload(str(REMOTE_SCRIPT), "feimu_refine_remote.py")
-            self.script_sha_uploaded = sha
-
-    def _check_daemon_ready(self, base_url, hdr, want_sha):
-        if not base_url or not want_sha:
-            return False
-        try:
-            r = self._http_session().get(
-                f"{base_url}/api/contents/content/refine_queue/daemon.json",
-                headers=hdr, params={"content": "1", "format": "text"}, timeout=(5, 10),
-            )
-            if r.status_code != 200:
-                return False
-            info = json.loads(r.json().get("content") or "{}")
-            return (
-                info.get("status") in ("ready", "starting", "busy")
-                and info.get("script_sha") == want_sha
-                and abs(time.time() - float(info.get("ts") or 0)) < 90.0
-            )
-        except Exception:
-            return False
-
-    def _probe_resident_fallback(self, base_url, hdr, job_name):
-        """Delete pending file and check processing dir before one-shot fallback ('clear'|'claimed'|'unknown')."""
-        sess = self._http_session()
-        try:
-            dr = sess.delete(f"{base_url}/api/contents/content/refine_queue/pending/{job_name}", headers=hdr, timeout=(5, 10))
-            if getattr(dr, "status_code", 204) not in (200, 204, 404):
-                return "unknown"
-            pr = sess.get(f"{base_url}/api/contents/content/refine_queue/processing/{job_name}", headers=hdr, params={"content": "0"}, timeout=(5, 10))
-            return "claimed" if pr.status_code == 200 else ("clear" if pr.status_code == 404 else "unknown")
-        except Exception:
-            return "unknown"
-
-    def _delete_gcs_object_quiet(self, obj):
-        if not obj:
-            return
-        try:
-            del_url = gcs_store.sign_url(obj, method="DELETE", expires=300, keys=KEYS)
-            if self._http is not None:
-                self._http.delete(del_url, timeout=(5, 15))
-            else:
-                import requests
-                requests.delete(del_url, timeout=(5, 15))
-        except Exception:
-            pass
-
-    def _upload_json_file(self, rf, payload, remote_name):
-        with tempfile.NamedTemporaryFile("w", suffix=".json", dir=STATE_DIR, delete=False) as jf:
-            json.dump(payload, jf, ensure_ascii=False)
-            jp = Path(jf.name)
-        try:
-            rf.upload(str(jp), remote_name)
-        finally:
-            jp.unlink(missing_ok=True)
-
-    @staticmethod
-    def _build_daemon_launcher(log_name, queue_dir=None, idle_exit=None, remote_script="/content/feimu_refine_remote.py", log_dir="/content", term_wait=5.0):
-        qdir = str(RESIDENT_QUEUE_DIR if queue_dir is None else queue_dir)
-        idle = str(RESIDENT_IDLE_EXIT if idle_exit is None else idle_exit)
-        log_path = str(Path(log_dir) / log_name)
-        return (
-            "import json, os, signal, subprocess, sys, time\nfrom pathlib import Path\n"
-            f"q = Path({qdir!r}); (q / 'pending').mkdir(parents=True, exist_ok=True); (q / 'processing').mkdir(parents=True, exist_ok=True)\n"
-            "df = q / 'daemon.json'\n"
-            "if df.is_file():\n"
-            "    try:\n"
-            "        pid = int(json.loads(df.read_text()).get('pid') or 0)\n"
-            "        if pid > 1 and pid != os.getpid():\n"
-            "            os.kill(pid, signal.SIGTERM)\n"
-            f"            dl = time.monotonic() + {float(term_wait)!r}\n"
-            "            while time.monotonic() < dl:\n"
-            "                try: os.kill(pid, 0)\n"
-            "                except (ProcessLookupError, PermissionError): break\n"
-            "                time.sleep(0.1)\n"
-            "            else:\n"
-            "                try:\n"
-            "                    os.kill(pid, signal.SIGKILL)\n"
-            "                    kd = time.monotonic() + 2.0\n"
-            "                    while time.monotonic() < kd:\n"
-            "                        os.kill(pid, 0); time.sleep(0.1)\n"
-            "                except (ProcessLookupError, PermissionError): pass\n"
-            "    except Exception: pass\n"
-            "    df.unlink(missing_ok=True)\n"
-            "(q / 'stop').unlink(missing_ok=True)\n"
-            f"log = open({log_path!r}, 'wb')\n"
-            f"subprocess.Popen([sys.executable, '-u', {str(remote_script)!r}, '--daemon', '--queue-dir', {qdir!r}, '--idle-exit', {idle!r}], "
-            f"stdout=log, stderr=subprocess.STDOUT, start_new_session=True, cwd={str(log_dir)!r}, stdin=subprocess.DEVNULL)\n"
-            "log.close(); print('REFINE_LAUNCHED')\n"
-        )
-
-    def _launch_remote(self, job_json_name, log_name, prewarm=False, daemon=False):
-        if daemon:
-            launcher = self._build_daemon_launcher(log_name)
-        else:
-            arg = "'--prewarm'" if prewarm else f"'/content/{job_json_name}'"
-            launcher = (
-                "import subprocess, sys\n"
-                f"log = open('/content/{log_name}', 'wb')\n"
-                f"subprocess.Popen([sys.executable, '-u', '/content/feimu_refine_remote.py', {arg}], "
-                "stdout=log, stderr=subprocess.STDOUT, start_new_session=True, cwd='/content', stdin=subprocess.DEVNULL)\n"
-                "log.close()\n"
-                "print('REFINE_LAUNCHED')\n"
-            )
-        with tempfile.NamedTemporaryFile("w", suffix=".py", dir=STATE_DIR, delete=False) as tf:
-            tf.write(launcher)
-            lp = Path(tf.name)
-        env = os.environ.copy()
-        env["HOME"] = str(STATE_DIR)
-        env["GOOGLE_APPLICATION_CREDENTIALS"] = str(TOKEN_PATH)
-        try:
-            p = subprocess.run(
-                [COLAB_CLI, "--auth", "adc", "--config", str(self.cli_cfg), "exec", "-s", self.sess_name, "--timeout", "90", "-f", str(lp)],
-                env=env, capture_output=True, text=True, timeout=110, stdin=subprocess.DEVNULL,
-            )
-            if p.returncode != 0 or "REFINE_LAUNCHED" not in (p.stdout + p.stderr):
-                raise RuntimeError(f"remote launch failed ({p.returncode}): {(p.stdout + p.stderr)[-300:]}")
-        finally:
-            lp.unlink(missing_ok=True)
-
-    def _dispatch_remote_job(self, rf, base_url, hdr, payload, job_name, jid):
-        if resident_enabled() and self.script_sha_uploaded:
-            try:
-                reused = self._check_daemon_ready(base_url, hdr, self.script_sha_uploaded)
-                if not reused:
-                    self._launch_remote(None, "refine_daemon.log", daemon=True)
-                self._upload_json_file(rf, payload, f"refine_queue/pending/{job_name}")
-                return "resident", reused
-            except Exception as dexc:
-                print(f"[refine-gpu] job={jid} resident dispatch fallback to one-shot: {type(dexc).__name__} {str(dexc)[:140]}", flush=True)
-        self._upload_json_file(rf, payload, job_name)
-        self._launch_remote(job_name, f"refine_{jid}.log")
-        return "oneshot", False
 
     def run_job(self, job):
         import requests
@@ -678,10 +345,18 @@ class ColabRefinePool:
         if not src_row or src_row["state"] != "done":
             fail_or_requeue(jid, lease, "源作品不存在或尚未完成，无法无损精修", retryable=False)
             return
-        src_local = media.ensure_local(DATA, src_row, KEYS)
-        if not src_local or not src_local.is_file():
-            fail_or_requeue(jid, lease, "源作品文件尚未就绪，请稍后重试", retryable=False)
-            return
+
+        use_gcs = gcs_store.enabled(KEYS)
+        src_uri = media.gcs_uri(src_row) if use_gcs else None
+        src_obj = src_uri[1] if src_uri else media.media_object(src_id, is_img)
+        src_bucket = src_uri[0] if src_uri else None
+        src_already_in_gcs = bool(use_gcs and (src_uri or media.gcs_ready(DATA, src_obj, KEYS)))
+        src_local = None
+        if not src_already_in_gcs:
+            src_local = media.ensure_local(DATA, src_row, KEYS)
+            if not src_local or not src_local.is_file():
+                fail_or_requeue(jid, lease, "源作品文件尚未就绪，请稍后重试", retryable=False)
+                return
 
         last_beat = {"key": None, "mono": 0.0}
 
@@ -702,6 +377,7 @@ class ColabRefinePool:
         hdr = {}
         remote_touched = False
         preview_stage_obj = ""
+        job_succeeded = False
         try:
             machine, st, colab_rest = self.ensure_runtime(beat)
             self.cache["prewarm_only"] = False
@@ -711,17 +387,15 @@ class ColabRefinePool:
             rf = colab_rest.RuntimeFiles(st)
             self._upload_remote_script(rf)
 
-            use_gcs = gcs_store.enabled(KEYS)
             src_url = dst_url = gcs_uri = preview_dst_url = ""
             local_in = local_out = ""
             if use_gcs:
                 beat(8, f"正在同步源素材至云端高速通道（{res_tag}）")
-                src_obj = media.media_object(src_id, is_img)
-                if not media.gcs_ready(DATA, src_obj, KEYS):
+                if not src_already_in_gcs:
                     gcs_store.upload_file(src_local, src_obj, content_type=ctype, keys=KEYS)
                     media._mark_synced(DATA, src_obj)
                 dst_obj = media.media_object(jid, is_img)
-                src_url = gcs_store.sign_url(src_obj, method="GET", expires=3600, keys=KEYS)
+                src_url = gcs_store.sign_url(src_obj, method="GET", expires=3600, bucket=src_bucket, keys=KEYS)
                 dst_url = gcs_store.sign_url(dst_obj, method="PUT", expires=3600, content_type=ctype, keys=KEYS)
                 gcs_uri = f"gcs://{gcs_store.bucket_name(KEYS)}/{dst_obj}"
                 if not is_img:
@@ -759,7 +433,6 @@ class ColabRefinePool:
             remote_touched = True
             resident_retried = False
 
-            # Poll status JSON every 2.5s until done/failed/cancelled/timeout
             sess = self._http_session()
             deadline = time.monotonic() + MAX_JOB_SEC
             missing_status_since = time.monotonic()
@@ -809,7 +482,6 @@ class ColabRefinePool:
                         raise RuntimeError("云端精修脚本未回报状态")
                     continue
                 if r.status_code in (401, 403):
-                    # Refresh runtime proxy token cleanly
                     machine = self._auth_client()[0].get(machine.endpoint)
                     st = self._register_cli(machine)
                     hdr = {"X-Colab-Runtime-Proxy-Token": st.token}
@@ -874,6 +546,7 @@ class ColabRefinePool:
                     ok = finish_job(jid, lease, is_img, tmp_out, gcs_uri, target_res, last_meta, (time.monotonic() - t_start) * 1000)
                 finally:
                     tmp_out.unlink(missing_ok=True)
+            job_succeeded = bool(ok)
             self.cache["last_use"] = time.time()
             self._persist()
             print(
@@ -886,15 +559,14 @@ class ColabRefinePool:
         except Exception as exc:
             msg = str(exc)[:300]
             print(f"[refine-gpu] job={jid} failed: {type(exc).__name__} {msg}", flush=True)
-            # Clear potentially hung/dead runtime on timeout/CUDA/transport failures so next retry allocates fresh
             if any(k in msg.lower() for k in ERROR_RESET_TOKENS):
                 self.release("error-reset")
             fail_or_requeue(jid, lease, f"云端 GPU {res_tag} 无损精修失败：{msg}", retryable=True)
         finally:
             if preview_stage_obj and remote_touched:
-                self._delete_gcs_object_quiet(preview_stage_obj)
+                self._delete_gcs_object_quiet(preview_stage_obj, async_delete=True)
             if remote_touched and self.cache.get("endpoint"):
-                self._cleanup_remote_job(base_url, hdr, jid, ext)
+                self._cleanup_remote_job(base_url, hdr, jid, ext, async_cleanup=True, minimal=(job_succeeded and use_gcs))
 
 
 def release_changed():

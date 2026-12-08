@@ -1,24 +1,43 @@
 """Official FL2VA BF16 backend for one supported GPU with at least 80 GB. Invoked only by BF16 workers."""
-import atexit, collections, copy, gc, importlib, importlib.util, inspect, json, math, os, re, select, shutil, subprocess, sys, tempfile, threading, wave
+import atexit, collections, copy, gc, importlib, importlib.util, inspect, json, os, re, select, shutil, subprocess, sys, tempfile, threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
-REV = "42ed227ee7df40d41602854ae760620d6eb651fe"
-DIFFUSERS = "84532a058702c74ae5d1dd6ceb05683fc5d5e768"
-REPO = "MiniMaxAI/MiniMax-H3"
-PARTS = {"transformer", "text_encoder", "vae", "audio_vae", "scheduler", "audio_scheduler", "tokenizer", "processor"}
-FILES = {"LICENSE", "model_index.json", "modular_model_index.json"}
-COPY_BUF_BYTES = 8 * 1024 * 1024
+import h3_bf16_io
+
+REV = h3_bf16_io.REV
+DIFFUSERS = h3_bf16_io.DIFFUSERS
+REPO = h3_bf16_io.REPO
+PARTS = h3_bf16_io.PARTS
+FILES = h3_bf16_io.FILES
+BUILTIN_MANIFEST = h3_bf16_io.BUILTIN_MANIFEST
+COPY_BUF_BYTES = h3_bf16_io.COPY_BUF_BYTES
 DEFAULT_PINNED_BUDGET_GB = 24.0
-DEFAULT_FRAME_CHUNK = 12
+DEFAULT_FRAME_CHUNK = h3_bf16_io.DEFAULT_FRAME_CHUNK
 DEFAULT_FF_CHUNK = 4096
 MAX_PROMPT_CACHE = 32
-_NET_FUSE_FS = frozenset({"fuse", "gcsfuse", "nfs", "nfs4", "cifs", "smb", "smb3", "smbfs", "sshfs", "davfs", "9p"})
+_NET_FUSE_FS = h3_bf16_io._NET_FUSE_FS
 
 _WORKER_LOCK = threading.Lock()
 _WORKERS = {}
+
+# Re-exports from h3_bf16_io for full backwards compatibility
+copy_file_atomic = h3_bf16_io.copy_file_atomic
+_is_network_or_fuse_mount = h3_bf16_io._is_network_or_fuse_mount
+stage_from_gcs = h3_bf16_io.stage_from_gcs
+resolve_manifest = h3_bf16_io.resolve_manifest
+probe_nvenc = h3_bf16_io.probe_nvenc
+video_codec_args = h3_bf16_io.video_codec_args
+frame_plan = h3_bf16_io.frame_plan
+_has_audio_stream = h3_bf16_io._has_audio_stream
+_build_timeline_filters = h3_bf16_io._build_timeline_filters
+build_single_pass_mux_cmd = h3_bf16_io.build_single_pass_mux_cmd
+_write_audio_wav = h3_bf16_io._write_audio_wav
+_frame0_view = h3_bf16_io._frame0_view
+_detect_neg1_1 = h3_bf16_io._detect_neg1_1
+encode_frames_chunked = h3_bf16_io.encode_frames_chunked
 
 
 class _WorkerCrashError(RuntimeError):
@@ -51,84 +70,21 @@ def resolve_accel_mode(env=None):
     }
 
 
-def copy_file_atomic(src_path, dst_path, expected_size=None, buf_size=COPY_BUF_BYTES, skip_existing=False):
-    src_path, dst_path = Path(src_path), Path(dst_path)
-    if skip_existing and dst_path.is_file() and (expected_size is None or dst_path.stat().st_size == expected_size):
-        return False
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst_path.with_name(dst_path.name + ".partial")
-    try:
-        with src_path.open("rb") as fin, tmp.open("wb") as fout:
-            shutil.copyfileobj(fin, fout, buf_size)
-        if expected_size is not None and tmp.stat().st_size != expected_size:
-            raise RuntimeError(f"暂存分片不完整: {dst_path.name}")
-        os.replace(tmp, dst_path)
-        return True
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
 def _ff_chunk_size(env=None):
     raw = (os.environ if env is None else env).get("H3_BF16_FF_CHUNK", "").strip()
     return int(raw) if raw.isdigit() and int(raw) > 0 else DEFAULT_FF_CHUNK
 
 
-def _is_network_or_fuse_mount(path, mounts_file="/proc/mounts"):
-    """Detect whether path resides on Google Drive / FUSE / network filesystem."""
-    cands = [os.path.normpath(str(path)), os.path.abspath(str(path))]
-    try:
-        cands.append(str(Path(path).resolve()))
-    except OSError:
-        pass
-    if any(c == "/content/drive" or c.startswith("/content/drive/") for c in cands):
-        return True
-    mp_path = Path(mounts_file)
-    if not mp_path.is_file():
-        return False
-    try:
-        lines = mp_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return False
-    best_len, best_fs = -1, ""
-    for line in lines:
-        parts = line.split()
-        if len(parts) < 3:
-            continue
-        mp = os.path.normpath(parts[1].replace("\\040", " ").replace("\\011", "\t"))
-        fs = parts[2].lower()
-        if len(mp) > best_len and any(c == mp or mp == "/" or c.startswith(mp + "/") for c in cands):
-            best_len, best_fs = len(mp), fs
-    return best_fs in _NET_FUSE_FS or best_fs.startswith("fuse.")
-
-
 def parallel_stage_weights(src_dir, dst_dir, manifest, max_workers=None):
-    src_dir, dst_dir = Path(src_dir), Path(dst_dir)
-    todo = [
-        f for f, sz in manifest.items()
-        if (src_dir / f).is_file() and (src_dir / f).stat().st_size == sz
-        and (not (dst_dir / f).is_file() or (dst_dir / f).stat().st_size != sz)
-    ]
-    if not todo:
-        return []
-    if isinstance(max_workers, int) and not isinstance(max_workers, bool) and max_workers > 0:
-        workers = max_workers
-    else:
-        workers = 8 if _is_network_or_fuse_mount(src_dir) else 2
-    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(todo)))) as pool:
-        list(pool.map(lambda f: copy_file_atomic(src_dir / f, dst_dir / f, manifest[f], skip_existing=True), todo))
-    return todo
-
-
-def stage_from_gcs(gcs_uri, dst_dir):
-    dst_dir = Path(dst_dir)
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["gcloud", "storage", "cp", "-r", gcs_uri.rstrip("/") + "/*", str(dst_dir)], check=True)
+    return h3_bf16_io.parallel_stage_weights(
+        src_dir, dst_dir, manifest, max_workers=max_workers,
+        pool_cls=ThreadPoolExecutor, is_net_fn=_is_network_or_fuse_mount,
+    )
 
 
 def prepare(progress=None):
     import psutil
-    from huggingface_hub import HfApi, snapshot_download
+    from huggingface_hub import snapshot_download
 
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -148,22 +104,22 @@ def prepare(progress=None):
         raise RuntimeError("BF16 工作端支持首帧续拍，请启用高 RAM（建议至少 145 GiB 可用）。")
 
     data = Path(os.environ.get("H3_BF16_MODEL_DIR", "/content/drive/MyDrive/MiniMax-H3-BF16/models")) / REV
-    manifest = {
-        x.rfilename: x.size for x in HfApi().model_info(REPO, revision=REV, files_metadata=True).siblings
-        if x.rfilename in FILES or x.rfilename.partition("/")[0] in PARTS
-    }
-    if not all(any(f.startswith(d + "/") for f in manifest) for d in PARTS) or not all(isinstance(v, int) for v in manifest.values()):
-        raise ValueError("权重清单不完整")
-
-    def pending(root):
-        return [f for f, n in manifest.items() if not (root / f).is_file() or (root / f).stat().st_size != n]
-
     scratch = Path("/mnt/local-scratch")
     use_scratch = scratch.is_mount() and scratch not in data.parents
     src = (scratch / ("h3-bf16-" + REV[:7])) if use_scratch else data
     src.mkdir(parents=True, exist_ok=True)
 
     gcs_uri = os.environ.get("H3_BF16_GCS_URI", "").strip()
+    if gcs_uri and not (src / "model_index.json").is_file():
+        if progress:
+            progress.stage("copying")
+        stage_from_gcs(gcs_uri, src)
+
+    manifest = resolve_manifest([src, data])
+
+    def pending(root):
+        return [f for f, n in manifest.items() if not (root / f).is_file() or (root / f).stat().st_size != n]
+
     missing = pending(src)
     if gcs_uri and missing:
         if shutil.disk_usage(src).free < sum(manifest[f] for f in missing) + 5_000_000_000:
@@ -193,6 +149,7 @@ def prepare(progress=None):
         progress.weights(src, manifest)
     if pending(src):
         raise RuntimeError("BF16 权重不完整")
+    h3_bf16_io.save_manifest_cache(src, manifest)
 
     if use_scratch and os.environ.get("H3_BF16_SYNC_DRIVE") == "1":
         data.mkdir(parents=True, exist_ok=True)
@@ -218,191 +175,6 @@ def prepare(progress=None):
     if progress:
         progress.stage("ready")
     return str(py), str(src)
-
-
-def frame_plan(seconds):
-    target = round(seconds * 24)
-    native = max(124, min(345, 5 + 17 * math.ceil((target - 5) / 17)))
-    return native, target
-
-
-def _has_audio_stream(path):
-    """Return True if media file contains at least one audio stream (checked via ffprobe)."""
-    if shutil.which("ffprobe") is None:
-        return True
-    try:
-        out = subprocess.check_output(
-            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
-            text=True, timeout=15,
-        )
-        return bool(out.strip())
-    except Exception:
-        return False
-
-
-def _build_timeline_filters(seconds, native, target_frames, has_audio=True, fps=24, audio_input_idx=0):
-    ratio = max(1.0, float(target_frames) / max(1, int(native)))
-    vf = (
-        f"[0:v:0]setpts=PTS*{ratio:.8f},fps={int(fps)},"
-        f"tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={int(target_frames)},setpts=PTS-STARTPTS[v]"
-    )
-    if not has_audio:
-        return vf, ["-map", "[v]"]
-    af = f"[{int(audio_input_idx)}:a:0]atempo={1.0 / ratio:.8f},apad=pad_dur=1,atrim=end={float(seconds):.6f},asetpts=PTS-STARTPTS[a]"
-    return f"{vf};{af}", ["-map", "[v]", "-map", "[a]"]
-
-
-def build_single_pass_mux_cmd(base, film, seconds, native, target_frames, has_audio: bool = True):
-    """Single combined ffmpeg filtergraph pass with bounded finite video and optional audio streams."""
-    flt, maps = _build_timeline_filters(seconds, native, target_frames, has_audio=has_audio, fps=24, audio_input_idx=0)
-    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(base), "-filter_complex", flt, *maps]
-    cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p"]
-    if has_audio:
-        cmd += ["-c:a", "aac", "-b:a", "192k"]
-    cmd += ["-movflags", "+faststart", str(film)]
-    return cmd
-
-
-def _write_audio_wav(audio, sample_rate, wav_path):
-    import numpy as np
-    arr = audio.detach().float().cpu().numpy() if hasattr(audio, "detach") else np.asarray(audio, dtype=np.float32)
-    arr = np.squeeze(arr)
-    if arr.ndim == 1:
-        channels, data = 1, arr[:, None]
-    elif arr.shape[0] <= 8 and arr.shape[0] < arr.shape[1]:
-        channels, data = arr.shape[0], arr.T
-    else:
-        channels, data = arr.shape[1], arr
-    with wave.open(str(wav_path), "wb") as wf:
-        wf.setnchannels(int(channels))
-        wf.setsampwidth(2)
-        wf.setframerate(int(sample_rate))
-        step = max(1, int(sample_rate) * 4)
-        for i in range(0, len(data), step):
-            wf.writeframes(np.rint(np.clip(data[i:i + step], -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
-
-
-def _frame0_view(arr):
-    """Return frame-0 slice after inspecting actual tensor/ndarray dimensionality."""
-    ndim = getattr(arr, "ndim", 0)
-    if ndim >= 5:
-        return arr[0, :, 0] if (arr.shape[1] in (3, 4) and arr.shape[-1] not in (3, 4)) else arr[0, 0]
-    return arr[0] if ndim == 4 else arr
-
-
-def _detect_neg1_1(frames):
-    """Sample only frame 0 to decide whether float frames are in [-1, 1] without full-clip GPU sync."""
-    import numpy as np
-    if not hasattr(frames, "detach") and not isinstance(frames, np.ndarray):
-        frames = frames[0] if isinstance(frames, (list, tuple)) and frames else next(iter(frames), None)
-    if frames is None or (hasattr(frames, "mode") and hasattr(frames, "size")):
-        return False
-    if hasattr(frames, "detach"):
-        import torch
-        if frames.dtype == torch.uint8 or frames.numel() == 0:
-            return False
-        sample = _frame0_view(frames.detach())
-        return bool(sample.numel()) and float(sample.min().item()) < -0.05
-    arr = frames if isinstance(frames, np.ndarray) else np.asarray(frames)
-    if arr.dtype == np.uint8 or arr.size == 0:
-        return False
-    sample = _frame0_view(arr)
-    return bool(sample.size) and float(sample.min()) < -0.05
-
-
-def encode_frames_chunked(frames, output_path, fps=24, audio=None, audio_sample_rate=None,
-                          chunk_size=DEFAULT_FRAME_CHUNK, value_range="auto",
-                          seconds=None, native_frames=None, target_frames=None):
-    """Stream uint8 frame chunks to ffmpeg stdin; optional timeline filtergraph enables true single-pass H.264."""
-    import numpy as np
-    if value_range not in ("auto", "neg1_1", "0_1"):
-        raise ValueError(f"不支持的 value_range: {value_range!r}")
-    if shutil.which("ffmpeg") is None:
-        from diffusers.utils.export_utils import encode_video
-        return encode_video(frames, fps=fps, output_path=output_path, audio=audio, audio_sample_rate=audio_sample_rate)
-
-    total = len(frames)
-    if total == 0:
-        raise ValueError("空视频帧序列")
-    scale_neg1_1 = True if value_range == "neg1_1" else (False if value_range == "0_1" else _detect_neg1_1(frames))
-
-    def to_u8(batch):
-        if hasattr(batch, "detach"):
-            import torch
-            t = batch.detach()
-            if t.ndim == 4 and t.shape[1] in (3, 4) and t.shape[-1] not in (3, 4):
-                t = t.permute(0, 2, 3, 1)
-            t = t[..., :3]
-            if t.dtype != torch.uint8:
-                t = t.float()
-                if scale_neg1_1:
-                    t = (t + 1.0) * 0.5
-                t = (t.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
-            return np.ascontiguousarray(t.cpu().numpy())
-        arr = np.asarray(batch)
-        if arr.ndim == 3:
-            arr = arr[None, ...]
-        if arr.ndim == 4 and arr.shape[1] in (3, 4) and arr.shape[-1] not in (3, 4):
-            arr = np.transpose(arr, (0, 2, 3, 1))
-        arr = arr[..., :3]
-        if arr.dtype != np.uint8:
-            arr = arr.astype(np.float32, copy=False)
-            if scale_neg1_1:
-                arr = (arr + 1.0) * 0.5
-            arr = np.rint(np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
-        return np.ascontiguousarray(arr)
-
-    grab = lambda a, b: np.stack([np.asarray(x) for x in frames[a:b]]) if isinstance(frames, list) else frames[a:b]
-    first = to_u8(grab(0, min(chunk_size, total)))
-    h, w = int(first.shape[1]), int(first.shape[2])
-    audio_wav = None
-    try:
-        cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
-               "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "pipe:0"]
-        has_audio = audio is not None and bool(audio_sample_rate)
-        if has_audio:
-            fd, audio_wav = tempfile.mkstemp(suffix=".wav", dir=str(Path(output_path).parent))
-            os.close(fd)
-            _write_audio_wav(audio, audio_sample_rate, audio_wav)
-            cmd += ["-i", audio_wav]
-        if seconds is not None or target_frames is not None:
-            plan_native, plan_target = frame_plan(float(seconds)) if seconds is not None else (total, int(target_frames))
-            eff_native = int(native_frames) if native_frames else plan_native
-            eff_target = int(target_frames) if target_frames else plan_target
-            eff_seconds = float(seconds) if seconds is not None else (eff_target / float(fps))
-            flt, maps = _build_timeline_filters(eff_seconds, eff_native, eff_target, has_audio=has_audio, fps=fps, audio_input_idx=1)
-            cmd += ["-filter_complex", flt, *maps]
-        elif has_audio:
-            cmd += ["-map", "0:v:0", "-map", "1:a:0"]
-        cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p"]
-        if has_audio:
-            cmd += ["-c:a", "aac", "-b:a", "192k"]
-        cmd += ["-movflags", "+faststart", str(output_path)]
-        with tempfile.TemporaryFile(mode="w+b") as err_fp:
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=err_fp)
-            try:
-                try:
-                    proc.stdin.write(memoryview(first).cast("B"))
-                    for start in range(first.shape[0], total, chunk_size):
-                        proc.stdin.write(memoryview(to_u8(grab(start, min(total, start + chunk_size)))).cast("B"))
-                except BrokenPipeError:
-                    pass
-                finally:
-                    try: proc.stdin.close()
-                    except OSError: pass
-                rc = proc.wait()
-            except BaseException:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try: proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired: proc.kill(); proc.wait()
-                raise
-            if rc != 0:
-                err_fp.seek(0, os.SEEK_END); err_fp.seek(max(0, err_fp.tell() - 4096))
-                raise RuntimeError("chunked ffmpeg encode failed: " + err_fp.read().decode(errors="replace")[-300:])
-    finally:
-        if audio_wav:
-            Path(audio_wav).unlink(missing_ok=True)
 
 
 def _has_group_offloading():
@@ -748,7 +520,6 @@ def _is_oom_error(exc):
 
 
 def _worker_main():
-    # Dedicate fd 1 exclusively to JSON-lines IPC; route all prints/library logs to stderr.
     ipc_fd = os.dup(1)
     os.dup2(2, 1)
     sys.stdout = sys.stderr
@@ -943,14 +714,14 @@ def render(runtime, job, ix, piece, previous, update, size, seed):
                 raise RuntimeError(f"BF16 生成失败，详见执行端日志: {exc}") from exc
 
         if isinstance(result, dict) and result.get("single_pass") and base.is_file():
-            copy_file_atomic(base, piece)
+            copy_file_atomic(base, piece, move=True)
             return result
         film = tmp / "shot.mp4"
         has_audio = bool(result.get("has_audio")) if (isinstance(result, dict) and "has_audio" in result) else True
         if has_audio and shutil.which("ffprobe") is not None:
             has_audio = _has_audio_stream(base)
         subprocess.run(build_single_pass_mux_cmd(base, film, seconds, native, n, has_audio=has_audio), timeout=900, check=True)
-        copy_file_atomic(film, piece)
+        copy_file_atomic(film, piece, move=True)
         return result
 
 

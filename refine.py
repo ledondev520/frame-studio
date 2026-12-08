@@ -126,10 +126,23 @@ def _image_dims(path):
 
 
 def _downscale_jpeg(path, max_edge=1024):
-    """Downscale an oversized image cleanly to <= max_edge JPEG bytes via ffmpeg under media.FFMPEG_SLOTS."""
+    """Downscale an oversized image cleanly to <= max_edge JPEG bytes (Pillow fast path with ffmpeg fallback)."""
     vf = f"scale='min(iw,{max_edge})':'min(ih,{max_edge})':force_original_aspect_ratio=decrease:force_divisible_by=2"
     try:
         with media.FFMPEG_SLOTS:
+            try:
+                import io
+                from PIL import Image, ImageOps
+                with Image.open(path) as raw:
+                    im = ImageOps.exif_transpose(raw).convert('RGB')
+                    im.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                    buf = io.BytesIO()
+                    im.save(buf, format='JPEG', quality=85)
+                    out = buf.getvalue()
+                    if len(out) > 200:
+                        return out
+            except Exception:
+                pass
             res = subprocess.run(
                 ['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-i', str(path),
                  '-frames:v', '1', '-vf', vf, '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1'],
@@ -341,6 +354,48 @@ def upscale_single_image(job, job_id, scratch, run_fn, profile, home):
     return None
 
 
+def _source_continued_flags(data, source_job_id, assets):
+    """Read real per-shot continuation flags from the source job so hard-cut upscales keep -c:v copy."""
+    n = len(assets)
+    if n <= 1:
+        return [False] * n
+    default_flags = [False] + [True] * (n - 1)
+    if not source_job_id:
+        return default_flags
+    db_path = Path(data) / 'studio.sqlite'
+    if not db_path.is_file():
+        return default_flags
+    try:
+        import db_runtime
+        with db_runtime.ro_db(db_path, timeout=5.0, snapshot=True) as c:
+            row = c.execute('SELECT shots, route FROM jobs WHERE id=?', (source_job_id,)).fetchone()
+        if not row:
+            return default_flags
+        shots = json.loads(row['shots'] or '[]')
+        if not isinstance(shots, list) or not shots:
+            return default_flags
+        route = row['route'] or ''
+        flags = []
+        for pos, asset in enumerate(assets):
+            if pos == 0:
+                flags.append(False)
+                continue
+            ix = asset.get('shot_ix')
+            if isinstance(ix, int) and 0 <= ix < len(shots) and isinstance(shots[ix], dict):
+                sh = shots[ix]
+                if sh.get('frame'):
+                    flags.append(False)
+                elif route == 'continuous':
+                    flags.append(True)
+                else:
+                    flags.append(not bool(sh.get('cut')))
+            else:
+                flags.append(True)
+        return flags
+    except Exception:
+        return default_flags
+
+
 def run_video_upscale(job, source_job_id, scratch, run_fn, beat_fn, slots, data):
     """Lossless Flow native 1080p upscale of every shot in an existing Flow video, preserving original audio."""
     homes = [(s[0], s[1]) for s in slots]
@@ -361,7 +416,8 @@ def run_video_upscale(job, source_job_id, scratch, run_fn, beat_fn, slots, data)
     if len(clips) == 1:
         os.replace(clips[0], out_mp4)
     else:
-        media.stitch(clips, out_mp4, [True] * len(clips))
+        continued = _source_continued_flags(data, source_job_id, assets)
+        media.stitch(clips, out_mp4, continued)
     return out_mp4, f'已完成 Flow 原生 1080p 无损增强（{len(clips)} 镜，保留 100% 原声与构图）'
 
 

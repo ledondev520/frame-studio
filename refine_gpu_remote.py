@@ -1,21 +1,17 @@
 #!/usr/bin/env python3
 """Self-contained Colab GPU super-resolution runner for Feimu lossless 2K / 4K video & image refinement.
-
 Uploaded once per warm Colab runtime to /content/feimu_refine_remote.py and invoked per job:
     python3 /content/feimu_refine_remote.py /content/job_<jid>.json
     python3 /content/feimu_refine_remote.py --job-file /content/job_<jid>.json
-    python3 /content/feimu_refine_remote.py --daemon --queue-dir /content/refine_queue --idle-exit 900
-
+    python3 /content/feimu_refine_remote.py --daemon --queue-dir /content/refine_queue --idle-exit 900 [--prewarm-models span_2x,nomos8k_sc]
 Zero silent fallback: preserves 100% original framing, motion, face identity, and lossless audio (-c:a copy).
 """
 from collections import OrderedDict
 import contextlib, fcntl, gc, hashlib, json, math, os, queue, shutil, signal, subprocess, sys, threading, time, urllib.request
 from pathlib import Path
-
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 os.environ["TQDM_DISABLE"] = "1"
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
 MODEL_DIR = Path("/content/feimu-refine-models")
 MODEL_CATALOG = {
     "span_2x": {"filename": "2xNomosUni_span_multijpg.pth", "url": "https://github.com/Phhofm/models/releases/download/2xNomosUni_span_multijpg/2xNomosUni_span_multijpg.pth", "label": "NomosUni SPAN 2x"},
@@ -29,7 +25,6 @@ _BT709_Y = (16.0, 46.5594, 156.6288, 15.8118)
 _BT709_U = (128.0, -25.66415, -86.33585, 112.0)
 _BT709_V = (128.0, 112.0, -101.73025, -10.26975)
 _NVENC_CACHE = {}
-
 
 def write_status(path, **fields):
     p = Path(path)
@@ -97,14 +92,29 @@ def download_url(url, dest):
         tmp.unlink(missing_ok=True)
         raise
 
-def upload_url(src_path, url, content_type):
-    import requests
+class _HashingFileReader:
+    """Streaming file wrapper computing SHA-256 on the fly during HTTP PUT to avoid a second full disk read."""
+    def __init__(self, fh, size):
+        self._fh = fh
+        self._len = int(size)
+        self.hasher = hashlib.sha256()
+    def __len__(self):
+        return self._len
+    def read(self, n=-1):
+        chunk = self._fh.read(n if (n and n > 0) else 1024 * 1024)
+        if chunk:
+            self.hasher.update(chunk)
+        return chunk
 
+def upload_url(src_path, url, content_type, return_sha=False):
+    import requests
     size = Path(src_path).stat().st_size
     with Path(src_path).open("rb") as f:
-        r = requests.put(url, data=f, headers={"Content-Type": content_type, "Content-Length": str(size)}, timeout=(15, 600))
+        body = _HashingFileReader(f, size) if return_sha else f
+        r = requests.put(url, data=body, headers={"Content-Type": content_type, "Content-Length": str(size)}, timeout=(15, 600))
     if r.status_code not in (200, 201):
         raise RuntimeError(f"GCS upload failed HTTP {r.status_code}: {r.text[:240]}")
+    return body.hasher.hexdigest() if return_sha else None
 
 def target_dims(src_w, src_h, target_res, is_img):
     """Aspect-preserving exact 2K / 4K target dimensions (even integers for H.264 / crisp PNG)."""
@@ -170,9 +180,22 @@ def enable_channels_last(model, torch_mod=None):
     return False
 
 def should_use_untiled(model_scale, src_w, src_h, env=None):
-    """Untiled B=1 is optimal on T4 for <=2x models up to 1080p unless disabled via H3_REFINE_UNTILED=0."""
+    """Untiled full-frame is optimal for <=2x models up to 1080p unless disabled via H3_REFINE_UNTILED=0."""
     e = os.environ if env is None else env
     return str(e.get("H3_REFINE_UNTILED", "1")).strip() != "0" and int(model_scale) <= 2 and (int(src_w) * int(src_h) <= 1920 * 1080)
+
+def resolve_video_batch_size(untiled, vram_gb, src_w, src_h, target_res):
+    """Scale batch size dynamically by GPU VRAM (L4/A100/G4/H100 run B=2..4 untiled with OOM step-down)."""
+    px = int(src_w) * int(src_h)
+    vram = float(vram_gb or 0.0)
+    if untiled:
+        if vram >= 22.0:
+            return 4 if px <= 1280 * 720 else 2
+        if vram >= 14.0:
+            return 2 if px <= 1280 * 720 else 1
+        return 1
+    big_vram = vram >= 22.0
+    return (4 if big_vram else 2) if target_res == "2k" else (2 if big_vram else 1)
 
 def infer_tiled(model, x, tile, pad=24, torch_mod=None):
     """Tiled super-resolution forward with overlap padding to cap peak VRAM."""
@@ -192,15 +215,34 @@ def infer_tiled(model, x, tile, pad=24, torch_mod=None):
             del patch
     return out
 
-
 class FrameInferer:
-    """Runs untiled full-frame forward with channels_last and automatic OOM fallback to infer_tiled."""
-
+    """Runs untiled batched forward with channels_last and automatic OOM step-down (batch->B=1->tiled)."""
     def __init__(self, model, tile, pad=24, untiled=False, use_channels_last=False, torch_mod=None):
         self.model, self.tile, self.pad = model, int(tile), int(pad)
         self.untiled, self.use_channels_last = bool(untiled), bool(use_channels_last)
+        self.single_frame_only = False
         self.oom_fallbacks, self._torch = 0, torch_mod
-
+    def _empty_cuda(self, tmod):
+        if hasattr(tmod, "cuda") and hasattr(tmod.cuda, "empty_cache"):
+            tmod.cuda.empty_cache()
+    def _run_untiled_b1(self, x, tmod, oom_cls):
+        b = x.shape[0]
+        outs = []
+        for i in range(b):
+            xi = x[i:i + 1]
+            if self.untiled:
+                try:
+                    outs.append(self.model(xi).clamp_(0, 1))
+                    continue
+                except oom_cls:
+                    self.untiled = False
+                    self.oom_fallbacks += 1
+                    _, _, h, w = xi.shape
+                    if h <= self.tile and w <= self.tile:
+                        self.tile = max(2, min(h, w) // 2)
+                    self._empty_cuda(tmod)
+            outs.append(infer_tiled(self.model, xi, tile=self.tile, pad=self.pad, torch_mod=tmod))
+        return outs[0] if len(outs) == 1 else tmod.cat(outs, dim=0)
     def __call__(self, x):
         tmod = self._torch
         if tmod is None:
@@ -211,18 +253,21 @@ class FrameInferer:
                 x = x.to(memory_format=tmod.channels_last)
             if self.untiled:
                 oom_cls = getattr(getattr(tmod, "cuda", None), "OutOfMemoryError", MemoryError)
+                if self.single_frame_only and x.shape[0] > 1:
+                    return self._run_untiled_b1(x, tmod, oom_cls)
                 try:
                     return self.model(x).clamp_(0, 1)
                 except oom_cls:
-                    self.untiled = False
                     self.oom_fallbacks += 1
+                    self._empty_cuda(tmod)
+                    if x.shape[0] > 1:
+                        self.single_frame_only = True
+                        return self._run_untiled_b1(x, tmod, oom_cls)
+                    self.untiled = False
                     _, _, h, w = x.shape
                     if h <= self.tile and w <= self.tile:
                         self.tile = max(2, min(h, w) // 2)
-                    if hasattr(tmod, "cuda") and hasattr(tmod.cuda, "empty_cache"):
-                        tmod.cuda.empty_cache()
             return infer_tiled(self.model, x, tile=self.tile, pad=self.pad, torch_mod=tmod)
-
 
 def resize_output(y, tw, th, torch_mod=None):
     if y.shape[2] == th and y.shape[3] == tw:
@@ -275,13 +320,12 @@ def _rgb_seq_to_yuv420p_bytes(rgb):
         out.extend(y_buf); out.extend(u_buf); out.extend(v_buf)
     return bytes(out)
 
-def rgb_to_yuv420p_bytes(rgb):
-    """Convert [0,1] RGB tensor (B,3,H,W) or (3,H,W) to BT.709 limited-range yuv420p uint8 bytes."""
+def rgb_to_yuv420p_buffer(rgb):
+    """Zero-copy BT.709 limited-range RGB [0,1] tensor -> contiguous CPU uint8 numpy buffer for memoryview write."""
     if not (hasattr(rgb, "dim") and hasattr(rgb, "cpu")):
         return _rgb_seq_to_yuv420p_bytes(rgb)
     import torch
     import torch.nn.functional as F
-
     with torch.inference_mode():
         t = (rgb.unsqueeze(0) if rgb.dim() == 3 else rgb).float().clamp(0.0, 1.0)
         b, _, h, w = t.shape
@@ -299,7 +343,12 @@ def rgb_to_yuv420p_bytes(rgb):
         v_p = (v0 + vr * cr + vg * cg + vb * cb).clamp_(16.0, 240.0).round().to(torch.uint8)
         packed = torch.cat([y_p.reshape(b, -1), u_p.reshape(b, -1), v_p.reshape(b, -1)], dim=1).contiguous()
         cpu_t = packed.cpu()
-        return memoryview(cpu_t.numpy()).tobytes() if hasattr(cpu_t, "numpy") else bytes(cpu_t.reshape(-1).tolist())
+        return cpu_t.numpy() if hasattr(cpu_t, "numpy") else bytes(cpu_t.reshape(-1).tolist())
+
+def rgb_to_yuv420p_bytes(rgb):
+    """Convert [0,1] RGB tensor/sequence to BT.709 limited-range yuv420p uint8 bytes."""
+    buf = rgb_to_yuv420p_buffer(rgb)
+    return buf if isinstance(buf, bytes) else bytes(memoryview(buf))
 
 def probe_nvenc(ffmpeg_bin="ffmpeg"):
     """Cached 1-frame 64x64 probe for h264_nvenc availability (falls back cleanly on A100 / CPU)."""
@@ -457,17 +506,15 @@ def _q_get(q, stop_evt):
     return False, None
 
 def run_video_pipeline(dec, enc, frame_bytes, batch_size, process_batch, on_progress=None, dec_err_f=None, enc_err_f=None):
-    """3-stage bounded pipeline: reader -> q_in(2) -> GPU -> q_out(2) -> writer with deadlock-free teardown."""
+    """3-stage bounded pipeline: reader -> q_in(2) -> GPU -> q_out(2) -> writer with zero-copy memoryview write."""
     q_in, q_out = queue.Queue(maxsize=2), queue.Queue(maxsize=2)
     stop_evt, err_lock, err_box = threading.Event(), threading.Lock(), []
     state = {"written_frames": 0, "partial_frame": False}
-
     def record_err(exc):
         with err_lock:
             if not err_box:
                 err_box.append(exc)
         stop_evt.set()
-
     def reader():
         buf = []
         try:
@@ -487,7 +534,6 @@ def run_video_pipeline(dec, enc, frame_bytes, batch_size, process_batch, on_prog
             _q_put(q_in, None, stop_evt)
         except BaseException as exc:
             record_err(exc)
-
     def writer():
         try:
             while not stop_evt.is_set():
@@ -502,7 +548,6 @@ def run_video_pipeline(dec, enc, frame_bytes, batch_size, process_batch, on_prog
                     on_progress(state["written_frames"])
         except BaseException as exc:
             record_err(exc)
-
     t_read = threading.Thread(target=reader, name="refine-reader", daemon=True)
     t_write = threading.Thread(target=writer, name="refine-writer", daemon=True)
     had_error = True
@@ -539,16 +584,13 @@ def run_video_pipeline(dec, enc, frame_bytes, batch_size, process_batch, on_prog
             teardown_ffmpeg_pair(dec, enc, had_error=False, dec_err_f=dec_err_f, enc_err_f=enc_err_f)
     return state["written_frames"], state["partial_frame"]
 
-
 class ModelCache:
-    """Single-slot / LRU GPU model cache that frees previous weights via empty_cache on switch."""
-
-    def __init__(self, max_slots=1, empty_cache_fn=None):
+    """LRU GPU model cache (default 3 slots to keep 2K/4K/image SR models hot simultaneously)."""
+    def __init__(self, max_slots=3, empty_cache_fn=None):
         self.max_slots = max(1, int(max_slots))
         self._items = OrderedDict()
         self._empty_cache_fn = empty_cache_fn
         self.hits = self.misses = self.evictions = 0
-
     def _release_vram(self):
         gc.collect()
         if self._empty_cache_fn is not None:
@@ -559,7 +601,6 @@ class ModelCache:
                 torch.cuda.empty_cache()
         except Exception:
             pass
-
     def get(self, key, load_fn):
         if key in self._items:
             self._items.move_to_end(key); self.hits += 1
@@ -570,20 +611,22 @@ class ModelCache:
         model = load_fn()
         self._items[key] = model; self.misses += 1
         return model
-
     def clear(self):
         if self._items:
             self._items.clear(); self._release_vram()
 
-
 def _load_spandrel_model(weight_path, torch_mod):
     from spandrel import ModelLoader
-
     model = ModelLoader(device=torch_mod.device("cuda")).load_from_file(str(weight_path))
     model.eval().cuda().half()
     enable_channels_last(model, torch_mod)
     return model
 
+def _prewarm_one_model(key, cache):
+    import torch
+    weight_path, _ = ensure_model(key, None, {})
+    cache_key = (key, str(weight_path))
+    cache.get(cache_key, lambda: _load_spandrel_model(weight_path, torch))
 
 def run_job(job, job_arg=None, model_cache=None, keep_model=False):
     jid, is_img = job["job_id"], bool(job.get("is_img"))
@@ -595,20 +638,18 @@ def run_job(job, job_arg=None, model_cache=None, keep_model=False):
     t0 = time.time()
     base_meta = {"job_id": jid, "target_res": target_res, "gpu": "", "engine": "", "width": 0, "height": 0}
     model, encoder_name, preview_uploaded, media_sha = None, ("png" if is_img else "libx264"), False, ""
-
+    pv_thread = None
+    pv_state = {"ok": False}
     try:
         import torch
-
         if not torch.cuda.is_available():
             raise RuntimeError("Colab runtime CUDA GPU unavailable")
         configure_cuda_perf(torch)
         gpu_name = torch.cuda.get_device_name(0)
         vram_gb = round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 1)
         base_meta["gpu"] = gpu_name
-
         write_status(status_path, state="running", pct=4, msg=f"云端 {gpu_name} 已就绪，准备源素材", **base_meta)
         ensure_deps(status_path, base_meta)
-
         ext = ".png" if is_img else ".mp4"
         in_path, out_path = work_dir / f"in{ext}", work_dir / f"out{ext}"
         if job.get("src_url"):
@@ -616,10 +657,8 @@ def run_job(job, job_arg=None, model_cache=None, keep_model=False):
             download_url(job["src_url"], in_path)
         else:
             shutil.copyfile(job["local_in"], in_path)
-
         import cv2
         import numpy as np
-
         bgr, fps_str, total_frames = None, "24/1", 1
         if is_img:
             bgr = cv2.imread(str(in_path), cv2.IMREAD_COLOR)
@@ -630,7 +669,20 @@ def run_job(job, job_arg=None, model_cache=None, keep_model=False):
             src_w, src_h, fps_str, total_frames = probe_video(in_path)
         tw, th = target_dims(src_w, src_h, target_res, is_img=is_img)
         base_meta.update(width=tw, height=th)
-
+        # Overlap 360p cloud preview transcode+upload on CPU from smaller source video while GPU refines frames.
+        if not is_img and job.get("preview_dst_url"):
+            def _bg_preview():
+                pv_path = work_dir / "preview_360p_bg.mp4"
+                try:
+                    transcode_preview_360p(in_path, pv_path, use_nvenc=False)
+                    upload_url(pv_path, job["preview_dst_url"], "video/mp4")
+                    pv_state["ok"] = True
+                except Exception as exc:
+                    print(f"[refine-remote] bg preview_360p skipped: {type(exc).__name__} {str(exc)[:140]}", flush=True)
+                finally:
+                    pv_path.unlink(missing_ok=True)
+            pv_thread = threading.Thread(target=_bg_preview, name="refine-bg-preview", daemon=True)
+            pv_thread.start()
         model_key = select_model_key(src_w, src_h, tw, th, target_res, is_img, job)
         try:
             weight_path, engine_label = ensure_model(model_key, status_path, base_meta)
@@ -638,11 +690,9 @@ def run_job(job, job_arg=None, model_cache=None, keep_model=False):
             model_key = "span_2x"
             weight_path, engine_label = ensure_model("span_2x", status_path, base_meta)
         base_meta["engine"] = engine_label
-
         cache_key = (model_key, str(weight_path))
         model = model_cache.get(cache_key, lambda: _load_spandrel_model(weight_path, torch)) if model_cache is not None else _load_spandrel_model(weight_path, torch)
         use_cl, big_vram = hasattr(model, "model"), vram_gb >= 22
-
         if is_img:
             write_status(status_path, state="running", pct=35, msg=f"GPU {res_tag} 无损精修中（{tw}×{th}）", **base_meta)
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB); del bgr
@@ -657,30 +707,31 @@ def run_job(job, job_arg=None, model_cache=None, keep_model=False):
             use_nvenc = probe_nvenc()
             encoder_name = "h264_nvenc" if use_nvenc else "libx264"
             untiled = should_use_untiled(model.scale, src_w, src_h)
-            batch_size = 1 if untiled else ((4 if big_vram else 2) if target_res == "2k" else (2 if big_vram else 1))
+            batch_size = resolve_video_batch_size(untiled, vram_gb, src_w, src_h, target_res)
             tile = (640 if big_vram else 512) if model.scale <= 2 else (512 if big_vram else 384)
             infer = FrameInferer(model, tile=tile, pad=24, untiled=untiled, use_channels_last=use_cl, torch_mod=torch)
-
             write_status(status_path, state="running", pct=18, msg=f"GPU {res_tag} 逐帧无损精修中（0/{total_frames} 帧）", **base_meta)
             dec_err_path, enc_err_path = work_dir / "dec.err", work_dir / "enc.err"
             dec_err_f, enc_err_f = dec_err_path.open("wb"), enc_err_path.open("wb")
             frame_bytes, last_report = src_w * src_h * 3, [time.monotonic()]
-
             def process_batch(raw_frames):
                 arr = np.stack([np.frombuffer(r, dtype=np.uint8).reshape(src_h, src_w, 3) for r in raw_frames], axis=0)
-                x = torch.from_numpy(arr).to("cuda", non_blocking=True).permute(0, 3, 1, 2).half().div_(255.0); del arr
+                t_cpu = torch.from_numpy(arr)
+                try:
+                    t_cpu = t_cpu.pin_memory()
+                except Exception:
+                    pass
+                x = t_cpu.to("cuda", non_blocking=True).permute(0, 3, 1, 2).half().div_(255.0); del arr, t_cpu
                 y = infer(x); del x
                 y = resize_output(y, tw, th, torch_mod=torch)
-                yuv = rgb_to_yuv420p_bytes(y); del y
+                yuv = rgb_to_yuv420p_buffer(y); del y
                 return yuv
-
             def on_progress(written_frames):
                 now_m = time.monotonic()
                 if now_m - last_report[0] >= 1.5 or written_frames >= total_frames:
                     last_report[0] = now_m
                     frac = min(1.0, written_frames / max(total_frames, 1))
                     write_status(status_path, state="running", pct=int(18 + frac * 68), msg=f"GPU {res_tag} 无损精修中 {int(frac * 100)}%（{written_frames}/{total_frames} 帧）", **base_meta)
-
             dec = enc = None
             try:
                 dec = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-i", str(in_path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE, stderr=dec_err_f)
@@ -690,14 +741,20 @@ def run_job(job, job_arg=None, model_cache=None, keep_model=False):
                 raise
             done_frames, partial_frame = run_video_pipeline(dec, enc, frame_bytes, batch_size, process_batch, on_progress=on_progress, dec_err_f=dec_err_f, enc_err_f=enc_err_f)
             verify_ffmpeg_result(dec, enc, done_frames, total_frames, partial_frame, dec_err_path, enc_err_path)
-
         if not out_path.is_file() or out_path.stat().st_size < 1024:
             raise RuntimeError("Refined output file is empty")
-        out_size, media_sha = out_path.stat().st_size, sha256_file(out_path)
-
-        if not is_img and job.get("preview_dst_url"):
+        out_size = out_path.stat().st_size
+        if job.get("dst_url"):
+            write_status(status_path, state="running", pct=93, msg=f"正在回传 {res_tag} 无损成片", **base_meta)
+            media_sha = upload_url(out_path, job["dst_url"], job.get("ctype") or ("image/png" if is_img else "video/mp4"), return_sha=True)
+        else:
+            media_sha = sha256_file(out_path)
+        if pv_thread is not None:
+            pv_thread.join(timeout=120.0)
+            preview_uploaded = bool(pv_state["ok"])
+        if not is_img and job.get("preview_dst_url") and not preview_uploaded:
             try:
-                write_status(status_path, state="running", pct=89, msg="正在云端生成 360p 极速预览", **base_meta)
+                write_status(status_path, state="running", pct=96, msg="正在云端生成 360p 极速预览", **base_meta)
                 pv_path = work_dir / "preview_360p.mp4"
                 transcode_preview_360p(out_path, pv_path, use_nvenc=(encoder_name == "h264_nvenc"))
                 upload_url(pv_path, job["preview_dst_url"], "video/mp4")
@@ -705,15 +762,11 @@ def run_job(job, job_arg=None, model_cache=None, keep_model=False):
                 pv_path.unlink(missing_ok=True)
             except Exception as pv_exc:
                 print(f"[refine-remote] preview_360p skipped: {type(pv_exc).__name__} {str(pv_exc)[:180]}", flush=True)
-
         if job.get("dst_url"):
-            write_status(status_path, state="running", pct=93, msg=f"正在回传 {res_tag} 无损成片", **base_meta)
-            upload_url(out_path, job["dst_url"], job.get("ctype") or ("image/png" if is_img else "video/mp4"))
             out_path.unlink(missing_ok=True)
             cleanup_job_files(jid, local_in=job.get("local_in") or "", local_out=job.get("local_out") or "", clean_out=True)
         elif job.get("local_out"):
             shutil.copyfile(out_path, job["local_out"])
-
         if not keep_model and model is not None:
             del model; model = None
         torch.cuda.empty_cache()
@@ -725,16 +778,16 @@ def run_job(job, job_arg=None, model_cache=None, keep_model=False):
         return True
     except Exception as exc:
         import traceback
-
         err = f"{type(exc).__name__}: {str(exc)[:300]}"
         traceback.print_exc()
         write_status(status_path, state="failed", pct=0, msg=err, error=err, elapsed_s=round(time.time() - t0, 2), **base_meta)
         return False
     finally:
+        if pv_thread is not None and pv_thread.is_alive():
+            pv_thread.join(timeout=5.0)
         shutil.rmtree(work_dir, ignore_errors=True)
         job_json_str = str(job_arg) if (job_arg and str(job_arg).startswith("/content/")) else ""
         cleanup_job_files(jid, local_in=job.get("local_in") or "", local_out=job.get("local_out") or "", job_json=job_json_str, clean_out=bool(job.get("dst_url")))
-
 
 def _self_script_sha():
     try:
@@ -749,26 +802,25 @@ def _default_daemon_preload():
     configure_cuda_perf(torch)
     probe_nvenc()
 
-def run_daemon(queue_dir, idle_exit=900.0, poll_interval=0.25, job_runner=None, preload_fn=None, model_cache=None, hb_interval=20.0):
-    """Resident daemon polling <queue_dir>/pending/*.json with LRU GPU model cache and idle auto-exit."""
+def run_daemon(queue_dir, idle_exit=900.0, poll_interval=0.25, job_runner=None, preload_fn=None, model_cache=None, hb_interval=20.0, prewarm_models=None, prewarm_fn=None):
+    """Resident daemon polling <queue_dir>/pending/*.json with 3-slot LRU GPU cache and idle model prewarming."""
     qdir = Path(queue_dir)
     pending_dir, proc_dir = qdir / "pending", qdir / "processing"
     pending_dir.mkdir(parents=True, exist_ok=True); proc_dir.mkdir(parents=True, exist_ok=True)
     daemon_file, stop_file = qdir / "daemon.json", qdir / "stop"
     pid, script_sha = os.getpid(), _self_script_sha()
-    cache = model_cache if model_cache is not None else ModelCache(max_slots=1)
+    cache = model_cache if model_cache is not None else ModelCache(max_slots=3)
     runner = job_runner if job_runner is not None else (lambda j, fp, c: run_job(j, job_arg=fp, model_cache=c, keep_model=True))
+    prewarm_todo = [k for k in (prewarm_models or ()) if k]
+    pw_loader = prewarm_fn if prewarm_fn is not None else _prewarm_one_model
     stopping = [False]
     hb_sec = max(0.02, float(hb_interval))
-
     def _on_sig(*_):
         stopping[0] = True
-
     old_term = old_int = None
     if threading.current_thread() is threading.main_thread():
         old_term = signal.signal(signal.SIGTERM, _on_sig)
         old_int = signal.signal(signal.SIGINT, _on_sig)
-
     write_status(daemon_file, status="starting", pid=pid, script_sha=script_sha, busy=False)
     try:
         if preload_fn is not None:
@@ -812,6 +864,15 @@ def run_daemon(queue_dir, idle_exit=900.0, poll_interval=0.25, job_runner=None, 
                     last_active = last_hb = time.monotonic()
                     write_status(daemon_file, status="ready", pid=pid, script_sha=script_sha, processed=processed, busy=False)
                 continue
+            if prewarm_todo:
+                mk = prewarm_todo.pop(0)
+                try:
+                    pw_loader(mk, cache)
+                except Exception as exc:
+                    print(f"[refine-daemon] prewarm skip {mk}: {type(exc).__name__} {str(exc)[:120]}", flush=True)
+                last_hb = time.monotonic()
+                write_status(daemon_file, status="ready", pid=pid, script_sha=script_sha, processed=processed, busy=False)
+                continue
             now_m = time.monotonic()
             if idle_exit > 0 and (now_m - last_active) >= idle_exit:
                 break
@@ -839,15 +900,20 @@ def parse_cli(argv):
     if args[0] == "--prewarm":
         return {"mode": "prewarm"}
     if "--daemon" in args:
-        qdir, idle_exit, i = "/content/refine_queue", 900.0, 0
+        qdir, idle_exit, pw_models, i = "/content/refine_queue", 900.0, None, 0
         while i < len(args):
             if args[i] == "--queue-dir" and i + 1 < len(args):
                 qdir = args[i + 1]; i += 2
             elif args[i] == "--idle-exit" and i + 1 < len(args):
                 idle_exit = float(args[i + 1]); i += 2
+            elif args[i] == "--prewarm-models" and i + 1 < len(args):
+                pw_models = [x.strip() for x in args[i + 1].split(",") if x.strip()]; i += 2
             else:
                 i += 1
-        return {"mode": "daemon", "queue_dir": qdir, "idle_exit": idle_exit}
+        out = {"mode": "daemon", "queue_dir": qdir, "idle_exit": idle_exit}
+        if pw_models:
+            out["prewarm_models"] = pw_models
+        return out
     if args[0] == "--job-file" and len(args) >= 2:
         return {"mode": "job", "job_file": args[1]}
     return {"mode": "job", "job_file": args[0]}
@@ -856,14 +922,13 @@ def main():
     parsed = parse_cli(sys.argv[1:])
     mode = parsed["mode"]
     if mode == "usage":
-        sys.exit("Usage: feimu_refine_remote.py <job.json|--job-file job.json|--prewarm|--daemon --queue-dir dir [--idle-exit 900]>")
+        sys.exit("Usage: feimu_refine_remote.py <job.json|--job-file job.json|--prewarm|--daemon --queue-dir dir [--idle-exit 900] [--prewarm-models k1,k2]>")
     if mode == "prewarm":
         run_prewarm(); return
     if mode == "daemon":
-        run_daemon(parsed["queue_dir"], idle_exit=parsed["idle_exit"]); return
+        run_daemon(parsed["queue_dir"], idle_exit=parsed["idle_exit"], prewarm_models=parsed.get("prewarm_models")); return
     job_arg = Path(parsed["job_file"])
     if not run_job(json.loads(job_arg.read_text(encoding="utf-8")), job_arg=job_arg, model_cache=None, keep_model=False):
         sys.exit(1)
-
 if __name__ == "__main__":
     main()

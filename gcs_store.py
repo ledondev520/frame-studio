@@ -1,10 +1,14 @@
 """Minimal Google Cloud Storage V4 Signed URL client (stdlib + cryptography only)."""
+import collections
 import datetime
 import hashlib
 import http.client
 import json
 import os
+import queue
 import re
+import threading
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -12,28 +16,77 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
 DEFAULT_KEYS = Path(os.environ.get('STUDIO_KEYS', '/etc/h3-studio'))
+_KEY_LOCK = threading.Lock()
 _KEY_CACHE = {'path': None, 'mtime': None, 'email': None, 'key': None}
+_CFG_LOCK = threading.Lock()
+_CFG_CACHE = {}
+_CFG_TTL = 5.0
+_SIGN_LOCK = threading.Lock()
+_SIGN_CACHE = collections.OrderedDict()
+_SIGN_MAX = 2048
+_POOL_LOCK = threading.Lock()
+_CONN_POOLS = {}
+_CONN_MAX_IDLE = 45.0
+_CONN_POOL_SIZE = 16
 _BUCKET_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$')
 _OBJ_RE = re.compile(r'^[A-Za-z0-9._/-]{1,512}$')
 
 
-def bucket_name(keys=None):
-    val = os.environ.get('H3_GCS_BUCKET', '').strip()
+def _dir_sig(base_dir):
+    try:
+        st = os.stat(base_dir)
+        return (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _resolve_cfg(keys=None):
+    base = Path(keys or DEFAULT_KEYS)
+    env_b = os.environ.get('H3_GCS_BUCKET', '').strip()
+    env_sa = os.environ.get('H3_GCS_SA_FILE', '').strip()
+    dsig = _dir_sig(base)
+    ckey = (str(base), env_b, env_sa)
+    now_m = time.monotonic()
+    with _CFG_LOCK:
+        hit = _CFG_CACHE.get(ckey)
+        if hit is not None and hit[0] == dsig and now_m < hit[1]:
+            return hit[2], hit[3]
+    val = env_b
     if not val:
-        p = Path(keys or DEFAULT_KEYS) / 'gcs-bucket'
+        p = base / 'gcs-bucket'
         if p.is_file():
-            val = p.read_text().strip()
-    return val if _BUCKET_RE.fullmatch(val) else ''
+            try:
+                val = p.read_text().strip()
+            except OSError:
+                val = ''
+    bname = val if _BUCKET_RE.fullmatch(val) else ''
+    sa = Path(env_sa) if env_sa else (base / 'gcs-sa.json')
+    sa_ok = sa if sa.is_file() else None
+    with _CFG_LOCK:
+        if len(_CFG_CACHE) >= 32:
+            _CFG_CACHE.clear()
+        _CFG_CACHE[ckey] = (dsig, now_m + _CFG_TTL, bname, sa_ok)
+    return bname, sa_ok
+
+
+def bucket_name(keys=None):
+    return _resolve_cfg(keys)[0]
 
 
 def sa_path(keys=None):
-    env = os.environ.get('H3_GCS_SA_FILE', '').strip()
-    p = Path(env) if env else Path(keys or DEFAULT_KEYS) / 'gcs-sa.json'
-    return p if p.is_file() else None
+    return _resolve_cfg(keys)[1]
 
 
 def enabled(keys=None):
-    return bool(bucket_name(keys) and sa_path(keys))
+    bname, sa = _resolve_cfg(keys)
+    return bool(bname and sa)
+
+
+def clear_caches():
+    with _CFG_LOCK:
+        _CFG_CACHE.clear()
+    with _SIGN_LOCK:
+        _SIGN_CACHE.clear()
 
 
 def _credentials(keys=None):
@@ -41,12 +94,16 @@ def _credentials(keys=None):
     if p is None:
         raise RuntimeError('GCS service account key not configured')
     mtime = p.stat().st_mtime
-    if _KEY_CACHE['path'] == str(p) and _KEY_CACHE['mtime'] == mtime and _KEY_CACHE['key'] is not None:
-        return _KEY_CACHE['email'], _KEY_CACHE['key']
-    data = json.loads(p.read_text())
-    email = data['client_email'].strip()
-    key = serialization.load_pem_private_key(data['private_key'].encode(), password=None)
-    _KEY_CACHE.update(path=str(p), mtime=mtime, email=email, key=key)
+    p_str = str(p)
+    with _KEY_LOCK:
+        if _KEY_CACHE['path'] == p_str and _KEY_CACHE['mtime'] == mtime and _KEY_CACHE['key'] is not None:
+            return _KEY_CACHE['email'], _KEY_CACHE['key']
+        data = json.loads(p.read_text())
+        email = data['client_email'].strip()
+        key = serialization.load_pem_private_key(data['private_key'].encode(), password=None)
+        _KEY_CACHE.update(path=p_str, mtime=mtime, email=email, key=key)
+    with _SIGN_LOCK:
+        _SIGN_CACHE.clear()
     return email, key
 
 
@@ -66,6 +123,14 @@ def parse_uri(uri):
     return b, obj
 
 
+def _sign_bucket_step(expires):
+    if expires >= 1800:
+        return 900
+    if expires >= 240:
+        return min(300, max(60, expires // 4))
+    return 0
+
+
 def sign_url(object_name, method='GET', expires=3600, content_type=None, disposition=None,
              bucket=None, keys=None, now=None):
     b = bucket or bucket_name(keys)
@@ -73,7 +138,24 @@ def sign_url(object_name, method='GET', expires=3600, content_type=None, disposi
         raise RuntimeError('GCS bucket not configured')
     email, key = _credentials(keys)
     expires = max(60, min(604800, int(expires)))
-    ts = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+    meth = method.upper()
+    cache_key = None
+    if now is not None:
+        ts = now
+    else:
+        step = _sign_bucket_step(expires)
+        if step > 0:
+            bucket_epoch = (int(time.time()) // step) * step
+            cache_key = (b, object_name, meth, expires, content_type or '', disposition or '', bucket_epoch, email, id(key))
+            with _SIGN_LOCK:
+                hit = _SIGN_CACHE.get(cache_key)
+                if hit is not None:
+                    _SIGN_CACHE.move_to_end(cache_key)
+                    return hit
+            ts = datetime.datetime.fromtimestamp(bucket_epoch, datetime.timezone.utc)
+        else:
+            ts = datetime.datetime.now(datetime.timezone.utc)
+
     datestamp = ts.strftime('%Y%m%d')
     amz_date = ts.strftime('%Y%m%dT%H%M%SZ')
     scope = f'{datestamp}/auto/storage/goog4_request'
@@ -91,7 +173,7 @@ def sign_url(object_name, method='GET', expires=3600, content_type=None, disposi
         'X-Goog-Expires': str(expires),
         'X-Goog-SignedHeaders': signed_headers,
     }
-    if disposition and method == 'GET':
+    if disposition and meth == 'GET':
         query['response-content-disposition'] = disposition
     canonical_query = '&'.join(
         f'{urllib.parse.quote(k, safe="")}={urllib.parse.quote(v, safe="")}'
@@ -99,7 +181,7 @@ def sign_url(object_name, method='GET', expires=3600, content_type=None, disposi
     )
     canonical_uri = f'/{b}/{_encode_path(object_name)}'
     canonical_request = '\n'.join([
-        method.upper(),
+        meth,
         canonical_uri,
         canonical_query,
         canonical_headers,
@@ -109,35 +191,125 @@ def sign_url(object_name, method='GET', expires=3600, content_type=None, disposi
     req_hash = hashlib.sha256(canonical_request.encode()).hexdigest()
     string_to_sign = '\n'.join(['GOOG4-RSA-SHA256', amz_date, scope, req_hash])
     sig = key.sign(string_to_sign.encode(), padding.PKCS1v15(), hashes.SHA256()).hex()
-    return f'https://storage.googleapis.com{canonical_uri}?{canonical_query}&X-Goog-Signature={sig}'
+    out = f'https://storage.googleapis.com{canonical_uri}?{canonical_query}&X-Goog-Signature={sig}'
+    if cache_key is not None:
+        with _SIGN_LOCK:
+            _SIGN_CACHE[cache_key] = out
+            _SIGN_CACHE.move_to_end(cache_key)
+            while len(_SIGN_CACHE) > _SIGN_MAX:
+                _SIGN_CACHE.popitem(last=False)
+    return out
+
+
+def _get_pool(netloc):
+    with _POOL_LOCK:
+        pool = _CONN_POOLS.get(netloc)
+        if pool is None:
+            pool = queue.LifoQueue(maxsize=_CONN_POOL_SIZE)
+            _CONN_POOLS[netloc] = pool
+        return pool
+
+
+def _acquire_conn(netloc, timeout):
+    pool = _get_pool(netloc)
+    now_m = time.monotonic()
+    while True:
+        try:
+            conn, used_m = pool.get_nowait()
+        except queue.Empty:
+            return http.client.HTTPSConnection(netloc, timeout=timeout), False
+        if now_m - used_m > _CONN_MAX_IDLE or conn.sock is None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            continue
+        conn.timeout = timeout
+        if conn.sock is not None:
+            try:
+                conn.sock.settimeout(timeout)
+            except OSError:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+        return conn, True
+
+
+def _release_conn(netloc, conn, reusable):
+    if not reusable:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    pool = _get_pool(netloc)
+    try:
+        pool.put_nowait((conn, time.monotonic()))
+    except queue.Full:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def close_pools():
+    with _POOL_LOCK:
+        pools = list(_CONN_POOLS.values())
+        _CONN_POOLS.clear()
+    for pool in pools:
+        while True:
+            try:
+                conn, _ = pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _request(url, method='GET', body_path=None, headers=None, timeout=180):
     parsed = urllib.parse.urlsplit(url)
-    conn = http.client.HTTPSConnection(parsed.netloc, timeout=timeout)
-    try:
-        path = parsed.path + ('?' + parsed.query if parsed.query else '')
-        hdrs = dict(headers or {})
-        if body_path is not None:
-            size = Path(body_path).stat().st_size
-            hdrs['Content-Length'] = str(size)
-            conn.putrequest(method, path)
-            for k, v in hdrs.items():
-                conn.putheader(k, v)
-            conn.endheaders()
-            with Path(body_path).open('rb') as f:
-                while True:
-                    chunk = f.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    conn.send(chunk)
-        else:
-            conn.request(method, path, headers=hdrs)
-        resp = conn.getresponse()
-        body = resp.read(4096) if method != 'GET' else b''
-        return resp.status, dict(resp.getheaders()), body
-    finally:
-        conn.close()
+    path = parsed.path + ('?' + parsed.query if parsed.query else '')
+    base_hdrs = {'Connection': 'keep-alive', **(headers or {})}
+    for attempt in range(2):
+        conn, reused = _acquire_conn(parsed.netloc, timeout)
+        keep = False
+        try:
+            hdrs = dict(base_hdrs)
+            if body_path is not None:
+                size = Path(body_path).stat().st_size
+                hdrs['Content-Length'] = str(size)
+                conn.putrequest(method, path)
+                for k, v in hdrs.items():
+                    conn.putheader(k, v)
+                conn.endheaders()
+                with Path(body_path).open('rb') as f:
+                    while True:
+                        chunk = f.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        conn.send(chunk)
+            else:
+                conn.request(method, path, headers=hdrs)
+            resp = conn.getresponse()
+            if method == 'HEAD':
+                resp.read()
+                body = b''
+            else:
+                raw = resp.read()
+                body = raw[:4096]
+            keep = not resp.will_close
+            return resp.status, dict(resp.getheaders()), body
+        except (http.client.HTTPException, OSError):
+            keep = False
+            if reused and attempt == 0:
+                continue
+            raise
+        finally:
+            _release_conn(parsed.netloc, conn, keep)
 
 
 def upload_file(local_path, object_name, content_type='application/octet-stream', bucket=None, keys=None):
@@ -159,24 +331,54 @@ def head(object_name, bucket=None, keys=None):
     return {'size': int(low.get('content-length', '0')), 'etag': low.get('etag', '')}
 
 
-def download_to(object_name, dest_path, bucket=None, keys=None, timeout=300):
+def _download_impl(object_name, dest_path, bucket=None, keys=None, timeout=300, calc_sha=False):
     url = sign_url(object_name, method='GET', expires=1800, bucket=bucket, keys=keys)
     parsed = urllib.parse.urlsplit(url)
-    conn = http.client.HTTPSConnection(parsed.netloc, timeout=timeout)
+    req_path = parsed.path + '?' + parsed.query
     tmp = Path(dest_path).with_suffix(Path(dest_path).suffix + '.gcs.part')
-    try:
-        conn.request('GET', parsed.path + '?' + parsed.query)
-        resp = conn.getresponse()
-        if resp.status != 200:
-            raise RuntimeError(f'GCS download failed HTTP {resp.status}')
-        Path(dest_path).parent.mkdir(parents=True, exist_ok=True)
-        with tmp.open('wb') as f:
-            while True:
-                chunk = resp.read(1024 * 1024)
-                if not chunk:
-                    break
-                f.write(chunk)
-        os.replace(tmp, dest_path)
-    finally:
-        tmp.unlink(missing_ok=True)
-        conn.close()
+    for attempt in range(2):
+        conn, reused = _acquire_conn(parsed.netloc, timeout)
+        keep = False
+        try:
+            conn.request('GET', req_path, headers={'Connection': 'keep-alive'})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                resp.read()
+                keep = not resp.will_close
+                raise RuntimeError(f'GCS download failed HTTP {resp.status}')
+            Path(dest_path).parent.mkdir(parents=True, exist_ok=True)
+            hasher = hashlib.sha256() if calc_sha else None
+            total = 0
+            with tmp.open('wb') as f:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    total += len(chunk)
+                    if hasher is not None:
+                        hasher.update(chunk)
+            keep = not resp.will_close
+            os.replace(tmp, dest_path)
+            return (total, hasher.hexdigest()) if calc_sha else None
+        except (http.client.HTTPException, OSError):
+            keep = False
+            tmp.unlink(missing_ok=True)
+            if reused and attempt == 0:
+                continue
+            raise
+        finally:
+            tmp.unlink(missing_ok=True)
+            _release_conn(parsed.netloc, conn, keep)
+
+
+def download_to(object_name, dest_path, bucket=None, keys=None, timeout=300):
+    _download_impl(object_name, dest_path, bucket=bucket, keys=keys, timeout=timeout, calc_sha=False)
+
+
+def download_to_hashed(object_name, dest_path, bucket=None, keys=None, timeout=300):
+    """Stream object to dest_path while computing SHA-256 in a single pass; returns (size, sha256)."""
+    return _download_impl(object_name, dest_path, bucket=bucket, keys=keys, timeout=timeout, calc_sha=True)
+
+
+_ORIG_DOWNLOAD_TO = download_to

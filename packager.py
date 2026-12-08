@@ -46,6 +46,8 @@ VALID_ASPECTS = {'auto', 'landscape', 'portrait', 'square'}
 SYNC_WAKE = threading.Event()
 _DISPATCH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix='pkg-dispatch')
 _SYNC_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix='pkg-sync')
+_SVC_LOCAL = threading.local()
+_SVC_CONN_IDLE = 45.0
 
 
 def _ro_ctx(data, db):
@@ -149,27 +151,91 @@ def enabled(keys):
     return bool(url.startswith(('https://', 'http://')) and tok)
 
 
+def _get_svc_conn(scheme, host, port, timeout):
+    conns = getattr(_SVC_LOCAL, 'conns', None)
+    if conns is None:
+        conns = {}
+        _SVC_LOCAL.conns = conns
+    key = (scheme, host, port)
+    item = conns.pop(key, None)
+    now_m = time.monotonic()
+    if item is not None:
+        conn, used_m = item
+        if now_m - used_m <= _SVC_CONN_IDLE and conn.sock is not None:
+            conn.timeout = timeout
+            try:
+                conn.sock.settimeout(timeout)
+                return conn, True
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+    cls = http.client.HTTPSConnection if scheme == 'https' else http.client.HTTPConnection
+    return cls(host, port, timeout=timeout), False
+
+
+def _put_svc_conn(scheme, host, port, conn, reusable):
+    if not reusable:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    conns = getattr(_SVC_LOCAL, 'conns', None)
+    if conns is None:
+        conns = {}
+        _SVC_LOCAL.conns = conns
+    if len(conns) >= 8:
+        old_k = next(iter(conns))
+        old_c, _ = conns.pop(old_k)
+        try:
+            old_c.close()
+        except Exception:
+            pass
+    conns[(scheme, host, port)] = (conn, time.monotonic())
+
+
 def _svc_json(keys, method, path, payload=None, timeout=35):
     base = service_url(keys)
     tok = service_token(keys)
     if not base or not tok:
         raise RuntimeError('云端精包装服务暂未启用')
+    parsed = urllib.parse.urlsplit(base)
+    scheme = parsed.scheme or 'https'
+    host = parsed.hostname
+    port = parsed.port or (443 if scheme == 'https' else 80)
+    full_path = parsed.path.rstrip('/') + path
     data = json.dumps(payload, ensure_ascii=False).encode('utf-8') if payload is not None else None
-    hdrs = {'Authorization': f'Bearer {tok}'}
+    hdrs = {'Authorization': f'Bearer {tok}', 'Connection': 'keep-alive'}
     if data is not None:
         hdrs['Content-Type'] = 'application/json'
-    req = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read().decode('utf-8'))
-    except urllib.error.HTTPError as e:
-        raw = ''
+        hdrs['Content-Length'] = str(len(data))
+    for attempt in range(2):
+        conn, reused = _get_svc_conn(scheme, host, port, timeout)
+        keep = False
         try:
-            raw = e.read().decode('utf-8', errors='replace')
-            obj = json.loads(raw)
-        except Exception:
-            obj = {'error': _human_error(raw or f'HTTP {e.code}')}
-        return e.code, obj
+            conn.request(method, full_path, body=data, headers=hdrs)
+            resp = conn.getresponse()
+            raw_bytes = resp.read()
+            keep = not resp.will_close
+            status = resp.status
+            raw = raw_bytes.decode('utf-8', errors='replace')
+            if 200 <= status < 300:
+                return status, json.loads(raw)
+            try:
+                obj = json.loads(raw)
+            except Exception:
+                obj = {'error': _human_error(raw or f'HTTP {status}')}
+            return status, obj
+        except (http.client.HTTPException, OSError):
+            keep = False
+            if reused and attempt == 0:
+                continue
+            raise
+        finally:
+            _put_svc_conn(scheme, host, port, conn, keep)
 
 
 def _resolve_media_url(r, data, keys, watch_token_fn, origin, prefix):
@@ -393,21 +459,28 @@ def _build_brief(src_dict, extra_dicts, angle_ctx):
 
 
 def _dispatch_job_async(local_id, db, data, keys, watch_token_fn, origin, prefix, src_dict, extra_dicts, outro_dict, payload_base):
-    """Resolve media URLs (including on-demand GCS upload) and submit to ultra-packager off the HTTP thread."""
+    """Resolve media URLs (including concurrent on-demand GCS uploads) and submit to ultra-packager off the HTTP thread."""
     try:
         video_urls, outro_image_url = [], ''
         if media.image_job(src_dict):
             outro_image_url = _resolve_media_url(src_dict, data, keys, watch_token_fn, origin, prefix)
         else:
-            u0 = _resolve_media_url(src_dict, data, keys, watch_token_fn, origin, prefix)
-            if u0:
-                video_urls.append(u0)
-            for ex in extra_dicts:
-                ux = _resolve_media_url(ex, data, keys, watch_token_fn, origin, prefix)
-                if ux:
-                    video_urls.append(ux)
+            to_resolve = [('v', src_dict)] + [('v', ex) for ex in extra_dicts]
             if outro_dict:
-                outro_image_url = _resolve_media_url(outro_dict, data, keys, watch_token_fn, origin, prefix)
+                to_resolve.append(('o', outro_dict))
+            if len(to_resolve) == 1:
+                resolved = [_resolve_media_url(to_resolve[0][1], data, keys, watch_token_fn, origin, prefix)]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_resolve))) as ex_up:
+                    resolved = list(ex_up.map(
+                        lambda item: _resolve_media_url(item[1], data, keys, watch_token_fn, origin, prefix),
+                        to_resolve,
+                    ))
+            for (kind, _), url in zip(to_resolve, resolved):
+                if kind == 'v' and url:
+                    video_urls.append(url)
+                elif kind == 'o' and url:
+                    outro_image_url = url
 
         if not video_urls and not outro_image_url:
             raise RuntimeError('源作品暂不支持云端拉取，请确认云存储已启用')
