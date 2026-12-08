@@ -85,8 +85,37 @@ def setup(c):
       ttft_ms INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS usage_day_idx ON usage_events(day, ts DESC);
+    CREATE INDEX IF NOT EXISTS usage_ts_id_idx ON usage_events(ts DESC, id DESC);
     CREATE INDEX IF NOT EXISTS usage_actor_idx ON usage_events(user_id, client_ip, day);
     CREATE INDEX IF NOT EXISTS usage_visitor_idx ON usage_events(visitor);
+    CREATE TABLE IF NOT EXISTS usage_daily_rollup(
+      day TEXT PRIMARY KEY,
+      cost_usd REAL NOT NULL DEFAULT 0.0,
+      saved_usd REAL NOT NULL DEFAULT 0.0,
+      requests INTEGER NOT NULL DEFAULT 0,
+      videos INTEGER NOT NULL DEFAULT 0,
+      videos_flow INTEGER NOT NULL DEFAULT 0,
+      videos_api INTEGER NOT NULL DEFAULT 0,
+      images INTEGER NOT NULL DEFAULT 0,
+      images_flow INTEGER NOT NULL DEFAULT 0,
+      images_api INTEGER NOT NULL DEFAULT 0,
+      inspires INTEGER NOT NULL DEFAULT 0,
+      plans INTEGER NOT NULL DEFAULT 0,
+      flow_credits INTEGER NOT NULL DEFAULT 0,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      cache_hits INTEGER NOT NULL DEFAULT 0,
+      app_cache_hits INTEGER NOT NULL DEFAULT 0,
+      elapsed_sum INTEGER NOT NULL DEFAULT 0,
+      elapsed_cnt INTEGER NOT NULL DEFAULT 0,
+      ttft_sum INTEGER NOT NULL DEFAULT 0,
+      ttft_cnt INTEGER NOT NULL DEFAULT 0,
+      inspire_elapsed_sum INTEGER NOT NULL DEFAULT 0,
+      inspire_elapsed_cnt INTEGER NOT NULL DEFAULT 0,
+      inspire_ttft_sum INTEGER NOT NULL DEFAULT 0,
+      inspire_ttft_cnt INTEGER NOT NULL DEFAULT 0
+    );
     CREATE TABLE IF NOT EXISTS prompt_cache(
       cache_key TEXT PRIMARY KEY,
       action TEXT NOT NULL,
@@ -97,6 +126,7 @@ def setup(c):
       expires_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS prompt_cache_exp_idx ON prompt_cache(expires_at);
+    CREATE INDEX IF NOT EXISTS prompt_cache_created_idx ON prompt_cache(created DESC);
     """)
     ecols = {r[1] for r in c.execute('PRAGMA table_info(usage_events)')}
     if 'cached_input_tokens' not in ecols:
@@ -114,6 +144,56 @@ def setup(c):
     tcols = {r[1] for r in c.execute('PRAGMA table_info(topics)')}
     if 'user_id' not in tcols:
         c.execute('ALTER TABLE topics ADD COLUMN user_id TEXT')
+    rebuild_daily_rollup(c)
+
+
+def rebuild_daily_rollup(c):
+    """Idempotently backfill usage_daily_rollup from usage_events if out of sync."""
+    ev_cnt = int(c.execute('SELECT COUNT(*) FROM usage_events').fetchone()[0])
+    ru_cnt = int(c.execute('SELECT COALESCE(SUM(requests), 0) FROM usage_daily_rollup').fetchone()[0])
+    if ev_cnt == ru_cnt:
+        return
+    c.execute('DELETE FROM usage_daily_rollup')
+    if ev_cnt == 0:
+        return
+    c.execute("""
+        INSERT INTO usage_daily_rollup(
+          day, cost_usd, saved_usd, requests, videos, videos_flow, videos_api,
+          images, images_flow, images_api, inspires, plans, flow_credits,
+          input_tokens, cached_input_tokens, output_tokens, cache_hits, app_cache_hits,
+          elapsed_sum, elapsed_cnt, ttft_sum, ttft_cnt,
+          inspire_elapsed_sum, inspire_elapsed_cnt, inspire_ttft_sum, inspire_ttft_cnt
+        )
+        SELECT
+          day,
+          COALESCE(SUM(cost_usd), 0.0),
+          COALESCE(SUM(saved_usd), 0.0),
+          COUNT(*),
+          SUM(CASE WHEN action='render_video' THEN 1 ELSE 0 END),
+          SUM(CASE WHEN action='render_video' AND provider='flow' THEN 1 ELSE 0 END),
+          SUM(CASE WHEN action='render_video' AND provider!='flow' THEN 1 ELSE 0 END),
+          SUM(CASE WHEN action='render_image' THEN 1 ELSE 0 END),
+          SUM(CASE WHEN action='render_image' AND provider='flow' THEN 1 ELSE 0 END),
+          SUM(CASE WHEN action='render_image' AND provider!='flow' THEN 1 ELSE 0 END),
+          SUM(CASE WHEN action='inspire' THEN 1 ELSE 0 END),
+          SUM(CASE WHEN action IN ('plan_video','plan_image') THEN 1 ELSE 0 END),
+          COALESCE(SUM(flow_credits), 0),
+          COALESCE(SUM(input_tokens + image_input_tokens), 0),
+          COALESCE(SUM(cached_input_tokens), 0),
+          COALESCE(SUM(output_tokens + image_output_tokens), 0),
+          SUM(CASE WHEN cached_input_tokens > 0 OR provider='cache' THEN 1 ELSE 0 END),
+          SUM(CASE WHEN provider='cache' THEN 1 ELSE 0 END),
+          COALESCE(SUM(CASE WHEN elapsed_ms > 0 THEN elapsed_ms ELSE 0 END), 0),
+          SUM(CASE WHEN elapsed_ms > 0 THEN 1 ELSE 0 END),
+          COALESCE(SUM(CASE WHEN ttft_ms > 0 THEN ttft_ms ELSE 0 END), 0),
+          SUM(CASE WHEN ttft_ms > 0 THEN 1 ELSE 0 END),
+          COALESCE(SUM(CASE WHEN action='inspire' AND provider!='cache' AND elapsed_ms > 0 THEN elapsed_ms ELSE 0 END), 0),
+          SUM(CASE WHEN action='inspire' AND provider!='cache' AND elapsed_ms > 0 THEN 1 ELSE 0 END),
+          COALESCE(SUM(CASE WHEN action='inspire' AND provider!='cache' AND ttft_ms > 0 THEN ttft_ms ELSE 0 END), 0),
+          SUM(CASE WHEN action='inspire' AND provider!='cache' AND ttft_ms > 0 THEN 1 ELSE 0 END)
+        FROM usage_events
+        GROUP BY day
+    """)
 
 
 def make_password_hash(password, iterations=200000):
@@ -293,6 +373,16 @@ def record(c, *, action, provider, model, key_label='', visitor=None, client_ip=
     cached_total = max(0, int(cached_input_tokens or 0)) + max(0, int(cached_image_input_tokens or 0))
     el_ms = max(0, int(elapsed_ms or 0))
     tf_ms = max(0, int(ttft_ms or 0))
+    d_day = day_str(t)
+    act_s = str(action or 'other')[:40]
+    prov_s = str(provider or 'unknown')[:32]
+    in_tok_i = int(input_tokens or 0)
+    img_in_i = int(image_input_tokens or 0)
+    out_tok_i = int(output_tokens or 0)
+    img_out_i = int(image_output_tokens or 0)
+    fc_i = int(flow_credits or 0)
+    cost_f = round(float(cost_usd or 0.0), 6)
+    saved_f = round(float(saved_usd or 0.0), 6)
     c.execute(
         """INSERT INTO usage_events(
              ts, day, visitor, client_ip, user_id, action, job_id, provider, model, key_label,
@@ -300,16 +390,71 @@ def record(c, *, action, provider, model, key_label='', visitor=None, client_ip=
              duration_sec, image_count, flow_credits, cost_usd, saved_usd, elapsed_ms, ttft_ms
            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
-            t, day_str(t), vis, ip, uid, str(action or 'other')[:40],
+            t, d_day, vis, ip, uid, act_s,
             str(job_id or '')[:80] or None,
-            str(provider or 'unknown')[:32], str(model or 'unknown')[:80], str(key_label or '')[:48] or None,
-            int(input_tokens or 0), cached_total, int(output_tokens or 0),
-            int(image_input_tokens or 0), int(image_output_tokens or 0),
-            int(duration_sec or 0), int(image_count or 0), int(flow_credits or 0),
-            round(float(cost_usd or 0.0), 6), round(float(saved_usd or 0.0), 6), el_ms, tf_ms,
+            prov_s, str(model or 'unknown')[:80], str(key_label or '')[:48] or None,
+            in_tok_i, cached_total, out_tok_i,
+            img_in_i, img_out_i,
+            int(duration_sec or 0), int(image_count or 0), fc_i,
+            cost_f, saved_f, el_ms, tf_ms,
         ),
     )
-    return round(float(cost_usd or 0.0), 6)
+    is_vid = 1 if act_s == 'render_video' else 0
+    is_img = 1 if act_s == 'render_image' else 0
+    is_flow = 1 if prov_s == 'flow' else 0
+    is_insp = 1 if act_s == 'inspire' else 0
+    is_plan = 1 if act_s in ('plan_video', 'plan_image') else 0
+    is_chit = 1 if (cached_total > 0 or prov_s == 'cache') else 0
+    is_achit = 1 if prov_s == 'cache' else 0
+    insp_nc = 1 if (is_insp and prov_s != 'cache') else 0
+    c.execute(
+        """INSERT INTO usage_daily_rollup(
+             day, cost_usd, saved_usd, requests, videos, videos_flow, videos_api,
+             images, images_flow, images_api, inspires, plans, flow_credits,
+             input_tokens, cached_input_tokens, output_tokens, cache_hits, app_cache_hits,
+             elapsed_sum, elapsed_cnt, ttft_sum, ttft_cnt,
+             inspire_elapsed_sum, inspire_elapsed_cnt, inspire_ttft_sum, inspire_ttft_cnt
+           ) VALUES(?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(day) DO UPDATE SET
+             cost_usd=cost_usd+excluded.cost_usd,
+             saved_usd=saved_usd+excluded.saved_usd,
+             requests=requests+1,
+             videos=videos+excluded.videos,
+             videos_flow=videos_flow+excluded.videos_flow,
+             videos_api=videos_api+excluded.videos_api,
+             images=images+excluded.images,
+             images_flow=images_flow+excluded.images_flow,
+             images_api=images_api+excluded.images_api,
+             inspires=inspires+excluded.inspires,
+             plans=plans+excluded.plans,
+             flow_credits=flow_credits+excluded.flow_credits,
+             input_tokens=input_tokens+excluded.input_tokens,
+             cached_input_tokens=cached_input_tokens+excluded.cached_input_tokens,
+             output_tokens=output_tokens+excluded.output_tokens,
+             cache_hits=cache_hits+excluded.cache_hits,
+             app_cache_hits=app_cache_hits+excluded.app_cache_hits,
+             elapsed_sum=elapsed_sum+excluded.elapsed_sum,
+             elapsed_cnt=elapsed_cnt+excluded.elapsed_cnt,
+             ttft_sum=ttft_sum+excluded.ttft_sum,
+             ttft_cnt=ttft_cnt+excluded.ttft_cnt,
+             inspire_elapsed_sum=inspire_elapsed_sum+excluded.inspire_elapsed_sum,
+             inspire_elapsed_cnt=inspire_elapsed_cnt+excluded.inspire_elapsed_cnt,
+             inspire_ttft_sum=inspire_ttft_sum+excluded.inspire_ttft_sum,
+             inspire_ttft_cnt=inspire_ttft_cnt+excluded.inspire_ttft_cnt""",
+        (
+            d_day, cost_f, saved_f,
+            is_vid, is_vid * is_flow, is_vid * (1 - is_flow),
+            is_img, is_img * is_flow, is_img * (1 - is_flow),
+            is_insp, is_plan, fc_i,
+            in_tok_i + img_in_i, cached_total, out_tok_i + img_out_i,
+            is_chit, is_achit,
+            el_ms if el_ms > 0 else 0, 1 if el_ms > 0 else 0,
+            tf_ms if tf_ms > 0 else 0, 1 if tf_ms > 0 else 0,
+            el_ms if (insp_nc and el_ms > 0) else 0, 1 if (insp_nc and el_ms > 0) else 0,
+            tf_ms if (insp_nc and tf_ms > 0) else 0, 1 if (insp_nc and tf_ms > 0) else 0,
+        ),
+    )
+    return cost_f
 
 
 def claim_visitor(c, visitor, user_id):
@@ -392,29 +537,75 @@ _AGG_SQL = """
 """
 
 
+_ROLLUP_AGG_SQL = """
+    COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+    COALESCE(SUM(saved_usd), 0.0) AS saved_usd,
+    COALESCE(SUM(requests), 0) AS requests,
+    COALESCE(SUM(videos), 0) AS videos,
+    COALESCE(SUM(videos_flow), 0) AS videos_flow,
+    COALESCE(SUM(videos_api), 0) AS videos_api,
+    COALESCE(SUM(images), 0) AS images,
+    COALESCE(SUM(images_flow), 0) AS images_flow,
+    COALESCE(SUM(images_api), 0) AS images_api,
+    COALESCE(SUM(inspires), 0) AS inspires,
+    COALESCE(SUM(plans), 0) AS plans,
+    COALESCE(SUM(flow_credits), 0) AS flow_credits,
+    COALESCE(SUM(input_tokens), 0) AS input_tokens,
+    COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+    COALESCE(SUM(cache_hits), 0) AS cache_hits,
+    COALESCE(SUM(app_cache_hits), 0) AS app_cache_hits,
+    0 AS unique_actors,
+    CASE WHEN COALESCE(SUM(elapsed_cnt), 0) > 0 THEN CAST(SUM(elapsed_sum) AS REAL) / SUM(elapsed_cnt) ELSE 0 END AS avg_elapsed_ms,
+    CASE WHEN COALESCE(SUM(ttft_cnt), 0) > 0 THEN CAST(SUM(ttft_sum) AS REAL) / SUM(ttft_cnt) ELSE 0 END AS avg_ttft_ms,
+    CASE WHEN COALESCE(SUM(inspire_elapsed_cnt), 0) > 0 THEN CAST(SUM(inspire_elapsed_sum) AS REAL) / SUM(inspire_elapsed_cnt) ELSE 0 END AS avg_inspire_ms,
+    CASE WHEN COALESCE(SUM(inspire_ttft_cnt), 0) > 0 THEN CAST(SUM(inspire_ttft_sum) AS REAL) / SUM(inspire_ttft_cnt) ELSE 0 END AS avg_inspire_ttft_ms
+"""
+
+
+def _rollup_in_sync(c):
+    try:
+        ev_n = int(c.execute('SELECT COUNT(*) FROM usage_events').fetchone()[0])
+        ru_n = int(c.execute('SELECT COALESCE(SUM(requests), 0) FROM usage_daily_rollup').fetchone()[0])
+        return ev_n == ru_n
+    except Exception:
+        return False
+
+
 def summary(c, days=7, day=None, actor=None):
     where, params, meta = _range_where(days=days, day=day)
     today = meta['today']
-
-    tot_range = _agg_row(c.execute(
-        f'SELECT {_AGG_SQL} FROM usage_events e LEFT JOIN users u ON u.id=e.user_id WHERE {where}', params
-    ).fetchone())
-    tot_today = _agg_row(c.execute(
-        f'SELECT {_AGG_SQL} FROM usage_events e LEFT JOIN users u ON u.id=e.user_id WHERE e.day=?', (today,)
-    ).fetchone())
-    tot_all = _agg_row(c.execute(
-        f'SELECT {_AGG_SQL} FROM usage_events e LEFT JOIN users u ON u.id=e.user_id'
-    ).fetchone())
-
     chart_days = max(7, min(30, int(days or 14)))
     chart_start = day_str(int(time.time()) - (chart_days - 1) * 86400)
-    daily_rows = c.execute(
-        f"""SELECT e.day, {_AGG_SQL}
-            FROM usage_events e LEFT JOIN users u ON u.id=e.user_id
-            WHERE e.day >= ?
-            GROUP BY e.day ORDER BY e.day ASC""",
-        (chart_start,),
-    ).fetchall()
+    use_rollup = _rollup_in_sync(c)
+
+    if use_rollup:
+        r_where = where.replace('e.day', 'day')
+        tot_range = _agg_row(c.execute(f'SELECT {_ROLLUP_AGG_SQL} FROM usage_daily_rollup WHERE {r_where}', params).fetchone())
+        tot_today = _agg_row(c.execute(f'SELECT {_ROLLUP_AGG_SQL} FROM usage_daily_rollup WHERE day=?', (today,)).fetchone())
+        tot_all = _agg_row(c.execute(f'SELECT {_ROLLUP_AGG_SQL} FROM usage_daily_rollup').fetchone())
+        daily_rows = c.execute(
+            f'SELECT day, {_ROLLUP_AGG_SQL} FROM usage_daily_rollup WHERE day >= ? GROUP BY day ORDER BY day ASC',
+            (chart_start,),
+        ).fetchall()
+    else:
+        tot_range = _agg_row(c.execute(
+            f'SELECT {_AGG_SQL} FROM usage_events e LEFT JOIN users u ON u.id=e.user_id WHERE {where}', params
+        ).fetchone())
+        tot_today = _agg_row(c.execute(
+            f'SELECT {_AGG_SQL} FROM usage_events e LEFT JOIN users u ON u.id=e.user_id WHERE e.day=?', (today,)
+        ).fetchone())
+        tot_all = _agg_row(c.execute(
+            f'SELECT {_AGG_SQL} FROM usage_events e LEFT JOIN users u ON u.id=e.user_id'
+        ).fetchone())
+        daily_rows = c.execute(
+            f"""SELECT e.day, {_AGG_SQL}
+                FROM usage_events e LEFT JOIN users u ON u.id=e.user_id
+                WHERE e.day >= ?
+                GROUP BY e.day ORDER BY e.day ASC""",
+            (chart_start,),
+        ).fetchall()
+
     daily_map = {r['day']: {'day': r['day'], **_agg_row(r)} for r in daily_rows}
     daily = []
     now_t = int(time.time())
@@ -442,6 +633,14 @@ def summary(c, days=7, day=None, actor=None):
             'last_seen': int(r['last_seen'] or 0),
             **_agg_row(r),
         })
+    if use_rollup:
+        tot_range['unique_actors'] = len(by_actor)
+        tot_today['unique_actors'] = int(c.execute(
+            "SELECT COUNT(DISTINCT COALESCE(u.username, NULLIF(e.client_ip, ''), NULLIF(e.visitor, ''), 'unknown')) "
+            "FROM usage_events e LEFT JOIN users u ON u.id=e.user_id WHERE e.day=?",
+            (today,),
+        ).fetchone()[0] or 0)
+        tot_all['unique_actors'] = max(tot_range['unique_actors'], tot_today['unique_actors'])
 
     # Per-key / provider breakdown for selected range + today's RPD counter (critical for Tier-1 40 RPD monitoring).
     by_key = []

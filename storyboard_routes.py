@@ -3,7 +3,9 @@ import json
 import re
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
+import db_runtime
 import fleet
 import media
 import prompt_compiler as pc
@@ -122,6 +124,8 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
                 'POST /api/storyboard/save',
                 'POST /api/storyboard/compile',
                 'POST /api/storyboard/frame',
+                'POST /api/storyboard/frames',
+                'POST /api/storyboard/shot-video',
                 'POST /api/storyboard/auto-produce',
                 'POST /api/storyboard/note',
                 'POST /api/storyboard/revise',
@@ -353,6 +357,7 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
                         usage_ledger.record(c, action='storyboard_plan', visitor=visitor, client_ip=req_ip, **u)
                     except Exception:
                         pass
+                db_runtime.mark_write_hint('storyboard_plan', sb_id, visitor or '__owner__')
             with srv.ro_db() as c:
                 row = c.execute('SELECT * FROM storyboards WHERE id=?', (sb_id,)).fetchone()
                 bible_eff = d.get('bible') if isinstance(d.get('bible'), dict) else _topic_bible(c, topic_id, visitor)
@@ -430,11 +435,116 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
                     'INSERT INTO storyboards(id,topic_id,direction_id,visitor,template,total_seconds,aspect,data,bible_hash,updated) VALUES(?,?,?,?,?,?,?,?,?,?)',
                     (sb_id, topic_id, dir_id, visitor, tpl, sum(s['seconds'] for s in shots), aspect, srv.pack(payload), bhash, now_ms),
                 )
+            db_runtime.mark_write_hint('storyboard_save', sb_id, visitor or '__owner__')
         with srv.ro_db() as c:
             row = c.execute('SELECT * FROM storyboards WHERE id=?', (sb_id,)).fetchone()
             bundle = sb._load_sb_bundle(c, row, bible=bible or _topic_bible(c, topic_id, visitor))
             jobs = _hydrate_sb_jobs(c, [bundle], visitor, srv)
         return h.send(200, {'storyboard': bundle, 'jobs': jobs}, hdr=extra_hdr)
+
+    if p == '/api/storyboard/frames':
+        # Contract D: single-transaction batch frame binding without full prompt recompile or 96-job hydrate.
+        sb_id_in = srv.s(d.get('sb_id'), 80)
+        dir_id_in = srv.s(d.get('direction_id'), 80)
+        raw_items = d.get('items') if isinstance(d.get('items'), list) else None
+        if (not sb_id_in and not dir_id_in) or not raw_items or not 1 <= len(raw_items) <= 48:
+            srv.fail(400, '无效的批量关键帧绑定参数')
+        role_alias = {'start': 'first', 'end': 'last'}
+        with srv.db() as c:
+            visitor = _require_visitor(c, True)
+            if sb_id_in:
+                row = c.execute('SELECT * FROM storyboards WHERE id=?', (sb_id_in,)).fetchone()
+                if row and visitor is not None and row['visitor'] != visitor:
+                    row = None
+            else:
+                row = _find_sb_row(c, dir_id_in, visitor)
+            if not row:
+                srv.fail(404, '找不到对应分镜表')
+            sb_id = row['id']
+            shots = (json.loads(row['data']) or {}).get('shots') or []
+            bound = []
+            now_ms = int(time.time() * 1000)
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    srv.fail(400, '关键帧绑定项格式有误')
+                raw_role = str(item.get('slot') or item.get('role') or 'first').strip().lower()
+                role = role_alias.get(raw_role, raw_role)
+                if role not in sb.ALLOWED_ROLES:
+                    srv.fail(400, '无效的关键帧槽位')
+                shot_id = srv.s(item.get('shot_id'), 32)
+                if not shot_id:
+                    sidx = item.get('shot_idx')
+                    if type(sidx) is not int or not 0 <= sidx < len(shots):
+                        srv.fail(400, '无效的镜头序号')
+                    shot_id = srv.s(shots[sidx].get('id'), 32) if isinstance(shots[sidx], dict) else ''
+                if not shot_id:
+                    srv.fail(400, '缺少目标镜头编号')
+                job_id = srv.s(item.get('job_id'), 40)
+                ref_id = srv.s(item.get('ref_id'), 32)
+                ihash = srv.s(item.get('input_hash'), 24)
+                cprompt = srv.s(item.get('compiled_prompt'), 4000)
+                fid = srv.s(item.get('frame_id'), 32)
+                if ref_id and not srv._ref_allowed(c, ref_id, visitor):
+                    srv.fail(400, '参考图无效或已过期')
+                if fid:
+                    ex = c.execute('SELECT id FROM shot_frames WHERE id=? AND storyboard_id=? AND shot_id=? AND role=?', (fid, sb_id, shot_id, role)).fetchone()
+                    if not ex:
+                        srv.fail(404, '找不到对应关键帧记录')
+                    c.execute('UPDATE shot_frames SET active=0 WHERE storyboard_id=? AND shot_id=? AND role=?', (sb_id, shot_id, role))
+                    c.execute("UPDATE shot_frames SET active=1, ref_id=COALESCE(NULLIF(?,''),ref_id) WHERE id=? AND storyboard_id=?", (ref_id, fid, sb_id))
+                else:
+                    fid = 'sf-' + uuid.uuid4().hex[:14]
+                    c.execute('UPDATE shot_frames SET active=0 WHERE storyboard_id=? AND shot_id=? AND role=?', (sb_id, shot_id, role))
+                    c.execute(
+                        'INSERT INTO shot_frames(id,storyboard_id,shot_id,role,job_id,ref_id,compiled_prompt,input_hash,active,created) VALUES(?,?,?,?,?,?,?,?,1,?)',
+                        (fid, sb_id, shot_id, role, job_id, ref_id, cprompt, ihash, now_ms),
+                    )
+                bound.append({'frame_id': fid, 'shot_id': shot_id, 'slot': role, 'job_id': job_id, 'ref_id': ref_id})
+            c.execute('UPDATE storyboards SET updated=? WHERE id=?', (now_ms, sb_id))
+            db_runtime.mark_write_hint('storyboard_frames', sb_id, visitor or '__owner__')
+        return h.send(200, {'ok': True, 'sb_id': sb_id, 'count': len(bound), 'frames': bound, 'updated': now_ms}, hdr=extra_hdr)
+
+    if p == '/api/storyboard/shot-video':
+        # Contract D: single-transaction localized patch of one shot's video_job_id (skips full recompile & 96-job hydrate).
+        sb_id_in = srv.s(d.get('sb_id'), 80)
+        dir_id_in = srv.s(d.get('direction_id'), 80)
+        shot_idx = d.get('shot_idx')
+        shot_id_in = srv.s(d.get('shot_id'), 32)
+        video_job_id = srv.s(d.get('video_job_id'), 40)
+        if not sb_id_in and not dir_id_in:
+            srv.fail(400, '缺少分镜表编号')
+        if type(shot_idx) is not int and not shot_id_in:
+            srv.fail(400, '缺少镜头索引或镜头编号')
+        with srv.db() as c:
+            visitor = _require_visitor(c, True)
+            if sb_id_in:
+                row = c.execute('SELECT * FROM storyboards WHERE id=?', (sb_id_in,)).fetchone()
+                if row and visitor is not None and row['visitor'] != visitor:
+                    row = None
+            else:
+                row = _find_sb_row(c, dir_id_in, visitor)
+            if not row:
+                srv.fail(404, '找不到对应分镜表')
+            sb_id = row['id']
+            sb_data = json.loads(row['data'])
+            shots = sb_data.get('shots') or []
+            if type(shot_idx) is int:
+                if not 0 <= shot_idx < len(shots) or not isinstance(shots[shot_idx], dict):
+                    srv.fail(400, '无效的镜头序号')
+                idx = shot_idx
+            else:
+                idx = next((i for i, sh in enumerate(shots) if isinstance(sh, dict) and sh.get('id') == shot_id_in), -1)
+                if idx < 0:
+                    srv.fail(404, '找不到目标镜头')
+            shots[idx]['video_job_id'] = video_job_id
+            if 'video_input_hash' in d:
+                shots[idx]['video_input_hash'] = srv.s(d.get('video_input_hash'), 24)
+            sb_data['shots'] = shots
+            now_ms = int(time.time() * 1000)
+            c.execute('UPDATE storyboards SET data=?, updated=? WHERE id=?', (srv.pack(sb_data), now_ms, sb_id))
+            db_runtime.mark_write_hint('storyboard_shot_video', video_job_id or sb_id, visitor or '__owner__')
+            target_shot_id = str(shots[idx].get('id') or '')
+        return h.send(200, {'ok': True, 'sb_id': sb_id, 'shot_idx': idx, 'shot_id': target_shot_id, 'video_job_id': video_job_id, 'updated': now_ms}, hdr=extra_hdr)
 
     if p == '/api/storyboard/frame':
         dir_id = srv.s(d.get('direction_id'), 80)
@@ -447,17 +557,13 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
         ihash = srv.s(d.get('input_hash'), 24)
         cprompt = srv.s(d.get('compiled_prompt'), 4000)
         fid = srv.s(d.get('frame_id'), 32)
-        with srv.ro_db() as c:
-            visitor = _require_visitor(c, True)
-            pre_row = _find_sb_row(c, dir_id, visitor)
-            if not pre_row:
-                srv.fail(404, '找不到对应分镜表')
-            if ref_id and not srv._ref_allowed(c, ref_id, visitor):
-                srv.fail(400, '参考图无效或已过期')
         with srv.db() as c:
+            visitor = _require_visitor(c, True)
             row = _find_sb_row(c, dir_id, visitor)
             if not row:
                 srv.fail(404, '找不到对应分镜表')
+            if ref_id and not srv._ref_allowed(c, ref_id, visitor):
+                srv.fail(400, '参考图无效或已过期')
             sb_id = row['id']
             if fid:
                 ex = c.execute('SELECT id FROM shot_frames WHERE id=? AND storyboard_id=? AND shot_id=? AND role=?', (fid, sb_id, shot_id, role)).fetchone()
@@ -472,6 +578,7 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
                     'INSERT INTO shot_frames(id,storyboard_id,shot_id,role,job_id,ref_id,compiled_prompt,input_hash,active,created) VALUES(?,?,?,?,?,?,?,?,1,?)',
                     (fid, sb_id, shot_id, role, job_id, ref_id, cprompt, ihash, int(time.time() * 1000)),
                 )
+            db_runtime.mark_write_hint('storyboard_frame', sb_id, visitor or '__owner__')
         with srv.ro_db() as c:
             row2 = c.execute('SELECT * FROM storyboards WHERE id=?', (sb_id,)).fetchone()
             bundle = sb._load_sb_bundle(c, row2, bible=_topic_bible(c, row2['topic_id'], visitor))
@@ -502,20 +609,16 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
         resolve_mode = bool(note_id and 'resolved' in d)
         txt = '' if resolve_mode else srv.s(d.get('text'), 600)
         fref = '' if resolve_mode else srv.s(d.get('frame_ref'), 32)
-        with srv.ro_db() as c:
+        with srv.db() as c:
             visitor = _require_visitor(c, True)
-            pre_row = _find_sb_row(c, dir_id, visitor)
-            if not pre_row:
+            row = _find_sb_row(c, dir_id, visitor)
+            if not row:
                 srv.fail(404, '找不到对应分镜表')
             if not resolve_mode:
                 if not txt or not shot_id:
                     srv.fail(400, '请输入审片批注内容')
                 if fref and not srv._ref_allowed(c, fref, visitor):
                     srv.fail(400, '批注参考图无效或已过期')
-        with srv.db() as c:
-            row = _find_sb_row(c, dir_id, visitor)
-            if not row:
-                srv.fail(404, '找不到对应分镜表')
             sb_id = row['id']
             if resolve_mode:
                 c.execute('UPDATE shot_notes SET resolved=? WHERE id=? AND storyboard_id=?', (1 if d['resolved'] else 0, note_id, sb_id))
@@ -575,6 +678,7 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
                     usage_ledger.record(c, action='storyboard_revise', visitor=visitor, client_ip=req_ip, **u)
                 except Exception:
                     pass
+            db_runtime.mark_write_hint('storyboard_revise', sb_id, visitor or '__owner__')
         with srv.ro_db() as c:
             row2 = c.execute('SELECT * FROM storyboards WHERE id=?', (sb_id,)).fetchone()
             bundle = sb._load_sb_bundle(c, row2, bible=bible or None)
@@ -588,10 +692,6 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
         cand_path = None
         with srv.ro_db() as c:
             visitor = h.visitor(c)
-        if visitor is not None:
-            with srv.db() as c:
-                srv._throttle(c, 'storyboard_qc', req_ip, 60, '本小时质检次数较多，请稍后再试。')
-        with srv.ro_db() as c:
             if dir_id:
                 row = _find_sb_row(c, dir_id, visitor)
                 if row:
@@ -600,16 +700,32 @@ def handle_http(h, p, qs, d, cookie_attr, srv):
                 jr = c.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
                 if jr and (visitor is None or jr['visitor'] == visitor):
                     cand_path = media.path(srv.DATA, job_id, image=media.image_job(jr))
+        if visitor is not None:
+            with srv.db() as c:
+                srv._throttle(c, 'storyboard_qc', req_ip, 60, '本小时质检次数较多，请稍后再试。')
         mp_to_check = cand_path if (cand_path and cand_path.is_file()) else None
-        media_qc = sb_exp.run_media_qc(mp_to_check) if mp_to_check else None
+        run_vqa = bool(job_id and d.get('visual_qa', True) and srv.decision_qa.enabled())
+        media_qc = None
         visual_qa = None
-        if job_id and d.get('visual_qa', True) and srv.decision_qa.enabled():
+
+        def _do_vqa():
             try:
                 v_res = srv.decision_qa.evaluate_job(srv.db, srv.ro_db, srv.DATA, job_id)
-                if v_res.get('ok'):
-                    visual_qa = v_res.get('qa')
+                return v_res.get('qa') if v_res.get('ok') else None
             except Exception:
-                visual_qa = None
+                return None
+
+        if mp_to_check and run_vqa:
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix='sb-qc') as pool:
+                f_mqc = pool.submit(sb_exp.run_media_qc, mp_to_check)
+                f_vqa = pool.submit(_do_vqa)
+                media_qc = f_mqc.result()
+                visual_qa = f_vqa.result()
+        else:
+            if mp_to_check:
+                media_qc = sb_exp.run_media_qc(mp_to_check)
+            if run_vqa:
+                visual_qa = _do_vqa()
         return h.send(200, {'lint': lint, 'media_qc': media_qc, 'visual_qa': visual_qa})
 
     srv.fail(404, '未找到分镜接口')

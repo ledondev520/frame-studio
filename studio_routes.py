@@ -9,9 +9,13 @@ import os
 import re
 import secrets
 import shutil
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
+import bg_workers
 import db_runtime
+import db_schema
 import director
 import fleet
 import media
@@ -93,7 +97,8 @@ def handle_worker(h, p, d, srv):
     wake_gcs = False
     is_media_pending = (p == '/api/worker/media-pending')
     with srv.db() as c:
-        srv.cleanup(c)
+        bg_workers.requeue_and_fallback(c, srv)
+        bg_workers.schedule_async_purge(srv)
         t = srv.now()
         c.execute("INSERT INTO workers VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET gpu=excluded.gpu,seen=excluded.seen", (wid, gpu, t))
         c.execute('INSERT INTO worker_modes VALUES(?,?) ON CONFLICT(id) DO UPDATE SET precision=excluded.precision', (wid, mode))
@@ -137,6 +142,7 @@ def handle_worker(h, p, d, srv):
                         "UPDATE jobs SET state='running',message='GPU 已领取任务',progress=0,wid=?,gpu=?,lease=?,deadline=?,updated=?,tries=tries+1 WHERE id=?",
                         (wid, gpu, secrets.token_urlsafe(24), t + 600, t, r['id']),
                     )
+                    db_runtime.mark_write_hint('worker_claim', r['id'], r['visitor'] or '__owner__')
                     r = c.execute("SELECT * FROM jobs WHERE id=?", (r['id'],)).fetchone()
                     if slot and d.get('shot_v1') is True:
                         shot_tasks.offer(c, r)
@@ -172,6 +178,7 @@ def handle_worker(h, p, d, srv):
                     "UPDATE jobs SET state=?,progress=?,message=?,result=?,deadline=?,updated=? WHERE id=?",
                     (st, 100 if st == 'done' else int(pct), srv.s(d.get('message'), 360), link if st == 'done' else None, t + 600, t, r['id']),
                 )
+                db_runtime.mark_write_hint('worker_done' if st == 'done' else 'worker_update', r['id'], r['visitor'] or '__owner__')
                 out = {'ok': True}
                 if st == 'done' and link and link.startswith('gcs://'):
                     wake_gcs = True
@@ -190,14 +197,10 @@ def handle_director(h, d, srv):
     is_admin = False
     with srv.ro_db() as c:
         try:
-            h.session(c)
-            dir_vis = None
-            is_admin = True
+            dir_vis = h.visitor(c)
+            is_admin = (dir_vis is None)
         except srv.Problem:
-            try:
-                dir_vis = h.visitor(c)
-            except srv.Problem:
-                dir_vis = None
+            dir_vis = None
     if not is_admin:
         with srv.db() as c:
             srv._throttle(c, 'director', req_ip, srv.MAX_IP_DIRECTOR, '本小时分镜编排次数较多，请稍后再试。')
@@ -445,28 +448,6 @@ def handle_auth_admin(h, p, qs, d, cookie_attr, srv):
             srv.fail(401, '账号或密码不正确' if uname else '口令不正确')
         h.send(200, {'ok': True}, hdr={'Set-Cookie': f'h3_sid={tok}; Max-Age=2592000' + cookie_attr})
         return True
-    if p in ('/api/admin/me', '/api/admin/usage', '/api/admin/usage.csv') and h.command == 'GET':
-        if p == '/api/admin/me':
-            with srv.ro_db() as c:
-                h.session(c)
-            h.send(200, {'ok': True, 'role': 'owner'})
-            return True
-        raw_days = (qs.get('days') or ['7'])[0]
-        days = int(raw_days) if raw_days.isdigit() else 7
-        day_q = srv.s((qs.get('day') or [''])[0], 20) or None
-        actor_q = srv.s((qs.get('actor') or [''])[0], 120) or None
-        if p == '/api/admin/usage.csv':
-            with srv.ro_db() as c:
-                h.session(c)
-                blob = usage_ledger.export_csv(c, days=days, day=day_q, actor=actor_q)
-            fname = f'yingshi-usage-{day_q or (str(days) + "d" if days else "all")}.csv'
-            h.send(200, blob, 'text/csv; charset=utf-8', {'Content-Disposition': f'attachment; filename="{fname}"'})
-            return True
-        with srv.ro_db() as c:
-            h.session(c)
-            out = {**usage_ledger.summary(c, days=days, day=day_q, actor=actor_q), 'flow': srv.flow_state(c, public=False)}
-        h.send(200, out)
-        return True
     return False
 
 
@@ -590,6 +571,7 @@ def handle_refine(h, d, cookie_attr, srv):
             except Exception:
                 pass
         row = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+        db_runtime.mark_write_hint('refine_created', jid, visitor or '__owner__')
         out = {'job': srv.jobrow(row, c=c), 'summary': summary}
     if renderer == 'flow':
         db_runtime.notify_wake(srv.DATA, 'flow')
@@ -725,6 +707,7 @@ def handle_stitch(h, d, cookie_attr, srv):
              srv.pack(shots), msg, t, t, 'stitch', 'story', aspect, 'refine_gpu', 'stitch', gpu_lbl, sha, msg, slug),
         )
         row = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+        db_runtime.mark_write_hint('stitch_done', jid, visitor or '__owner__')
         out = {'job': srv.jobrow(row, c=c), 'stitch': info}
     media_mod.PREVIEW_WAKE.set()
     media_mod.GCS_SYNC_WAKE.set()
@@ -793,7 +776,10 @@ def handle_job_archive(h, d, srv):
             srv.fail(404, '没有此作品任务')
         if archived and r['state'] in ('planning', 'queued', 'running'):
             srv.fail(409, '进行中的任务无法归档')
-        c.execute('UPDATE jobs SET archived=?, updated=? WHERE id=?', (archived, srv.now(), jid))
+        t = srv.now()
+        db_schema.apply_archive_stats(c, [jid], archived, t)
+        c.execute('UPDATE jobs SET archived=?, updated=? WHERE id=?', (archived, t, jid))
+        db_runtime.mark_write_hint('job_archive', jid, r['visitor'] or '__owner__')
     return h.send(200, {'ok': True, 'id': jid, 'archived': bool(archived)})
 
 
@@ -835,7 +821,9 @@ def handle_job_archive_batch(h, d, srv):
             changed.append(jid)
         if changed:
             cph = ','.join('?' for _ in changed)
+            db_schema.apply_archive_stats(c, changed, archived, t)
             c.execute(f'UPDATE jobs SET archived=?, updated=? WHERE id IN ({cph})', (archived, t, *changed))
+            db_runtime.mark_write_hint('job_archive_batch', changed[0], visitor if visitor not in (None, '__unauth__') else '__owner__')
     if not changed:
         srv.fail(409, '所选作品均不可归档或无权操作')
     return h.send(200, {'ok': True, 'ids': changed, 'skipped': skipped, 'archived': bool(archived)})
@@ -869,31 +857,44 @@ def handle_job_qa(h, d, srv):
 
 
 def handle_job_qa_backfill(h, d, srv):
-    """Owner/admin batch backfill of Gemini Decisions visual QA on recent unscored completed jobs."""
+    """Owner/admin concurrent batch backfill of Gemini Decisions visual QA on recent unscored completed jobs."""
     with srv.ro_db() as c:
         h.session(c)
         lim = max(1, min(20, int(d.get('limit') or 12)))
         rows = c.execute(
-            "SELECT id FROM jobs WHERE state='done' AND COALESCE(archived,0)=0 AND qa_json IS NULL "
+            "SELECT id FROM jobs WHERE state='done' AND archived=0 AND qa_json IS NULL "
             "ORDER BY created DESC LIMIT ?",
             (lim,),
         ).fetchall()
+    jids = [r['id'] for r in rows]
     res_mode = srv.s(d.get('resolution'), 16) or 'low'
     items, counts, total_usd = [], {'PASS': 0, 'REVIEW': 0, 'REJECT': 0}, 0.0
     stopped = ''
-    for r in rows:
-        ev = srv.decision_qa.evaluate_job(srv.db, srv.ro_db, srv.DATA, r['id'], resolution=res_mode)
-        if not ev.get('ok'):
-            if ev.get('skipped') == 'daily_cap_reached':
-                stopped = 'daily_cap_reached'
-                break
-            continue
-        qa = ev.get('qa') or {}
-        v = str(qa.get('verdict') or 'PASS')
-        if v in counts:
-            counts[v] += 1
-        total_usd += float(qa.get('cost_usd') or 0.0)
-        items.append({'id': r['id'], 'verdict': v, 'score': qa.get('score'), 'flags': qa.get('flags') or []})
+    if jids:
+        cap_ev = threading.Event()
+
+        def _eval_one(jid):
+            if cap_ev.is_set():
+                return jid, {'ok': False, 'skipped': 'daily_cap_reached'}
+            ev = srv.decision_qa.evaluate_job(srv.db, srv.ro_db, srv.DATA, jid, resolution=res_mode)
+            if not ev.get('ok') and ev.get('skipped') == 'daily_cap_reached':
+                cap_ev.set()
+            return jid, ev
+
+        workers = min(5, max(1, len(jids)))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='qa-bf') as pool:
+            results = list(pool.map(_eval_one, jids))
+        for jid, ev in results:
+            if not ev.get('ok'):
+                if ev.get('skipped') == 'daily_cap_reached':
+                    stopped = 'daily_cap_reached'
+                continue
+            qa = ev.get('qa') or {}
+            v = str(qa.get('verdict') or 'PASS')
+            if v in counts:
+                counts[v] += 1
+            total_usd += float(qa.get('cost_usd') or 0.0)
+            items.append({'id': jid, 'verdict': v, 'score': qa.get('score'), 'flags': qa.get('flags') or []})
     return h.send(200, {
         'ok': True,
         'evaluated': len(items),
@@ -914,14 +915,10 @@ def handle_prompt_preflight(h, d, srv):
     is_admin = False
     with srv.ro_db() as c:
         try:
-            h.session(c)
-            visitor = None
-            is_admin = True
+            visitor = h.visitor(c)
+            is_admin = (visitor is None)
         except srv.Problem:
-            try:
-                visitor = h.visitor(c)
-            except srv.Problem:
-                visitor = None
+            visitor = None
     if not is_admin:
         with srv.db() as c:
             srv._throttle(c, 'preflight', req_ip, srv.MAX_IP_DIRECTOR * 4, '预检请求较频繁，请稍后再试。')

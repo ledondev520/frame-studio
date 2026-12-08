@@ -17,6 +17,8 @@ import time
 import weakref
 from pathlib import Path
 
+import state_cache
+
 _MAX_THREAD_CONNS = 8
 _local = threading.local()
 _FORK_ORPHANS = []
@@ -24,6 +26,8 @@ _gen_lock = threading.Lock()
 _path_gen = {}
 _GCS_CURSOR_LOCK = threading.Lock()
 _GCS_CURSOR = {}
+_WRITE_LISTENERS_LOCK = threading.Lock()
+_WRITE_LISTENERS = []
 
 
 def _canon(path):
@@ -50,7 +54,7 @@ def _close_quiet(conn):
 
 
 class _ThreadState:
-    __slots__ = ('pid', 'ro', 'rw', 'write_depth', 'wake_tx')
+    __slots__ = ('pid', 'ro', 'rw', 'write_depth', 'wake_tx', 'write_hints')
 
     def __init__(self):
         self.pid = os.getpid()
@@ -58,6 +62,7 @@ class _ThreadState:
         self.rw = {}
         self.write_depth = {}
         self.wake_tx = None
+        self.write_hints = []
 
     def close(self, target=None, _getpid=os.getpid):
         try:
@@ -88,7 +93,7 @@ def _state():
 
 def _reset_after_fork():
     # Child processes must never close inherited SQLite connections or acquire inherited locks.
-    global _local, _gen_lock, _WATCH_LOCK, _WATCH_KEYS, _FLIGHT_LOCK, _GCS_CURSOR_LOCK, _GCS_CURSOR
+    global _local, _gen_lock, _WATCH_LOCK, _WATCH_KEYS, _FLIGHT_LOCK, _GCS_CURSOR_LOCK, _GCS_CURSOR, _WRITE_LISTENERS_LOCK, _WRITE_LISTENERS
     _FORK_ORPHANS.append(_local)
     _local = threading.local()
     _gen_lock = threading.Lock()
@@ -97,9 +102,42 @@ def _reset_after_fork():
     _FLIGHT_LOCK = threading.Lock()
     _GCS_CURSOR_LOCK = threading.Lock()
     _GCS_CURSOR = {}
+    _WRITE_LISTENERS_LOCK = threading.Lock()
+    _WRITE_LISTENERS = []
     for sf in list(_FLIGHT_INSTANCES):
         sf._inflight = {}
     STATE_CACHE.reset_after_fork()
+
+
+def register_write_listener(fn):
+    with _WRITE_LISTENERS_LOCK:
+        if fn not in _WRITE_LISTENERS:
+            _WRITE_LISTENERS.append(fn)
+
+
+def unregister_write_listener(fn):
+    with _WRITE_LISTENERS_LOCK:
+        if fn in _WRITE_LISTENERS:
+            _WRITE_LISTENERS.remove(fn)
+
+
+def mark_write_hint(reason='state', job_id='', visitor='__all__'):
+    """Record a scoped SSE broadcast hint for the active rw_db() transaction."""
+    _state().write_hints.append((str(reason or 'state'), str(job_id or ''), visitor))
+
+
+def _emit_write_committed(abs_path, hints):
+    with _WRITE_LISTENERS_LOCK:
+        listeners = list(_WRITE_LISTENERS)
+    if not listeners:
+        return
+    if not hints:
+        hints = [('db_write', '', '__owner__')]
+    for fn in listeners:
+        try:
+            fn(abs_path, hints)
+        except Exception:
+            pass
 
 
 if hasattr(os, 'register_at_fork'):
@@ -264,14 +302,22 @@ def rw_db(path, timeout=10.0, strict_nesting=False):
             sp = f'_h3_sp_{depth}'
             conn.execute(f'SAVEPOINT {sp}')
             started = True
+        if depth == 0:
+            st_hints = _state().write_hints
+            st_hints.clear()
         yield conn
         if depth == 0:
             if conn.in_transaction:
                 conn.execute('COMMIT')
             STATE_CACHE.bump(abs_path)
+            hints_copy = list(_state().write_hints)
+            _state().write_hints.clear()
+            _emit_write_committed(abs_path, hints_copy)
         else:
             conn.execute(f'RELEASE SAVEPOINT {sp}')
     except BaseException:
+        if depth == 0:
+            _state().write_hints.clear()
         if started:
             try:
                 if depth == 0:
@@ -298,123 +344,13 @@ def ro_ctx(data_dir, db_fallback):
     return ro_db(dbp, timeout=25.0, snapshot=True) if dbp.is_file() else db_fallback()
 
 
-class DataVersionCache:
-    """Snapshot cache keyed by (visitor/scope, PRAGMA data_version) via one shared probe connection per DB."""
-
-    def __init__(self, max_entries=256):
-        self._lock = threading.Lock()
-        self._probes = {}    # (pid, abs_path) -> (conn, gen, last_dv)
-        self._epochs = {}    # abs_path -> int
-        self._entries = {}   # (abs_path, key) -> (ver_tuple, expires_mono, value)
-        self._max = max_entries
-
-    def _probe_dv(self, abs_path):
-        pid = os.getpid()
-        pkey = (pid, abs_path)
-        gen = _get_gen(abs_path)
-        fsig = _file_sig(abs_path)
-        item = self._probes.get(pkey)
-        if item is not None and (item[1] != gen or item[2] != fsig):
-            self._probes.pop(pkey, None)
-            _close_quiet(item[0])
-            for ek in [k for k in self._entries if k[0] == abs_path]:
-                self._entries.pop(ek, None)
-            item = None
-        if item is None:
-            if not os.path.exists(abs_path):
-                return (gen, 0, self._epochs.get(abs_path, 0))
-            try:
-                c = _open_ro(abs_path, 2.0, check_same_thread=False)
-                dv = c.execute('PRAGMA data_version').fetchone()[0]
-                if len(self._probes) >= _MAX_THREAD_CONNS:
-                    old_k = next(iter(self._probes))
-                    _close_quiet(self._probes.pop(old_k)[0])
-                self._probes[pkey] = (c, gen, fsig, dv)
-                return (gen, dv, self._epochs.get(abs_path, 0))
-            except sqlite3.Error:
-                return (gen, -1, self._epochs.get(abs_path, 0))
-        c, _, _, last_dv = item
-        try:
-            dv = c.execute('PRAGMA data_version').fetchone()[0]
-        except sqlite3.Error:
-            self._probes.pop(pkey, None)
-            _close_quiet(c)
-            return (gen, -1, self._epochs.get(abs_path, 0))
-        if dv != last_dv:
-            self._probes[pkey] = (c, gen, fsig, dv)
-            for ek in [k for k in self._entries if k[0] == abs_path]:
-                self._entries.pop(ek, None)
-        return (gen, dv, self._epochs.get(abs_path, 0))
-
-    def version(self, db_path):
-        abs_path = _canon(db_path)
-        with self._lock:
-            return self._probe_dv(abs_path)
-
-    def get(self, db_path, key, ttl=2.0):
-        abs_path = _canon(db_path)
-        now_m = time.monotonic()
-        with self._lock:
-            ver = self._probe_dv(abs_path)
-            if ver[1] < 0:
-                return None
-            rec = self._entries.get((abs_path, key))
-            if rec is not None and rec[0] == ver and now_m < rec[1]:
-                return rec[2]
-            return None
-
-    def set(self, db_path, key, ver, value, ttl=2.0):
-        if ver[1] < 0:
-            return
-        abs_path = _canon(db_path)
-        with self._lock:
-            cur = self._probe_dv(abs_path)
-            if cur != ver:
-                return
-            if len(self._entries) >= self._max:
-                oldest = next(iter(self._entries), None)
-                if oldest is not None:
-                    self._entries.pop(oldest, None)
-            self._entries[(abs_path, key)] = (ver, time.monotonic() + ttl, value)
-
-    def bump(self, db_path=None):
-        with self._lock:
-            if db_path is None:
-                for p in list(self._epochs.keys()):
-                    self._epochs[p] += 1
-                self._entries.clear()
-            else:
-                abs_path = _canon(db_path)
-                self._epochs[abs_path] = self._epochs.get(abs_path, 0) + 1
-                for ek in [k for k in self._entries if k[0] == abs_path]:
-                    self._entries.pop(ek, None)
-
-    def invalidate(self, db_path=None):
-        with self._lock:
-            if db_path is None:
-                for item in self._probes.values():
-                    _close_quiet(item[0])
-                self._probes.clear()
-                self._entries.clear()
-            else:
-                abs_path = _canon(db_path)
-                for pk in [k for k in self._probes if k[1] == abs_path]:
-                    item = self._probes.pop(pk)
-                    _close_quiet(item[0])
-                for ek in [k for k in self._entries if k[0] == abs_path]:
-                    self._entries.pop(ek, None)
-
-    def reset_after_fork(self):
-        # Child process only: never acquire inherited lock or close inherited SQLite probes.
-        if self._probes:
-            _FORK_ORPHANS.append(self._probes)
-        self._lock = threading.Lock()
-        self._probes = {}
-        self._epochs = {}
-        self._entries = {}
-
-
-STATE_CACHE = DataVersionCache()
+DataVersionCache = state_cache.DataVersionCache
+splice_json_now = state_cache.splice_json_now
+STATE_CACHE = state_cache.DataVersionCache(
+    open_ro_fn=_open_ro,
+    get_gen_fn=_get_gen,
+    orphans_list=_FORK_ORPHANS,
+)
 
 
 def bump_state_epoch(db_path=None):
