@@ -824,8 +824,8 @@ def test_ro_db_release_before_send_continuation_keys_and_cache_ver():
     tree_js = (repo / 'js/explore-tree.js').read_text(encoding='utf-8')
     import re as _re
     assert _re.search(r'js/core\.js\?v=clean(8[3-9]|9\d|\d{3,})', idx_html), 'index.html must bump core.js cache version >= clean83'
-    assert 'js/explore-tree.js?v=clean83' in idx_html, 'index.html must bump explore-tree.js cache version'
-    assert 'js/storyboard-pipeline.js?v=clean83' in tree_js, 'explore-tree.js must bump storyboard-pipeline.js cache version'
+    assert _re.search(r'js/explore-tree\.js\?v=clean(8[3-9]|9\d|\d{3,})', idx_html), 'index.html must bump explore-tree.js cache version >= clean83'
+    assert _re.search(r'js/storyboard-pipeline\.js\?v=clean(8[3-9]|9\d|\d{3,})', tree_js), 'explore-tree.js must bump storyboard-pipeline.js cache version >= clean83'
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)

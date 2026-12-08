@@ -436,12 +436,13 @@ def render_piece(job,ix,path,piece,previous,update,skip_check=False,upload_fn=No
     else:checkpoint_piece(job,ix,piece,True)
 
 def comfy_state(cid):
+    http=globals().get('_http');sess=http() if callable(http) else requests
     def history():
-        r=_http().get(base+'/history/'+cid,timeout=20);r.raise_for_status()
+        r=sess.get(base+'/history/'+cid,timeout=20);r.raise_for_status()
         return r.json().get(cid)
     state=history()
     if state:return state,True
-    r=_http().get(base+'/queue',timeout=20);r.raise_for_status();queue=r.json()
+    r=sess.get(base+'/queue',timeout=20);r.raise_for_status();queue=r.json()
     if any(item[1]==cid for item in queue['queue_running']+queue['queue_pending']):return None,True
     # A prompt can finish between the history and queue reads.
     state=history()
@@ -484,7 +485,8 @@ def _render_piece(job,ix,path,piece,previous,update):
         cid=str(uuid.uuid4())
         # ComfyUI does not deduplicate IDs: persist before POST and only reattach after an uncertain reply.
         durable(track,{'id':cid})
-        response=_http().post(base+'/prompt',json={'prompt':g,'prompt_id':cid},timeout=30);response.raise_for_status()
+        http=globals().get('_http');sess=http() if callable(http) else requests
+        response=sess.post(base+'/prompt',json={'prompt':g,'prompt_id':cid},timeout=30);response.raise_for_status()
         if response.json()['prompt_id']!=cid:raise RuntimeError('ComfyUI 返回的任务标识不一致，已停止重复提交')
     last=0;missing=0
     while True:

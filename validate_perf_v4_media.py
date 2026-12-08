@@ -38,6 +38,23 @@ import db_runtime
 
 ROOT = Path(__file__).resolve().parent
 
+try:
+    from PIL import Image as _PILImage
+except ImportError:
+    _PILImage = None
+
+
+def _make_png(dst, w=120, h=90, rgb=(20, 140, 220)):
+    if _PILImage is not None:
+        _PILImage.new('RGB', (w, h), rgb).save(dst, 'PNG')
+        return
+    hx = '0x%02x%02x%02x' % rgb
+    subprocess.run([
+        'ffmpeg', '-nostdin', '-v', 'error', '-y',
+        '-f', 'lavfi', '-i', f'color=c={hx}:s={w}x{h}:d=0.1',
+        '-frames:v', '1', str(dst),
+    ], check=True)
+
 
 def _make_clip(dst, duration=2.0, w=160, h=90, color='blue', freq=440, fps=24):
     subprocess.run([
@@ -134,12 +151,17 @@ def test_media_stitch_v4():
         assert any('-c' in c and c[c.index('-c') + 1] == 'copy' for c in cmds), cmds
         assert any('-c:a' in c and c[c.index('-c:a') + 1] == 'copy' for c in cmds), cmds
 
-        # 4. extract_last_frame uses Pillow fast-path for thumb (single ffmpeg call)
+        # 4. extract_last_frame uses Pillow fast-path for thumb (single ffmpeg call), or 2-call ffmpeg fallback when PIL is absent
         cmds.clear()
         with patch.object(media.subprocess, 'run', side_effect=spy_ffmpeg):
             png_bytes, thumb_b64 = media.extract_last_frame(c1)
         assert png_bytes.startswith(b'\x89PNG') and thumb_b64.startswith('data:image/jpeg;base64,')
-        assert len(cmds) == 1, f'Expected 1 ffmpeg call (Pillow thumb), got {len(cmds)}'
+        if _PILImage is not None:
+            assert len(cmds) == 1, f'Expected 1 ffmpeg call (Pillow thumb), got {len(cmds)}'
+            thumb_mode = 'Pillow thumb'
+        else:
+            assert len(cmds) == 2, f'Expected 2 ffmpeg calls (ffmpeg fallback thumb), got {len(cmds)}'
+            thumb_mode = 'ffmpeg fallback thumb (PIL unavailable)'
 
         # 5. join_report reads seam frames concurrently
         jr_threads = set()
@@ -153,7 +175,7 @@ def test_media_stitch_v4():
         with patch.object(media_stitch, '_frames', side_effect=spy_frames):
             rep = media.join_report(out_hc, [0.5, 1.0, 1.5, 2.0])
         assert len(rep) == 4 and len(jr_threads) >= 2, (len(rep), len(jr_threads))
-    print(f'PASS media_stitch v4: parallel ffprobe (concurrency={active[1]}, {par_dt*1000:.0f}ms), 0 repeat probes, FFMPEG_SLOTS, Pillow thumb, parallel join_report')
+    print(f'PASS media_stitch v4: parallel ffprobe (concurrency={active[1]}, {par_dt*1000:.0f}ms), 0 repeat probes, FFMPEG_SLOTS, {thumb_mode}, parallel join_report')
 
 
 def test_gcs_and_media_gcs_v4():
@@ -304,8 +326,7 @@ def test_gcs_and_media_gcs_v4():
         # 7. serve_thumb early 304 fast-path + no spurious GCS_SYNC_WAKE on cache hit
         img_id = '2' * 32
         img_p = media.path(data, img_id, True)
-        from PIL import Image
-        Image.new('RGB', (120, 90), (20, 140, 220)).save(img_p, 'PNG')
+        _make_png(img_p, 120, 90, (20, 140, 220))
         img_sha = hashlib.sha256(img_p.read_bytes()).hexdigest()
         with db() as c:
             c.execute(
@@ -345,11 +366,9 @@ def test_gcs_and_media_gcs_v4():
         with db() as c:
             for idx, bid in enumerate(b_ids):
                 bp = media.path(data, bid, True)
-                buf = io.BytesIO()
-                Image.new('RGB', (64, 64), (idx * 70, 90, 180)).save(buf, 'PNG')
-                raw = buf.getvalue()
+                _make_png(bp, 64, 64, (idx * 70, 90, 180))
+                raw = bp.read_bytes()
                 b_blobs[bid] = raw
-                bp.write_bytes(raw)
                 bsha = hashlib.sha256(raw).hexdigest()
                 c.execute(
                     "INSERT INTO jobs(id,shots,seconds,state,route,precision,renderer,prompt,media_sha,result,updated) VALUES(?,'[]',0,'done','image','image-bf16','flow',?,?,?,100)",
@@ -372,6 +391,17 @@ def test_gcs_and_media_gcs_v4():
             assert len(names) == 3
             for idx, bid in enumerate(b_ids):
                 assert zf.read(names[idx]) == b_blobs[bid]
+
+        # Post-200 streaming OSError closes connection cleanly without bubbling to 500 handler
+        hb_err = _MockHandler({})
+        hb_err.close_connection = False
+        with patch.object(media_gcs, 'stream_zip_stored', side_effect=OSError('Source file truncated')):
+            media.serve_bundle(
+                hb_err, b_ids[:1], {}, data, db,
+                lambda code, msg: (_ for _ in ()).throw(AssertionError((code, msg))),
+                lambda jid, tok: False, keys=keys,
+            )
+        assert hb_err.status == 200 and hb_err.close_connection is True
     print(f'PASS gcs_store & media_gcs v4: sign_url LRU ({cold_ms:.2f}ms -> {hit_ms:.4f}ms, {sign_speedup:.0f}x), Keep-Alive pool, single-pass SHA, parallel upload (conc={up_conc[1]}), early 304, zero-temp streaming ZIP')
 
 
@@ -433,8 +463,7 @@ def test_media_thumbs_v4():
         # 3. run_previews_only_once skips standalone image jobs
         iid = 'b' * 32
         ip = media.path(root, iid, True)
-        from PIL import Image
-        Image.new('RGB', (100, 100), (180, 40, 40)).save(ip, 'PNG')
+        _make_png(ip, 100, 100, (180, 40, 40))
         isha = hashlib.sha256(ip.read_bytes()).hexdigest()
         with db() as c:
             c.execute(
@@ -552,17 +581,25 @@ def test_packager_v4():
 
 
 def test_refine_and_gpu_v4():
-    from PIL import Image
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
-        # 1. refine._downscale_jpeg uses Pillow fast-path inside FFMPEG_SLOTS (0 ffmpeg calls)
+        # 1. refine._downscale_jpeg uses Pillow fast-path (0 ffmpeg calls), or ffmpeg fallback when PIL is absent
         src_img = root / 'src.png'
-        Image.new('RGB', (640, 360), (40, 180, 90)).save(src_img, 'PNG')
-        with patch.object(refine.subprocess, 'run', side_effect=AssertionError('Pillow path should not call ffmpeg')):
+        _make_png(src_img, 640, 360, (40, 180, 90))
+        if _PILImage is not None:
+            with patch.object(refine.subprocess, 'run', side_effect=AssertionError('Pillow path should not call ffmpeg')):
+                jpg_bytes = refine._downscale_jpeg(src_img, max_edge=320)
+            assert jpg_bytes and jpg_bytes[:2] == b'\xff\xd8'
+            with _PILImage.open(io.BytesIO(jpg_bytes)) as im:
+                assert im.size == (320, 180)
+            ds_mode = 'Pillow downscale'
+        else:
             jpg_bytes = refine._downscale_jpeg(src_img, max_edge=320)
-        assert jpg_bytes and jpg_bytes[:2] == b'\xff\xd8'
-        with Image.open(io.BytesIO(jpg_bytes)) as im:
-            assert im.size == (320, 180)
+            assert jpg_bytes and jpg_bytes[:2] == b'\xff\xd8'
+            out_jpg = root / 'down.jpg'
+            out_jpg.write_bytes(jpg_bytes)
+            assert refine._image_dims(out_jpg) == (320, 180), refine._image_dims(out_jpg)
+            ds_mode = 'ffmpeg fallback downscale (PIL unavailable)'
 
         # 2. refine._source_continued_flags reads real per-shot continued flags
         db = server.db
@@ -661,7 +698,7 @@ def test_refine_and_gpu_v4():
         res = inf(_FakeTensor((2, 3, 8, 8)))
         assert res.shape == (2, 3, 16, 16) and inf.single_frame_only is True and inf.untiled is False and inf.oom_fallbacks == 2
         assert calls[0] == (2, 3, 8, 8) and calls[1] == (1, 3, 8, 8) and any(s[2] == 4 for s in calls), calls
-    print('PASS refine & refine_gpu v4: Pillow downscale, real continued flags, resident prewarm daemon, ModelCache(3), dynamic batch + OOM step-down, streaming SHA upload')
+    print(f'PASS refine & refine_gpu v4: {ds_mode}, real continued flags, resident prewarm daemon, ModelCache(3), dynamic batch + OOM step-down, streaming SHA upload')
 
 
 def test_colab_autowake_bf16_v4():

@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+if __name__ == '__main__':
+    sys.modules.setdefault('server', sys.modules[__name__])
 import bg_workers, checkpoints, db_runtime, db_schema, decision_qa, director, fleet, gcs_store
 import http_transport, image_director, media, model_cache, openai_tools, packager, preparation
 import refine, refs, sampling, shot_relay, shot_tasks, sse_hub, static_assets, storyboard, stream_opt

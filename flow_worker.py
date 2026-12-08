@@ -14,6 +14,8 @@ Quote only:   python3 flow_worker.py quote [seconds] [t2v|i2v|r2v]   (free: cap 
 """
 import json, os, re, secrets, shutil, signal, sys, threading, time
 from pathlib import Path
+if __name__ == '__main__':
+    sys.modules.setdefault('flow_worker', sys.modules[__name__])
 import checkpoints, db_runtime, director, flow_api_runner, flow_cli, flow_pacing, flow_parallel, imgapi, media, refine, refs, server, usage_ledger, videoapi
 
 _venv = Path('/opt/h3-studio/flow-venv/bin/gflow')

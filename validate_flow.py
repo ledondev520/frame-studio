@@ -91,6 +91,11 @@ def run():
             with server.db() as c: c.execute('UPDATE jobs SET ' + ','.join(k + '=?' for k in kv) + ' WHERE id=?', (*kv.values(), jid))
         def row(jid):
             with server.db() as c: return c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+        def expire_flow(c=None):
+            if c is None:
+                with server.db() as c2: c2.execute('UPDATE flow_status SET seen=seen-500')
+            else: c.execute('UPDATE flow_status SET seen=seen-500')
+            (root / '.flow-heartbeat.json').unlink(missing_ok=True)
         shots = [{'seconds': 5, 'prompt': '-远景：海边'}, {'seconds': 5, 'prompt': '切镜', 'cut': True}, {'seconds': 5, 'prompt': '继续动作'}]
 
         # 1. API: default engine='auto' routes video Flow -> Gemini API -> H3 GPU for all users (no login required),
@@ -135,7 +140,7 @@ def run():
             im = json.loads(api('create', req(n, kind='image', seconds=0, aspect=aspect), owner=who))['job']
             assert im['kind'] == 'image' and im['renderer'] == 'flow' and im['engine'] == 'auto' and 'queue_position' not in im and im['aspect'] == aspect, im
         assert health()['flow'] == 'ok'
-        with server.db() as c: c.execute('UPDATE flow_status SET seen=seen-500')
+        expire_flow()
         assert health()['flow'] == 'offline' and json.loads(api('state'))['flow']['online'] is False
         api('create', req(8, kind='image', seconds=0), status=503)                          # a dead worker is not "online"
         api('create', req(18, engine='flow'), status=503)                                   # explicit flow refuses when offline
@@ -383,7 +388,7 @@ def run():
         assert custom['state'] == 'queued' and custom['renderer'] == 'flow' and custom['seconds'] == 15 and len(custom['shots']) == 2, custom
         assert custom['shots'][0]['frame'] == a_id and custom['shots'][1]['frame'] == b_id
         with server.db() as c: c.execute("UPDATE jobs SET state='failed' WHERE state IN ('queued','planning')")
-        with server.db() as c: c.execute('UPDATE flow_status SET seen=seen-500')
+        expire_flow()
         api('create', req(53, frame=a_id), status=503); api('create', req(54, kind='image', seconds=0, refs=[a_id]), status=503)   # never silently drops the reference
         fw.beat()
         # director: references ride along with the shots
@@ -414,7 +419,7 @@ def run():
         add('plainbad', 'flow', vshots()); mode('maybe'); fw.work(fw.claim()); r = row('plainbad'); assert r['renderer'] == 'flow' and r['state'] == 'failed'   # a plain video still falls back
         with server.db() as c:
             c.execute("UPDATE jobs SET state='queued',updated=1,renderer='flow' WHERE id='refbad'")
-            c.execute("UPDATE flow_status SET seen=seen-500")
+            expire_flow(c)
         with server.db() as c: server.flow_fallback(c); assert c.execute("SELECT renderer FROM jobs WHERE id='refbad'").fetchone()[0] == 'flow', 'stale reference jobs wait for Flow'
         fw.beat()
         # free quotes of the reference paths (cap 0: refused before submit, nothing charged)

@@ -186,24 +186,13 @@ def rotated_gemini_keys():
 
 def healthy_rotated_gemini_keys():
     """Round-robin across healthy Gemini keys first, placing cooled (401/403/429) keys at the tail."""
-    global _gemini_rr
-    keys = gemini_keys()
+    keys = rotated_gemini_keys()
     if len(keys) <= 1:
         return keys
     now = time.monotonic()
     with _rr_lock:
         hot = [(l, k) for l, k in keys if _gemini_cool.get(l, 0) <= now]
         cool = [(l, k) for l, k in keys if _gemini_cool.get(l, 0) > now]
-        if len(hot) > 1:
-            start = _gemini_rr % len(hot)
-            _gemini_rr += 1
-            hot = hot[start:] + hot[:start]
-        elif not hot:
-            start = _gemini_rr % len(cool)
-            _gemini_rr += 1
-            cool = cool[start:] + cool[:start]
-        else:
-            _gemini_rr += 1
     return hot + cool
 
 

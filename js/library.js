@@ -363,11 +363,14 @@ function buildJobCard(j, cardIdx = 99) {
   thumbBtn.setAttribute('aria-label', isImage ? L('查看图片', 'View image') : L('播放视频', 'Play video'));
   if (j.state === 'done' && j.media_ready) {
     const im = document.createElement('img');
-    im.src = thumbUrl(j, 'sm');
-    im.loading = cardIdx < 4 ? 'eager' : 'lazy';
-    if (cardIdx < 4) im.fetchPriority = 'high';
+    const lib = $('workLibrary');
+    const libVisible = Boolean(lib && !lib.hidden && (typeof studioMode === 'undefined' || studioMode !== 'pitch'));
+    const eager = libVisible && cardIdx < 4;
+    im.loading = eager ? 'eager' : 'lazy';
+    if (eager) im.fetchPriority = 'high';
     im.decoding = 'async';
     im.alt = '';
+    im.src = thumbUrl(j, 'sm');
     im.onerror = () => {
       if (im.dataset.fb) return;
       im.dataset.fb = '1';

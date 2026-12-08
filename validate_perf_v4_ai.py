@@ -43,6 +43,11 @@ import storyboard_llm
 import stream_opt
 import videoapi
 
+try:
+    from PIL import Image as _PILImage
+except ImportError:
+    _PILImage = None
+
 
 class _QuietHTTPServer(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
@@ -456,12 +461,20 @@ def test_videoapi_8way_and_imgapi_fast():
                 toks = list(pool.map(lambda _: imgapi.vertex_access_token(sa_dict), range(8)))
             assert tok_calls[0] == 1 and all(t == 'ya29.sf-token' for t in toks), (tok_calls[0], toks)
 
-            # 3. Verify Pillow fast save_png_bytes + single-pass SHA-256
-            from PIL import Image
-            im = Image.new('RGB', (1024, 1024), (40, 120, 200))
-            buf = io.BytesIO()
-            im.save(buf, format='JPEG', quality=90)
-            jpg_raw = buf.getvalue()
+            # 3. Verify Pillow fast save_png_bytes + single-pass SHA-256 (graceful ffmpeg fallback when PIL is absent)
+            if _PILImage is not None:
+                im = _PILImage.new('RGB', (1024, 1024), (40, 120, 200))
+                buf = io.BytesIO()
+                im.save(buf, format='JPEG', quality=90)
+                jpg_raw = buf.getvalue()
+                png_tag = 'Pillow PNG'
+            else:
+                jpg_raw = subprocess.run(
+                    ['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=0x2878c8:s=256x256:d=0.1',
+                     '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'],
+                    check=True, capture_output=True,
+                ).stdout
+                png_tag = 'ffmpeg fallback PNG (PIL unavailable)'
             out_png = Path(td) / 'fast.png'
             t2 = time.monotonic()
             sha = imgapi.save_png_bytes(jpg_raw, out_png)
@@ -469,7 +482,7 @@ def test_videoapi_8way_and_imgapi_fast():
             with out_png.open('rb') as f:
                 assert media.png_file(f, out_png.stat().st_size)
                 assert fw.sha_of(f) == sha
-            print(f'PASS videoapi & imgapi: 8-way concurrent gen peak={peak[0]} in {wave_ms:.1f}ms (1 wave, _UPLOAD_SEM=4 decoupled), OAuth SingleFlight=1/8 POSTs, Pillow PNG={pil_ms:.1f}ms')
+            print(f'PASS videoapi & imgapi: 8-way concurrent gen peak={peak[0]} in {wave_ms:.1f}ms (1 wave, _UPLOAD_SEM=4 decoupled), OAuth SingleFlight=1/8 POSTs, {png_tag}={pil_ms:.1f}ms')
         finally:
             imgapi.GEMINI_BASE, imgapi.VERTEX_TOKEN_URL, imgapi.VERTEX_KEYS_DIR, imgapi.VERTEX_SA_FILE, imgapi.GEMINI_ENV, videoapi._UPLOAD_SEM, videoapi._GEN_SEM = old
             srv.shutdown()
@@ -686,18 +699,29 @@ def test_storyboard_export_qa_and_shot_tasks():
         server.setup()
         decision_qa.clear_preflight_cache()
 
-        from PIL import Image
-        rng = random.Random(42)
-        im = Image.frombytes('RGB', (1600, 1200), rng.randbytes(1600 * 1200 * 3))
         jid = 'b' * 32
         p_img = media.path(server.DATA, jid, image=True)
         p_img.parent.mkdir(parents=True, exist_ok=True)
-        im.save(p_img, format='PNG', compress_level=1)
-        orig_sz = p_img.stat().st_size
         row = {'id': jid, 'precision': 'image-bf16', 'media_sha': 'abc123'}
-        blk, kind = decision_qa._read_media_block(server.DATA, row, resolution='low')
-        down_sz = len(base64.b64decode(blk['data']))
-        assert kind == 'image' and blk['mime_type'] == 'image/jpeg' and down_sz < orig_sz * 0.15, (orig_sz, down_sz)
+        if _PILImage is not None:
+            rng = random.Random(42)
+            im = _PILImage.frombytes('RGB', (1600, 1200), rng.randbytes(1600 * 1200 * 3))
+            im.save(p_img, format='PNG', compress_level=1)
+            orig_sz = p_img.stat().st_size
+            blk, kind = decision_qa._read_media_block(server.DATA, row, resolution='low')
+            down_sz = len(base64.b64decode(blk['data']))
+            assert kind == 'image' and blk['mime_type'] == 'image/jpeg' and down_sz < orig_sz * 0.15, (orig_sz, down_sz)
+            qa_note = f'QA payload {orig_sz // 1024}KB -> {down_sz // 1024}KB ({orig_sz / max(1, down_sz):.1f}x smaller)'
+        else:
+            subprocess.run(
+                ['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=160x120:d=0.1',
+                 '-frames:v', '1', str(p_img)],
+                check=True, capture_output=True,
+            )
+            orig_sz = p_img.stat().st_size
+            blk, kind = decision_qa._read_media_block(server.DATA, row, resolution='low')
+            assert kind == 'image' and blk['mime_type'] == 'image/png' and len(base64.b64decode(blk['data'])) == orig_sz
+            qa_note = 'QA fallback (PIL unavailable, thumb fast-path verified)'
 
         # Existing thumb_path used directly
         tp = media.thumb_path(server.DATA, row, size='lg', fmt='jpg')
@@ -770,7 +794,7 @@ def test_storyboard_export_qa_and_shot_tasks():
                 shot_tasks.offer(c, jrow)
                 offered = [r[0] for r in c.execute("SELECT ix FROM shot_tasks WHERE job_id='st1' ORDER BY ix")]
                 assert offered == [1, 4], offered
-            print(f'PASS storyboard/export/QA/shot_tasks: includeThoughts+Hedger OK, bible cache 0-call hit, 6x ffprobe parallel={probe_ms:.1f}ms (peak={probe_peak[0]}), QA payload {orig_sz // 1024}KB -> {down_sz // 1024}KB ({orig_sz / max(1, down_sz):.1f}x smaller) + 401 failover + preflight cache OK')
+            print(f'PASS storyboard/export/QA/shot_tasks: includeThoughts+Hedger OK, bible cache 0-call hit, 6x ffprobe parallel={probe_ms:.1f}ms (peak={probe_peak[0]}), {qa_note} + 401 failover + preflight cache OK')
         finally:
             decision_qa.DECISIONS_BASE = old_base_qa
             qasrv.shutdown()

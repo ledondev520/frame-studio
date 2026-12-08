@@ -319,7 +319,7 @@ def serve_bundle(media_mod, h, jids, tokens, data, db, fail, valid_watch, keys=N
         if h.command != 'HEAD':
             try:
                 stream_zip_stored(entries, h.wfile)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            except OSError:
+                h.close_connection = True
     finally:
         media_mod.BUNDLE_SLOTS.release()
