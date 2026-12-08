@@ -543,6 +543,7 @@ class Handler(BaseHTTPRequestHandler):
             out = refs.save(self, DATA, fail, keep=keep_refs)
             with db() as c:
                 _bind_ref(c, out.get('id'), visitor)
+            bg_workers.prewarm_ref_async(DATA, out.get('id'))
             return self.send(200, out, hdr=extra_hdr)
 
         if self.command == 'POST':

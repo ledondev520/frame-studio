@@ -1,4 +1,4 @@
-/* Feimu (Frame) App-Shell Service Worker (clean86)
+/* Feimu (Frame) App-Shell Service Worker (clean87)
  * - Stale-While-Revalidate for app shell HTML (/, /index.html) with atomic new-bundle prewarm & old-bundle eviction
  * - Cache-First for immutable ?v= static assets
  * - Bounded Cache-First (120 entries) for versioned /api/thumb/*?v=...
@@ -6,20 +6,20 @@
  */
 'use strict';
 
-const SHELL_CACHE = /*__SW_SHELL_CACHE__*/'feimu-shell-clean86';
+const SHELL_CACHE = /*__SW_SHELL_CACHE__*/'feimu-shell-clean87';
 const THUMB_CACHE = 'feimu-thumb-v3';
 const THUMB_MAX = 120;
 const PREWARM_CORE = /*__SW_CORE_URLS__*/[];
 const PREWARM_LAZY = /*__SW_LAZY_URLS__*/[
-  'css/refine.css?v=clean86',
-  'js/modals-lazy.js?v=clean86',
-  'css/sheet.css?v=clean86',
-  'js/explore-sheet.js?v=clean86',
-  'css/storyboard.css?v=clean86',
-  'js/storyboard-animatic.js?v=clean86',
-  'js/storyboard-lazy.js?v=clean86',
-  'js/storyboard-pipeline.js?v=clean86',
-  'js/pitch-deck-lazy.js?v=clean86'
+  'css/refine.css?v=clean87',
+  'js/modals-lazy.js?v=clean87',
+  'css/sheet.css?v=clean87',
+  'js/explore-sheet.js?v=clean87',
+  'css/storyboard.css?v=clean87',
+  'js/storyboard-animatic.js?v=clean87',
+  'js/storyboard-lazy.js?v=clean87',
+  'js/storyboard-pipeline.js?v=clean87',
+  'js/pitch-deck-lazy.js?v=clean87'
 ];
 
 const STATIC_RE = /^(?:css\/[a-z0-9_-]+\.css|js\/[a-z0-9_-]+\.js|(?:app|theme)\.js|logo\.png|studio-art\.svg|manifest\.json)$/;

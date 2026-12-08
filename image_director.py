@@ -107,7 +107,7 @@ def _extract_result(values, req_aspect, prompt_text=''):
     return validate({'description': values[0], 'prompt': values[1], 'slug': slug}, chosen)
 
 
-def plan(d, keys, fail, emit=None):
+def plan(d, keys, fail, emit=None, on_thought=None):
     req_aspect = d.get('aspect') or 'landscape'
     is_auto = req_aspect == 'auto'
     use_cache = not d.get('avoid') and not d.get('force')
@@ -174,7 +174,10 @@ def plan(d, keys, fail, emit=None):
             if prefer_gemini:
                 try:
                     director._reset_chunk_cb(chunk_cb)
-                    raw = director._call_gemini_text(body, model_name=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb) or ''
+                    raw = director.director_llm.call_gemini_hedged(
+                        body, model_name=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb,
+                        keys=keys, current_project=director.PROJECT, on_thought=on_thought,
+                    ) or ''
                 except (urllib.error.HTTPError, director.StreamTransientError, TimeoutError, urllib.error.URLError):
                     raw = ''
             if not raw and director._vertex_cooled(MODEL):

@@ -363,21 +363,50 @@ def _call_gemini_text(body, on_raw=None, on_thought=None, model_name=None, think
     return None
 
 
-def call_gemini_hedged(body, model_name, thinking_level='MEDIUM', on_chunk=None, hedger=None):
-    """Run Gemini Developer API text call with TTFTAdaptiveHedger backup when >=2 keys exist."""
+def call_gemini_hedged(
+    body, model_name, thinking_level='MEDIUM', on_chunk=None, hedger=None,
+    *, keys=None, current_project=DEFAULT_PROJECT, on_thought=None,
+):
+    """Run same-model text call with TTFTAdaptiveHedger across independent backends (Gemini API + Vertex AI pool)."""
     import imgapi
-    keys = imgapi.sticky_gemini_keys()
-    if not keys:
+    gkeys = imgapi.sticky_gemini_keys()
+    if not gkeys:
         return None
-    if len(keys) < 2:
-        return _call_gemini_text(body, model_name=model_name, thinking_level=thinking_level, on_chunk=on_chunk)
     h = hedger or _PLAN_HEDGER
-    streaming = bool(on_chunk)
+    streaming = bool(on_chunk or on_thought)
     suffix = ':streamGenerateContent?alt=sse' if streaming else ':generateContent'
-    url = f'{imgapi.GEMINI_BASE}/models/{model_name}{suffix}'
+    g_url = f'{imgapi.GEMINI_BASE}/models/{model_name}{suffix}'
+
+    # Build 2 independent candidate routes: primary Gemini key + cross-backend healthy Vertex slot (fallback: 2nd Gemini key).
+    cands = [('gemini', gkeys[0][0], g_url, {'Content-Type': 'application/json', 'x-goog-api-key': gkeys[0][1]})]
+    if keys is not None:
+        try:
+            vslots = _vertex_key_slots(keys, current_project=current_project)
+        except Exception:
+            vslots = []
+        for slot in vslots:
+            if _vertex_cooled(model_name) or _vertex_cooled((slot['label'], model_name)):
+                continue
+            try:
+                vkey = read_key_cached(slot['api_key_path'])
+            except OSError:
+                continue
+            if not vkey:
+                continue
+            v_url = f"https://aiplatform.googleapis.com/v1/projects/{slot['project']}/locations/global/publishers/google/models/{model_name}{suffix}"
+            cands.append(('vertex', slot['label'], v_url, {'Content-Type': 'application/json', 'X-goog-api-key': vkey}))
+            break
+    if len(cands) < 2 and len(gkeys) >= 2:
+        cands.append(('gemini', gkeys[1][0], g_url, {'Content-Type': 'application/json', 'x-goog-api-key': gkeys[1][1]}))
+    if len(cands) < 2:
+        return _call_gemini_text(body, on_thought=on_thought, model_name=model_name, thinking_level=thinking_level, on_chunk=on_chunk)
+
     gcfg = {k: v for k, v in (body.get('generationConfig') or {}).items() if k != 'thinkingConfig'}
     if thinking_level:
-        gcfg['thinkingConfig'] = {'thinkingLevel': thinking_level}
+        tcfg = {'thinkingLevel': thinking_level}
+        if on_thought and streaming:
+            tcfg['includeThoughts'] = True
+        gcfg['thinkingConfig'] = tcfg
     payload = stream_opt.json_dumps_bytes({**body, 'generationConfig': gcfg})
     cancel_ev = threading.Event()
     first_ev = threading.Event()
@@ -386,9 +415,16 @@ def call_gemini_hedged(body, model_name, thinking_level='MEDIUM', on_chunk=None,
     wake_ev = threading.Event()
     lock = threading.Lock()
     active_slot = [None]
+    thought_slot = [None]
     open_resps = []
 
-    def _run_slot(slot_idx, label, gkey, wait_hedge=False):
+    def _cool_cand(prov, label, code=0):
+        if prov == 'vertex':
+            _cool_vertex((label, model_name), 120 if code in (401, 403, 429) else 30)
+        else:
+            imgapi.cool_gemini_key(label, 300 if code in (401, 403) else (60 if code == 429 else 20))
+
+    def _run_slot(slot_idx, prov, label, req_url, req_hdrs, wait_hedge=False):
         succeeded = False
         try:
             if wait_hedge:
@@ -406,6 +442,19 @@ def call_gemini_hedged(body, model_name, thinking_level='MEDIUM', on_chunk=None,
                 return None, None
             t0 = time.monotonic()
             recorded = [False]
+
+            def _t_cb(t_chunk):
+                if cancel_ev.is_set() or not t_chunk or on_thought is None or first_ev.is_set():
+                    return
+                with lock:
+                    if thought_slot[0] is None:
+                        thought_slot[0] = slot_idx
+                    if thought_slot[0] != slot_idx:
+                        return
+                try:
+                    on_thought(t_chunk)
+                except Exception:
+                    pass
 
             def _cb(chunk):
                 if cancel_ev.is_set() or not chunk:
@@ -426,7 +475,7 @@ def call_gemini_hedged(body, model_name, thinking_level='MEDIUM', on_chunk=None,
                         return
                 on_chunk(chunk)
 
-            req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json', 'x-goog-api-key': gkey})
+            req = urllib.request.Request(req_url, data=payload, headers=req_hdrs)
             meta = {}
             with http_pool.urlopen(req, timeout=60 if streaming else 120) as r:
                 with lock:
@@ -434,11 +483,11 @@ def call_gemini_hedged(body, model_name, thinking_level='MEDIUM', on_chunk=None,
                         return None, None
                     open_resps.append(r)
                 if streaming:
-                    out = _stream_sse(r, on_chunk=_cb, usage_out=meta, cancel_ev=cancel_ev)
+                    out = _stream_sse(r, on_thought=(_t_cb if on_thought else None), on_chunk=_cb, usage_out=meta, cancel_ev=cancel_ev)
                     if cancel_ev.is_set():
                         return None, None
                     succeeded = True
-                    return out, ('gemini', model_name, label, meta)
+                    return out, (prov, model_name, label, meta)
                 raw_bytes = r.read()
                 if cancel_ev.is_set() or not raw_bytes:
                     return None, None
@@ -452,7 +501,7 @@ def call_gemini_hedged(body, model_name, thinking_level='MEDIUM', on_chunk=None,
                 if not (event.get('candidates') or []) and not text.strip():
                     raise BlockedError('EMPTY_CANDIDATES')
                 succeeded = True
-                return text, ('gemini', model_name, label, event.get('usageMetadata'))
+                return text, (prov, model_name, label, event.get('usageMetadata'))
         except (BlockedError, TruncatedError):
             cancel_ev.set()
             wake_ev.set()
@@ -463,7 +512,7 @@ def call_gemini_hedged(body, model_name, thinking_level='MEDIUM', on_chunk=None,
                 if e.code == 429:
                     h.record_rate_limit(429)
                 if e.code in (401, 403, 429, 500, 502, 503, 504):
-                    imgapi.cool_gemini_key(label, 300 if e.code in (401, 403) else (60 if e.code == 429 else 20))
+                    _cool_cand(prov, label, e.code)
             return None, None
         except (StreamTransientError, TimeoutError, urllib.error.URLError, OSError, ValueError) as e:
             if not cancel_ev.is_set():
@@ -471,13 +520,15 @@ def call_gemini_hedged(body, model_name, thinking_level='MEDIUM', on_chunk=None,
                     h.record_timeout()
                 elif isinstance(e, StreamTransientError) and e.code == 429:
                     h.record_rate_limit(429)
-                imgapi.cool_gemini_key(label, 20)
+                _cool_cand(prov, label, getattr(e, 'code', 0))
             return None, None
         finally:
             if not succeeded:
                 with lock:
                     if active_slot[0] == slot_idx:
                         active_slot[0] = None
+                    if thought_slot[0] == slot_idx:
+                        thought_slot[0] = None
                 if slot_idx == 0:
                     slot0_failed.set()
                     slot0_done.set()
@@ -487,10 +538,9 @@ def call_gemini_hedged(body, model_name, thinking_level='MEDIUM', on_chunk=None,
                 wake_ev.set()
 
     h.record_primary()
-    cand = keys[:2]
     pool = ThreadPoolExecutor(max_workers=2)
     try:
-        futs = [pool.submit(_run_slot, i, lbl, gk, i == 1) for i, (lbl, gk) in enumerate(cand)]
+        futs = [pool.submit(_run_slot, i, pv, lbl, ru, rh, i == 1) for i, (pv, lbl, ru, rh) in enumerate(cands)]
         for fut in as_completed(futs):
             out, usage_tup = fut.result()
             if out is not None:
@@ -509,8 +559,8 @@ def call_gemini_hedged(body, model_name, thinking_level='MEDIUM', on_chunk=None,
             open_resps.clear()
         stream_opt.close_responses_async(to_close)
         pool.shutdown(wait=False)
-    if len(keys) > 2:
-        return _call_gemini_text(body, model_name=model_name, thinking_level=thinking_level, on_chunk=on_chunk)
+    if len(gkeys) >= 2:
+        return _call_gemini_text(body, on_thought=on_thought, model_name=model_name, thinking_level=thinking_level, on_chunk=on_chunk)
     return None
 
 

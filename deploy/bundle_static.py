@@ -637,10 +637,6 @@ def bundle(root: Path) -> None:
         css_hash = hashlib.sha256(css_out.read_bytes()).hexdigest()[:8]
         css_tag = f"{css_ver}-{css_hash}"
         css_bundle_url = f"css/studio-bundle.css?v={css_tag}"
-        out_lines = [
-            f'<link rel="stylesheet" href="{css_bundle_url}">\n' if l == "__CSS_BUNDLE_SLOT__\n" else l
-            for l in out_lines
-        ]
     else:
         out_lines = [l for l in out_lines if l != "__CSS_BUNDLE_SLOT__\n"]
 
@@ -657,12 +653,22 @@ def bundle(root: Path) -> None:
         js_hash = hashlib.sha256(js_out.read_bytes()).hexdigest()[:8]
         js_tag = f"{js_ver}-{js_hash}"
         js_bundle_url = f"js/studio-bundle.js?v={js_tag}"
-        out_lines = [
-            f'<script src="{js_bundle_url}" defer></script>\n' if l == "__JS_BUNDLE_SLOT__\n" else l
-            for l in out_lines
-        ]
     else:
         out_lines = [l for l in out_lines if l != "__JS_BUNDLE_SLOT__\n"]
+
+    if css_bundle_url:
+        preload_js = f'<link rel="preload" as="script" href="{js_bundle_url}" fetchpriority="high">\n' if js_bundle_url else ""
+        css_block = (
+            f'<link rel="preload" as="style" href="{css_bundle_url}" fetchpriority="high">\n'
+            f'{preload_js}'
+            f'<link rel="stylesheet" href="{css_bundle_url}" fetchpriority="high">\n'
+        )
+        out_lines = [css_block if l == "__CSS_BUNDLE_SLOT__\n" else l for l in out_lines]
+    if js_bundle_url:
+        out_lines = [
+            f'<script src="{js_bundle_url}" defer fetchpriority="high"></script>\n' if l == "__JS_BUNDLE_SLOT__\n" else l
+            for l in out_lines
+        ]
 
     if theme_inlined:
         sha = base64.b64encode(hashlib.sha256(theme_inline.encode("utf-8")).digest()).decode("ascii")

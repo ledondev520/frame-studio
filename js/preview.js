@@ -202,7 +202,7 @@ function bindHoverWarm(el, j) {
   el.addEventListener('pointerenter', e => {
     if (e.pointerType !== 'mouse') return;
     clearTimeout(t);
-    t = setTimeout(warmFn, isImg ? 110 : 150);
+    t = setTimeout(warmFn, isImg ? 50 : 60);
   });
   el.addEventListener('pointerleave', () => clearTimeout(t));
   el.addEventListener('touchstart', warmFn, { passive: true });
@@ -210,22 +210,39 @@ function bindHoverWarm(el, j) {
 
 let _idlePrewarmTimer = 0;
 let _idlePrewarmKey = '';
-function scheduleTopPreviewPrewarm(pageItems) {
+function scheduleTopPreviewPrewarm(pageItems, force = false) {
   const conn = navigator.connection;
   if (conn && (conn.saveData || /^(?:slow-2g|2g)$/.test(conn.effectiveType || ''))) return;
-  const picks = (pageItems || [])
+  const lib = $('workLibrary');
+  if (lib && (lib.hidden || (typeof studioMode !== 'undefined' && studioMode === 'pitch'))) return;
+  const vids = (pageItems || [])
     .filter(j => j && jobKind(j) === 'video' && j.state === 'done' && j.media_ready && j.preview_status === 'ready' && (j.total_seconds || j.seconds || 0) <= 45)
+    .slice(0, 4);
+  const imgs = (pageItems || [])
+    .filter(j => j && jobKind(j) === 'image' && j.state === 'done' && j.media_ready)
     .slice(0, 2);
-  if (!picks.length) return;
-  const sig = picks.map(j => j.id).join(',');
-  if (sig === _idlePrewarmKey) return;
+  if (!vids.length && !imgs.length) return;
+  const sig = [...vids, ...imgs].map(j => j.id).join(',');
+  if (!force && sig === _idlePrewarmKey) return;
   _idlePrewarmKey = sig;
   clearTimeout(_idlePrewarmTimer);
+  const queue = [...vids.map(j => () => warmPreview(j)), ...imgs.map(j => () => warmImagePreview(j))];
+  const launch = () => {
+    let cursor = 0;
+    const pump = () => {
+      if (cursor >= queue.length) return;
+      const fn = queue[cursor++];
+      try { fn(); } catch {}
+      if (cursor < queue.length) setTimeout(pump, 120);
+    };
+    pump();
+    if (queue.length > 1) setTimeout(pump, 40);
+  };
   _idlePrewarmTimer = setTimeout(() => {
-    const run = () => picks.forEach((j, idx) => setTimeout(() => warmPreview(j), idx * 350));
-    if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 4000 });
-    else run();
-  }, 1800);
+    if (force) launch();
+    else if (typeof requestIdleCallback === 'function') requestIdleCallback(launch, { timeout: 1200 });
+    else launch();
+  }, force ? 80 : 300);
 }
 
 function playPreview(v, readyMsg = '') {
@@ -564,7 +581,7 @@ function renderPreview(j, forceReload = false) {
       let cached = await PreviewCache.get(j);
       if (gen !== previewLoadGen || previewJob !== j.id) return;
       if (!cached && warmingPreviews.has(j.id)) {
-        await Promise.race([warmingPreviews.get(j.id), new Promise(r => setTimeout(r, 350))]);
+        await Promise.race([warmingPreviews.get(j.id), new Promise(r => setTimeout(r, 700))]);
         if (gen !== previewLoadGen || previewJob !== j.id) return;
         cached = await PreviewCache.get(j);
       }

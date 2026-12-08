@@ -225,6 +225,10 @@ function setStudioMode(nextMode, persist = true) {
   syncComposerMeta();
   renderExploreStage();
   renderShots();
+  if (studioMode === 'direct' && typeof scheduleTopPreviewPrewarm === 'function') {
+    const visibleJobs = (typeof jobs !== 'undefined' && Array.isArray(jobs)) ? jobs.filter(j => !j.archived && jobKind(j) === workKind).slice(0, 8) : [];
+    if (visibleJobs.length) scheduleTopPreviewPrewarm(visibleJobs, true);
+  }
 }
 
 // ---------- Composer controls (engine always auto: Flow + parallel API pool) ----------

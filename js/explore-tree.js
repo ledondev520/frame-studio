@@ -23,13 +23,13 @@ function loadStoryboardLazy() {
     if (!cssDone) {
       const l = document.createElement('link');
       l.rel = 'stylesheet';
-      l.href = 'css/storyboard.css?v=clean86';
+      l.href = 'css/storyboard.css?v=clean87';
       l.onload = l.onerror = () => { cssDone = true; check(); };
       document.head.append(l);
     }
     if (!jsDone) {
       const s = document.createElement('script');
-      s.src = 'js/storyboard-lazy.js?v=clean86';
+      s.src = 'js/storyboard-lazy.js?v=clean87';
       s.async = true;
       s.onload = () => { jsDone = true; check(); };
       s.onerror = () => { _storyboardLazyPromise = null; reject(new Error('Failed to load storyboard chunk')); };
@@ -37,7 +37,7 @@ function loadStoryboardLazy() {
     }
     if (!animDone) {
       const sa = document.createElement('script');
-      sa.src = 'js/storyboard-animatic.js?v=clean86';
+      sa.src = 'js/storyboard-animatic.js?v=clean87';
       sa.async = true;
       sa.onload = () => { animDone = true; check(); };
       sa.onerror = () => { _storyboardLazyPromise = null; reject(new Error('Failed to load storyboard animatic')); };
@@ -45,7 +45,7 @@ function loadStoryboardLazy() {
     }
     if (!pipeDone) {
       const sp = document.createElement('script');
-      sp.src = 'js/storyboard-pipeline.js?v=clean86';
+      sp.src = 'js/storyboard-pipeline.js?v=clean87';
       sp.async = true;
       sp.onload = () => { pipeDone = true; check(); };
       sp.onerror = () => { _storyboardLazyPromise = null; reject(new Error('Failed to load storyboard pipeline')); };
@@ -126,13 +126,13 @@ function loadExploreSheetLazy() {
     if (!cssDone) {
       const l = document.createElement('link');
       l.rel = 'stylesheet';
-      l.href = 'css/sheet.css?v=clean86';
+      l.href = 'css/sheet.css?v=clean87';
       l.onload = l.onerror = () => { cssDone = true; check(); };
       document.head.append(l);
     }
     if (!jsDone) {
       const s = document.createElement('script');
-      s.src = 'js/explore-sheet.js?v=clean86';
+      s.src = 'js/explore-sheet.js?v=clean87';
       s.async = true;
       s.onload = () => { jsDone = true; check(); };
       s.onerror = () => {

@@ -14,7 +14,7 @@ function ensureRefineCss() {
     const lk = document.createElement('link');
     lk.id = 'refineLazyCss';
     lk.rel = 'stylesheet';
-    lk.href = 'css/refine.css?v=clean86';
+    lk.href = 'css/refine.css?v=clean87';
     lk.onload = () => resolve();
     lk.onerror = () => { _refineCssPromise = null; resolve(); };
     document.head.append(lk);
@@ -29,7 +29,7 @@ function loadModalsLazy() {
   if (_modalsLazyPromise) return Promise.all([cssP, _modalsLazyPromise]).then(() => {});
   _modalsLazyPromise = new Promise((resolve, reject) => {
     const s = document.createElement('script');
-    s.src = 'js/modals-lazy.js?v=clean86';
+    s.src = 'js/modals-lazy.js?v=clean87';
     s.async = true;
     s.onload = () => resolve();
     s.onerror = () => {

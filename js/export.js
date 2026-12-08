@@ -129,7 +129,7 @@ function loadPitchDeckLazy() {
   if (_pitchDeckLazyPromise) return _pitchDeckLazyPromise;
   _pitchDeckLazyPromise = new Promise((resolve, reject) => {
     const s = document.createElement('script');
-    s.src = 'js/pitch-deck-lazy.js?v=clean86';
+    s.src = 'js/pitch-deck-lazy.js?v=clean87';
     s.async = true;
     s.onload = () => resolve();
     s.onerror = () => { _pitchDeckLazyPromise = null; reject(new Error('Failed to load pitch deck chunk')); };

@@ -758,6 +758,7 @@ def handle_ref_from_job(h, d, cookie_attr, srv):
             out['thumb_data'] = thumb_data
     with srv.db() as c:
         srv._bind_ref(c, out.get('id'), visitor)
+    srv.bg_workers.prewarm_ref_async(srv.DATA, out.get('id'))
     return h.send(200, out, hdr=extra_hdr)
 
 

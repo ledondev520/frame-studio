@@ -238,7 +238,7 @@ def _build_plan_prompts(brief, total, suggested, flow):
     return instructions, sep, dyn_ctx, skill_sources
 
 
-def plan(d, keys, fail, emit=None, data=None):
+def plan(d, keys, fail, emit=None, data=None, on_thought=None):
     brief, total = d.get('prompt'), d.get('seconds')
     if not isinstance(brief, str) or not 1 <= len(brief.strip()) <= 8000 or type(total) is not int or total not in ALLOWED_SECONDS:
         fail(400, '请输入创意，并选择 10 至 120 秒（5 秒一档）。')
@@ -308,7 +308,10 @@ def plan(d, keys, fail, emit=None, data=None):
                 if prefer_gemini:
                     try:
                         _reset_chunk_cb(chunk_cb)
-                        raw = director_llm.call_gemini_hedged(body, model_name=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb, hedger=_PLAN_HEDGER) or ''
+                        raw = director_llm.call_gemini_hedged(
+                            body, model_name=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb,
+                            hedger=_PLAN_HEDGER, keys=keys, current_project=PROJECT, on_thought=on_thought,
+                        ) or ''
                     except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
                         raw = ''
                 if not raw and _vertex_cooled(MODEL):

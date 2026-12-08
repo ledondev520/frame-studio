@@ -1,8 +1,10 @@
 """Background worker loops: lock-free off-lock purge, 15s sweeper, planner, slugger, and fast/slow preview-thumb split."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import inspect
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -18,6 +20,7 @@ import media
 import media_thumbs
 import packager
 import refs
+import stream_opt
 import usage_ledger
 
 plan_wake = threading.Event()
@@ -31,6 +34,37 @@ _purge_running_lock = threading.Lock()
 _purge_running = [False]
 _HB_LOCK = threading.Lock()
 _HB_CACHE = {}  # abs_path -> (mtime_ns, size, seen)
+_REF_PREWARM_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix='ref-prewarm')
+
+
+def prewarm_ref_async(data, ref_id):
+    """Zero-block background prewarm of >=256KB uploaded refs into MEDIA_CACHE + GeminiFileCache (46h free TTL)."""
+    if not data or not ref_id:
+        return
+
+    def _run():
+        try:
+            p = refs.path(data, ref_id)
+            if not p or not p.is_file():
+                return
+            st = p.stat()
+            if st.st_size < stream_opt.GEMINI_FILE_CACHE.min_upload_bytes or st.st_size > 20 * 1024 * 1024:
+                return
+            import imgapi
+            mt = imgapi.mime(p)
+            stream_opt.encode_file_cached(p, mt)
+            if not stream_opt.GEMINI_FILE_CACHE.is_supported_base(imgapi.GEMINI_BASE):
+                return
+            gkeys = imgapi.sticky_gemini_keys()
+            for _, gkey in gkeys[:2]:
+                stream_opt.GEMINI_FILE_CACHE.get_or_upload(gkey, p, mt, imgapi.GEMINI_BASE, timeout=30)
+        except Exception:
+            pass
+
+    try:
+        _REF_PREWARM_POOL.submit(_run)
+    except Exception:
+        pass
 
 
 def flow_heartbeat_seen(data_dir):
@@ -370,6 +404,30 @@ def run_planner(srv, images=False):
                     db_runtime.mark_write_hint('plan_progress', r['id'], target_vis)
                     c.execute("UPDATE jobs SET shots=?,updated=?,message=? WHERE id=? AND state='planning'", (srv.pack(shots), srv.now(), message, r['id']))
 
+            last_thought = [-1.0]
+            thought_buf = ['']
+
+            def on_thought(t_chunk):
+                if first is not None or not t_chunk:
+                    return
+                thought_buf[0] = (thought_buf[0] + t_chunk)[-240:]
+                t = time.monotonic()
+                if t - last_thought[0] < 1.2:
+                    return
+                last_thought[0] = t
+                # Pick the latest clean sentence/heading snippet to stream live progress without noisy markdown.
+                clean = re.sub(r'[*#`_\r\n]+', ' ', thought_buf[0]).strip()
+                clean = re.sub(r'\s+', ' ', clean)[-38:].strip()
+                if not clean:
+                    return
+                msg = ('画面构思：' if images else '导演构思：') + clean
+                try:
+                    with srv.db() as c:
+                        db_runtime.mark_write_hint('plan_progress', r['id'], target_vis)
+                        c.execute("UPDATE jobs SET updated=?,message=? WHERE id=? AND state='planning'", (srv.now(), msg, r['id']))
+                except Exception:
+                    pass
+
             try:
                 plan_in = {**dict(r), 'avoid': avoid, '_data': srv.DATA}
                 director.pop_usage()
@@ -395,7 +453,14 @@ def run_planner(srv, images=False):
                     est_saved = cached_hit[1]
                     u_meta = {'provider': 'cache', 'model': 'prompt_cache', 'key_label': 'sqlite', 'cost_usd': 0.0, 'saved_usd': est_saved}
                 else:
-                    result = image_director.plan(plan_in, srv.KEYS, srv.fail, progress) if images else director.plan(plan_in, srv.KEYS, srv.fail, progress)
+                    plan_fn = image_director.plan if images else director.plan
+                    kw = {}
+                    try:
+                        if 'on_thought' in inspect.signature(plan_fn).parameters:
+                            kw['on_thought'] = on_thought
+                    except (TypeError, ValueError):
+                        pass
+                    result = plan_fn(plan_in, srv.KEYS, srv.fail, progress, **kw)
                     u_meta = director.pop_usage() or {'provider': 'vertex', 'model': result.get('model') or 'vertex', 'key_label': 'vertex'}
                 qual = 'hd' if r['precision'] == 'bf16' else (r['quality'] or result['quality'])
                 eng = (r['engine'] if 'engine' in r.keys() else None) or 'auto'
