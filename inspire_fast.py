@@ -202,7 +202,7 @@ def _aspect_instruction(req_aspect):
 
 def fast_preview(d, keys, image_parts=None, *, media_bundle=None, key_offset=None):
     """~2-3s TTFT-hedged Flash preview returning topic_title, diagnosis, and style_anchor without blocking Neon."""
-    brief = str(d.get('brief') or d.get('idea') or '').strip()[:3000]
+    brief = str(d.get('brief') or d.get('idea') or d.get('prompt') or '').strip()[:3000]
     parent = d.get('parent_angle') if isinstance(d.get('parent_angle'), dict) else None
     if not brief and not parent and not image_parts and not media_bundle:
         return None, None
@@ -781,10 +781,15 @@ def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, 
                         })
                 return should_prefetch
 
+            pin_affinity = bool(media_bundle) or isinstance(d.get('parent_angle'), dict)
+
             def keys_for(i):
-                # Pin 3 primary tracks to the same healthy affinity key for FileCache + implicit prefix cache reuse;
-                # staggered hedges / replacements (i >= primary_n) fan out to distinct keys for tail-latency isolation.
-                off = aff_idx if i < primary_n else (aff_idx + 1 + (i - primary_n)) % n_keys
+                # Pin 3 primary tracks to one healthy affinity key when sharing media/branch prefix cache;
+                # pure fresh text prompts (<1K tokens) spread across distinct keys to avoid same-key queueing.
+                if pin_affinity:
+                    off = aff_idx if i < primary_n else (aff_idx + 1 + (i - primary_n)) % n_keys
+                else:
+                    off = (aff_idx + i) % n_keys
                 return gkeys[off:] + gkeys[:off]
             pool = ThreadPoolExecutor(max_workers=len(archetypes))
 
@@ -859,6 +864,9 @@ def stream_inspire(handler, d, keys, data, db, fail, pack, problem_cls, log_fn, 
                 event({'type': 'done', 'data': result})
 
                 if cache_key and db is not None:
+                    try:
+                        with db() as c: usage_ledger.cache_put(c, cache_key, 'inspire', result, est_saved_usd=total_cost[0], ttl=cache_ttl)
+                    except Exception: pass
                     def _cache_when_ready():
                         cached_dirs, _ = _merge_prefetched(win_ids, enriched_dirs, pfuts_snap, wait_timeout=16)
                         try:
