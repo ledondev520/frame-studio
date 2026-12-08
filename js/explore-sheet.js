@@ -57,20 +57,24 @@ function collectDirMedia(dir) {
   };
 }
 
-function contactSheetSig(topic) {
+function collectAllDirMedia(dirs) {
+  const map = new Map();
+  for (const d of dirs || []) map.set(d.id, collectDirMedia(d));
+  return map;
+}
+
+function contactSheetSig(topic, mediaMap = null) {
   const dirs = topic.directions || [];
+  const mMap = mediaMap || collectAllDirMedia(dirs);
   return [
     lang,
     topic.id,
     exploreView,
     sheetFilter,
-    sheetSelectedDirId,
-    sheetInspectorOpen ? 1 : 0,
-    sheetInspMediaIdx,
     isSheetNarrow() ? 1 : 0,
     streamTasks.size,
     ...dirs.map(d => {
-      const m = collectDirMedia(d);
+      const m = mMap.get(d.id) || collectDirMedia(d);
       const st = m.activeJob
         ? `${m.activeJob.state}:${m.activeJob.progress || 0}`
         : (m.failedJob ? `fail:${m.failedJob.id}:${(m.failedJob.message || '').slice(0, 40)}` : 'ok');
@@ -78,6 +82,68 @@ function contactSheetSig(topic) {
       return `${d.id}:${d.starred ? 1 : 0}:${m.ready.length}:${st}:${sn}:${d.image_prompt ? 1 : 0}${d.video_prompt ? 1 : 0}:${busyDirActions.has('img:' + d.id) ? 1 : 0}:${busyDirActions.has('vid:' + d.id) ? 1 : 0}:${busyDirActions.has('safe:' + d.id) ? 1 : 0}`;
     })
   ].join('|');
+}
+
+function selectContactPlate(dirId) {
+  const topic = currentTopic();
+  const dirs = topic.directions || [];
+  const prevId = sheetSelectedDirId;
+  sheetSelectedDirId = dirId;
+  sheetInspMediaIdx = 0;
+  sheetInspectorOpen = true;
+  const grid = $('csGrid');
+  if (grid) {
+    if (prevId && prevId !== dirId) {
+      const prevEl = grid.querySelector(`.csPlate[data-dir-id="${prevId}"]`);
+      if (prevEl) prevEl.classList.remove('isSelected');
+    }
+    const nextEl = grid.querySelector(`.csPlate[data-dir-id="${dirId}"]`);
+    if (nextEl) nextEl.classList.add('isSelected');
+  }
+  const selIdx = dirs.findIndex(d => d.id === dirId);
+  const selDir = selIdx >= 0 ? dirs[selIdx] : null;
+  renderContactInspector(topic, selDir, selIdx + 1);
+}
+
+function patchContactSheetStar(dirId) {
+  if (sheetFilter === 'starred') {
+    lastSheetSig = '';
+    renderContactSheet(false);
+    return;
+  }
+  const topic = currentTopic();
+  const dirs = topic.directions || [];
+  const dir = dirs.find(d => d.id === dirId);
+  if (!dir) return;
+  const plate = document.querySelector(`#csGrid .csPlate[data-dir-id="${dirId}"]`);
+  if (plate) {
+    plate.classList.toggle('isStarred', Boolean(dir.starred));
+    const sb = plate.querySelector('.csPlateStar');
+    if (sb) {
+      sb.setAttribute('aria-label', dir.starred ? L('取消入选', 'Unpick') : L('入选提案', 'Pick'));
+      sb.replaceChildren(svgIcon(dir.starred ? 'starFilled' : 'star', 15));
+    }
+  }
+  const starredN = dirs.filter(d => d.starred).length;
+  const filtersEl = $('csFilters');
+  if (filtersEl && filtersEl.children[1]) {
+    filtersEl.children[1].textContent = L(`已入选 ${starredN}`, `Picked ${starredN}`);
+  }
+  const countEl = $('csMetaCount');
+  if (countEl) {
+    countEl.textContent = L(`${dirs.length} 组方向 · ${starredN} 项入选`, `${dirs.length} angles · ${starredN} picked`);
+  }
+  if (sheetSelectedDirId === dirId) {
+    const inspStar = document.querySelector('#csInspector .starBtn');
+    if (inspStar) {
+      inspStar.setAttribute('aria-pressed', String(Boolean(dir.starred)));
+      const tip = dir.starred ? L('已入选提案（点击取消）', 'Picked (click to remove)') : L('加入提案', 'Pick for pitch');
+      inspStar.title = tip;
+      inspStar.setAttribute('aria-label', tip);
+      inspStar.replaceChildren(svgIcon(dir.starred ? 'starFilled' : 'star', 14));
+    }
+  }
+  lastSheetSig = contactSheetSig(topic);
 }
 
 function activeJobStatusLabel(job) {
@@ -116,7 +182,8 @@ function renderContactInspector(topic, dir, idxNum) {
   starBtn.onclick = () => {
     dir.starred = !dir.starred;
     changed();
-    renderExploreStage(false);
+    if (typeof patchAngleCardStar === 'function') patchAngleCardStar(dir.id);
+    else patchContactSheetStar(dir.id);
   };
 
   const closeBtn = tx('button', '', 'iconCloseBtn');
@@ -134,7 +201,10 @@ function renderContactInspector(topic, dir, idxNum) {
   const mediaBox = tx('div', '', 'csInspMedia' + (shown ? (' hasMedia' + (shown.kind === 'video' ? ' isVideo' : '')) : ' isEmpty'));
   if (shown) {
     const im = document.createElement('img');
-    im.src = thumbUrl(shown.job, 'lg');
+    const smSrc = thumbUrl(shown.job, 'sm');
+    const lgSrc = thumbUrl(shown.job, 'lg');
+    im.src = smSrc;
+    im.decoding = 'async';
     im.alt = dir.title;
     im.onerror = () => {
       if (im.dataset.fb) {
@@ -142,8 +212,14 @@ function renderContactInspector(topic, dir, idxNum) {
         return;
       }
       im.dataset.fb = '1';
-      im.src = shown.kind === 'video' ? thumbUrl(shown.job, 'sm') : mediaUrl(shown.job);
+      im.src = shown.kind === 'video' ? smSrc : mediaUrl(shown.job);
     };
+    const hi = new Image();
+    hi.decoding = 'async';
+    hi.src = lgSrc;
+    (typeof hi.decode === 'function' ? hi.decode() : new Promise((res, rej) => { hi.onload = res; hi.onerror = rej; }))
+      .then(() => { if (im.isConnected) im.src = lgSrc; })
+      .catch(() => {});
     mediaBox.append(im);
     if (shown.kind === 'video') {
       const badge = tx('span', '', 'csInspPlayBadge');
@@ -174,6 +250,8 @@ function renderContactInspector(topic, dir, idxNum) {
       tb.setAttribute('aria-label', `${item.kind === 'video' ? L('样片', 'Video') : L('概念图', 'Image')} ${i + 1}`);
       const tim = document.createElement('img');
       tim.src = thumbUrl(item.job, 'sm');
+      tim.loading = 'lazy';
+      tim.decoding = 'async';
       tim.alt = '';
       tim.onerror = () => {
         if (tim.dataset.fb || item.kind === 'video') {
@@ -386,7 +464,8 @@ function renderContactSheet(fromPoll = false) {
 
   const topic = currentTopic();
   const dirs = topic.directions || [];
-  const sig = contactSheetSig(topic);
+  const mediaMap = collectAllDirMedia(dirs);
+  const sig = contactSheetSig(topic, mediaMap);
   const typing = Boolean(document.activeElement && stageEl.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName));
   if (fromPoll && (sig === lastSheetSig || typing)) return;
   lastSheetSig = sig;
@@ -399,7 +478,7 @@ function renderContactSheet(fromPoll = false) {
   }
 
   const starredN = dirs.filter(d => d.starred).length;
-  const mediaN = dirs.filter(d => collectDirMedia(d).ready.length > 0).length;
+  const mediaN = dirs.filter(d => (mediaMap.get(d.id)?.ready.length || 0) > 0).length;
   const filtersEl = $('csFilters');
   if (filtersEl) {
     const defs = [
@@ -427,7 +506,7 @@ function renderContactSheet(fromPoll = false) {
 
   const visible = dirs.filter(d => {
     if (sheetFilter === 'starred') return d.starred;
-    if (sheetFilter === 'media') return collectDirMedia(d).ready.length > 0;
+    if (sheetFilter === 'media') return (mediaMap.get(d.id)?.ready.length || 0) > 0;
     return true;
   });
 
@@ -439,7 +518,7 @@ function renderContactSheet(fromPoll = false) {
     grid.replaceChildren(...visible.map(d => {
       const globalIdx = dirs.findIndex(x => x.id === d.id) + 1;
       const numStr = String(globalIdx).padStart(2, '0');
-      const m = collectDirMedia(d);
+      const m = mediaMap.get(d.id) || collectDirMedia(d);
       const plate = tx('article', '', 'csPlate' + (d.id === sheetSelectedDirId ? ' isSelected' : '') + (d.starred ? ' isStarred' : ''));
       plate.dataset.dirId = d.id;
 
@@ -488,7 +567,8 @@ function renderContactSheet(fromPoll = false) {
         e.stopPropagation();
         d.starred = !d.starred;
         changed();
-        renderExploreStage(false);
+        if (typeof patchAngleCardStar === 'function') patchAngleCardStar(d.id);
+        else patchContactSheetStar(d.id);
       };
       topRight.append(starBtn);
       frame.append(topRight);
@@ -541,13 +621,7 @@ function renderContactSheet(fromPoll = false) {
       const note = tx('p', d.hook_line || d.why_unexpected || '', 'csPlateNote');
 
       plate.append(frame, meta, note);
-      plate.onclick = () => {
-        sheetSelectedDirId = d.id;
-        sheetInspMediaIdx = 0;
-        sheetInspectorOpen = true;
-        lastSheetSig = '';
-        renderContactSheet(false);
-      };
+      plate.onclick = () => selectContactPlate(d.id);
       return plate;
     }));
   }

@@ -1,6 +1,6 @@
 'use strict';
 
-// Lazy-loaded AI-Native Storyboard Workspace, Visual Bible Modal & Timed Animatic (clean79)
+// Lazy-loaded AI-Native Storyboard Workspace (clean86; Animatic & Bible split to storyboard-animatic.js)
 const SB_OPTS = {
   templates: [
     ['auto', 'AI 自动', 'Auto'],
@@ -36,11 +36,14 @@ const sbState = {
   lintOpen: false,
   animOpen: false,
   animIdx: 0,
+  animGen: 0,
+  animBlobUrl: '',
   animPlaying: false,
   animTimer: null,
   bibleOpen: false,
   bibleBusy: false,
-  pipe: null
+  pipe: null,
+  lastDrawerSig: ''
 };
 
 function _ingestSbJobs(res) {
@@ -69,21 +72,15 @@ function _ensureSbOverlay() {
   return el;
 }
 
-function _stopAnimatic() {
-  sbState.animPlaying = false;
-  if (sbState.animTimer) {
-    clearTimeout(sbState.animTimer);
-    sbState.animTimer = null;
-  }
-}
-
 function _closeStoryboardAll() {
-  _stopAnimatic();
+  if (typeof _stopAnimatic === 'function') _stopAnimatic();
   sbState.open = false;
   sbState.bibleOpen = false;
   sbState.animOpen = false;
+  sbState.lastDrawerSig = '';
   const el = $('sbOverlay');
   if (el) {
+    if (typeof _releaseVideosIn === 'function') _releaseVideosIn(el);
     el.hidden = true;
     el.replaceChildren();
   }
@@ -137,7 +134,7 @@ async function _planStoryboardNow(template = 'auto', steer = '', seq = sbState.l
   sbState.loadError = '';
   sbState.loading = true;
   sbState.busyMsg = L('AI 导演正在流式拆解商业节拍、镜头语法与音画轨…', 'AI director streaming beats, camera craft & audio cues…');
-  _renderStoryboardDrawer();
+  _renderStoryboardDrawer(true);
   try {
     if (!topic.bible && typeof autoExtractTopicBible === 'function') {
       await autoExtractTopicBible(topic);
@@ -170,7 +167,7 @@ async function _planStoryboardNow(template = 'auto', steer = '', seq = sbState.l
               total_seconds: 0, aspect: _sbAspect(), title: dir.title,
               director_statement: ev.director_statement || '', shots: [], lint: { ok: true, issues: [] }
             };
-            _renderStoryboardDrawer();
+            _renderStoryboardDrawer(true);
           } else if (ev.type === 'shot' && ev.shot) {
             if (!sbState.sb) {
               sbState.sb = {
@@ -182,7 +179,7 @@ async function _planStoryboardNow(template = 'auto', steer = '', seq = sbState.l
             sbState.sb.shots.push(ev.shot);
             sbState.sb.total_seconds = sbState.sb.shots.reduce((a, b) => a + (Number(b.seconds) || 0), 0);
             sbState.busyMsg = L(`已流式规划 ${sbState.sb.shots.length} 镜，继续拆解中…`, `Streamed ${sbState.sb.shots.length} shots…`);
-            _renderStoryboardDrawer();
+            _renderStoryboardDrawer(true);
           }
         })
       : await api('storyboard/plan', reqBody);
@@ -203,7 +200,7 @@ async function _planStoryboardNow(template = 'auto', steer = '', seq = sbState.l
     if (seq === sbState.loadSeq) {
       sbState.loading = false;
       sbState.busyMsg = '';
-      _renderStoryboardDrawer();
+      _renderStoryboardDrawer(true);
     }
   }
 }
@@ -219,7 +216,7 @@ async function _generateShotFrame(shot, role = 'first') {
   ).trim();
   if (!prompt) {
     sbState.expandedShots.add(shot.id);
-    _renderStoryboardDrawer();
+    _renderStoryboardDrawer(true);
     showFormMsg(
       role === 'last'
         ? L('请先在展开区填写「尾帧静帧描述」，再生成尾帧桥接图。', 'Enter an End Keyframe description first.')
@@ -236,7 +233,7 @@ async function _generateShotFrame(shot, role = 'first') {
       slug: `${shot.id.toLowerCase()}-${role}`, ...(refs.length ? { refs } : {}), request_id: crypto.randomUUID()
     });
     _cacheOneJob(r.job);
-    watchJob(r.job);
+    watchJob(r.job, false, { skipIfBusy: true });
     const fr = await api('storyboard/frame', {
       direction_id: dir.id, shot_id: shot.id, role, job_id: r.job.id,
       input_hash: shot.input_hash || '', compiled_prompt: prompt
@@ -275,6 +272,48 @@ async function _resolveFrameRef(frameRec, dirIdOverride = '') {
     }
   } catch {}
   return '';
+}
+
+async function _saveShotVideoBinding(dir, shot, job) {
+  const sb = sbState.sb;
+  const shots = sb?.shots || [];
+  const shotIdx = shots.findIndex(s => s.id === shot.id);
+  const liveShot = shotIdx >= 0 ? shots[shotIdx] : shot;
+  liveShot.video_job_id = job.id;
+  liveShot.video_input_hash = liveShot.input_hash || '';
+  if (sb?.id && shotIdx >= 0) {
+    try {
+      const res = await api('storyboard/shot-video', {
+        sb_id: sb.id,
+        direction_id: dir.id,
+        shot_idx: shotIdx,
+        shot_id: liveShot.id,
+        video_job_id: job.id,
+        video_input_hash: liveShot.video_input_hash
+      });
+      if (res?.storyboard && sbState.dir?.id === dir.id) {
+        _ingestSbJobs(res);
+        sbState.sb = res.storyboard;
+      }
+      return true;
+    } catch (e) {
+      if (e?.status !== 404 && e?.status !== 405 && e?.status !== 501) {
+        // Fall back to full save for compatibility with older servers or transient route mismatch
+      }
+    }
+  }
+  if (typeof _persistStoryboardQueued === 'function') {
+    await _persistStoryboardQueued(sbObj => {
+      const s = (sbObj?.shots || []).find(x => x.id === shot.id);
+      if (s) {
+        s.video_job_id = job.id;
+        s.video_input_hash = s.input_hash || '';
+      }
+    });
+  } else {
+    await _persistStoryboard();
+  }
+  return false;
 }
 
 async function _generateShotVideo(shot) {
@@ -317,11 +356,8 @@ async function _generateShotVideo(shot) {
     request_id: crypto.randomUUID()
   });
   _cacheOneJob(r.job);
-  watchJob(r.job);
-  const liveShot = (sbState.sb?.shots || []).find(s => s.id === shot.id) || shot;
-  liveShot.video_job_id = r.job.id;
-  liveShot.video_input_hash = liveShot.input_hash || '';
-  await _persistStoryboard();
+  watchJob(r.job, false, { skipIfBusy: true });
+  await _saveShotVideoBinding(dir, shot, r.job);
   return r.job;
 }
 
@@ -332,98 +368,6 @@ function intSec(v) {
 
 async function _runAutoProduce(stage) {
   if (typeof _runAutoProduceSmart === 'function') return await _runAutoProduceSmart(stage);
-}
-
-function _animMediaForShot(sh) {
-  if (sh.video_job_id) {
-    const vj = findJobById(sh.video_job_id);
-    if (vj && vj.state === 'done' && vj.media_ready) return { kind: 'video', job: vj };
-  }
-  const af = _activeFrame(sh, 'first');
-  if (af?.job_id) {
-    const ij = findJobById(af.job_id);
-    if (ij && ij.state === 'done' && ij.media_ready) return { kind: 'image', job: ij };
-  }
-  return null;
-}
-
-function _scheduleAnimNext() {
-  if (!sbState.animPlaying || !sbState.animOpen) return;
-  const shots = sbState.sb?.shots || [];
-  if (!shots.length) return;
-  const cur = shots[sbState.animIdx] || shots[0];
-  const ms = Math.max(1500, (Number(cur.seconds) || 4) * 1000);
-  sbState.animTimer = setTimeout(() => {
-    if (!sbState.animPlaying) return;
-    sbState.animIdx = (sbState.animIdx + 1) % shots.length;
-    _renderStoryboardDrawer();
-    _scheduleAnimNext();
-  }, ms);
-}
-
-function _renderAnimaticPanel() {
-  const shots = sbState.sb?.shots || [];
-  const cur = shots[sbState.animIdx] || shots[0];
-  const wrap = tx('div', '', 'sbAnimatic');
-  const stage = tx('div', '', 'sbAnimStage');
-  const m = cur ? _animMediaForShot(cur) : null;
-  if (m?.kind === 'video') {
-    const v = document.createElement('video');
-    v.src = mediaUrl(m.job);
-    v.autoplay = true;
-    v.muted = false;
-    v.playsInline = true;
-    const p = v.play();
-    if (p && typeof p.catch === 'function') {
-      p.catch(() => { v.muted = true; v.play().catch(() => {}); });
-    }
-    stage.append(v);
-  } else if (m?.kind === 'image') {
-    const img = document.createElement('img');
-    img.src = thumbUrl(m.job, 'lg');
-    img.alt = cur.title || cur.id;
-    stage.append(img);
-  } else {
-    stage.append(tx('span', L('尚未生成此镜画面，先点击「锁静帧」预览动态节奏', 'No frame yet — click Keyframes to populate animatic'), 'sbSlotEmpty'));
-  }
-
-  if (cur) {
-    const hud = tx('div', '', 'sbAnimHud');
-    hud.append(tx('div', `${cur.id} · ${cur.shot_size} · ${cur.lens} · ${cur.camera_move} · ${cur.seconds}s`, 'sbAnimHudTop'));
-    const voTxt = cur.audio?.vo || cur.title || cur.motion_prompt;
-    if (voTxt) hud.append(tx('div', voTxt, 'sbAnimHudVo'));
-    stage.append(hud);
-  }
-
-  const ctrl = tx('div', '', 'sbAnimControls');
-  const playBtn = tx('button', '', 'sbIconMini isActive');
-  playBtn.type = 'button';
-  playBtn.title = sbState.animPlaying ? L('暂停', 'Pause') : L('播放预演', 'Play Animatic');
-  playBtn.append(svgIcon(sbState.animPlaying ? 'pause' : 'play', 14));
-  playBtn.onclick = () => {
-    if (sbState.animPlaying) _stopAnimatic();
-    else { sbState.animPlaying = true; _scheduleAnimNext(); }
-    _renderStoryboardDrawer();
-  };
-
-  const segs = tx('div', '', 'sbAnimSegments');
-  shots.forEach((s, idx) => {
-    const b = tx('button', '', 'sbAnimSeg' + (idx < sbState.animIdx ? ' isPast' : idx === sbState.animIdx ? ' isCur' : ''));
-    b.type = 'button';
-    b.title = `${s.id} (${s.seconds}s)`;
-    b.onclick = () => {
-      _stopAnimatic();
-      sbState.animIdx = idx;
-      _renderStoryboardDrawer();
-    };
-    segs.append(b);
-  });
-
-  const elapsed = shots.slice(0, sbState.animIdx).reduce((a, b) => a + (Number(b.seconds) || 0), 0);
-  const total = shots.reduce((a, b) => a + (Number(b.seconds) || 0), 0);
-  ctrl.append(playBtn, segs, tx('span', `${elapsed}s / ${total}s`, 'sbAnimTime'));
-  wrap.append(stage, ctrl);
-  return wrap;
 }
 
 function _makeSelect(options, current, onChange) {
@@ -442,17 +386,27 @@ function _makeSelect(options, current, onChange) {
   return sel;
 }
 
+function _slotJobSig(job) {
+  if (!job) return 'none';
+  return `${job.id}:${job.state}:${job.media_ready ? 1 : 0}:${job.media_ver || ''}:${job.preview_status || ''}:${job.message || ''}`;
+}
+
 function _renderFrameSlot(shot, role, label) {
-  const slot = tx('div', '', 'sbFrameSlot');
-  slot.dataset.aspect = _sbAspect();
-  slot.append(tx('span', label, 'sbSlotLabel'));
   const fr = _activeFrame(shot, role);
   const job = fr?.job_id ? findJobById(fr.job_id) : null;
+  const slot = tx('div', '', 'sbFrameSlot');
+  slot.dataset.aspect = _sbAspect();
+  slot.dataset.slotRole = role;
+  slot.dataset.slotSig = `${role}|${fr?.id || ''}|${_slotJobSig(job)}`;
+  slot.append(tx('span', label, 'sbSlotLabel'));
   if (job && job.state === 'done' && job.media_ready) {
     const img = document.createElement('img');
     img.src = thumbUrl(job, 'sm');
+    img.loading = 'lazy';
+    img.decoding = 'async';
     img.alt = `${shot.id} ${role}`;
     slot.append(img);
+    if (typeof bindHoverWarm === 'function') bindHoverWarm(slot, job);
     slot.onclick = () => { if (typeof openPreview === 'function') openPreview(job); };
   } else if (job && isActiveState(job.state)) {
     slot.append(tx('span', L('生成中…', 'Rendering…'), 'sbSlotEmpty'));
@@ -469,8 +423,43 @@ function _renderFrameSlot(shot, role, label) {
   return slot;
 }
 
+function _renderVideoSlot(shot) {
+  const vj = findJobById(shot.video_job_id);
+  const vSlot = tx('div', '', 'sbFrameSlot isVideoSlot');
+  vSlot.dataset.aspect = _sbAspect();
+  vSlot.dataset.slotRole = 'video';
+  vSlot.dataset.slotSig = `video|${shot.video_job_id || ''}|${_slotJobSig(vj)}`;
+  vSlot.append(tx('span', L('视频', 'VIDEO'), 'sbSlotLabel'));
+  if (vj && vj.state === 'done' && vj.media_ready) {
+    const img = document.createElement('img');
+    img.src = thumbUrl(vj, 'sm');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = `${shot.id} video`;
+    const playBadge = tx('span', '', 'sbPlayBadge');
+    playBadge.append(svgIcon('play', 14));
+    const sec = Math.round(Number(vj.total_seconds || vj.seconds || shot.seconds) || 0);
+    if (sec > 0) playBadge.append(tx('span', `${sec}s`, 'sbPlaySec'));
+    vSlot.append(img, playBadge);
+    if (typeof bindHoverWarm === 'function') bindHoverWarm(vSlot, vj);
+    vSlot.onclick = () => { if (typeof openPreview === 'function') openPreview(vj); };
+  } else if (vj && (vj.state === 'failed' || vj.state === 'cancelled')) {
+    const failEl = tx('span', '', 'sbSlotEmpty isFail');
+    failEl.append(svgIcon('alert', 14), tx('span', L('渲染失败 · 点补拍', 'Failed · Retry')));
+    vSlot.append(failEl);
+    vSlot.onclick = async () => {
+      try { await _generateShotVideo(shot); _renderStoryboardDrawer(); }
+      catch (e) { showFormMsg(formatUserError(e, '视频补拍失败', 'Retry failed'), 4000); }
+    };
+  } else {
+    vSlot.append(tx('span', vj ? cleanUserStatus(vj.message || vj.state) : L('排队中…', 'Queued…'), 'sbSlotEmpty'));
+  }
+  return vSlot;
+}
+
 function _renderShotCard(shot, idx) {
   const card = tx('article', '', 'sbShotCard' + (shot.stale ? ' isStale' : ''));
+  card.dataset.shotId = shot.id;
   const top = tx('div', '', 'sbShotTop');
   const left = tx('div', '', 'sbShotIdGroup');
   left.append(tx('span', shot.id, 'sbShotCode'), tx('span', shot.beat_role || 'hero', 'sbBeatTag'));
@@ -512,7 +501,7 @@ function _renderShotCard(shot, idx) {
   tuneBtn.onclick = () => {
     if (expOpen) sbState.expandedShots.delete(shot.id);
     else sbState.expandedShots.add(shot.id);
-    _renderStoryboardDrawer();
+    _renderStoryboardDrawer(true);
   };
 
   acts.append(imgBtn, vidBtn, tuneBtn);
@@ -525,29 +514,7 @@ function _renderShotCard(shot, idx) {
     frameRow.append(_renderFrameSlot(shot, 'last', L('尾帧桥接', 'END')));
   }
   if (shot.video_job_id) {
-    const vj = findJobById(shot.video_job_id);
-    const vSlot = tx('div', '', 'sbFrameSlot');
-    vSlot.dataset.aspect = _sbAspect();
-    vSlot.append(tx('span', L('视频', 'VIDEO'), 'sbSlotLabel'));
-    if (vj && vj.state === 'done' && vj.media_ready) {
-      const v = document.createElement('video');
-      v.src = mediaUrl(vj);
-      v.poster = thumbUrl(vj, 'sm');
-      v.muted = true; v.playsInline = true; v.preload = 'metadata';
-      vSlot.append(v);
-      vSlot.onclick = () => { if (typeof openPreview === 'function') openPreview(vj); };
-    } else if (vj && (vj.state === 'failed' || vj.state === 'cancelled')) {
-      const failEl = tx('span', '', 'sbSlotEmpty isFail');
-      failEl.append(svgIcon('alert', 14), tx('span', L('渲染失败 · 点补拍', 'Failed · Retry')));
-      vSlot.append(failEl);
-      vSlot.onclick = async () => {
-        try { await _generateShotVideo(shot); _renderStoryboardDrawer(); }
-        catch (e) { showFormMsg(formatUserError(e, '视频补拍失败', 'Retry failed'), 4000); }
-      };
-    } else {
-      vSlot.append(tx('span', vj ? cleanUserStatus(vj.message || vj.state) : L('排队中…', 'Queued…'), 'sbSlotEmpty'));
-    }
-    frameRow.append(vSlot);
+    frameRow.append(_renderVideoSlot(shot));
   }
   card.append(frameRow);
 
@@ -558,7 +525,7 @@ function _renderShotCard(shot, idx) {
   if (expOpen) {
     const edit = tx('div', '', 'sbEditWrap');
     const bar = tx('div', '', 'sbSelectBar');
-    const commit = async () => { await _persistStoryboard(); _renderStoryboardDrawer(); };
+    const commit = async () => { await _persistStoryboard(); _renderStoryboardDrawer(true); };
     const secOpts = shot.gen_mode === 'first_last' ? ['10'] : ['10', '15'];
     if (shot.seconds && !secOpts.includes(String(shot.seconds))) secOpts.unshift(String(shot.seconds));
     bar.append(
@@ -594,7 +561,6 @@ function _renderShotCard(shot, idx) {
     addTxt(L('商业规则', 'Rules'), shot.rules, false, v => { shot.rules = v; });
     edit.append(grid);
 
-    // Timecode screening feedback -> AI autonomous single-shot revise
     const rev = tx('div', '', 'sbReviseRow');
     const revInp = document.createElement('input');
     revInp.type = 'text';
@@ -615,7 +581,7 @@ function _renderShotCard(shot, idx) {
         if (r?.storyboard) sbState.sb = r.storyboard;
         revInp.value = '';
         showFormMsg(L(`${shot.id} 已按审片意见自动改写并重编译。`, `${shot.id} revised & recompiled.`), 3000);
-        _renderStoryboardDrawer();
+        _renderStoryboardDrawer(true);
       } catch (e) {
         showFormMsg(formatUserError(e, 'AI 返修失败', 'AI revise failed'), 4500);
       } finally {
@@ -634,9 +600,91 @@ function _renderShotCard(shot, idx) {
   return card;
 }
 
-function _renderStoryboardDrawer() {
+function _sbReadyVideoIds(sb) {
+  return (sb?.shots || []).map(s => s.video_job_id).filter(id => {
+    const j = id && findJobById(id);
+    return j && j.state === 'done' && j.media_ready;
+  });
+}
+
+function _sbDrawerStructSig() {
+  const sb = sbState.sb;
+  const dir = sbState.dir;
+  const pipeOn = Boolean(sbState.pipe?.active && sbState.pipe?.dirId === dir?.id);
+  const canStitch = _sbReadyVideoIds(sb).length >= 2 && typeof openStitchModal === 'function' ? 1 : 0;
+  const busyFlag = sbState.loading || Boolean(sbState.busyMsg) ? 1 : 0;
+  const exp = [...sbState.expandedShots].sort().join(',');
+  const shotsSig = (sb?.shots || []).map(s => [
+    s.id, s.stale ? 1 : 0, s.title || '', s.beat_role || '', s.shot_size || '', s.angle || '',
+    s.lens || '', s.camera_move || '', s.lighting || '', s.seconds || 0, s.gen_mode || '',
+    s.motion_prompt || '', s.audio?.vo || '', s.video_job_id ? 1 : 0
+  ].join(':')).join(';');
+  return [
+    lang, dir?.id || '', dir?.title || '', sb?.id || '', sb?.template || '', sb?.total_seconds || 0,
+    _sbAspect(), sb?.include_vo ? 1 : 0, sb?.director_statement || '', sb?.lint?.issues?.length || 0,
+    sbState.lintOpen ? 1 : 0, sbState.animOpen ? 1 : 0, sbState.loading ? 1 : 0, busyFlag,
+    sbState.loadError || '', pipeOn ? 1 : 0, canStitch, exp, shotsSig
+  ].join('|');
+}
+
+function _patchStoryboardInPlace() {
+  const overlay = $('sbOverlay');
+  if (!overlay || overlay.hidden || !sbState.open) return false;
+  const drawer = overlay.querySelector('.sbDrawer');
+  if (!drawer) return false;
+  const sig = _sbDrawerStructSig();
+  if (sig !== sbState.lastDrawerSig) return false;
+
+  // Update live pipeline status banner text & stitch counter in O(1) without destroying any cards
+  const loadingText = drawer.querySelector('.sbLoadingText');
+  if (loadingText) {
+    const nextMsg = sbState.busyMsg || L('AI 导演处理中…', 'AI director working…');
+    if (loadingText.textContent !== nextMsg) loadingText.textContent = nextMsg;
+  }
+  const stBtn = drawer.querySelector('.sbStitchBtn');
+  if (stBtn) {
+    const readyIds = _sbReadyVideoIds(sbState.sb);
+    const lbl = stBtn.querySelector('.sbStitchLabel');
+    const nextLbl = L(`拼片(${readyIds.length})`, `Stitch(${readyIds.length})`);
+    if (lbl && lbl.textContent !== nextLbl) lbl.textContent = nextLbl;
+    stBtn.onclick = () => openStitchModal(readyIds, sbState.dir?.title || '');
+  }
+
+  // Patch only frame/video slots whose job state actually changed
+  const shots = sbState.sb?.shots || [];
+  const byId = new Map(shots.map(s => [s.id, s]));
+  for (const card of drawer.querySelectorAll('.sbShotCard[data-shot-id]')) {
+    const shot = byId.get(card.dataset.shotId);
+    if (!shot) continue;
+    const frameRow = card.querySelector('.sbFrameRow');
+    if (!frameRow) continue;
+    const patchRole = (role, renderFn, expectedSig) => {
+      const existing = frameRow.querySelector(`.sbFrameSlot[data-slot-role="${role}"]`);
+      if (existing && existing.dataset.slotSig === expectedSig) return;
+      const fresh = renderFn();
+      if (existing) existing.replaceWith(fresh);
+      else frameRow.append(fresh);
+    };
+    const af = _activeFrame(shot, 'first');
+    const fJob = af?.job_id ? findJobById(af.job_id) : null;
+    patchRole('first', () => _renderFrameSlot(shot, 'first', L('首帧', 'START')), `first|${af?.id || ''}|${_slotJobSig(fJob)}`);
+    if (shot.gen_mode === 'first_last') {
+      const al = _activeFrame(shot, 'last');
+      const lJob = al?.job_id ? findJobById(al.job_id) : null;
+      patchRole('last', () => _renderFrameSlot(shot, 'last', L('尾帧桥接', 'END')), `last|${al?.id || ''}|${_slotJobSig(lJob)}`);
+    }
+    if (shot.video_job_id) {
+      const vj = findJobById(shot.video_job_id);
+      patchRole('video', () => _renderVideoSlot(shot), `video|${shot.video_job_id || ''}|${_slotJobSig(vj)}`);
+    }
+  }
+  return true;
+}
+
+function _renderStoryboardDrawer(force = false) {
   const overlay = _ensureSbOverlay();
   if (!sbState.open) return;
+  if (!force && _patchStoryboardInPlace()) return;
   const prevScroll = overlay.querySelector('.sbBody')?.scrollTop || 0;
   overlay.hidden = false;
   const drawer = tx('section', '', 'sbDrawer');
@@ -681,9 +729,9 @@ function _renderStoryboardDrawer() {
   animBtn.append(svgIcon('play', 13), tx('span', L('预演', 'Animatic')));
   animBtn.onclick = () => {
     sbState.animOpen = !sbState.animOpen;
-    if (!sbState.animOpen) _stopAnimatic();
+    if (!sbState.animOpen && typeof _stopAnimatic === 'function') _stopAnimatic();
     else sbState.animIdx = 0;
-    _renderStoryboardDrawer();
+    _renderStoryboardDrawer(true);
   };
 
   const pipeOn = Boolean(sbState.pipe?.active && sbState.pipe?.dirId === dir?.id);
@@ -703,10 +751,7 @@ function _renderStoryboardDrawer() {
   otioBtn.append(svgIcon('timeline', 13), tx('span', '.otio'));
   otioBtn.onclick = () => { window.open(`api/storyboard/${encodeURIComponent(dir.id)}/otio`, '_blank', 'noopener'); };
 
-  const readyVidIds = (sb?.shots || []).map(s => s.video_job_id).filter(id => {
-    const j = id && findJobById(id);
-    return j && j.state === 'done' && j.media_ready;
-  });
+  const readyVidIds = _sbReadyVideoIds(sb);
   const deckBtn = tx('button', '', 'sbChip');
   deckBtn.type = 'button';
   deckBtn.disabled = !sb;
@@ -728,14 +773,14 @@ function _renderStoryboardDrawer() {
     (sb.shots || []).forEach(s => { s.audio = { ...(s.audio || {}), mode: sb.include_vo ? 'same_pass' : 'separate' }; });
     await _persistStoryboard();
     showFormMsg(sb.include_vo ? L('已切换为「带台词版」，并重编译全部镜头。', 'Switched to With-VO & recompiled.') : L('已切换为「无台词版」，仅保留真实物理拟音。', 'Switched to No-VO (clean Foley).'), 3000);
-    _renderStoryboardDrawer();
+    _renderStoryboardDrawer(true);
   };
 
   actions.append(voBtn, kfBtn, animBtn, vidBtn, otioBtn, deckBtn);
   if (readyVidIds.length >= 2 && typeof openStitchModal === 'function') {
-    const stBtn = tx('button', '', 'sbChip');
+    const stBtn = tx('button', '', 'sbChip sbStitchBtn');
     stBtn.type = 'button';
-    stBtn.append(svgIcon('share', 13), tx('span', L(`拼片(${readyVidIds.length})`, `Stitch(${readyVidIds.length})`)));
+    stBtn.append(svgIcon('share', 13), tx('span', L(`拼片(${readyVidIds.length})`, `Stitch(${readyVidIds.length})`), 'sbStitchLabel'));
     stBtn.onclick = () => openStitchModal(readyVidIds, dir.title);
     actions.append(stBtn);
   }
@@ -745,7 +790,7 @@ function _renderStoryboardDrawer() {
   if (sb?.lint?.issues?.length) {
     const lb = tx('div', '', 'sbLintBar isWarn');
     lb.append(svgIcon('alert', 14), tx('span', L(`导演体检提示 ${sb.lint.issues.length} 项（点击查看）`, `${sb.lint.issues.length} continuity/VO tips`)));
-    lb.onclick = () => { sbState.lintOpen = !sbState.lintOpen; _renderStoryboardDrawer(); };
+    lb.onclick = () => { sbState.lintOpen = !sbState.lintOpen; _renderStoryboardDrawer(true); };
     drawer.append(lb);
     if (sbState.lintOpen) {
       const ul = tx('ul', '', 'sbLintList');
@@ -757,7 +802,7 @@ function _renderStoryboardDrawer() {
   const body = tx('div', '', 'sbBody');
   if (sbState.loading || sbState.busyMsg) {
     const box = tx('div', '', 'sbLoadingBox');
-    box.append(svgIcon('sparkles', 22), tx('span', sbState.busyMsg || L('AI 导演处理中…', 'AI director working…')));
+    box.append(svgIcon('sparkles', 22), tx('span', sbState.busyMsg || L('AI 导演处理中…', 'AI director working…'), 'sbLoadingText'));
     body.append(box);
   } else if (sbState.loadError && !sb) {
     const box = tx('div', '', 'sbLoadingBox');
@@ -767,28 +812,33 @@ function _renderStoryboardDrawer() {
     box.append(svgIcon('alert', 20), tx('span', sbState.loadError), retryBtn);
     body.append(box);
   }
-  if (sbState.animOpen && sb?.shots?.length) body.append(_renderAnimaticPanel());
+  if (sbState.animOpen && sb?.shots?.length && typeof _renderAnimaticPanel === 'function') {
+    body.append(_renderAnimaticPanel());
+  }
   if (sb?.director_statement) body.append(tx('p', sb.director_statement, 'sbStatement'));
   if (sb?.shots?.length) {
     sb.shots.forEach((sh, i) => body.append(_renderShotCard(sh, i)));
   }
   drawer.append(body);
+  if (typeof _releaseVideosIn === 'function') _releaseVideosIn(overlay);
+  sbState.lastDrawerSig = _sbDrawerStructSig();
   overlay.replaceChildren(drawer);
   if (prevScroll > 0) body.scrollTop = prevScroll;
 }
 
 async function _openStoryboardDrawerImpl(dir, opts = {}) {
   if (!dir) return;
-  _stopAnimatic();
+  if (typeof _stopAnimatic === 'function') _stopAnimatic();
   const seq = ++sbState.loadSeq;
   sbState.bibleOpen = false;
   sbState.open = true;
   sbState.dir = dir;
   sbState.sb = null;
+  sbState.lastDrawerSig = '';
   sbState.loadError = '';
   sbState.loading = true;
   sbState.busyMsg = L('正在读取分镜表…', 'Loading storyboard…');
-  _renderStoryboardDrawer();
+  _renderStoryboardDrawer(true);
   try {
     if (!opts.forceReplan) {
       const res = await api(`storyboard/${encodeURIComponent(dir.id)}`);
@@ -798,7 +848,7 @@ async function _openStoryboardDrawerImpl(dir, opts = {}) {
         sbState.sb = res.storyboard;
         sbState.loading = false;
         sbState.busyMsg = '';
-        _renderStoryboardDrawer();
+        _renderStoryboardDrawer(true);
         return;
       }
     }
@@ -808,142 +858,7 @@ async function _openStoryboardDrawerImpl(dir, opts = {}) {
     sbState.loading = false;
     sbState.busyMsg = '';
     sbState.loadError = formatUserError(e, '读取分镜失败，请点击重试。', 'Failed to load storyboard.');
-    _renderStoryboardDrawer();
-  }
-}
-
-function _renderBibleModal() {
-  const overlay = _ensureSbOverlay();
-  if (!sbState.bibleOpen) return;
-  overlay.hidden = false;
-  const topic = currentTopic();
-  const b = topic.bible || {
-    one_liner: '', product_block: '', subject_static: '', subject_dynamic: '',
-    location_time: '', lighting_spec: '', palette_60_30_10: [], optics_feel: '',
-    audio_bed: '', imperfections: '', rules: ''
-  };
-  const card = tx('section', '', 'sbModalCard');
-  const head = tx('div', '', 'sbHead');
-  const hl = tx('div', '', 'sbHeadLeft');
-  hl.append(svgIcon('palette', 16), tx('h2', L('视觉与连贯性圣经', 'Visual & Continuity Bible'), 'sbTitle'));
-  const hr = tx('div', '', 'sbHeadRight');
-  const closeBtn = tx('button', '', 'iconCloseBtn');
-  closeBtn.type = 'button';
-  closeBtn.append(svgIcon('x', 16));
-  closeBtn.onclick = _closeStoryboardAll;
-  hr.append(closeBtn);
-  head.append(hl, hr);
-  card.append(head);
-
-  const tb = tx('div', '', 'sbToolbar');
-  const leftActs = tx('div', '', 'sbToolGroup');
-  const extBtn = tx('button', '', 'sbChip isActive');
-  extBtn.type = 'button';
-  extBtn.disabled = sbState.bibleBusy;
-  extBtn.append(svgIcon('sparkles', 13), tx('span', sbState.bibleBusy ? L('提炼中…', 'Extracting…') : L('AI 自动提炼', 'AI Extract')));
-  extBtn.onclick = async () => {
-    sbState.bibleBusy = true;
-    _renderBibleModal();
-    try {
-      await autoExtractTopicBible(topic, true);
-      showFormMsg(L('视觉圣经已自动提炼并锁定全部分支。', 'Visual Bible updated across all branches.'), 3200);
-    } finally {
-      sbState.bibleBusy = false;
-      _renderBibleModal();
-    }
-  };
-  const turnBtn = tx('button', '', 'sbChip');
-  turnBtn.type = 'button';
-  turnBtn.title = L('一键生成四角度产品/角色三视图锚点参考表', 'Generate 4-view turnaround anchor sheet');
-  turnBtn.append(svgIcon('grid', 13), tx('span', L('三视图锚点', 'Turnaround')));
-  turnBtn.onclick = async () => {
-    turnBtn.disabled = true;
-    try {
-      const target = b.subject_static && !b.product_block ? 'identity' : 'product';
-      const r = await api('storyboard/turnaround', { bible: b, target, has_refs: _sbRefIds().length > 0, lang });
-      if (r?.prompt) {
-        const jobRes = await api('create', {
-          prompt: r.prompt, kind: 'image', direct: true, engine: imageEngine, aspect: '1:1', seconds: 0,
-          slug: 'turnaround-sheet', ...(_sbRefIds().length ? { refs: _sbRefIds().slice(0, 4) } : {}),
-          request_id: crypto.randomUUID()
-        });
-        _cacheOneJob(jobRes.job);
-        watchJob(jobRes.job);
-        showFormMsg(L('已提交三视图锚点表，完成后可直接在作品中设为参考图。', 'Turnaround anchor sheet submitted.'), 4500);
-        await refresh();
-      }
-    } catch (e) {
-      showFormMsg(formatUserError(e, '三视图提交失败', 'Turnaround failed'), 4000);
-    } finally {
-      turnBtn.disabled = false;
-    }
-  };
-  leftActs.append(extBtn, turnBtn);
-
-  const saveBtn = tx('button', '', 'sbChip isPrimary');
-  saveBtn.type = 'button';
-  saveBtn.append(svgIcon('check', 13), tx('span', L('锁定', 'Lock')));
-  saveBtn.onclick = () => {
-    topic.bible = { ...b, version: 1 };
-    if (typeof paintBibleChip === 'function') paintBibleChip(topic);
-    changed();
-    showFormMsg(L('视觉圣经已锁定。', 'Visual Bible locked.'), 2400);
-    _closeStoryboardAll();
-  };
-  tb.append(leftActs, saveBtn);
-  card.append(tb);
-
-  const body = tx('div', '', 'sbBody');
-  if (Array.isArray(b.palette_60_30_10) && b.palette_60_30_10.length) {
-    const swRow = tx('div', '', 'sbBibleSwatches');
-    b.palette_60_30_10.forEach((hx, i) => {
-      const item = tx('span', '', 'sbSwatchItem');
-      const dot = makeColorDotsSvg([hx]);
-      if (dot) item.append(dot);
-      const role = i === 0 ? '60%' : i === 1 ? '30%' : '10%';
-      item.append(tx('span', `${role} ${hx}`));
-      swRow.append(item);
-    });
-    body.append(swRow);
-  }
-  const grid = tx('div', '', 'sbFieldGrid');
-  const fields = [
-    ['one_liner', L('一句话大创意', 'One-Liner'), true],
-    ['product_block', L('产品硬锁（外形/材质/标签）', 'Hero Product Lock'), true],
-    ['subject_static', L('人物不变特征', 'Subject Static'), false],
-    ['subject_dynamic', L('人物服装造型', 'Subject Wardrobe'), false],
-    ['location_time', L('主场景与时段', 'Location & Time'), false],
-    ['lighting_spec', L('布光与光比', 'Lighting & Ratio'), false],
-    ['optics_feel', L('镜头与光学质感', 'Lens & Optics'), false],
-    ['audio_bed', L('声景与节奏', 'Audio Bed'), false],
-    ['rules', L('商业底线规则', 'Commercial Rules'), true]
-  ];
-  for (const [key, lbl, full] of fields) {
-    const f = tx('div', '', 'sbField' + (full ? ' isFull' : ''));
-    f.append(tx('label', lbl));
-    const inp = document.createElement(full ? 'textarea' : 'input');
-    if (full) inp.rows = 2;
-    inp.value = b[key] || '';
-    inp.oninput = () => { b[key] = inp.value; };
-    f.append(inp);
-    grid.append(f);
-  }
-  body.append(grid);
-  card.append(body);
-  overlay.replaceChildren(card);
-}
-
-async function _openBibleModalImpl() {
-  _stopAnimatic();
-  sbState.open = false;
-  sbState.bibleOpen = true;
-  _renderBibleModal();
-  const topic = currentTopic();
-  if (!topic.bible && (topic.brief || topic.styleAnchor || (topic.refs || []).length)) {
-    sbState.bibleBusy = true;
-    _renderBibleModal();
-    try { await autoExtractTopicBible(topic, true); }
-    finally { sbState.bibleBusy = false; _renderBibleModal(); }
+    _renderStoryboardDrawer(true);
   }
 }
 
@@ -953,7 +868,7 @@ function refreshStoryboardDrawerIfOpen() {
   if (ov && ov.contains(document.activeElement) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
     return;
   }
-  _renderStoryboardDrawer();
+  _renderStoryboardDrawer(false);
 }
 
 document.addEventListener('keydown', e => {
@@ -970,15 +885,15 @@ document.addEventListener('keydown', e => {
       e.preventDefault();
       if (sbState.animPlaying) _stopAnimatic();
       else { sbState.animPlaying = true; _scheduleAnimNext(); }
-      _renderStoryboardDrawer();
+      _patchAnimaticInPlace();
     } else if (e.key === 'ArrowRight') {
       _stopAnimatic();
       sbState.animIdx = (sbState.animIdx + 1) % shots.length;
-      _renderStoryboardDrawer();
+      _patchAnimaticInPlace();
     } else if (e.key === 'ArrowLeft') {
       _stopAnimatic();
       sbState.animIdx = (sbState.animIdx - 1 + shots.length) % shots.length;
-      _renderStoryboardDrawer();
+      _patchAnimaticInPlace();
     }
   }
 });

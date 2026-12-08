@@ -99,3 +99,117 @@ function openActionSheet({ title = '', subtitle = '', items = [] }) {
     if (sheet) sheet.classList.add('isOpen');
   });
 }
+
+// ---------- Clipboard Helpers & Copy Icon Button ----------
+function syncExecCopy(val) {
+  const prevFocus = document.activeElement;
+  const sx = window.scrollX;
+  const sy = window.scrollY;
+  const ta = document.createElement('textarea');
+  ta.value = val;
+  ta.inputMode = 'none';
+  ta.setAttribute('readonly', '');
+  ta.setAttribute('aria-hidden', 'true');
+  ta.style.cssText = 'position:fixed;top:0;left:0;width:2px;height:2px;padding:0;border:0;outline:none;background:transparent;font-size:16px;opacity:0.01;pointer-events:none;';
+  document.body.append(ta);
+  let ok = false;
+  try {
+    ta.focus({ preventScroll: true });
+    ta.select();
+    ta.setSelectionRange(0, val.length);
+    ok = document.execCommand('copy');
+    if (!ok) {
+      ta.contentEditable = 'true';
+      ta.readOnly = false;
+      const range = document.createRange();
+      range.selectNodeContents(ta);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      ta.setSelectionRange(0, val.length);
+      ok = document.execCommand('copy');
+    }
+  } catch {
+    ok = false;
+  } finally {
+    ta.remove();
+    if (prevFocus && typeof prevFocus.focus === 'function') {
+      try { prevFocus.focus({ preventScroll: true }); } catch {}
+    }
+    if (window.scrollX !== sx || window.scrollY !== sy) {
+      window.scrollTo(sx, sy);
+    }
+  }
+  return ok;
+}
+
+async function copyPlainText(text) {
+  const val = String(text || '').trim();
+  if (!val) return false;
+  // Run synchronous execCommand first so WebViews (WeChat/Lark/DingTalk/iOS WKWebView)
+  // that reject async clipboard.writeText do not lose the click gesture token.
+  if (syncExecCopy(val)) return true;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(val);
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
+function selectElementText(el) {
+  if (!el) return false;
+  try {
+    const details = el.closest('details');
+    if (details && !details.open) details.open = true;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection();
+    if (!sel) return false;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function makeCopyIconBtn(getText, labelText, size = 13, targetEl = null) {
+  const b = tx('button', '', 'copyIconBtn');
+  b.type = 'button';
+  const tip = L(`复制${labelText}`, `Copy ${labelText}`);
+  b.title = tip;
+  b.setAttribute('aria-label', tip);
+  b.append(svgIcon('copy', size));
+  let resetTimer = null;
+  b.onclick = async e => {
+    e.preventDefault();
+    e.stopPropagation();
+    const text = typeof getText === 'function' ? getText() : getText;
+    const ok = await copyPlainText(text);
+    if (!ok) {
+      const selected = selectElementText(targetEl);
+      if (typeof showFloatToast === 'function') {
+        showFloatToast(
+          selected
+            ? L(`已全选${labelText}，点「拷贝」即可`, `Selected ${labelText} — tap Copy`)
+            : L('当前内置浏览器禁止写入剪贴板，请长按复制', 'Clipboard blocked in this WebView; please select to copy'),
+          2800
+        );
+      }
+      return;
+    }
+    b.classList.add('isCopied');
+    b.replaceChildren(svgIcon('check', size));
+    if (typeof showFloatToast === 'function') showFloatToast(L(`已复制${labelText}`, `Copied ${labelText}`), 2000);
+    clearTimeout(resetTimer);
+    resetTimer = setTimeout(() => {
+      b.classList.remove('isCopied');
+      b.replaceChildren(svgIcon('copy', size));
+    }, 1500);
+  };
+  return b;
+}

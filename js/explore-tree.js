@@ -12,31 +12,40 @@ let _storyboardLazyPromise = null;
 const steerLensDrafts = new Map();
 
 function loadStoryboardLazy() {
-  if (typeof _openStoryboardDrawerImpl === 'function' && typeof _runAutoProduceSmart === 'function') return Promise.resolve();
+  if (typeof _openStoryboardDrawerImpl === 'function' && typeof _renderAnimaticPanel === 'function' && typeof _runAutoProduceSmart === 'function') return Promise.resolve();
   if (_storyboardLazyPromise) return _storyboardLazyPromise;
   _storyboardLazyPromise = new Promise((resolve, reject) => {
     let cssDone = Boolean(document.querySelector('link[href^="css/storyboard.css"]'));
     let jsDone = typeof _openStoryboardDrawerImpl === 'function';
+    let animDone = typeof _renderAnimaticPanel === 'function';
     let pipeDone = typeof _runAutoProduceSmart === 'function';
-    const check = () => { if (cssDone && jsDone && pipeDone) resolve(); };
+    const check = () => { if (cssDone && jsDone && animDone && pipeDone) resolve(); };
     if (!cssDone) {
       const l = document.createElement('link');
       l.rel = 'stylesheet';
-      l.href = 'css/storyboard.css?v=clean81';
+      l.href = 'css/storyboard.css?v=clean86';
       l.onload = l.onerror = () => { cssDone = true; check(); };
       document.head.append(l);
     }
     if (!jsDone) {
       const s = document.createElement('script');
-      s.src = 'js/storyboard-lazy.js?v=clean82';
+      s.src = 'js/storyboard-lazy.js?v=clean86';
       s.async = true;
       s.onload = () => { jsDone = true; check(); };
       s.onerror = () => { _storyboardLazyPromise = null; reject(new Error('Failed to load storyboard chunk')); };
       document.head.append(s);
     }
+    if (!animDone) {
+      const sa = document.createElement('script');
+      sa.src = 'js/storyboard-animatic.js?v=clean86';
+      sa.async = true;
+      sa.onload = () => { animDone = true; check(); };
+      sa.onerror = () => { _storyboardLazyPromise = null; reject(new Error('Failed to load storyboard animatic')); };
+      document.head.append(sa);
+    }
     if (!pipeDone) {
       const sp = document.createElement('script');
-      sp.src = 'js/storyboard-pipeline.js?v=clean83';
+      sp.src = 'js/storyboard-pipeline.js?v=clean86';
       sp.async = true;
       sp.onload = () => { pipeDone = true; check(); };
       sp.onerror = () => { _storyboardLazyPromise = null; reject(new Error('Failed to load storyboard pipeline')); };
@@ -91,10 +100,13 @@ function paintBibleChip(topic) {
   if (!btn) return;
   const b = topic?.bible;
   const pal = Array.isArray(b?.palette_60_30_10) ? b.palette_60_30_10 : [];
+  const hasData = Boolean(b && (b.content_hash || b.one_liner || b.product_block || b.lighting_spec || b.location_time || b.rules || pal.length));
+  const sig = `${lang}|${hasData ? 1 : 0}|${pal.join(',')}|${b?.one_liner || ''}`;
+  if (btn.dataset.bibleSig === sig && btn.childElementCount) return;
+  btn.dataset.bibleSig = sig;
   btn.replaceChildren(svgIcon('palette', 14));
   const dots = makeColorDotsSvg(pal);
   if (dots) btn.append(dots);
-  const hasData = Boolean(b && (b.content_hash || b.one_liner || b.product_block || b.lighting_spec || b.location_time || b.rules || pal.length));
   btn.classList.toggle('isLocked', hasData);
   const tip = b?.one_liner
     ? `${L('视觉圣经', 'Visual Bible')} · ${b.one_liner}`
@@ -114,13 +126,13 @@ function loadExploreSheetLazy() {
     if (!cssDone) {
       const l = document.createElement('link');
       l.rel = 'stylesheet';
-      l.href = 'css/sheet.css?v=clean79';
+      l.href = 'css/sheet.css?v=clean86';
       l.onload = l.onerror = () => { cssDone = true; check(); };
       document.head.append(l);
     }
     if (!jsDone) {
       const s = document.createElement('script');
-      s.src = 'js/explore-sheet.js?v=clean79';
+      s.src = 'js/explore-sheet.js?v=clean86';
       s.async = true;
       s.onload = () => { jsDone = true; check(); };
       s.onerror = () => {
@@ -408,10 +420,13 @@ function dirMediaSig(dir) {
   return parts.join('|');
 }
 
-function patchExploreMediaOnly() {
+function patchExploreMediaOnly(onlyDirId = '') {
   const topic = currentTopic();
   const dirMap = new Map((topic.directions || []).map(d => [d.id, d]));
-  for (const card of document.querySelectorAll('.angleCard[data-dir-id]')) {
+  const cards = onlyDirId
+    ? [document.querySelector(`.angleCard[data-dir-id="${onlyDirId}"]`)].filter(Boolean)
+    : document.querySelectorAll('.angleCard[data-dir-id]');
+  for (const card of cards) {
     const dir = dirMap.get(card.dataset.dirId);
     if (!dir) continue;
     const oldMedia = card.querySelector('.cardMedia');
@@ -433,21 +448,25 @@ function patchExploreMediaOnly() {
         const j = findJobById(x.id);
         return j && j.state === 'done' && j.media_ready;
       });
-      vidBtn.textContent = (hasReadyImg && videoEngine !== 'h3') ? L('图生样片', 'Animate Frame') : L('动态样片', 'Video Reel');
+      const nextLbl = (hasReadyImg && videoEngine !== 'h3') ? L('图生样片', 'Animate Frame') : L('动态样片', 'Video Reel');
+      if (vidBtn.textContent !== nextLbl) vidBtn.textContent = nextLbl;
     }
     // Keep direction stitch CTA synced when >=2 ready video clips exist
     const actsEl = card.querySelector('.angleActions');
     const readyVids = (dir.videoJobs || []).map(x => findJobById(x.id)).filter(j => j && j.state === 'done' && j.media_ready);
     let stBtn = actsEl?.querySelector('.dirStitchBtn');
     if (actsEl && readyVids.length >= 2 && typeof openStitchModal === 'function') {
+      const stLbl = L(`拼片(${readyVids.length})`, `Stitch (${readyVids.length})`);
       if (!stBtn) {
-        stBtn = iconBtn('film', L(`拼片(${readyVids.length})`, `Stitch (${readyVids.length})`), 'actBtn dirStitchBtn', 13);
+        stBtn = iconBtn('film', stLbl, 'actBtn dirStitchBtn', 13);
+        stBtn.dataset.stLbl = stLbl;
         stBtn.title = L('按顺序拼接此方向的视频片段', 'Stitch ready clips from this direction');
         const moreEl = actsEl.querySelector('.angleMoreBtn');
         if (moreEl) actsEl.insertBefore(stBtn, moreEl);
         else actsEl.append(stBtn);
-      } else {
-        setIconLabel(stBtn, 'film', L(`拼片(${readyVids.length})`, `Stitch (${readyVids.length})`), 13);
+      } else if (stBtn.dataset.stLbl !== stLbl) {
+        stBtn.dataset.stLbl = stLbl;
+        setIconLabel(stBtn, 'film', stLbl, 13);
       }
       stBtn.onclick = () => openStitchModal(readyVids.map(x => x.id), dir.title);
     } else if (stBtn) {
@@ -457,7 +476,7 @@ function patchExploreMediaOnly() {
   if (typeof renderContactSheet === 'function' && exploreView === 'sheet') {
     renderContactSheet(true);
   }
-  if (typeof refreshStoryboardDrawerIfOpen === 'function') {
+  if (!onlyDirId && typeof refreshStoryboardDrawerIfOpen === 'function') {
     refreshStoryboardDrawerIfOpen();
   }
 }
@@ -505,7 +524,7 @@ function buildAngleCard(dir, childCount) {
   starBtn.onclick = () => {
     dir.starred = !dir.starred;
     changed();
-    renderExploreStage();
+    patchAngleCardStar(dir.id);
   };
   const delBtn = removeBtn(L('移除', 'Remove'));
   delBtn.onclick = () => {
@@ -578,53 +597,7 @@ function buildAngleCard(dir, childCount) {
   card.append(fold);
 
   if (openSteerDirs.has(dir.id)) {
-    const steerBox = tx('div', '', 'steerBox steerBoxCol');
-    const lensRow = tx('div', '', 'steerLensRow');
-    const curLens = steerLensDrafts.get(dir.id) || 'auto';
-    const lenses = [
-      ['auto', 'sparkles', L('AI 自动', 'Auto')],
-      ['concept', 'cornerDownRight', L('概念', 'Concept')],
-      ['visual', 'sun', L('光影', 'Light')],
-      ['camera', 'camera', L('机位', 'Camera')],
-      ['beat', 'pulse', L('节拍', 'Beat')]
-    ];
-    for (const [key, ico, lbl] of lenses) {
-      const p = tx('button', '', 'lensPill' + (curLens === key ? ' isActive' : ''));
-      p.type = 'button';
-      p.title = lbl;
-      p.setAttribute('aria-pressed', String(curLens === key));
-      p.append(svgIcon(ico, 12), tx('span', lbl));
-      p.onclick = () => {
-        steerLensDrafts.set(dir.id, key);
-        for (const el of lensRow.querySelectorAll('.lensPill')) {
-          const on = el === p;
-          el.classList.toggle('isActive', on);
-          el.setAttribute('aria-pressed', String(on));
-        }
-      };
-      lensRow.append(p);
-    }
-    const row = tx('div', '', 'steerInputRow');
-    const inp = document.createElement('input');
-    inp.type = 'text';
-    inp.placeholder = L('说一句想法（留空 AI 自动深挖，输入“拆镜”直接分镜）', 'Describe direction (blank = AI auto, or type "storyboard")');
-    inp.value = steerDrafts.get(dir.id) || '';
-    inp.oninput = () => steerDrafts.set(dir.id, inp.value);
-    const dirStreaming = streamTasks.has(dir.id);
-    const go = tx('button', dirStreaming ? L('延展中…', 'Branching…') : L('延展', 'Branch'), 'primary compactBtn');
-    go.type = 'button';
-    go.disabled = dirStreaming;
-    go.onclick = () => exploreDirections(dir, inp.value, steerLensDrafts.get(dir.id) || 'auto');
-    inp.onkeydown = e => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Enter' && !streamTasks.has(dir.id)) {
-        e.preventDefault();
-        go.click();
-      }
-    };
-    row.append(inp, go);
-    steerBox.append(lensRow, row);
-    card.append(steerBox);
+    card.append(buildSteerBox(dir));
   }
 
   const acts = tx('div', '', 'angleActions');
@@ -655,11 +628,7 @@ function buildAngleCard(dir, childCount) {
   const toggleSteer = () => {
     if (openSteerDirs.has(dir.id)) openSteerDirs.delete(dir.id);
     else openSteerDirs.add(dir.id);
-    renderExploreStage();
-    if (openSteerDirs.has(dir.id)) {
-      const inp = document.querySelector(`.angleCard[data-dir-id="${dir.id}"] .steerBox input`);
-      if (inp) inp.focus({ preventScroll: true });
-    }
+    patchAngleCardSteer(dir.id, true);
   };
   branchBtn.onclick = toggleSteer;
 
@@ -686,7 +655,7 @@ function buildAngleCard(dir, childCount) {
           onSelect: () => {
             dir.starred = !dir.starred;
             changed();
-            renderExploreStage();
+            patchAngleCardStar(dir.id);
           }
         },
         {
@@ -778,7 +747,7 @@ function renderLeftOutline(topic) {
   const countEl = $('outlineCount');
   const dirs = topic.directions || [];
   if (countEl) countEl.textContent = String(dirs.length);
-  if (!listEl) return;
+  if (!listEl || !trayOpen) return;
 
   const sig = [
     lang,
@@ -874,7 +843,7 @@ function exploreStructKey(topic) {
     topic.id,
     videoEngine,
     [...streamTasks.keys()].sort().join(','),
-    ...(topic.directions || []).map(d => `${d.id}:${d.parentId}:${d.starred ? 1 : 0}:${d.hasStoryboard ? 1 : 0}:${openSteerDirs.has(d.id) ? 1 : 0}:${busyDirActions.has('img:' + d.id) ? 1 : 0}:${busyDirActions.has('vid:' + d.id) ? 1 : 0}:${busyDirActions.has('branch:' + d.id) ? 1 : 0}`)
+    ...(topic.directions || []).map(d => `${d.id}:${d.parentId}:${d.hasStoryboard ? 1 : 0}`)
   ].join('|');
 }
 

@@ -65,6 +65,8 @@
   min-width: 0;
   cursor: pointer;
   scroll-margin-top: 72px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
 }
 .csPlateFrame {
   position: relative;
@@ -138,15 +140,15 @@ html[data-theme="light"] .csPlateFrame::after {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(14, 14, 16, 0.78);
+  background: rgba(14, 14, 16, 0.88);
   color: #f4f4f5;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   opacity: 0;
   transition: opacity .14s ease, background-color .14s ease, color .14s ease;
 }
 html[data-theme="light"] .csPlateStar {
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(24, 24, 27, 0.12);
   color: var(--ink);
 }
 .csPlate:hover .csPlateStar,

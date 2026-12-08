@@ -188,6 +188,8 @@ html[data-theme="light"] .styleAnchorRow input { background: #ffffff; border-col
   counter-increment: angle-chapter;
   display: flex;
   flex-direction: column;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 320px;
   gap: 16px;
   min-width: 0;
   padding: 24px;
@@ -389,10 +391,9 @@ html[data-theme="light"] .mediaVideoPoster::after {
   gap: 5px;
   padding: 6px 12px;
   border-radius: 999px;
-  background: rgba(14, 14, 16, 0.78);
+  background: rgba(14, 14, 16, 0.88);
   color: #f4f4f5;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;

@@ -1,227 +1,6 @@
 'use strict';
 
-// ---------- Creative Exploration & Branching Tree (Parallel Streaming) ----------
-function formatThoughtText(raw) {
-  return String(raw || '').replace(/\*\*(.+?)\*\*/g, '$1').replace(/^\s*\n+/, '');
-}
-
-function stopThoughtPumpIfIdle() {
-  const needsPump = [...streamTasks.values()].some(s => s.thought && s.thoughtShownLen < s.thought.length);
-  if (!needsPump && thoughtPumpTimer) {
-    clearInterval(thoughtPumpTimer);
-    thoughtPumpTimer = null;
-  }
-}
-
-function startThoughtPump() {
-  if (thoughtPumpTimer) return;
-  thoughtPumpTimer = setInterval(() => {
-    let progressed = false;
-    for (const s of streamTasks.values()) {
-      if (!s.thought || s.thoughtShownLen >= s.thought.length) continue;
-      const rem = s.thought.length - s.thoughtShownLen;
-      const step = Math.max(2, Math.ceil(rem / 16));
-      s.thoughtShownLen = Math.min(s.thought.length, s.thoughtShownLen + step);
-      progressed = true;
-    }
-    if (progressed) updateStreamBar();
-    stopThoughtPumpIfIdle();
-  }, 25);
-}
-
-function updateStreamBar() {
-  const bar = $('streamBar');
-  if (!bar) return;
-  const active = [...streamTasks.values()];
-  const toggleBtn = $('streamThoughtToggle');
-  const stopBtn = $('streamStopBtn');
-  const thoughtBox = $('streamThoughtBox');
-  const thoughtText = $('streamThoughtText');
-  if (!active.length) {
-    bar.hidden = true;
-    if (toggleBtn) toggleBtn.hidden = true;
-    if (stopBtn) stopBtn.hidden = true;
-    if (thoughtBox) thoughtBox.hidden = true;
-    if (thoughtText) {
-      thoughtText.textContent = '';
-      thoughtText.classList.remove('isThinking');
-    }
-    stopThoughtPumpIfIdle();
-    return;
-  }
-  bar.hidden = false;
-  if (stopBtn) {
-    stopBtn.hidden = false;
-    stopBtn.textContent = L('停止', 'Stop');
-  }
-  const earliest = Math.min(...active.map(s => s.startedAt));
-  const elapsed = Math.max(0, Math.floor((Date.now() - earliest) / 1000));
-  const msg = active.length > 1
-    ? L(`正在并行流式生成 ${active.length} 路创意方向…`, `Streaming ${active.length} creative tracks in parallel…`)
-    : (active[0].status || L('正在流式生成创意方向…', 'Streaming creative angles…'));
-  if ($('streamText')) $('streamText').textContent = msg;
-  if ($('streamElapsed')) $('streamElapsed').textContent = `${elapsed}s`;
-
-  const focusTask = [...active].reverse().find(s => s.thought) || null;
-  if (!focusTask) {
-    if (toggleBtn) toggleBtn.hidden = true;
-    if (thoughtBox) thoughtBox.hidden = true;
-    return;
-  }
-  const open = Boolean(focusTask.thoughtOpen);
-  if (toggleBtn) {
-    toggleBtn.hidden = false;
-    toggleBtn.setAttribute('aria-expanded', String(open));
-    const tip = open ? L('收起思考', 'Hide thinking') : L('查看思考', 'View thinking');
-    toggleBtn.title = tip;
-    toggleBtn.setAttribute('aria-label', tip);
-    if (toggleBtn.dataset.open !== String(open)) {
-      toggleBtn.dataset.open = String(open);
-      toggleBtn.replaceChildren(svgIcon(open ? 'chevronUp' : 'chevronDown', 14));
-    }
-  }
-  if (thoughtBox && thoughtText) {
-    const nearBottom = thoughtBox.hidden || (thoughtBox.scrollHeight - thoughtBox.scrollTop - thoughtBox.clientHeight < 40);
-    thoughtBox.hidden = !open;
-    const shown = focusTask.partial
-      ? focusTask.thought
-      : focusTask.thought.slice(0, Math.max(1, focusTask.thoughtShownLen || 0));
-    if (thoughtText.textContent !== shown) thoughtText.textContent = shown;
-    thoughtText.classList.toggle('isThinking', !focusTask.partial || (focusTask.thoughtShownLen < focusTask.thought.length));
-    if (open && nearBottom) thoughtBox.scrollTop = thoughtBox.scrollHeight;
-  }
-}
-
-function buildStreamingCard(item, idx, isLast) {
-  const ready = ('_ready' in item) ? Boolean(item._ready) : !isLast;
-  const live = !ready;
-  const card = tx('article', '', 'angleCard isStreaming');
-  const head = tx('div', '', 'angleHead');
-  const tags = tx('div', '', 'angleTags');
-  tags.append(tx('span', item.tag || L(`方向 ${idx + 1}`, `Angle ${idx + 1}`), 'angleTag'));
-  if (item.recommended_seconds) tags.append(tx('span', `${item.recommended_seconds}s`, 'angleSec'));
-  head.append(tags, tx('span', live ? L('生成中…', 'Streaming…') : L('已成型', 'Ready'), 'streamBadge'));
-  card.append(head);
-
-  if (item.title) {
-    const h = tx('h4', item.title, 'angleTitle' + (live && !item.why_unexpected ? ' streamCaret' : ''));
-    card.append(h);
-  } else {
-    const sk = tx('div', '', 'streamSkelLine');
-    sk.style.width = '68%';
-    sk.style.height = '18px';
-    card.append(sk);
-  }
-
-  if (item.why_unexpected) {
-    card.append(tx('p', item.why_unexpected, 'angleWhy' + (live && !item.visual_metaphor ? ' streamCaret' : '')));
-  } else if (item.title) {
-    const sk = tx('div', '', 'streamSkelLine');
-    sk.style.width = '92%';
-    card.append(sk);
-  }
-
-  if (item.visual_metaphor || item.hook_line) {
-    const vBox = tx('div', '', 'angleVisualBox');
-    if (item.visual_metaphor) {
-      vBox.append(tx('p', item.visual_metaphor, 'angleVisual' + (live && !item.hook_line ? ' streamCaret' : '')));
-    }
-    if (item.hook_line) {
-      vBox.append(tx('blockquote', L(`“${item.hook_line}”`, `"${item.hook_line}"`), 'angleHook' + (live ? ' streamCaret' : '')));
-    }
-    card.append(vBox);
-  } else if (item.why_unexpected) {
-    const sk = tx('div', '', 'streamSkelLine');
-    sk.style.width = '84%';
-    card.append(sk);
-  }
-  return card;
-}
-
-function renderStreamingPreview() {
-  if (!streamTasks.size || studioMode !== 'pitch') return;
-  const topic = currentTopic();
-  const stage = $('exploreStage');
-  const tree = $('branchTree');
-  stage.hidden = false;
-  updateStreamBar();
-
-  const diagBar = $('diagnosisBar');
-  const rootTask = streamTasks.get('root');
-  if (rootTask) {
-    const fp = rootTask.fastPreview || {};
-    const p = rootTask.partial || {};
-    const titleVal = p.topic_title || fp.topic_title || '';
-    const diagVal = p.diagnosis || fp.diagnosis || '';
-    const styleVal = p.style_anchor || fp.style_anchor || '';
-    const showDiag = Boolean(titleVal || diagVal || styleVal || topic.diagnosis || topic.directions.length);
-    if (diagBar) diagBar.hidden = !showDiag;
-    if (showDiag) {
-      $('topicHeading').textContent = titleVal || topicDisplayTitle(topic);
-      const diagText = diagVal || topic.diagnosis || '';
-      $('diagnosisText').textContent = diagText;
-      $('diagnosisText').hidden = !diagText;
-      $('diagnosisText').classList.toggle('streamCaret', Boolean(diagVal && !(p.directions && p.directions.length)));
-      if ($('styleAnchorInput') && styleVal && document.activeElement !== $('styleAnchorInput')) {
-        $('styleAnchorInput').value = styleVal;
-      }
-    }
-  } else if (diagBar) {
-    diagBar.hidden = false;
-  }
-
-  for (const task of streamTasks.values()) {
-    const p = task.partial || {};
-    const dirs = Array.isArray(p.directions) && p.directions.length
-      ? p.directions
-      : [{ tag: L('构思中', 'Thinking'), title: '', why_unexpected: '' }];
-
-    const streamBox = tx('div', '', 'branchGrid');
-    streamBox.dataset.streamGrid = '1';
-    dirs.forEach((item, idx) => {
-      streamBox.append(buildStreamingCard(item, idx, idx === dirs.length - 1));
-    });
-
-    if (task.parentId) {
-      const parentCard = tree.querySelector(`.angleCard[data-dir-id="${task.parentId}"]`);
-      let container = tree.querySelector(`[data-stream-branch="${task.parentId}"]`);
-      if (!container) {
-        container = tx('div', '', 'branchChildren');
-        container.dataset.streamBranch = task.parentId;
-        const existingSub = tree.querySelector(`[data-branch-of="${task.parentId}"]`);
-        if (existingSub) {
-          existingSub.append(container);
-        } else if (parentCard && parentCard.parentElement) {
-          parentCard.parentElement.after(container);
-        } else {
-          tree.append(container);
-        }
-      }
-      const parentDir = topic.directions.find(d => d.id === task.parentId);
-      const crumb = tx('div', '', 'branchCrumb');
-      crumb.append(svgIcon('cornerDownRight', 13), document.createTextNode(L(`正在延展「${parentDir?.title || '该方向'}」…`, `Branching from "${parentDir?.title || 'this angle'}"…`)));
-      container.replaceChildren(crumb, streamBox);
-      if (!task.scrolled) {
-        task.scrolled = true;
-        container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      }
-    } else {
-      let holder = tree.querySelector('[data-stream-root="1"]');
-      if (!holder) {
-        holder = tx('div', '', 'branchGroup');
-        holder.dataset.streamRoot = '1';
-        if (topic.directions.length) tree.append(holder);
-        else tree.replaceChildren(holder);
-      }
-      holder.replaceChildren(streamBox);
-      if (!task.scrolled) {
-        task.scrolled = true;
-        stage.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
-    }
-  }
-}
-
+// ---------- Creative Exploration Stream Orchestration & Generation Actions (clean86) ----------
 const INSPIRE_STALL_MS = 45000;
 
 async function consumeInspireStream(payload, onEvent, outerSignal = null) {
@@ -416,7 +195,7 @@ async function exploreDirections(parentDir = null, steerText = '', branchLens = 
       moreBtn.classList.add('isSpin');
     }
   } else {
-    renderExploreStage();
+    patchAngleCardBusy(parentDir.id);
   }
   renderStreamingPreview();
 
@@ -466,7 +245,7 @@ async function exploreDirections(parentDir = null, steerText = '', branchLens = 
           if (!task.thought) {
             task.status = L('初判诊断已出，导演正在深度推演破局方向…', 'Initial diagnosis ready, director crafting deep angles…');
           }
-          renderStreamingPreview();
+          scheduleStreamingPreview();
         }
       } else if (ev.type === 'thought') {
         if (ev.reset) {
@@ -479,7 +258,6 @@ async function exploreDirections(parentDir = null, steerText = '', branchLens = 
           if (!task.partial && !task.thoughtManual) task.thoughtOpen = true;
           startThoughtPump();
         }
-        updateStreamBar();
       } else if (ev.type === 'partial' && ev.data) {
         if (!task.partial && task.thought) {
           task.thoughtShownLen = task.thought.length;
@@ -494,7 +272,7 @@ async function exploreDirections(parentDir = null, steerText = '', branchLens = 
         } else if (ev.data.diagnosis) {
           task.status = L('已产出避坑诊断与视觉基调，即将生成方向卡片…', 'Diagnosis and visual tone ready, generating angle cards…');
         }
-        renderStreamingPreview();
+        scheduleStreamingPreview();
       }
     }, task.ctrl.signal);
     if (!parentDir) {
@@ -596,8 +374,9 @@ async function batchGenerateImages() {
   const btn = $('batchImagesBtn');
   if (btn) { btn.disabled = true; btn.textContent = L(`并行提交 (${targets.length})…`, `Submitting (${targets.length})…`); }
   try {
-    await Promise.all(targets.map(d => generateDirectionImage(d)));
+    await Promise.all(targets.map((d, idx) => generateDirectionImage(d, { batch: idx > 0 })));
     showFormMsg(L(`已并行提交 ${targets.length} 张概念图，正在同时生成。`, `Submitted ${targets.length} concept frames, rendering in parallel.`), 4500);
+    refresh(false);
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = L('批量出图', 'Batch Images'); }
   }
@@ -690,8 +469,7 @@ async function generateDirectionImage(dir, opts = {}) {
   const topic = currentTopic();
   const skipRefs = Boolean(opts && opts.skipRefs);
   busyDirActions.add(key);
-  patchExploreMediaOnly();
-  renderExploreStage(true);
+  patchAngleCardBusy(dir.id);
   try {
     if (!dir.image_prompt) await ensureDirectionPrompts(dir, topic);
     const basePrompt = (dir.image_prompt || dir.visual_metaphor || dir.title || '').trim();
@@ -751,6 +529,8 @@ async function generateDirectionImage(dir, opts = {}) {
       }
     }
     rememberJobs([r.job]);
+    if (!jobs.some(x => x.id === r.job.id)) jobs.unshift(r.job);
+    if (typeof cacheJobs === 'function') cacheJobs([r.job]);
     dir.imageJobs.push({ id: r.job.id, token: r.job.watch_token || '' });
     if (opts.fromSafeRewrite && dir.lastSafetyNote?.kind === 'image') dir.lastSafetyNote.jobId = r.job.id;
     changed();
@@ -761,15 +541,17 @@ async function generateDirectionImage(dir, opts = {}) {
         : L(`已为「${dir.title}」提交概念图，生成后将直接展示在方向卡片中。`, `Submitted concept frame for "${dir.title}". It will appear on the card when ready.`),
       5000
     );
-    watchJob(r.job);
-    await refresh();
+    patchAngleCardBusy(dir.id);
+    if (typeof renderJobs === 'function') renderJobs();
+    watchJob(r.job, false, { skipIfBusy: Boolean(opts.batch) });
+    if (!opts.batch) refresh(false);
     return r.job;
   } catch (e) {
     showFormMsg(formatUserError(e, '概念图提交失败，请重试。', 'Could not start image generation. Please retry.'), 5500);
     return null;
   } finally {
     busyDirActions.delete(key);
-    renderExploreStage(true);
+    patchAngleCardBusy(dir.id);
   }
 }
 
@@ -796,7 +578,7 @@ async function generateDirectionVideo(dir, specificImgJob = null, opts = {}) {
   const topic = currentTopic();
   const skipFrame = Boolean(opts && opts.skipFrame);
   busyDirActions.add(key);
-  renderExploreStage(true);
+  patchAngleCardBusy(dir.id);
   try {
     if (!dir.video_prompt) await ensureDirectionPrompts(dir, topic);
     const basePrompt = (dir.video_prompt || dir.visual_metaphor || dir.title || '').trim();
@@ -897,6 +679,8 @@ async function generateDirectionVideo(dir, specificImgJob = null, opts = {}) {
       }
     }
     rememberJobs([r.job]);
+    if (!jobs.some(x => x.id === r.job.id)) jobs.unshift(r.job);
+    if (typeof cacheJobs === 'function') cacheJobs([r.job]);
     dir.videoJobs.push({ id: r.job.id, token: r.job.watch_token || '' });
     if (opts.fromSafeRewrite && dir.lastSafetyNote?.kind === 'video') dir.lastSafetyNote.jobId = r.job.id;
     changed();
@@ -915,15 +699,17 @@ async function generateDirectionVideo(dir, specificImgJob = null, opts = {}) {
                 : L(`已为「${dir.title}」提交 ${sec} 秒动态样片！`, `Submitted ${sec}s concept reel for "${dir.title}".`),
       5000
     );
+    patchAngleCardBusy(dir.id);
+    if (typeof renderJobs === 'function') renderJobs();
     watchJob(r.job);
-    await refresh();
+    refresh(false);
     return r.job;
   } catch (e) {
     showFormMsg(formatUserError(e, '动态样片提交失败，请重试。', 'Could not start video generation. Please retry.'), 5500);
     return null;
   } finally {
     busyDirActions.delete(key);
-    renderExploreStage(true);
+    patchAngleCardBusy(dir.id);
   }
 }
 
@@ -941,7 +727,7 @@ async function safeRewriteAndRetry(dir, failedJob) {
   const prevAttempts = (dir.safetyHistory || []).filter(h => h.kind === kind).slice(-4);
   const attempt = prevAttempts.length + 1;
   busyDirActions.add(key);
-  renderExploreStage(true);
+  patchAngleCardBusy(dir.id);
   showFloatToast(L(`第 ${attempt} 次安全反思：正在分析触发原因并改写提示词…`, `Safety reflection #${attempt}: analyzing cause and rewriting prompt…`), 4200);
   try {
     const res = await api('inspire/safe-rewrite', {
@@ -993,6 +779,6 @@ async function safeRewriteAndRetry(dir, failedJob) {
     showFloatToast(formatUserError(e, '安全改写失败，请展开提示词手动修改后重试。', 'Safe rewrite failed. Edit prompts manually and retry.'), 5000);
   } finally {
     busyDirActions.delete(key);
-    renderExploreStage(true);
+    patchAngleCardBusy(dir.id);
   }
 }

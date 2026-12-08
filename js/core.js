@@ -61,31 +61,51 @@ const MODEL_ICON_SVGS = {
   h3: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M7.5 5v14M16.5 5v14M3 9.5h4.5M3 14.5h4.5M16.5 9.5H21M16.5 14.5H21"/>'
 };
 
+const _modelSvgTplCache = new Map();
+const _svgTplCache = new Map();
+
 function modelSvgIcon(name, size = 13) {
-  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  s.setAttribute('viewBox', '0 0 24 24');
+  let tpl = _modelSvgTplCache.get(name);
+  if (!tpl) {
+    tpl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    tpl.setAttribute('viewBox', '0 0 24 24');
+    tpl.setAttribute('fill', 'none');
+    tpl.setAttribute('stroke', 'currentColor');
+    tpl.setAttribute('stroke-width', '1.75');
+    tpl.setAttribute('stroke-linecap', 'round');
+    tpl.setAttribute('stroke-linejoin', 'round');
+    tpl.setAttribute('aria-hidden', 'true');
+    tpl.setAttribute('class', 'modelIcon');
+    tpl.innerHTML = MODEL_ICON_SVGS[name] || '';
+    _modelSvgTplCache.set(name, tpl);
+  }
+  const s = tpl.cloneNode(true);
   s.setAttribute('width', String(size));
   s.setAttribute('height', String(size));
-  s.setAttribute('fill', 'none');
-  s.setAttribute('stroke', 'currentColor');
-  s.setAttribute('stroke-width', '1.75');
-  s.setAttribute('stroke-linecap', 'round');
-  s.setAttribute('stroke-linejoin', 'round');
-  s.setAttribute('aria-hidden', 'true');
-  s.setAttribute('class', 'modelIcon');
-  s.innerHTML = MODEL_ICON_SVGS[name] || '';
   return s;
 }
 
 function svgIcon(name, size = 14, cls = '') {
-  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  s.setAttribute('viewBox', '0 0 24 24');
+  let tpl = _svgTplCache.get(name);
+  if (!tpl) {
+    tpl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    tpl.setAttribute('viewBox', '0 0 24 24');
+    tpl.setAttribute('aria-hidden', 'true');
+    tpl.innerHTML = ICON_PATHS[name] || '';
+    _svgTplCache.set(name, tpl);
+  }
+  const s = tpl.cloneNode(true);
   s.setAttribute('width', String(size));
   s.setAttribute('height', String(size));
-  s.setAttribute('aria-hidden', 'true');
   s.setAttribute('class', cls ? 'uiIcon ' + cls : 'uiIcon');
-  s.innerHTML = ICON_PATHS[name] || '';
   return s;
+}
+
+function lruSet(map, key, val, max = 200) {
+  if (!map) return;
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  while (map.size > max) map.delete(map.keys().next().value);
 }
 
 function setIconLabel(el, iconName, text, size = 14) {
@@ -106,119 +126,6 @@ function removeBtn(title) {
   b.title = title;
   b.setAttribute('aria-label', title);
   b.append(svgIcon('x', 13));
-  return b;
-}
-
-function syncExecCopy(val) {
-  const prevFocus = document.activeElement;
-  const sx = window.scrollX;
-  const sy = window.scrollY;
-  const ta = document.createElement('textarea');
-  ta.value = val;
-  ta.inputMode = 'none';
-  ta.setAttribute('readonly', '');
-  ta.setAttribute('aria-hidden', 'true');
-  ta.style.cssText = 'position:fixed;top:0;left:0;width:2px;height:2px;padding:0;border:0;outline:none;background:transparent;font-size:16px;opacity:0.01;pointer-events:none;';
-  document.body.append(ta);
-  let ok = false;
-  try {
-    ta.focus({ preventScroll: true });
-    ta.select();
-    ta.setSelectionRange(0, val.length);
-    ok = document.execCommand('copy');
-    if (!ok) {
-      ta.contentEditable = 'true';
-      ta.readOnly = false;
-      const range = document.createRange();
-      range.selectNodeContents(ta);
-      const sel = window.getSelection();
-      if (sel) {
-        sel.removeAllRanges();
-        sel.addRange(range);
-      }
-      ta.setSelectionRange(0, val.length);
-      ok = document.execCommand('copy');
-    }
-  } catch {
-    ok = false;
-  } finally {
-    ta.remove();
-    if (prevFocus && typeof prevFocus.focus === 'function') {
-      try { prevFocus.focus({ preventScroll: true }); } catch {}
-    }
-    if (window.scrollX !== sx || window.scrollY !== sy) {
-      window.scrollTo(sx, sy);
-    }
-  }
-  return ok;
-}
-
-async function copyPlainText(text) {
-  const val = String(text || '').trim();
-  if (!val) return false;
-  // Run synchronous execCommand first so WebViews (WeChat/Lark/DingTalk/iOS WKWebView)
-  // that reject async clipboard.writeText do not lose the click gesture token.
-  if (syncExecCopy(val)) return true;
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(val);
-      return true;
-    } catch {}
-  }
-  return false;
-}
-
-function selectElementText(el) {
-  if (!el) return false;
-  try {
-    const details = el.closest('details');
-    if (details && !details.open) details.open = true;
-    const range = document.createRange();
-    range.selectNodeContents(el);
-    const sel = window.getSelection();
-    if (!sel) return false;
-    sel.removeAllRanges();
-    sel.addRange(range);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function makeCopyIconBtn(getText, labelText, size = 13, targetEl = null) {
-  const b = tx('button', '', 'copyIconBtn');
-  b.type = 'button';
-  const tip = L(`复制${labelText}`, `Copy ${labelText}`);
-  b.title = tip;
-  b.setAttribute('aria-label', tip);
-  b.append(svgIcon('copy', size));
-  let resetTimer = null;
-  b.onclick = async e => {
-    e.preventDefault();
-    e.stopPropagation();
-    const text = typeof getText === 'function' ? getText() : getText;
-    const ok = await copyPlainText(text);
-    if (!ok) {
-      const selected = selectElementText(targetEl);
-      if (typeof showFloatToast === 'function') {
-        showFloatToast(
-          selected
-            ? L(`已全选${labelText}，点「拷贝」即可`, `Selected ${labelText} — tap Copy`)
-            : L('当前内置浏览器禁止写入剪贴板，请长按复制', 'Clipboard blocked in this WebView; please select to copy'),
-          2800
-        );
-      }
-      return;
-    }
-    b.classList.add('isCopied');
-    b.replaceChildren(svgIcon('check', size));
-    if (typeof showFloatToast === 'function') showFloatToast(L(`已复制${labelText}`, `Copied ${labelText}`), 2000);
-    clearTimeout(resetTimer);
-    resetTimer = setTimeout(() => {
-      b.classList.remove('isCopied');
-      b.replaceChildren(svgIcon('copy', size));
-    }, 1500);
-  };
   return b;
 }
 
@@ -405,6 +312,11 @@ function applyTheme(next, persist = true) {
     requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove('isThemeSwitching')));
   }
   if (persist) localWrite('theme', theme);
+  if (!isLight) {
+    for (const im of document.querySelectorAll('img.brandLogoNight[data-src]')) {
+      if (!im.getAttribute('src')) im.src = im.dataset.src;
+    }
+  }
   updateThemeButton();
   updateHeroCopy(snapSwitch);
 }
@@ -585,35 +497,80 @@ const TopicStore = (() => {
     });
     return dbPromise;
   }
+  function _getKey(store, key) {
+    return new Promise(resolve => {
+      try {
+        const req = store.get(key);
+        req.onsuccess = () => resolve(req.result ?? null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
   async function load() {
     const db = await openDb();
     if (db) {
-      const val = await new Promise(resolve => {
-        try {
-          const req = db.transaction(STORE, 'readonly').objectStore(STORE).get('topics');
-          req.onsuccess = () => resolve(req.result || null);
-          req.onerror = () => resolve(null);
-        } catch {
-          resolve(null);
+      try {
+        const tx1 = db.transaction(STORE, 'readonly');
+        const st1 = tx1.objectStore(STORE);
+        const meta = await _getKey(st1, 'topics:meta');
+        if (meta && Array.isArray(meta.order) && meta.order.length) {
+          const tx2 = db.transaction(STORE, 'readonly');
+          const st2 = tx2.objectStore(STORE);
+          const rows = await Promise.all(meta.order.map(id => _getKey(st2, 'topic:' + id)));
+          const loaded = rows.filter(x => x && typeof x === 'object' && x.id);
+          if (loaded.length) {
+            if (meta.activeId) localWrite('active-topic', meta.activeId);
+            return { activeId: meta.activeId || loaded[0].id, topics: loaded };
+          }
         }
-      });
-      if (val && Array.isArray(val.topics)) return val;
+        const legacyTx = db.transaction(STORE, 'readonly');
+        const val = await _getKey(legacyTx.objectStore(STORE), 'topics');
+        if (val && Array.isArray(val.topics)) {
+          if (val.activeId) localWrite('active-topic', val.activeId);
+          return val;
+        }
+      } catch {}
     }
-    return localRead('topics', null);
+    const fb = localRead('topics', null);
+    if (fb?.activeId) localWrite('active-topic', fb.activeId);
+    return fb;
   }
   function _stripBase64Thumb(val) {
     return typeof val === 'string' && !val.startsWith('data:') ? val : '';
   }
-  async function persist(payload) {
-    // Always strip base64 thumbs before synchronous localStorage serialization; IndexedDB keeps full payload.
+  async function persist(payload, opts = null) {
+    const activeId = payload?.activeId || '';
+    localWrite('active-topic', activeId);
     const list = Array.isArray(payload?.topics) ? payload.topics : [];
+    const hasIdb = typeof indexedDB !== 'undefined';
+    // Strip base64 thumbs and (when IDB is available) bulky directions before synchronous localStorage write.
     const slim = {
-      ...payload,
+      activeId,
       topics: list.map(t => {
         if (!t || typeof t !== 'object') return t;
         const refs = Array.isArray(t.refs)
           ? t.refs.map(r => (r && typeof r === 'object' ? { ...r, thumb: _stripBase64Thumb(r.thumb) } : r))
           : t.refs;
+        if (hasIdb && Array.isArray(t.directions) && t.directions.length) {
+          const mediaN = t.directions.reduce((a, d) => a + (d?.imageJobs?.length || 0) + (d?.videoJobs?.length || 0), 0);
+          return {
+            id: t.id,
+            title: t.title || '',
+            brief: String(t.brief || '').slice(0, 120),
+            kind: t.kind,
+            aspect: t.aspect,
+            quality: t.quality,
+            seconds: t.seconds,
+            updatedAt: t.updatedAt,
+            refs,
+            directions: [],
+            _stub: true,
+            _dir_count: t.directions.length,
+            _media_count: mediaN
+          };
+        }
         const copy = { ...t, refs };
         if (typeof copy.thumb === 'string' && copy.thumb.startsWith('data:')) copy.thumb = '';
         return copy;
@@ -622,18 +579,46 @@ const TopicStore = (() => {
     localWrite('topics', slim);
     const db = await openDb();
     if (!db) return;
+    const dirtyId = opts && typeof opts === 'object' ? (opts.dirtyId || '') : '';
+    const meta = { v: 2, activeId, order: list.map(t => t?.id).filter(Boolean) };
     await new Promise(resolve => {
       try {
-        const t = db.transaction(STORE, 'readwrite');
-        t.objectStore(STORE).put(payload, 'topics');
-        t.oncomplete = () => resolve();
-        t.onerror = () => resolve();
+        const tx = db.transaction(STORE, 'readwrite');
+        const store = tx.objectStore(STORE);
+        if (dirtyId) {
+          const hit = list.find(t => t && t.id === dirtyId);
+          if (hit) store.put(hit, 'topic:' + hit.id);
+          store.put(meta, 'topics:meta');
+        } else {
+          for (const t of list) {
+            if (t && t.id && !t._stub) store.put(t, 'topic:' + t.id);
+          }
+          store.put(meta, 'topics:meta');
+          if (list.length <= 2) store.put(payload, 'topics');
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
       } catch {
         resolve();
       }
     });
   }
-  return { load, persist };
+  async function remove(topicId) {
+    if (!topicId) return;
+    const db = await openDb();
+    if (!db) return;
+    await new Promise(resolve => {
+      try {
+        const tx = db.transaction(STORE, 'readwrite');
+        tx.objectStore(STORE).delete('topic:' + topicId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+  return { load, persist, remove };
 })();
 
 function snapDuration(v) {
@@ -762,23 +747,53 @@ async function api(p, body) {
   return await readJson(res, L('请求失败', 'Request failed'));
 }
 
+let _tokenCache = null;
+let _tokenFlushTimer = 0;
+
+function _ensureTokenCache() {
+  if (_tokenCache) return _tokenCache;
+  _tokenCache = new Map();
+  for (const x of localRead('tokens', [])) {
+    if (x?.id && x?.token) _tokenCache.set(x.id, x.token);
+  }
+  return _tokenCache;
+}
+
+function _scheduleTokenFlush() {
+  if (_tokenFlushTimer) return;
+  _tokenFlushTimer = setTimeout(() => {
+    _tokenFlushTimer = 0;
+    if (!_tokenCache) return;
+    const trimmed = [..._tokenCache.entries()].slice(-64);
+    if (trimmed.length < _tokenCache.size) _tokenCache = new Map(trimmed);
+    localWrite('tokens', trimmed.map(([id, token]) => ({ id, token })));
+  }, 50);
+}
+
 function rememberJobs(list) {
   if (!Array.isArray(list) || !list.length) return;
-  const map = new Map(localRead('tokens', []).filter(x => x?.id && x?.token).map(x => [x.id, x.token]));
+  const map = _ensureTokenCache();
+  let dirty = false;
   for (const j of list) {
     const id = j?.id;
     const tok = j?.watch_token || j?.token;
-    if (id && tok) map.set(id, tok);
+    if (id && tok && map.get(id) !== tok) {
+      map.delete(id);
+      map.set(id, tok);
+      dirty = true;
+    }
   }
-  localWrite('tokens', [...map.entries()].slice(-64).map(([id, token]) => ({ id, token })));
+  if (dirty) _scheduleTokenFlush();
 }
 
 function jobToken(id) {
-  return localRead('tokens', []).find(x => x?.id === id)?.token || '';
+  return id ? (_ensureTokenCache().get(id) || '') : '';
 }
 
 function forgetJobToken(id) {
-  localWrite('tokens', localRead('tokens', []).filter(x => x?.id && x.id !== id));
+  if (!id) return;
+  const map = _ensureTokenCache();
+  if (map.delete(id)) _scheduleTokenFlush();
 }
 
 function findJobById(id) {

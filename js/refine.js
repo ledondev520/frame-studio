@@ -6,13 +6,30 @@ let refineDirCtx = null;
 let refineSubmitting = false;
 let lastRefinePrewarmAt = 0;
 
+let _refineCssPromise = null;
+function ensureRefineCss() {
+  if (document.getElementById('refineLazyCss')) return Promise.resolve();
+  if (_refineCssPromise) return _refineCssPromise;
+  _refineCssPromise = new Promise(resolve => {
+    const lk = document.createElement('link');
+    lk.id = 'refineLazyCss';
+    lk.rel = 'stylesheet';
+    lk.href = 'css/refine.css?v=clean86';
+    lk.onload = () => resolve();
+    lk.onerror = () => { _refineCssPromise = null; resolve(); };
+    document.head.append(lk);
+  });
+  return _refineCssPromise;
+}
+
 let _modalsLazyPromise = null;
 function loadModalsLazy() {
-  if (typeof _openRefineModalImpl === 'function') return Promise.resolve();
-  if (_modalsLazyPromise) return _modalsLazyPromise;
+  const cssP = ensureRefineCss();
+  if (typeof _openRefineModalImpl === 'function') return cssP;
+  if (_modalsLazyPromise) return Promise.all([cssP, _modalsLazyPromise]).then(() => {});
   _modalsLazyPromise = new Promise((resolve, reject) => {
     const s = document.createElement('script');
-    s.src = 'js/modals-lazy.js?v=clean79';
+    s.src = 'js/modals-lazy.js?v=clean86';
     s.async = true;
     s.onload = () => resolve();
     s.onerror = () => {
@@ -21,7 +38,7 @@ function loadModalsLazy() {
     };
     document.head.append(s);
   });
-  return _modalsLazyPromise;
+  return Promise.all([cssP, _modalsLazyPromise]).then(() => {});
 }
 
 function triggerRefinePrewarm() {
@@ -192,6 +209,9 @@ function syncStitchEntryBtn(videoJobs) {
   const localReady = (videoJobs || []).filter(j => j.state === 'done' && j.media_ready).length;
   const readyCount = Math.max(localReady, Number(typeof jobCounts !== 'undefined' ? jobCounts?.video?.ready : 0) || 0);
   const show = workKind === 'video' && readyCount >= 2;
+  const sig = `${show ? 1 : 0}|${lang}`;
+  if (btn.dataset.btnSig === sig) return;
+  btn.dataset.btnSig = sig;
   btn.hidden = !show;
   if (!show) return;
   btn.replaceChildren(svgIcon('film', 14), document.createTextNode(L('拼片', 'Stitch')));
@@ -250,7 +270,8 @@ async function hydrateJobShots(j) {
     const qs = tok ? ('?token=' + encodeURIComponent(tok)) : '';
     const r = await api('creation/' + encodeURIComponent(j.id) + qs);
     if (r?.job?.shots) {
-      hydratedShotsMap.set(j.id, r.job.shots);
+      if (typeof lruSet === 'function') lruSet(hydratedShotsMap, j.id, r.job.shots, 200);
+      else hydratedShotsMap.set(j.id, r.job.shots);
       for (const hit of [jobs.find(x => x.id === j.id), typeof findCachedJobById === 'function' ? findCachedJobById(j.id) : null]) {
         if (hit) {
           hit.shots = r.job.shots;
@@ -394,6 +415,9 @@ function syncArchiveEntryBtn() {
   const btn = $('openArchiveBtn');
   if (!btn) return;
   const show = archivedCount > 0;
+  const sig = `${show ? archivedCount : 0}|${lang}`;
+  if (btn.dataset.btnSig === sig) return;
+  btn.dataset.btnSig = sig;
   btn.hidden = !show;
   if (show) {
     btn.replaceChildren(svgIcon('archive', 13), tx('span', String(archivedCount), 'segCount'));

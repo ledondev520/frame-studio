@@ -361,6 +361,8 @@ $('submit').onclick = async () => {
     });
     requestId = null;
     rememberJobs([r.job]);
+    if (typeof cacheJobs === 'function') cacheJobs([r.job]);
+    if (r.job?.id && !jobs.some(x => x.id === r.job.id)) jobs.unshift(r.job);
     parentId = '';
     $('prompt').value = '';
     topic.directPrompt = '';
@@ -372,9 +374,10 @@ $('submit').onclick = async () => {
     if (filters[workKind] === 'done') filters[workKind] = 'all';
     pages[workKind] = 1;
     boardManual = null;
+    renderJobs();
     showFormMsg(L('已提交生成。', 'Submitted for generation.'), 3500);
     watchJob(r.job, true);
-    await refresh();
+    refresh(false);
   } catch (e) {
     showFormMsg(formatUserError(e, '提交失败，请重试。', 'Submission failed. Please retry.'), 5500);
   } finally {
@@ -453,6 +456,7 @@ async function boot() {
     }
   }
   await refresh(true);
+  startEventStream();
 }
 
 window.addEventListener('hashchange', () => {
@@ -460,36 +464,138 @@ window.addEventListener('hashchange', () => {
 });
 
 let lastMobile = isMobileViewport();
+let lastResizeWidth = window.innerWidth;
+let resizeRaf = 0;
 window.addEventListener('resize', () => {
-  renderShots();
-  if (typeof autoSizePrompt === 'function') autoSizePrompt();
-  const nowMobile = isMobileViewport();
-  if (nowMobile !== lastMobile) {
-    lastMobile = nowMobile;
-    if (lastWorkerState !== null) paintWorkerStatus(lastWorkerState);
-    renderJobs();
-  }
-});
+  if (resizeRaf) return;
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = 0;
+    const w = window.innerWidth;
+    if (w === lastResizeWidth) return;
+    lastResizeWidth = w;
+    renderShots();
+    if (typeof autoSizePrompt === 'function') autoSizePrompt();
+    const nowMobile = isMobileViewport();
+    if (nowMobile !== lastMobile) {
+      lastMobile = nowMobile;
+      if (lastWorkerState !== null) paintWorkerStatus(lastWorkerState);
+      renderJobs();
+    }
+  });
+}, { passive: true });
 
-boot();
+// ---------- SSE Realtime Push (Contract A) + Adaptive Fallback Polling ----------
 let pollTimer = null;
+let sseSource = null;
+let sseConnected = false;
+let sseBackoffMs = 1500;
+let sseRetryTimer = 0;
+let sseDebounceTimer = 0;
+let ssePendingRefresh = false;
+
+function isSseHealthy() {
+  return Boolean(sseConnected && sseSource && sseSource.readyState === 1);
+}
+
+function triggerSseRefresh() {
+  if (document.hidden) {
+    ssePendingRefresh = true;
+    return;
+  }
+  clearTimeout(sseDebounceTimer);
+  sseDebounceTimer = setTimeout(() => {
+    sseDebounceTimer = 0;
+    if (!document.hidden) refresh(false);
+    else ssePendingRefresh = true;
+  }, 150);
+}
+
+function stopEventStream() {
+  clearTimeout(sseRetryTimer);
+  sseRetryTimer = 0;
+  clearTimeout(sseDebounceTimer);
+  sseDebounceTimer = 0;
+  if (sseSource) {
+    try { sseSource.close(); } catch {}
+    sseSource = null;
+  }
+  sseConnected = false;
+}
+
+function startEventStream() {
+  if (typeof EventSource !== 'function' || document.hidden) return;
+  if (sseSource && sseSource.readyState !== 2) return;
+  clearTimeout(sseRetryTimer);
+  sseRetryTimer = 0;
+  try {
+    const es = new EventSource('api/events', { withCredentials: true });
+    sseSource = es;
+    const markHealthy = () => {
+      if (sseSource !== es) return;
+      sseConnected = true;
+      sseBackoffMs = 1500;
+      schedulePoll();
+    };
+    es.onopen = markHealthy;
+    es.addEventListener('ready', markHealthy);
+    es.addEventListener('state', () => {
+      if (sseSource !== es) return;
+      sseConnected = true;
+      sseBackoffMs = 1500;
+      triggerSseRefresh();
+    });
+    es.onerror = () => {
+      if (sseSource !== es) return;
+      sseConnected = false;
+      try { es.close(); } catch {}
+      sseSource = null;
+      schedulePoll();
+      if (!document.hidden) {
+        clearTimeout(sseRetryTimer);
+        const delay = sseBackoffMs;
+        sseBackoffMs = Math.min(30000, sseBackoffMs * 2);
+        sseRetryTimer = setTimeout(() => {
+          sseRetryTimer = 0;
+          startEventStream();
+        }, delay);
+      }
+    };
+  } catch {
+    sseConnected = false;
+  }
+}
+
 function hasActiveStudioWork() {
   return (
     jobs.some(j => j.state === 'planning' || j.state === 'queued' || j.state === 'running') ||
     streamTasks.size > 0
   );
 }
+
 function schedulePoll() {
   clearTimeout(pollTimer);
-  const ms = hasActiveStudioWork() ? 5000 : 20000;
+  const active = hasActiveStudioWork();
+  const fastLoopOn = Boolean(
+    (typeof activeWatchLoop !== 'undefined' && activeWatchLoop) ||
+    (typeof sbState !== 'undefined' && sbState?.pipe?.active)
+  );
+  const ms = isSseHealthy()
+    ? (active ? 30000 : 60000)
+    : fastLoopOn
+      ? 18000
+      : (active ? 5000 : 20000);
   pollTimer = setTimeout(async () => {
     if (!document.hidden) await refresh(!logged);
     schedulePoll();
   }, ms);
 }
+
+boot();
 schedulePoll();
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
+    ssePendingRefresh = false;
+    startEventStream();
     refresh(!logged).finally(schedulePoll);
   }
 });
@@ -614,8 +720,8 @@ document.addEventListener('visibilitychange', () => {
     if (!el) continue;
     if (ro) ro.observe(el);
     mo.observe(el, { attributes: true, subtree: true, attributeFilter: ['aria-selected', 'aria-pressed', 'hidden'] });
-    el.addEventListener('change', () => syncTrack(el, false));
-    el.addEventListener('click', () => requestAnimationFrame(() => syncTrack(el, false)));
+    el.addEventListener('change', () => syncAll(false));
+    el.addEventListener('click', () => syncAll(false));
   }
   for (const sel of WRAPPERS) {
     const wrap = document.querySelector(sel);
@@ -637,12 +743,23 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
   }, { once: true });
 }
 window.addEventListener('load', () => {
-  const warmLazy = () => {
-    if (typeof loadModalsLazy === 'function') loadModalsLazy().catch(() => {});
-    if (typeof loadExploreSheetLazy === 'function') loadExploreSheetLazy().catch(() => {});
+  const prefetchLazyNetwork = () => {
+    const conn = navigator.connection;
+    if (conn && (conn.saveData || /^(?:slow-2g|2g)$/.test(conn.effectiveType || ''))) return;
+    const urls = [
+      'css/refine.css?v=clean86',
+      'js/modals-lazy.js?v=clean86',
+      'css/sheet.css?v=clean86',
+      'js/explore-sheet.js?v=clean86'
+    ];
+    urls.forEach((u, idx) => {
+      setTimeout(() => {
+        fetch(u, { credentials: 'same-origin' }).catch(() => {});
+      }, idx * 180);
+    });
   };
   setTimeout(() => {
-    if (typeof requestIdleCallback === 'function') requestIdleCallback(warmLazy, { timeout: 5000 });
-    else warmLazy();
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(prefetchLazyNetwork, { timeout: 5000 });
+    else prefetchLazyNetwork();
   }, 2500);
 }, { once: true });

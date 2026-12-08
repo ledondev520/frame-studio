@@ -1,6 +1,6 @@
 'use strict';
 
-// Lazy-loaded Storyboard Streaming Planner & Overlapped Zero-Wait Auto-Pipeline (clean80)
+// Lazy-loaded Storyboard Streaming Planner & Overlapped Zero-Wait Auto-Pipeline (clean86)
 let _sbSaveChain = Promise.resolve();
 
 function _persistStoryboardQueued(mutator) {
@@ -135,7 +135,69 @@ async function _pollJobsFreshBatch(jids) {
   return ordered.map(id => byId.get(id) || null);
 }
 
-async function _submitKeyframesParallel(dir, tasks) {
+async function _bindStoryboardFramesBatch(dir, valid) {
+  if (!valid.length) return null;
+  const sb = sbState.sb;
+  const shots = sb?.shots || [];
+  const idxMap = new Map(shots.map((s, idx) => [s.id, idx]));
+  if (sb?.id) {
+    const items = [];
+    let allMapped = true;
+    for (const item of valid) {
+      const shotIdx = idxMap.get(item.shot_id);
+      if (shotIdx === undefined) { allMapped = false; break; }
+      items.push({
+        shot_idx: shotIdx,
+        shot_id: item.shot_id,
+        slot: item.role,
+        role: item.role,
+        job_id: item.job.id,
+        ref_id: item.ref_id || '',
+        input_hash: item.input_hash || '',
+        compiled_prompt: item.prompt || ''
+      });
+    }
+    if (allMapped && items.length) {
+      try {
+        const batchRes = await api('storyboard/frames', {
+          sb_id: sb.id,
+          direction_id: dir.id,
+          items
+        });
+        if (batchRes?.storyboard && sbState.dir?.id === dir.id) {
+          _ingestSbJobs(batchRes);
+          sbState.sb = batchRes.storyboard;
+          return batchRes.storyboard;
+        }
+        const fresh = await api(`storyboard/${encodeURIComponent(dir.id)}`);
+        if (fresh?.storyboard && sbState.dir?.id === dir.id) {
+          _ingestSbJobs(fresh);
+          sbState.sb = fresh.storyboard;
+          return fresh.storyboard;
+        }
+        return sbState.sb;
+      } catch (e) {
+        // 404/405/501 or contract mismatch gracefully degrades to per-frame endpoint
+        if (e?.status && e.status !== 404 && e.status !== 405 && e.status !== 501 && e.status !== 400) {
+          throw e;
+        }
+      }
+    }
+  }
+  await Promise.all(valid.map(item => api('storyboard/frame', {
+    direction_id: dir.id, shot_id: item.shot_id, role: item.role,
+    job_id: item.job.id, input_hash: item.input_hash, compiled_prompt: item.prompt
+  })));
+  const fresh = await api(`storyboard/${encodeURIComponent(dir.id)}`);
+  if (fresh?.storyboard && sbState.dir?.id === dir.id) {
+    _ingestSbJobs(fresh);
+    sbState.sb = fresh.storyboard;
+    return fresh.storyboard;
+  }
+  return sbState.sb;
+}
+
+async function _submitKeyframesParallel(dir, tasks, opts = {}) {
   if (!tasks.length) return 0;
   const refs = _sbRefIds().slice(0, 4);
   const aspect = _sbAspect();
@@ -149,19 +211,19 @@ async function _submitKeyframesParallel(dir, tasks) {
       prompt, kind: 'image', direct: true, engine: imageEngine, aspect, seconds: 0,
       slug: `${sh.id.toLowerCase()}-${role}`, ...(refs.length ? { refs } : {}), request_id: crypto.randomUUID()
     });
-    _cacheOneJob(r.job);
-    watchJob(r.job);
     return { shot_id: sh.id, role, job: r.job, input_hash: sh.input_hash || t.input_hash || '', prompt };
   }));
   const valid = created.filter(Boolean);
-  await Promise.all(valid.map(item => api('storyboard/frame', {
-    direction_id: dir.id, shot_id: item.shot_id, role: item.role,
-    job_id: item.job.id, input_hash: item.input_hash, compiled_prompt: item.prompt
-  })));
-  const fresh = await api(`storyboard/${encodeURIComponent(dir.id)}`);
-  if (fresh?.storyboard && sbState.dir?.id === dir.id) {
-    _ingestSbJobs(fresh);
-    sbState.sb = fresh.storyboard;
+  if (valid.length) {
+    const createdJobs = valid.map(v => v.job).filter(Boolean);
+    if (createdJobs.length) {
+      rememberJobs(createdJobs);
+      if (typeof cacheJobs === 'function') cacheJobs(createdJobs);
+      if (!opts.inPipeline && typeof watchJob === 'function') {
+        watchJob(createdJobs[0], false, { skipIfBusy: true });
+      }
+    }
+    await _bindStoryboardFramesBatch(dir, valid);
   }
   return valid.length;
 }
@@ -204,15 +266,30 @@ async function _launchShotVideoPipeline(dir, shot) {
     slug: shot.id.toLowerCase(), shots: [shotObj], request_id: crypto.randomUUID()
   });
   _cacheOneJob(r.job);
-  watchJob(r.job);
-  await _persistStoryboardQueued(sbObj => {
-    const live = (sbObj?.shots || []).find(s => s.id === shot.id);
-    if (live) {
-      live.video_job_id = r.job.id;
-      live.video_input_hash = live.input_hash || '';
-    }
-  });
+  if (typeof _saveShotVideoBinding === 'function') {
+    await _saveShotVideoBinding(dir, shot, r.job);
+  } else {
+    await _persistStoryboardQueued(sbObj => {
+      const live = (sbObj?.shots || []).find(s => s.id === shot.id);
+      if (live) {
+        live.video_job_id = r.job.id;
+        live.video_input_hash = live.input_hash || '';
+      }
+    });
+  }
   return r.job;
+}
+
+async function _runConcurrentPool(items, concurrency, worker) {
+  if (!items.length) return;
+  let cursor = 0;
+  const n = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(Array.from({ length: n }, async () => {
+    while (cursor < items.length) {
+      const item = items[cursor++];
+      await worker(item);
+    }
+  }));
 }
 
 function _stopSmartPipeline() {
@@ -221,7 +298,8 @@ function _stopSmartPipeline() {
     sbState.pipe.active = false;
     sbState.busyMsg = '';
     showFormMsg(L('已停止自动流水线（已提交的渲染任务将继续在后台完成）。', 'Auto-pipeline stopped (submitted jobs continue).'), 3800);
-    _renderStoryboardDrawer();
+    _renderStoryboardDrawer(true);
+    if (typeof schedulePoll === 'function') schedulePoll();
   }
 }
 
@@ -231,7 +309,7 @@ async function _runAutoProduceSmart(stage) {
   if (!dir || !sb) return;
   if (stage === 'keyframes') {
     sbState.busyMsg = L('正在并发提交全部缺失/过期/失败关键帧…', 'Submitting missing/stale/failed keyframes in parallel…');
-    _renderStoryboardDrawer();
+    _renderStoryboardDrawer(false);
     try {
       const plan = await api('storyboard/auto-produce', {
         direction_id: dir.id, stage: 'keyframes', aspect: _sbAspect(),
@@ -246,30 +324,28 @@ async function _runAutoProduceSmart(stage) {
       const retried = Number(plan?.failed_count || 0);
       const tail = retried > 0 ? L(`（含 ${retried} 张失败补绘）`, ` (incl. ${retried} retried)`) : '';
       showFormMsg(L(`已并发提交 ${n} 张关键帧静帧${tail}。`, `Submitted ${n} keyframes in parallel${tail}.`), 4200);
-      await refresh();
+      refresh(false);
     } catch (e) {
       showFormMsg(formatUserError(e, '批量静帧提交失败，请重试。', 'Keyframe batch failed.'), 5000);
     } finally {
       sbState.busyMsg = '';
-      _renderStoryboardDrawer();
+      _renderStoryboardDrawer(true);
     }
     return;
   }
 
-  // Overlapped Zero-Wait Pipeline for stage === 'videos':
-  // 1) Parallel keyframes for any missing/stale/failed frames
-  // 2) Instant per-shot video launch as each shot's frame(s) finish (first_last prioritized for Flow's 2 slots; rest overflow to API!)
-  // 3) Auto lossless stitch once all shots finish
+  // Overlapped Zero-Wait Pipeline for stage === 'videos'
   if (sbState.pipe?.active) {
     _stopSmartPipeline();
     return;
   }
   const pipe = { id: crypto.randomUUID(), dirId: dir.id, active: true, stop: false };
   sbState.pipe = pipe;
+  if (typeof schedulePoll === 'function') schedulePoll();
   const setStatus = msg => {
     if (sbState.pipe === pipe && sbState.dir?.id === dir.id) {
       sbState.busyMsg = msg;
-      _renderStoryboardDrawer();
+      _renderStoryboardDrawer(false);
     }
   };
   try {
@@ -279,11 +355,10 @@ async function _runAutoProduceSmart(stage) {
       engine: imageEngine, refs: _sbRefIds(), bible: currentTopic()?.bible || null, lang
     });
     if (kfPlan?.tasks?.length) {
-      await _submitKeyframesParallel(dir, kfPlan.tasks);
+      await _submitKeyframesParallel(dir, kfPlan.tasks, { inPipeline: true });
     }
     if (pipe.stop) return;
 
-    // Determine which shots still need video generation (auto-retrying failed/cancelled/stale shots)
     const vPlanInit = await api('storyboard/auto-produce', {
       direction_id: dir.id, stage: 'videos', aspect: _sbAspect(),
       engine: videoEngine, refs: _sbRefIds(), bible: currentTopic()?.bible || null, lang
@@ -292,7 +367,6 @@ async function _runAutoProduceSmart(stage) {
     const shotsNow = () => (sbState.sb?.shots || []);
     const totalShots = shotsNow().length;
     const failedShots = new Set();
-    let nonBridgeGraceStart = 0;
     let lastBanner = '';
 
     while (!pipe.stop && needVideo.size > 0) {
@@ -312,7 +386,6 @@ async function _runAutoProduceSmart(stage) {
 
       const readyBridged = [];
       const readySingle = [];
-      let pendingBridgedKf = 0;
       let kfReadyShots = 0;
 
       for (const sh of curShots) {
@@ -334,32 +407,22 @@ async function _runAutoProduceSmart(stage) {
           kfReadyShots++;
           if (sh.gen_mode === 'first_last' && sh.end_keyframe_prompt) readyBridged.push(sh);
           else readySingle.push(sh);
-        } else if (sh.gen_mode === 'first_last' && sh.end_keyframe_prompt) {
-          pendingBridgedKf++;
         }
       }
 
-      const toLaunch = [...readyBridged];
-      if (readySingle.length) {
-        if (pendingBridgedKf === 0) {
-          toLaunch.push(...readySingle);
-        } else {
-          if (!nonBridgeGraceStart) nonBridgeGraceStart = Date.now();
-          if (Date.now() - nonBridgeGraceStart >= 8000) toLaunch.push(...readySingle);
-        }
-      }
-
-      for (const sh of toLaunch) {
-        if (pipe.stop) return;
-        needVideo.delete(sh.id);
-        try {
-          await _launchShotVideoPipeline(dir, sh);
-        } catch {
-          failedShots.add(sh.id);
-        }
-        if (needVideo.size > 0) {
-          await new Promise(r => setTimeout(r, videoEngine === 'flow' ? 1200 : 250));
-        }
+      // Zero dead-wait: prioritize bridged shots first, then launch all ready single shots concurrently
+      const toLaunch = [...readyBridged, ...readySingle];
+      if (toLaunch.length) {
+        toLaunch.forEach(sh => needVideo.delete(sh.id));
+        await _runConcurrentPool(toLaunch, 4, async sh => {
+          if (pipe.stop) return;
+          try {
+            await _launchShotVideoPipeline(dir, sh);
+          } catch {
+            failedShots.add(sh.id);
+          }
+        });
+        _renderStoryboardDrawer(false);
       }
 
       const launchedN = totalShots - needVideo.size - failedShots.size;
@@ -372,13 +435,13 @@ async function _runAutoProduceSmart(stage) {
     }
 
     if (pipe.stop) return;
-    // Phase 3: Watch video renders -> auto lossless stitch when all shots succeed
     while (!pipe.stop) {
       const curShots = shotsNow();
       const vids = curShots.map(s => s.video_job_id).filter(Boolean);
       if (!vids.length) break;
       const polled = await _pollJobsFreshBatch(vids);
       if (pipe.stop) return;
+      _renderStoryboardDrawer(false);
       const doneCount = polled.filter(j => j && j.state === 'done' && j.media_ready).length;
       const failCount = polled.filter(j => j && (j.state === 'failed' || j.state === 'cancelled')).length;
       const banner = L(
@@ -397,7 +460,7 @@ async function _runAutoProduceSmart(stage) {
             }
             changed();
             showFormMsg(L('单段成片已渲染完成！', 'Single-take film rendered!'), 4500);
-            await refresh();
+            refresh(false);
           }
         } else if (doneCount === totalShots && totalShots >= 2) {
           setStatus(L(`全部 ${totalShots} 段已完成，正在无损直拼完整成片…`, `All ${totalShots} segments ready — lossless stitching…`));
@@ -415,11 +478,11 @@ async function _runAutoProduceSmart(stage) {
             }
             changed();
             showFormMsg(L(`全片 ${totalShots} 段渲染完成，已自动无损直拼为完整成片！`, `All ${totalShots} segments rendered & losslessly stitched!`), 5500);
-            await refresh();
+            refresh(false);
           }
         } else if (failCount > 0) {
           showFormMsg(L(`渲染结束：${doneCount}/${totalShots} 段成功，${failCount} 段失败，可点「出成片」一键补拍失败段。`, `Done: ${doneCount}/${totalShots} succeeded, ${failCount} failed — click Render to retry failed segments.`), 5500);
-          await refresh();
+          refresh(false);
         }
         break;
       }
@@ -432,7 +495,8 @@ async function _runAutoProduceSmart(stage) {
       pipe.active = false;
       sbState.pipe = null;
       sbState.busyMsg = '';
-      _renderStoryboardDrawer();
+      _renderStoryboardDrawer(true);
+      if (typeof schedulePoll === 'function') schedulePoll();
     }
   }
 }

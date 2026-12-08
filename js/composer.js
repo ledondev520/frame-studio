@@ -56,6 +56,8 @@ function topicCoverSrc(t) {
   return firstRef ? firstRef.thumb : '';
 }
 
+let lastTraySig = '';
+
 function renderTopicTray() {
   const countEl = $('topicCount');
   if (countEl) countEl.textContent = String(topics.length);
@@ -69,9 +71,23 @@ function renderTopicTray() {
   const backdrop = $('railBackdrop');
   if (backdrop) backdrop.classList.toggle('isOpen', Boolean(trayOpen));
 
+  if (!trayOpen) return;
+  const cur = currentTopic();
+  if (typeof renderLeftOutline === 'function') renderLeftOutline(cur);
+
   const box = $('topicCards');
   if (!box) return;
-  const cur = currentTopic();
+  const sig = [
+    lang,
+    cur.id,
+    ...topics.map(t => {
+      const dirN = t._stub ? (t._dir_count || 0) : (t.directions?.length || 0);
+      const mediaN = t._stub ? (t._media_count || 0) : (t.directions || []).reduce((acc, d) => acc + (d.imageJobs?.length || 0) + (d.videoJobs?.length || 0), 0);
+      return `${t.id}:${topicDisplayTitle(t)}:${dirN}:${mediaN}:${t.refs?.length || 0}:${topicCoverSrc(t)}`;
+    })
+  ].join('|');
+  if (sig === lastTraySig && box.childElementCount === topics.length) return;
+  lastTraySig = sig;
   box.replaceChildren(...topics.map(t => {
     const card = tx('div', '', 'topicCard' + (t.id === cur.id ? ' isCurrent' : ''));
     card.tabIndex = 0;
@@ -95,6 +111,8 @@ function renderTopicTray() {
     if (src) {
       const im = document.createElement('img');
       im.src = src;
+      im.loading = 'lazy';
+      im.decoding = 'async';
       im.alt = '';
       cover.append(im);
     } else {
@@ -111,9 +129,11 @@ function renderTopicTray() {
       if (topics.length === 1 && !t.brief && !t.directions.length && !t.refs.length) return;
       if (!confirm(L(`确定删除项目「${topicDisplayTitle(t)}」吗？`, `Delete project "${topicDisplayTitle(t)}"?`))) return;
       api('topics/delete', { id: t.id }).catch(() => {});
+      if (typeof TopicStore?.remove === 'function') TopicStore.remove(t.id).catch(() => {});
       topics = topics.filter(x => x.id !== t.id);
       if (!topics.length) topics.push(newTopic());
       if (activeTopicId === t.id) loadTopicIntoDom(topics[0]);
+      lastTraySig = '';
       renderTopicTray();
       save('');
     };
@@ -499,14 +519,22 @@ function durations() {
   }
 }
 
+const _supportsFieldSizing = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
+let _autoSizeRaf = 0;
+
 function autoSizePrompt() {
-  const ta = $('prompt');
-  if (!ta) return;
-  ta.style.height = 'auto';
-  const border = Math.max(0, ta.offsetHeight - ta.clientHeight);
-  const maxH = Math.min(440, Math.max(240, Math.round(window.innerHeight * 0.52)));
-  const next = Math.min(maxH, Math.max(116, ta.scrollHeight + border + 4));
-  ta.style.height = next + 'px';
+  if (_supportsFieldSizing) return;
+  if (_autoSizeRaf) return;
+  _autoSizeRaf = requestAnimationFrame(() => {
+    _autoSizeRaf = 0;
+    const ta = $('prompt');
+    if (!ta) return;
+    ta.style.height = 'auto';
+    const border = Math.max(0, ta.offsetHeight - ta.clientHeight);
+    const maxH = Math.min(440, Math.max(240, Math.round(window.innerHeight * 0.52)));
+    const next = Math.min(maxH, Math.max(116, ta.scrollHeight + border + 4));
+    ta.style.height = next + 'px';
+  });
 }
 
 function syncComposerMeta() {
@@ -515,7 +543,6 @@ function syncComposerMeta() {
   $('count').hidden = len < 500;
   $('clearPrompt').hidden = !len && !parentId;
   autoSizePrompt();
-  requestAnimationFrame(autoSizePrompt);
 }
 
 function paintReply() {
@@ -627,41 +654,68 @@ function renderShots(j = boardJob) {
   renderShotRows(c, view, isImage, writing);
 }
 
-async function watchJob(j, fromDirectSubmit = false) {
+let activeWatchLoop = false;
+
+async function watchJob(j, fromDirectSubmit = false, opts = null) {
+  if (!j?.id) return;
+  if (opts?.skipIfBusy && activeWatchLoop) {
+    rememberJobs([j]);
+    return;
+  }
   const ticket = ++watchToken;
   activeJob = j.id;
+  activeWatchLoop = true;
+  if (typeof schedulePoll === 'function') schedulePoll();
   if (fromDirectSubmit) sessionBoardJobId = j.id;
   rememberJobs([j]);
   renderShots(j);
   let lastCrEtag = '';
-  while (['planning', 'queued', 'running'].includes(j.state) && ticket === watchToken) {
-    const waitMs = j.state === 'planning' ? 650 : (jobKind(j) === 'image' ? 1500 : 2500);
-    await new Promise(r => setTimeout(r, waitMs));
-    if (ticket !== watchToken) return;
-    const tok = j.watch_token || jobToken(j.id);
-    const qp = [];
-    if (tok) qp.push('token=' + encodeURIComponent(tok));
-    if (lastCrEtag) qp.push('etag=' + encodeURIComponent(lastCrEtag));
-    try {
-      const resp = await api('creation/' + encodeURIComponent(j.id) + (qp.length ? '?' + qp.join('&') : ''));
-      if (resp.etag) lastCrEtag = resp.etag;
-      if (resp.unchanged) continue;
-      if (resp.job) {
-        j = resp.job;
-        rememberJobs([j]);
+  try {
+    while (['planning', 'queued', 'running'].includes(j.state) && ticket === watchToken) {
+      const sseOn = typeof isSseHealthy === 'function' && isSseHealthy();
+      const waitMs = j.state === 'planning'
+        ? 650
+        : sseOn
+          ? (jobKind(j) === 'image' ? 5000 : 8000)
+          : (jobKind(j) === 'image' ? 1500 : 2500);
+      await new Promise(r => setTimeout(r, waitMs));
+      if (ticket !== watchToken) return;
+      const latest = jobs.find(x => x.id === j.id);
+      if (latest && latest !== j && !['planning', 'queued', 'running'].includes(latest.state)) {
+        j = latest;
+        break;
       }
-    } catch {
-      continue;
+      const tok = j.watch_token || jobToken(j.id);
+      const qp = [];
+      if (tok) qp.push('token=' + encodeURIComponent(tok));
+      if (lastCrEtag) qp.push('etag=' + encodeURIComponent(lastCrEtag));
+      try {
+        const resp = await api('creation/' + encodeURIComponent(j.id) + (qp.length ? '?' + qp.join('&') : ''));
+        if (resp.etag) lastCrEtag = resp.etag;
+        if (resp.unchanged) continue;
+        if (resp.job) {
+          j = resp.job;
+          rememberJobs([j]);
+        }
+      } catch {
+        continue;
+      }
+      if (ticket !== watchToken) return;
+      const idx = jobs.findIndex(x => x.id === j.id);
+      if (idx >= 0) jobs[idx] = j;
+      else jobs.unshift(j);
+      if (typeof cacheJobs === 'function') cacheJobs([j]);
+      renderJobs();
+      renderShots(j);
+      renderExploreStage(true);
     }
-    if (ticket !== watchToken) return;
-    const idx = jobs.findIndex(x => x.id === j.id);
-    if (idx >= 0) jobs[idx] = j;
-    else jobs.unshift(j);
-    renderJobs();
-    renderShots(j);
-    renderExploreStage(true);
+    if (ticket === watchToken) await refresh();
+  } finally {
+    if (ticket === watchToken) {
+      activeWatchLoop = false;
+      if (typeof schedulePoll === 'function') schedulePoll();
+    }
   }
-  if (ticket === watchToken) await refresh();
 }
 
 function topicHasContent(t) {
@@ -687,7 +741,7 @@ function mergeServerTopics(serverList) {
 
   for (const raw of serverList) {
     const st = newTopic(raw);
-    if (!st._stub) syncedTopicSigs.set(st.id, topicSyncSig(st));
+    if (!st._stub) lruSet(syncedTopicSigs, st.id, topicSyncSig(st), 200);
     const lt = localById.get(st.id);
     if (!lt) {
       merged.set(st.id, st);
@@ -735,7 +789,7 @@ function save(doneLabel = 'saved') {
   saveChain = saveChain.catch(() => {}).then(async () => {
     if (v < version) return;
     try {
-      await TopicStore.persist({ activeId: cur.id, topics });
+      await TopicStore.persist({ activeId: cur.id, topics }, { dirtyId: cur.id });
       localWrite('draft', draftData);
       let synced = false;
       if (!cur._stub && topicHasContent(cur)) {
@@ -745,7 +799,7 @@ function save(doneLabel = 'saved') {
         } else {
           try {
             await api('topics/save', { id: cur.id, topic: stripTopicForServer(cur) });
-            syncedTopicSigs.set(cur.id, sig);
+            lruSet(syncedTopicSigs, cur.id, sig, 200);
             synced = true;
           } catch (e) {
             // Locally-cached guest topic opened after owner activation: fork under a fresh owner-owned ID once.
@@ -753,10 +807,10 @@ function save(doneLabel = 'saved') {
               const freshId = 'topic-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
               if (activeTopicId === cur.id) activeTopicId = freshId;
               cur.id = freshId;
-              await TopicStore.persist({ activeId: activeTopicId, topics });
+              await TopicStore.persist({ activeId: activeTopicId, topics }, { dirtyId: cur.id });
               try {
                 await api('topics/save', { id: cur.id, topic: stripTopicForServer(cur) });
-                syncedTopicSigs.set(cur.id, topicSyncSig(cur));
+                lruSet(syncedTopicSigs, cur.id, topicSyncSig(cur), 200);
                 synced = true;
               } catch {}
             }

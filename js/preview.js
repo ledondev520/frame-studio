@@ -2,12 +2,15 @@
 
 // ---------- Preview modal & ultra-light fast loading ----------
 let previewWatch = 0;
+let previewStripTimer = 0;
 let previewAbort = null;
 let previewBlobUrl = '';
 let previewLoadGen = 0;
 
 function clearPreview() {
   previewLoadGen++;
+  clearTimeout(previewStripTimer);
+  previewStripTimer = 0;
   if (previewAbort) {
     try { previewAbort.abort(); } catch {}
     previewAbort = null;
@@ -24,6 +27,8 @@ function clearPreview() {
   for (const v of frame.querySelectorAll('video')) {
     v.onwaiting = null;
     v.onplaying = null;
+    v.onloadeddata = null;
+    v.oncanplay = null;
     v.onerror = null;
     v.onloadedmetadata = null;
     v.pause();
@@ -74,6 +79,7 @@ const PreviewCache = (() => {
   const MAX_DISK = 48;
   const MAX_MEM = 24;
   const mem = new Map();
+  const useSwThumbDisk = () => typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
   function keyFor(j, kind = 'video') {
     const path = kind === 'image'
       ? 'api/thumb/' + encodeURIComponent(j.id) + '?size=lg&f=2&v=' + encodeURIComponent(j.media_ver || 'v2')
@@ -87,7 +93,13 @@ const PreviewCache = (() => {
   }
   async function get(j, kind = 'video') {
     const k = keyFor(j, kind);
-    if (mem.has(k)) return mem.get(k);
+    if (mem.has(k)) {
+      const hit = mem.get(k);
+      touchMem(k, hit);
+      return hit;
+    }
+    // Images unify disk caching in SW feimu-thumb-v3; PreviewCache only keeps memory LRU + video disk cache
+    if (kind === 'image' && useSwThumbDisk()) return null;
     if (typeof caches === 'undefined') return null;
     try {
       const box = await caches.open(NAME);
@@ -106,6 +118,7 @@ const PreviewCache = (() => {
     if (!blob || blob.size <= 0 || blob.size > limit) return;
     const k = keyFor(j, kind);
     touchMem(k, blob);
+    if (kind === 'image' && useSwThumbDisk()) return;
     if (typeof caches === 'undefined') return;
     try {
       const box = await caches.open(NAME);
@@ -384,9 +397,13 @@ function renderPreview(j, forceReload = false) {
 
   if (image) {
     const img = document.createElement('img');
-    const lightUrl = thumbUrl(j, 'lg');
+    const smUrl = thumbUrl(j, 'sm');
+    const lightUrl = thumbUrl(j, 'lg') + (forceReload ? '&r=' + Date.now() : '');
     img.alt = j.brief || L('生成图片', 'Generated image');
-    $('previewStatus').textContent = L('加载中…', 'Loading…');
+    img.decoding = 'async';
+    // 0ms instant open: paint cached small thumbnail first, then upgrade seamlessly to lg after decode()
+    img.src = smUrl;
+    $('previewStatus').textContent = '';
     img.onload = () => {
       if (gen !== previewLoadGen) return;
       $('previewStatus').textContent = '';
@@ -403,6 +420,19 @@ function renderPreview(j, forceReload = false) {
       $('retryPreview').hidden = false;
     };
     frame.replaceChildren(img);
+
+    const swapDecoded = async nextUrl => {
+      const hi = new Image();
+      hi.decoding = 'async';
+      hi.src = nextUrl;
+      try {
+        if (typeof hi.decode === 'function') await hi.decode();
+      } catch {}
+      if (gen !== previewLoadGen || previewJob !== j.id) return false;
+      img.src = nextUrl;
+      return true;
+    };
+
     (async () => {
       if (!forceReload) {
         let cached = await PreviewCache.get(j, 'image');
@@ -415,29 +445,41 @@ function renderPreview(j, forceReload = false) {
         }
         if (cached) {
           const blobUrl = URL.createObjectURL(cached);
-          previewBlobUrl = blobUrl;
-          img.src = blobUrl;
+          if (await swapDecoded(blobUrl)) {
+            if (previewBlobUrl && previewBlobUrl !== blobUrl) {
+              try { URL.revokeObjectURL(previewBlobUrl); } catch {}
+            }
+            previewBlobUrl = blobUrl;
+          } else {
+            try { URL.revokeObjectURL(blobUrl); } catch {}
+          }
           return;
         }
       }
       const ctrl = new AbortController();
       previewAbort = ctrl;
       try {
-        const res = await fetch(lightUrl + (forceReload ? '&r=' + Date.now() : ''), { credentials: 'same-origin', headers: { Accept: IMG_FETCH_ACCEPT }, signal: ctrl.signal });
+        const res = await fetch(lightUrl, { credentials: 'same-origin', headers: { Accept: IMG_FETCH_ACCEPT }, signal: ctrl.signal });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const blob = await res.blob();
         if (gen !== previewLoadGen || previewJob !== j.id) return;
         if (blob.size > 0) {
           PreviewCache.put(j, blob, 'image');
           const blobUrl = URL.createObjectURL(blob);
-          previewBlobUrl = blobUrl;
-          img.src = blobUrl;
+          if (await swapDecoded(blobUrl)) {
+            if (previewBlobUrl && previewBlobUrl !== blobUrl) {
+              try { URL.revokeObjectURL(previewBlobUrl); } catch {}
+            }
+            previewBlobUrl = blobUrl;
+          } else {
+            try { URL.revokeObjectURL(blobUrl); } catch {}
+          }
           return;
         }
       } catch {
         if (gen !== previewLoadGen || previewJob !== j.id) return;
       }
-      img.src = lightUrl + (forceReload ? '&r=' + Date.now() : '');
+      await swapDecoded(lightUrl);
     })();
     return;
   }
@@ -451,33 +493,7 @@ function renderPreview(j, forceReload = false) {
 
   if (state !== 'ready') return;
 
-  const loadBox = tx('div', '', 'previewLoadBox');
-  const posterImg = document.createElement('img');
-  posterImg.className = 'previewPosterBg';
-  posterImg.src = thumbUrl(j, 'sm');
-  posterImg.alt = '';
-  posterImg.onerror = () => posterImg.remove();
-  const overlay = tx('div', '', 'previewLoadOverlay');
-  const titleEl = tx('strong', L('视频加载中…', 'Loading video…'));
-  const track = tx('div', '', 'previewProgTrack');
-  const fill = tx('div', '', 'previewProgFill');
-  track.append(fill);
-  const subEl = tx('span', '');
-  overlay.append(titleEl, track, subEl);
-  const stripWrap = tx('div', '', 'previewStripWrap');
-  stripWrap.hidden = true;
-  const stripImg = document.createElement('img');
-  stripImg.className = 'previewStripImg';
-  stripImg.alt = L('画面预览', 'Frame preview');
-  stripImg.onload = () => {
-    if (gen === previewLoadGen) stripWrap.hidden = false;
-  };
-  stripImg.onerror = () => stripWrap.remove();
-  stripWrap.append(stripImg, tx('span', L('缓冲中…', 'Buffering…'), 'previewStripCap'));
-  loadBox.append(posterImg, overlay, stripWrap);
-  frame.replaceChildren(loadBox);
-
-  const attachVideo = (srcUrl, _sizeText = '', _fromCache = false, streaming = false) => {
+  const attachVideo = (srcUrl, streaming = false) => {
     if (gen !== previewLoadGen || previewJob !== j.id) return;
     const v = document.createElement('video');
     v.src = srcUrl;
@@ -486,25 +502,60 @@ function renderPreview(j, forceReload = false) {
     v.playsInline = true;
     v.preload = 'auto';
     v.setAttribute('aria-label', j.brief || L('成片预览', 'Video preview'));
+
+    let stripWrap = null;
+    const clearStripFallback = () => {
+      clearTimeout(previewStripTimer);
+      previewStripTimer = 0;
+      if (stripWrap) {
+        stripWrap.remove();
+        stripWrap = null;
+      }
+    };
+
     if (streaming) {
+      stripWrap = tx('div', '', 'previewStripWrap');
+      stripWrap.hidden = true;
+      const stripImg = document.createElement('img');
+      stripImg.className = 'previewStripImg';
+      stripImg.decoding = 'async';
+      stripImg.alt = L('画面预览', 'Frame preview');
+      stripImg.onload = () => {
+        if (gen === previewLoadGen && stripWrap && v.readyState < 3) stripWrap.hidden = false;
+      };
+      stripImg.onerror = () => clearStripFallback();
+      stripWrap.append(stripImg, tx('span', L('缓冲中…', 'Buffering…'), 'previewStripCap'));
+
+      previewStripTimer = setTimeout(() => {
+        if (gen !== previewLoadGen || !stripWrap || v.readyState >= 3) return;
+        if (!stripImg.src) stripImg.src = stripUrl(j);
+      }, 800);
+
       v.onwaiting = () => {
         if (gen === previewLoadGen) $('previewStatus').textContent = L('缓冲中…', 'Buffering…');
       };
+      v.onloadeddata = clearStripFallback;
+      v.oncanplay = clearStripFallback;
     }
+
     v.onplaying = () => {
       if (gen !== previewLoadGen) return;
+      clearStripFallback();
       delete v.dataset.playError;
       $('previewStatus').textContent = readyText;
       $('retryPreview').hidden = true;
     };
     v.onerror = () => {
       if (gen !== previewLoadGen) return;
+      clearStripFallback();
       $('previewStatus').textContent = L('播放中断，请重试', 'Playback interrupted, please retry');
       $('retryPreview').hidden = false;
     };
-    frame.replaceChildren(v);
+
+    if (stripWrap) frame.replaceChildren(v, stripWrap);
+    else frame.replaceChildren(v);
     stopPlaybackCheck = checkPlayback(v, j);
-    $('previewStatus').textContent = readyText;
+    $('previewStatus').textContent = streaming ? L('流式起播中…', 'Streaming…') : readyText;
     playPreview(v, L('点画面即可播放', 'Tap video to play'));
   };
 
@@ -513,78 +564,21 @@ function renderPreview(j, forceReload = false) {
       let cached = await PreviewCache.get(j);
       if (gen !== previewLoadGen || previewJob !== j.id) return;
       if (!cached && warmingPreviews.has(j.id)) {
-        stripImg.src = stripUrl(j);
-        await warmingPreviews.get(j.id);
+        await Promise.race([warmingPreviews.get(j.id), new Promise(r => setTimeout(r, 350))]);
         if (gen !== previewLoadGen || previewJob !== j.id) return;
         cached = await PreviewCache.get(j);
       }
       if (cached) {
         const blobUrl = URL.createObjectURL(cached);
         previewBlobUrl = blobUrl;
-        attachVideo(blobUrl, '', true);
+        attachVideo(blobUrl, false);
         return;
       }
     }
     if (gen !== previewLoadGen || previewJob !== j.id) return;
-    if (!stripImg.src) stripImg.src = stripUrl(j);
-
-    const ctrl = new AbortController();
-    previewAbort = ctrl;
+    // Direct native Range streaming on cache miss (zero double-RTT fetch+abort overhead)
     const pUrl = mediaUrl(j, true, forceReload ? Date.now() : 0);
-    let lastByteAt = Date.now();
-    const stallGuard = setInterval(() => {
-      if (gen !== previewLoadGen) {
-        clearInterval(stallGuard);
-        return;
-      }
-      if (Date.now() - lastByteAt > 15000) {
-        clearInterval(stallGuard);
-        try { ctrl.abort(); } catch {}
-      }
-    }, 2000);
-
-    try {
-      const res = await fetch(pUrl, { credentials: 'same-origin', signal: ctrl.signal });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const total = Number(res.headers.get('Content-Length') || 0);
-      if (total > STREAM_DIRECT_BYTES || !res.body) {
-        clearInterval(stallGuard);
-        try { ctrl.abort(); } catch {}
-        attachVideo(pUrl, '', false, true);
-        return;
-      }
-      const reader = res.body.getReader();
-      const chunks = [];
-      let received = 0;
-      while (true) {
-        const { value, done } = await reader.read();
-        if (gen !== previewLoadGen) return;
-        if (done) break;
-        chunks.push(value);
-        received += value.byteLength;
-        lastByteAt = Date.now();
-        const pct = total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 50;
-        fill.style.width = Math.max(8, pct) + '%';
-        subEl.textContent = total > 0 ? `${pct}%` : '';
-        $('previewStatus').textContent = total > 0 ? L(`加载中 ${pct}%`, `Loading ${pct}%`) : L('加载中…', 'Loading…');
-      }
-      clearInterval(stallGuard);
-      if (gen !== previewLoadGen) return;
-      fill.style.width = '100%';
-      const blob = new Blob(chunks, { type: 'video/mp4' });
-      PreviewCache.put(j, blob);
-      const blobUrl = URL.createObjectURL(blob);
-      previewBlobUrl = blobUrl;
-      attachVideo(blobUrl, '', false);
-    } catch {
-      clearInterval(stallGuard);
-      if (gen !== previewLoadGen || previewJob !== j.id) return;
-      titleEl.textContent = L('加载中断', 'Load interrupted');
-      subEl.textContent = L('请点击下方重试', 'Tap retry below');
-      fill.style.width = '0%';
-      $('previewStatus').textContent = L('加载中断，请重试', 'Load interrupted, please retry');
-      $('retryPreview').hidden = false;
-    }
+    attachVideo(pUrl, true);
   })();
 }
 

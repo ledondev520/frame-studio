@@ -340,6 +340,12 @@ html[data-theme="light"] .stageBox textarea {
   border-color: var(--line-strong);
 }
 .stageBox textarea::placeholder { color: var(--muted); }
+@supports (field-sizing: content) {
+  .stageBox textarea {
+    field-sizing: content;
+    max-height: 280px;
+  }
+}
 
 .composerDock {
   margin-top: 10px;

@@ -1,23 +1,6 @@
 'use strict';
 
-// ---------- Bottom Works Library ----------
-function detailDate(ts) {
-  const n = Number(ts);
-  if (!Number.isFinite(n) || n <= 0) return '';
-  return new Intl.DateTimeFormat(lang === 'en' ? 'en-US' : 'zh-CN', {
-    month: 'numeric',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-    timeZone: 'Asia/Shanghai'
-  }).format(new Date(n * 1000));
-}
-
-function fmtEta(sec) {
-  if (sec >= 60) return L('约 ' + Math.round(sec / 60) + ' 分钟', '~' + Math.round(sec / 60) + 'm');
-  return L('约 ' + Math.max(1, Math.round(sec)) + ' 秒', '~' + Math.max(1, Math.round(sec)) + 's');
-}
+// ---------- Bottom Works Library (formatters & pager split to pager.js in clean86) ----------
 
 function conciseQueueMsg(j) {
   if (j.renderer === 'flow') {
@@ -268,114 +251,6 @@ function inferAspectFromJob(j) {
   return 'landscape';
 }
 
-function buildPageItems(page, totalPages) {
-  if (totalPages <= 7) return Array.from({ length: totalPages }, (_, i) => i + 1);
-  if (page <= 4) return [1, 2, 3, 4, 5, '…', totalPages];
-  if (page >= totalPages - 3) return [1, '…', totalPages - 4, totalPages - 3, totalPages - 2, totalPages - 1, totalPages];
-  return [1, '…', page - 1, page, page + 1, '…', totalPages];
-}
-
-function goToPage(nextPage) {
-  pages[workKind] = Math.max(1, Number(nextPage) || 1);
-  if (typeof onLibraryViewChanged === 'function') onLibraryViewChanged();
-  else renderJobs();
-  const anchor = $('workLibrary');
-  if (anchor && anchor.getBoundingClientRect().top < 0) anchor.scrollIntoView({ behavior: 'smooth', block: 'start' });
-}
-
-function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
-  const lib = $('workLibrary');
-  const pager = $('jobPager');
-  const topPager = $('topPager');
-  const info = $('pagerInfo');
-  const controls = $('pagerControls');
-
-  if (!totalItems) {
-    lib.dataset.paged = '0';
-    pager.hidden = true;
-    topPager.hidden = true;
-    topPager.replaceChildren();
-    controls.replaceChildren();
-    return;
-  }
-
-  lib.dataset.paged = '1';
-  pager.hidden = false;
-  topPager.hidden = totalPages <= 1;
-  topPager.replaceChildren();
-  if (totalPages > 1) {
-    const tPrev = tx('button', '‹', 'topPageBtn');
-    tPrev.type = 'button';
-    tPrev.disabled = page <= 1;
-    tPrev.setAttribute('aria-label', L('上一页', 'Previous page'));
-    tPrev.onclick = () => goToPage(page - 1);
-    const tText = tx('span', L(`${page} / ${totalPages} 页`, `${page} / ${totalPages}`));
-    const tNext = tx('button', '›', 'topPageBtn');
-    tNext.type = 'button';
-    tNext.disabled = page >= totalPages;
-    tNext.setAttribute('aria-label', L('下一页', 'Next page'));
-    tNext.onclick = () => goToPage(page + 1);
-    if (page < totalPages && typeof bindPagePrefetch === 'function') bindPagePrefetch(tNext, page + 1);
-    topPager.append(tPrev, tText, tNext);
-  }
-
-  const isImg = workKind === 'image';
-  const unit = isImg ? L('张图片', totalItems === 1 ? 'image' : 'images') : L('个视频', totalItems === 1 ? 'video' : 'videos');
-  const shortUnit = isImg ? '张' : '个';
-  if (isMobileViewport()) {
-    info.textContent = L(`第 ${page}/${totalPages} 页 · 共 ${totalItems} ${shortUnit}`, `Page ${page}/${totalPages} · ${totalItems} total`);
-  } else if (totalPages > 1) {
-    info.textContent = L(
-      `第 ${page} / ${totalPages} 页 · 显示 ${startIdx + 1}–${startIdx + shownCount}（共 ${totalItems} ${unit}）`,
-      `Page ${page} / ${totalPages} · Showing ${startIdx + 1}–${startIdx + shownCount} of ${totalItems} ${unit}`
-    );
-  } else {
-    info.textContent = L(`共 ${totalItems} ${unit} · 第 1 / 1 页`, `${totalItems} ${unit} · Page 1 / 1`);
-  }
-
-  controls.replaceChildren();
-  const prev = tx('button', '‹', 'pageBtn');
-  prev.type = 'button';
-  prev.disabled = page <= 1;
-  prev.setAttribute('aria-label', L('上一页', 'Previous page'));
-  prev.title = L('上一页', 'Previous page');
-  prev.onclick = () => goToPage(page - 1);
-  controls.append(prev);
-
-  for (const item of buildPageItems(page, totalPages)) {
-    if (item === '…') {
-      const dots = tx('span', '…', 'pageDots');
-      dots.setAttribute('aria-hidden', 'true');
-      controls.append(dots);
-    } else {
-      const b = tx('button', String(item), 'pageBtn pageNum' + (item === page ? ' isCurrent' : ''));
-      b.type = 'button';
-      b.setAttribute('aria-label', L(`第 ${item} 页`, `Page ${item}`));
-      if (item === page) b.setAttribute('aria-current', 'page');
-      else {
-        b.onclick = () => goToPage(item);
-        if (typeof bindPagePrefetch === 'function') bindPagePrefetch(b, item);
-      }
-      controls.append(b);
-    }
-  }
-
-  const next = tx('button', '›', 'pageBtn');
-  next.type = 'button';
-  next.disabled = page >= totalPages;
-  next.setAttribute('aria-label', L('下一页', 'Next page'));
-  next.title = L('下一页', 'Next page');
-  next.onclick = () => goToPage(page + 1);
-  if (page < totalPages && typeof bindPagePrefetch === 'function') bindPagePrefetch(next, page + 1);
-  controls.append(next);
-}
-
-function emptyLibraryText(isImage, curFilter) {
-  if (curFilter === 'active') return L('暂无进行中任务', 'No active jobs');
-  if (curFilter === 'done') return isImage ? L('暂无已完成图片', 'No completed images') : L('暂无已完成视频', 'No completed videos');
-  return isImage ? L('暂无图片', 'No images yet') : L('暂无视频', 'No videos yet');
-}
-
 const safetyRetryMemo = new Map();
 const safetyJobNote = new Map();
 
@@ -418,19 +293,29 @@ async function rerunJob(j) {
     }
     if (blockKind) {
       const diagnosis = String(rw?.diagnosis || '').trim(), summary = String(rw?.summary || '').trim();
-      safetyRetryMemo.set(r.job.id, [...prevAttempts, { prompt: brief, reason: j.message || '', diagnosis, summary }].slice(-4));
-      if (diagnosis || summary) safetyJobNote.set(r.job.id, { attempt, diagnosis, summary, dropMedia });
+      const memoVal = [...prevAttempts, { prompt: brief, reason: j.message || '', diagnosis, summary }].slice(-4);
+      if (typeof lruSet === 'function') lruSet(safetyRetryMemo, r.job.id, memoVal, 200);
+      else safetyRetryMemo.set(r.job.id, memoVal);
+      if (diagnosis || summary) {
+        const noteVal = { attempt, diagnosis, summary, dropMedia };
+        if (typeof lruSet === 'function') lruSet(safetyJobNote, r.job.id, noteVal, 200);
+        else safetyJobNote.set(r.job.id, noteVal);
+      }
       const msg = [diagnosis ? L(`反思：${diagnosis}`, `Cause: ${diagnosis}`) : '', summary ? L(`改写：${summary}`, `Fix: ${summary}`) : ''].filter(Boolean).join(' → ') || L('已按安全策略改写提示词并重新提交。', 'Prompt safely rewritten and resubmitted.');
       if (typeof showFloatToast === 'function') showFloatToast(msg, 6200);
       showJobsMsg(msg, 6500);
     } else {
       showJobsMsg(L('已用相同创意重新发起任务，正在生成全新提示词…', 'Rerunning with the same brief and a fresh prompt…'), 5000);
     }
-    rememberJobs([r.job]); setWorkKind(k, true);
+    rememberJobs([r.job]);
+    if (typeof cacheJobs === 'function') cacheJobs([r.job]);
+    if (!jobs.some(x => x.id === r.job.id)) jobs.unshift(r.job);
+    setWorkKind(k, true);
     if (filters[k] === 'done') filters[k] = 'all';
     pages[k] = 1; boardManual = null;
+    renderJobs();
     watchJob(r.job, true);
-    await refresh();
+    refresh(false);
     document.querySelector(`[data-job-id="${r.job.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   } catch (e) {
     showJobsMsg(formatUserError(e, '重新生成失败，请重试。', 'Retry failed. Please try again.'), 5500);
@@ -848,6 +733,8 @@ async function recoverGuestJobs(current) {
 }
 
 const seenJobStates = new Map();
+let lastLibDataSig = '';
+let lastModeAvailSig = '';
 
 function notifyNewlyFailedJobs(nextJobs, silent = false) {
   let latestFail = null;
@@ -857,7 +744,8 @@ function notifyNewlyFailedJobs(nextJobs, silent = false) {
     if (!silent && prev && isActiveState(prev) && j.state === 'failed') {
       latestFail = j;
     }
-    seenJobStates.set(j.id, j.state);
+    if (typeof lruSet === 'function') lruSet(seenJobStates, j.id, j.state, 200);
+    else seenJobStates.set(j.id, j.state);
   }
   if (latestFail) {
     openFailedSections.add(jobKind(latestFail));
@@ -866,6 +754,15 @@ function notifyNewlyFailedJobs(nextJobs, silent = false) {
       showFloatToast(`${label}：${cleanUserStatus(latestFail.message) || L('生成未完成，请重试。', 'Generation failed.')}`, 6500);
     }
   }
+}
+
+function libraryDataSig(d, list) {
+  const jc = d?.job_counts;
+  const cntPart = jc
+    ? `${jc.video?.all || 0}:${jc.video?.active || 0}:${jc.video?.done || 0}:${jc.video?.failed || 0}|${jc.image?.all || 0}:${jc.image?.active || 0}:${jc.image?.done || 0}:${jc.image?.failed || 0}`
+    : '';
+  const jobPart = (list || []).map(j => `${j.id}:${j.state}:${j.updated || 0}:${j.media_ready ? 1 : 0}:${j.media_ver || ''}`).join(',');
+  return `${cntPart}|${Number(d?.archived_count) || 0}|${jobPart}`;
 }
 
 async function refresh(first = false) {
@@ -898,17 +795,24 @@ async function refresh(first = false) {
       jobCounts = d.job_counts || null;
     }
     if (typeof archivedCount !== 'undefined') { archivedCount = Number(d.archived_count) || 0; if (typeof syncArchiveEntryBtn === 'function') syncArchiveEntryBtn(); }
-    rememberJobs(d.jobs || []);
     jobs = owner ? (d.jobs || []) : await recoverGuestJobs(d.jobs || []);
     if (typeof applyHydratedShots === 'function') applyHydratedShots(jobs);
     if (typeof cacheJobs === 'function') { cacheJobs(jobs); cacheJobs(d.pinned_jobs); cacheJobs(d.recent_failed); }
     rememberJobs([...jobs, ...(d.pinned_jobs || [])]);
     notifyNewlyFailedJobs([...jobs, ...(d.recent_failed || [])], first);
 
+    const nextLibSig = libraryDataSig(d, jobs);
+    const libDataChanged = nextLibSig !== lastLibDataSig;
+    lastLibDataSig = nextLibSig;
+
     const w = d.worker || {};
     onlineModes = d.online_modes || null;
     flowInfo = d.flow || null;
-    paintMode();
+    const modeSig = JSON.stringify([onlineModes, flowInfo?.online, flowInfo?.video, flowInfo?.image]);
+    if (first || modeSig !== lastModeAvailSig) {
+      lastModeAvailSig = modeSig;
+      paintMode();
+    }
     paintWorkerStatus(w);
     $('preparation').replaceChildren();
     preparationDetail(w.preparation, $('preparation'));
@@ -972,7 +876,7 @@ async function refresh(first = false) {
 
     renderExploreStage(true);
     renderTopicTray();
-    if (!first && typeof invalidateRemoteLibrary === 'function') {
+    if (!first && libDataChanged && typeof invalidateRemoteLibrary === 'function') {
       invalidateRemoteLibrary();
       if ((typeof needsRemoteLibraryView === 'function' && needsRemoteLibraryView()) || openFailedSections.has(workKind)) onLibraryViewChanged(true);
     }

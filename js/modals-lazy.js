@@ -169,23 +169,29 @@ function renderRefineModal(j) {
       });
       if (res?.job) {
         rememberJobs([res.job]);
+        if (typeof cacheJobs === 'function') cacheJobs([res.job]);
+        if (Array.isArray(jobs) && !jobs.some(x => x.id === res.job.id)) {
+          jobs.unshift(res.job);
+        }
         const targetDir = refineDirCtx || findDirForRefineJob(j.id);
         if (targetDir) {
           const refObj = { id: res.job.id, token: res.job.watch_token || '' };
           if (isImg) targetDir.imageJobs = [...(targetDir.imageJobs || []), refObj];
           else targetDir.videoJobs = [...(targetDir.videoJobs || []), refObj];
           changed();
+          if (typeof patchExploreMediaOnly === 'function') patchExploreMediaOnly(targetDir.id);
         }
         closeRefineModal();
         setWorkKind(isImg ? 'image' : 'video', true);
         if (filters[workKind] === 'done') filters[workKind] = 'all';
         pages[workKind] = 1;
+        if (typeof renderJobs === 'function') renderJobs();
         const toastMsg = res.summary
           ? L(`已启动精修：${res.summary}`, `Refinement started: ${res.summary}`)
           : L('已启动无损精修', 'Refinement started');
         if (typeof showFloatToast === 'function') showFloatToast(toastMsg, 4800);
         watchJob(res.job);
-        await refresh();
+        refresh(false);
       }
     } catch (err) {
       errEl.textContent = formatUserError(err, '精修提交失败，请重试。', 'Refinement failed. Please retry.');
@@ -543,6 +549,27 @@ async function _exportPitchHtmlImpl() {
     const chosen = starred.length ? starred : topic.directions;
     const dirMap = new Map(topic.directions.map(d => [d.id, d]));
 
+    const imgTargets = new Map();
+    for (const d of chosen) {
+      for (const ref of d.imageJobs || []) {
+        const j = findJobById(ref.id);
+        if (!j || j.state !== 'done' || !j.media_ready || imgTargets.has(j.id)) continue;
+        imgTargets.set(j.id, j);
+      }
+    }
+    const dataUrlMap = new Map();
+    const pendingJobs = [...imgTargets.values()];
+    if (pendingJobs.length) {
+      let curIdx = 0;
+      const workers = Math.min(5, pendingJobs.length);
+      await Promise.all(Array.from({ length: workers }, async () => {
+        while (curIdx < pendingJobs.length) {
+          const j = pendingJobs[curIdx++];
+          dataUrlMap.set(j.id, await fetchImageAsDataUrl(thumbUrl(j, 'lg'), j.id));
+        }
+      }));
+    }
+
     const sectionsHtml = [];
     for (let i = 0; i < chosen.length; i++) {
       const d = chosen[i];
@@ -552,7 +579,7 @@ async function _exportPitchHtmlImpl() {
         const j = findJobById(ref.id);
         if (!j || j.state !== 'done' || !j.media_ready) continue;
         const abs = new URL(mediaUrl(j), location.href).href;
-        const dataUrl = await fetchImageAsDataUrl(thumbUrl(j, 'lg'), j.id);
+        const dataUrl = dataUrlMap.get(j.id) || '';
         imgsHtml.push(`<figure class="frame"><img src="${escapeHtml(dataUrl || abs)}" alt="${escapeHtml(d.title)} ${L('概念帧', 'concept frame')}"><figcaption>${L('视觉概念帧', 'Visual Concept Frame')}</figcaption></figure>`);
       }
       const vidsHtml = [];

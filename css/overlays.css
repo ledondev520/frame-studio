@@ -148,7 +148,7 @@ html[data-theme="light"] #frame img {
 .previewLoadOverlay span { font: 11.5px var(--mono); color: var(--dim); font-variant-numeric: tabular-nums; }
 .previewProgTrack { width: 100%; height: 4px; border-radius: 999px; background: var(--line); overflow: hidden; }
 .previewProgFill { height: 100%; width: 6%; border-radius: 999px; background: var(--accent); transition: width .18s ease; }
-.previewStripWrap { position: relative; z-index: 1; width: min(560px, 100%); display: grid; gap: 6px; text-align: center; }
+.previewStripWrap { position: relative; z-index: 1; width: min(560px, 100%); margin: 10px auto 0; display: grid; gap: 6px; text-align: center; }
 .previewStripImg { width: 100%; height: auto; display: block; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); }
 .previewStripCap { font-size: 11.5px; color: var(--dim); }
 

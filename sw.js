@@ -1,16 +1,29 @@
-/* Feimu (Frame) App-Shell Service Worker (clean75)
- * - Stale-While-Revalidate for app shell HTML (/, /index.html)
+/* Feimu (Frame) App-Shell Service Worker (clean86)
+ * - Stale-While-Revalidate for app shell HTML (/, /index.html) with atomic new-bundle prewarm & old-bundle eviction
  * - Cache-First for immutable ?v= static assets
  * - Bounded Cache-First (120 entries) for versioned /api/thumb/*?v=...
- * - Never intercepts /api/state, /api/jobs, /api/media, /api/preview, /admin, /voice, or non-GET
+ * - Never intercepts /api/state, /api/events, /api/jobs, /api/media, /api/preview, /admin, /voice, or non-GET
  */
 'use strict';
 
-const SHELL_CACHE = 'feimu-shell-clean82';
+const SHELL_CACHE = /*__SW_SHELL_CACHE__*/'feimu-shell-clean86';
 const THUMB_CACHE = 'feimu-thumb-v3';
 const THUMB_MAX = 120;
+const PREWARM_CORE = /*__SW_CORE_URLS__*/[];
+const PREWARM_LAZY = /*__SW_LAZY_URLS__*/[
+  'css/refine.css?v=clean86',
+  'js/modals-lazy.js?v=clean86',
+  'css/sheet.css?v=clean86',
+  'js/explore-sheet.js?v=clean86',
+  'css/storyboard.css?v=clean86',
+  'js/storyboard-animatic.js?v=clean86',
+  'js/storyboard-lazy.js?v=clean86',
+  'js/storyboard-pipeline.js?v=clean86',
+  'js/pitch-deck-lazy.js?v=clean86'
+];
 
 const STATIC_RE = /^(?:css\/[a-z0-9_-]+\.css|js\/[a-z0-9_-]+\.js|(?:app|theme)\.js|logo\.png|studio-art\.svg|manifest\.json)$/;
+const ASSET_REF_RE = /(?:href|src)="((?:css\/[a-z0-9_-]+\.css|js\/[a-z0-9_-]+\.js|(?:app|theme)\.js|manifest\.json)\?v=[^"]+)"/g;
 
 function scopeParts() {
   const scopeUrl = new URL(self.registration.scope);
@@ -27,6 +40,48 @@ async function trimCache(cacheName, maxEntries) {
   }
 }
 
+function extractShellAssets(html, scopeHref) {
+  const urls = new Set();
+  if (!html) return urls;
+  ASSET_REF_RE.lastIndex = 0;
+  let m;
+  while ((m = ASSET_REF_RE.exec(html)) !== null) {
+    urls.add(new URL(m[1], scopeHref).href);
+  }
+  return urls;
+}
+
+async function syncCoreAssets(cache, scopeHref, html) {
+  const desired = extractShellAssets(html, scopeHref);
+  for (const rel of PREWARM_CORE) {
+    if (rel) desired.add(new URL(rel, scopeHref).href);
+  }
+  if (!desired.size) return;
+
+  // Prewarm only missing core shell assets (never blocks install with 160KB+ lazy chunks)
+  await Promise.all([...desired].map(async u => {
+    try {
+      if (await cache.match(u)) return;
+      const r = await fetch(new Request(u, { cache: 'default' }));
+      if (r && r.status === 200 && r.type === 'basic') await cache.put(u, r);
+    } catch {}
+  }));
+
+  // Evict superseded studio-bundle.* versions once new bundle URLs are cached
+  const hasNewCss = [...desired].some(u => u.includes('/css/studio-bundle.css?v='));
+  const hasNewJs = [...desired].some(u => u.includes('/js/studio-bundle.js?v='));
+  if (!hasNewCss && !hasNewJs) return;
+  try {
+    const keys = await cache.keys();
+    await Promise.all(keys.map(req => {
+      const u = req.url;
+      if (hasNewCss && u.includes('/css/studio-bundle.css?v=') && !desired.has(u)) return cache.delete(req);
+      if (hasNewJs && u.includes('/js/studio-bundle.js?v=') && !desired.has(u)) return cache.delete(req);
+      return Promise.resolve();
+    }));
+  } catch {}
+}
+
 async function prewarmShell() {
   const { href } = scopeParts();
   try {
@@ -35,25 +90,7 @@ async function prewarmShell() {
     if (!res || res.status !== 200 || res.type !== 'basic') return;
     await cache.put(href, res.clone());
     const html = await res.text();
-    const urls = new Set();
-    const re = /(?:href|src)="((?:css\/[a-z0-9_-]+\.css|js\/[a-z0-9_-]+\.js|(?:app|theme)\.js|logo\.png|manifest\.json)\?v=[^"]+)"/g;
-    let m;
-    while ((m = re.exec(html)) !== null) {
-      urls.add(new URL(m[1], href).href);
-    }
-    urls.add(new URL('js/modals-lazy.js?v=clean79', href).href);
-    urls.add(new URL('js/explore-sheet.js?v=clean79', href).href);
-    urls.add(new URL('css/sheet.css?v=clean79', href).href);
-    urls.add(new URL('js/storyboard-lazy.js?v=clean82', href).href);
-    urls.add(new URL('js/storyboard-pipeline.js?v=clean82', href).href);
-    urls.add(new URL('css/storyboard.css?v=clean81', href).href);
-    urls.add(new URL('js/pitch-deck-lazy.js?v=clean81', href).href);
-    await Promise.all([...urls].map(async u => {
-      try {
-        const r = await fetch(new Request(u, { cache: 'default' }));
-        if (r && r.status === 200 && r.type === 'basic') await cache.put(u, r);
-      } catch {}
-    }));
+    await syncCoreAssets(cache, href, html);
   } catch {}
 }
 
@@ -79,7 +116,12 @@ async function handleShell(scopeHref, event) {
   const netPromise = fetch(new Request(scopeHref, { cache: 'no-cache' }))
     .then(async res => {
       if (res && res.status === 200 && res.type === 'basic') {
+        const htmlClone = res.clone();
         await cache.put(scopeHref, res.clone());
+        try {
+          const html = await htmlClone.text();
+          await syncCoreAssets(cache, scopeHref, html);
+        } catch {}
       }
       return res;
     })

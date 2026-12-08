@@ -474,6 +474,7 @@ function initBatchSelect() {
 
 function toggleBatchMode(force) {
   batchSelectMode = typeof force === 'boolean' ? force : !batchSelectMode;
+  if (batchSelectMode && typeof ensureRefineCss === 'function') ensureRefineCss();
   if (!batchSelectMode) selectedBatchIds.clear();
   const lib = $('workLibrary');
   if (lib) lib.dataset.batch = batchSelectMode ? '1' : '0';
@@ -602,4 +603,144 @@ function renderBatchBar() {
   clrBtn.onclick = () => toggleBatchMode(false);
   bar.append(arBtn, clrBtn);
   bar.hidden = false;
+}
+
+// ---------- Cached Date/ETA Formatters & Pager Controls (moved from library.js in clean86) ----------
+const _detailDateFmt = { zh: null, en: null };
+
+function detailDate(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const k = lang === 'en' ? 'en' : 'zh';
+  let fmt = _detailDateFmt[k];
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(k === 'en' ? 'en-US' : 'zh-CN', {
+      month: 'numeric',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone: 'Asia/Shanghai'
+    });
+    _detailDateFmt[k] = fmt;
+  }
+  return fmt.format(new Date(n * 1000));
+}
+
+function fmtEta(sec) {
+  if (sec >= 60) return L('约 ' + Math.round(sec / 60) + ' 分钟', '~' + Math.round(sec / 60) + 'm');
+  return L('约 ' + Math.max(1, Math.round(sec)) + ' 秒', '~' + Math.max(1, Math.round(sec)) + 's');
+}
+
+function buildPageItems(page, totalPages) {
+  if (totalPages <= 7) return Array.from({ length: totalPages }, (_, i) => i + 1);
+  if (page <= 4) return [1, 2, 3, 4, 5, '…', totalPages];
+  if (page >= totalPages - 3) return [1, '…', totalPages - 4, totalPages - 3, totalPages - 2, totalPages - 1, totalPages];
+  return [1, '…', page - 1, page, page + 1, '…', totalPages];
+}
+
+function goToPage(nextPage) {
+  pages[workKind] = Math.max(1, Number(nextPage) || 1);
+  if (typeof onLibraryViewChanged === 'function') onLibraryViewChanged();
+  else renderJobs();
+  const anchor = $('workLibrary');
+  if (anchor && anchor.getBoundingClientRect().top < 0) anchor.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+let lastPagerSig = '';
+function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
+  const lib = $('workLibrary');
+  const pager = $('jobPager');
+  const topPager = $('topPager');
+  const info = $('pagerInfo');
+  const controls = $('pagerControls');
+  const mobile = isMobileViewport();
+  const sig = `${lang}|${workKind}|${mobile ? 1 : 0}|${totalItems}|${page}|${totalPages}|${startIdx}|${shownCount}`;
+  if (sig === lastPagerSig) return;
+  lastPagerSig = sig;
+
+  if (!totalItems) {
+    lib.dataset.paged = '0';
+    pager.hidden = true;
+    topPager.hidden = true;
+    topPager.replaceChildren();
+    controls.replaceChildren();
+    return;
+  }
+
+  lib.dataset.paged = '1';
+  pager.hidden = false;
+  topPager.hidden = totalPages <= 1;
+  topPager.replaceChildren();
+  if (totalPages > 1) {
+    const tPrev = tx('button', '‹', 'topPageBtn');
+    tPrev.type = 'button';
+    tPrev.disabled = page <= 1;
+    tPrev.setAttribute('aria-label', L('上一页', 'Previous page'));
+    tPrev.onclick = () => goToPage(page - 1);
+    const tText = tx('span', L(`${page} / ${totalPages} 页`, `${page} / ${totalPages}`));
+    const tNext = tx('button', '›', 'topPageBtn');
+    tNext.type = 'button';
+    tNext.disabled = page >= totalPages;
+    tNext.setAttribute('aria-label', L('下一页', 'Next page'));
+    tNext.onclick = () => goToPage(page + 1);
+    if (page < totalPages && typeof bindPagePrefetch === 'function') bindPagePrefetch(tNext, page + 1);
+    topPager.append(tPrev, tText, tNext);
+  }
+
+  const isImg = workKind === 'image';
+  const unit = isImg ? L('张图片', totalItems === 1 ? 'image' : 'images') : L('个视频', totalItems === 1 ? 'video' : 'videos');
+  const shortUnit = isImg ? '张' : '个';
+  if (mobile) {
+    info.textContent = L(`第 ${page}/${totalPages} 页 · 共 ${totalItems} ${shortUnit}`, `Page ${page}/${totalPages} · ${totalItems} total`);
+  } else if (totalPages > 1) {
+    info.textContent = L(
+      `第 ${page} / ${totalPages} 页 · 显示 ${startIdx + 1}–${startIdx + shownCount}（共 ${totalItems} ${unit}）`,
+      `Page ${page} / ${totalPages} · Showing ${startIdx + 1}–${startIdx + shownCount} of ${totalItems} ${unit}`
+    );
+  } else {
+    info.textContent = L(`共 ${totalItems} ${unit} · 第 1 / 1 页`, `${totalItems} ${unit} · Page 1 / 1`);
+  }
+
+  controls.replaceChildren();
+  const prev = tx('button', '‹', 'pageBtn');
+  prev.type = 'button';
+  prev.disabled = page <= 1;
+  prev.setAttribute('aria-label', L('上一页', 'Previous page'));
+  prev.title = L('上一页', 'Previous page');
+  prev.onclick = () => goToPage(page - 1);
+  controls.append(prev);
+
+  for (const item of buildPageItems(page, totalPages)) {
+    if (item === '…') {
+      const dots = tx('span', '…', 'pageDots');
+      dots.setAttribute('aria-hidden', 'true');
+      controls.append(dots);
+    } else {
+      const b = tx('button', String(item), 'pageBtn pageNum' + (item === page ? ' isCurrent' : ''));
+      b.type = 'button';
+      b.setAttribute('aria-label', L(`第 ${item} 页`, `Page ${item}`));
+      if (item === page) b.setAttribute('aria-current', 'page');
+      else {
+        b.onclick = () => goToPage(item);
+        if (typeof bindPagePrefetch === 'function') bindPagePrefetch(b, item);
+      }
+      controls.append(b);
+    }
+  }
+
+  const next = tx('button', '›', 'pageBtn');
+  next.type = 'button';
+  next.disabled = page >= totalPages;
+  next.setAttribute('aria-label', L('下一页', 'Next page'));
+  next.title = L('下一页', 'Next page');
+  next.onclick = () => goToPage(page + 1);
+  if (page < totalPages && typeof bindPagePrefetch === 'function') bindPagePrefetch(next, page + 1);
+  controls.append(next);
+}
+
+function emptyLibraryText(isImage, curFilter) {
+  if (curFilter === 'active') return L('暂无进行中任务', 'No active jobs');
+  if (curFilter === 'done') return isImage ? L('暂无已完成图片', 'No completed images') : L('暂无已完成视频', 'No completed videos');
+  return isImage ? L('暂无图片', 'No images yet') : L('暂无视频', 'No videos yet');
 }

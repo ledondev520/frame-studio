@@ -542,3 +542,25 @@ html[data-theme="light"] .pageBtn.isCurrent {
   .pageBtn.pageNum:not(.isCurrent) { display: none; }
   .pageDots { display: none; }
 }
+
+/* Initial-render button & batch-guard rules (keeps css/refine.css fully lazy with zero FOUC) */
+.job { position: relative; }
+.batchModeToggle { width: 30px; height: 30px; border-radius: 999px; }
+.batchCheckBtn { display: none; }
+.refineActBtn,
+.mediaRefineBtn { gap: 4px; }
+.previewRefineBtn { display: inline-flex; align-items: center; gap: 5px; }
+.stitchEntryBtn { display: inline-flex; align-items: center; gap: 5px; padding: 6px 11px; font-size: 12.5px; }
+.csInspFootLeft { display: inline-flex; align-items: center; gap: 6px; }
+.floatToastUndo {
+  margin-left: 10px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  pointer-events: auto;
+}

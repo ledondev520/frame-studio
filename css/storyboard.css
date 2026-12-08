@@ -181,6 +181,8 @@ html[data-theme="dark"] .sbLintBar.isWarn { color: #fbbf24; }
   background: var(--panel);
   border: 1px solid var(--line);
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 220px;
 }
 .sbShotCard.isStale { border-color: rgba(245, 158, 11, 0.55); }
 .sbShotTop {
@@ -284,8 +286,24 @@ html[data-theme="dark"] .sbLintBar.isWarn { color: #fbbf24; }
   font: 600 10.5px var(--mono);
   padding: 2px 6px;
   border-radius: 5px;
-  background: rgba(16, 20, 16, 0.72);
+  background: rgba(16, 20, 16, 0.78);
   color: #f4f5ef;
+}
+.sbPlayBadge {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: rgba(16, 20, 16, 0.86);
+  color: #f4f5ef;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  pointer-events: none;
+}
+.sbPlaySec {
+  font: 600 11px var(--mono);
+  font-variant-numeric: tabular-nums;
 }
 .sbSlotEmpty {
   display: inline-flex;

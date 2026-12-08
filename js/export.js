@@ -102,10 +102,13 @@ async function saveMediaToPhotos(j, btn, notify) {
 }
 
 function paintExportPitchBtns(starredN, busy = false) {
+  const sig = `${starredN}|${busy ? 1 : 0}|${lang}`;
   const tip = busy
     ? L('打包中…', 'Packing…')
     : (starredN ? L(`导出提案 (${starredN})`, `Export Deck (${starredN})`) : L('导出提案', 'Export Deck'));
   for (const b of [$('exportPitchBtn'), $('exportPitchBtn2')].filter(Boolean)) {
+    if (b.dataset.btnSig === sig) continue;
+    b.dataset.btnSig = sig;
     b.disabled = busy;
     if (busy) b.dataset.busy = '1';
     else delete b.dataset.busy;
@@ -126,7 +129,7 @@ function loadPitchDeckLazy() {
   if (_pitchDeckLazyPromise) return _pitchDeckLazyPromise;
   _pitchDeckLazyPromise = new Promise((resolve, reject) => {
     const s = document.createElement('script');
-    s.src = 'js/pitch-deck-lazy.js?v=clean79';
+    s.src = 'js/pitch-deck-lazy.js?v=clean86';
     s.async = true;
     s.onload = () => resolve();
     s.onerror = () => { _pitchDeckLazyPromise = null; reject(new Error('Failed to load pitch deck chunk')); };

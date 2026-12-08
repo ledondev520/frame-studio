@@ -87,6 +87,18 @@ function _pdDownload(filename, text) {
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
 }
 
+async function _pdPool(items, limit, worker) {
+  if (!items.length) return;
+  let i = 0;
+  const n = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(Array.from({ length: n }, async () => {
+    while (i < items.length) {
+      const cur = items[i++];
+      await worker(cur);
+    }
+  }));
+}
+
 async function _exportDirectorPitchDeckImpl() {
   const topic = currentTopic();
   if (!topic.directions.length) {
@@ -111,6 +123,49 @@ async function _exportDirectorPitchDeckImpl() {
     const chosen = starred.length ? starred : topic.directions;
     const dirMap = new Map(topic.directions.map(d => [d.id, d]));
 
+    // Pre-collect unique image pack jobs and fetch/encode in a bounded 5-worker pool
+    const packJobs = new Map();
+    const enqueuePack = (key, url, jobId, wantSwatch) => {
+      if (!key || !url) return;
+      const prev = packJobs.get(key);
+      if (prev) {
+        if (wantSwatch) prev.wantSwatch = true;
+        return;
+      }
+      packJobs.set(key, { key, url, jobId, wantSwatch: Boolean(wantSwatch) });
+    };
+    let swatchClaimed = false;
+    for (const d of chosen) {
+      for (const ref of d.imageJobs || []) {
+        const j = findJobById(ref.id);
+        if (!j || j.state !== 'done' || !j.media_ready) continue;
+        enqueuePack('img:' + j.id, thumbUrl(j, 'lg'), j.id, !swatchClaimed);
+        swatchClaimed = true;
+      }
+      for (const ref of d.videoJobs || []) {
+        const j = findJobById(ref.id);
+        if (!j || j.state !== 'done' || !j.media_ready) continue;
+        enqueuePack('vid:' + j.id, thumbUrl(j, 'lg'), '', !swatchClaimed);
+        swatchClaimed = true;
+      }
+      const sb = sbMap[d.id] || null;
+      if (sb && Array.isArray(sb.shots)) {
+        for (const sh of sb.shots) {
+          const af = (sh.frames || []).find(f => f.role === 'first' && f.active);
+          if (!af?.job_id) continue;
+          const kj = findJobById(af.job_id);
+          if (!kj || kj.state !== 'done' || !kj.media_ready) continue;
+          enqueuePack('img:' + kj.id, thumbUrl(kj, 'lg'), kj.id, !swatchClaimed);
+          swatchClaimed = true;
+        }
+      }
+    }
+    const packResults = new Map();
+    await _pdPool([...packJobs.values()], 5, async task => {
+      const res = await _pdFetchImagePack(task.url, task.jobId, task.wantSwatch);
+      packResults.set(task.key, res);
+    });
+
     let heroCoverUrl = '';
     let autoSwatches = [];
     const animSlides = [];
@@ -125,7 +180,7 @@ async function _exportDirectorPitchDeckImpl() {
         const j = findJobById(ref.id);
         if (!j || j.state !== 'done' || !j.media_ready) continue;
         const abs = new URL(mediaUrl(j), location.href).href;
-        const pack = await _pdFetchImagePack(thumbUrl(j, 'lg'), j.id, !autoSwatches.length);
+        const pack = packResults.get('img:' + j.id) || { dataUrl: '', swatches: [], w: 0, h: 0 };
         const src = pack.dataUrl || abs;
         if (!heroCoverUrl) heroCoverUrl = src;
         if (!autoSwatches.length && pack.swatches.length) autoSwatches = pack.swatches;
@@ -139,7 +194,7 @@ async function _exportDirectorPitchDeckImpl() {
         if (!j || j.state !== 'done' || !j.media_ready) continue;
         const abs = new URL(mediaUrl(j), location.href).href;
         const dlHref = abs + (abs.includes('?') ? '&' : '?') + 'download=1';
-        const posterPack = await _pdFetchImagePack(thumbUrl(j, 'lg'), '', !autoSwatches.length);
+        const posterPack = packResults.get('vid:' + j.id) || { dataUrl: '', swatches: [] };
         const posterSrc = posterPack.dataUrl || '';
         if (!heroCoverUrl && posterSrc) heroCoverUrl = posterSrc;
         if (!autoSwatches.length && posterPack.swatches.length) autoSwatches = posterPack.swatches;
@@ -152,7 +207,6 @@ async function _exportDirectorPitchDeckImpl() {
         );
       }
 
-      // Build AV Two-Column Storyboard table if this direction has a structured storyboard
       let sbHtml = '';
       if (sb && Array.isArray(sb.shots) && sb.shots.length) {
         let tcCursor = 0;
@@ -166,7 +220,7 @@ async function _exportDirectorPitchDeckImpl() {
           if (af?.job_id) {
             const kj = findJobById(af.job_id);
             if (kj && kj.state === 'done' && kj.media_ready) {
-              const p = await _pdFetchImagePack(thumbUrl(kj, 'lg'), kj.id, !autoSwatches.length);
+              const p = packResults.get('img:' + kj.id) || { dataUrl: '', swatches: [] };
               kfSrc = p.dataUrl || new URL(mediaUrl(kj), location.href).href;
               if (!heroCoverUrl) heroCoverUrl = kfSrc;
               if (!autoSwatches.length && p.swatches.length) autoSwatches = p.swatches;
