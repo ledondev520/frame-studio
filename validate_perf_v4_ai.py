@@ -373,7 +373,7 @@ def test_videoapi_8way_and_imgapi_fast():
     import inspect
     sig = inspect.signature(imgapi.render)
     assert sig.parameters['providers'].default == ('openai', 'vertex', 'gemini'), sig
-    assert image_director.MODEL == 'gemini-3.8-flash'
+    assert image_director.MODEL == 'gemini-4-hydrogen'
     assert director.INSPIRE_THINKING == 'HIGH'
     assert flow_pacing.DEFAULT_MAX_PER_HOUR == 8 and flow_pacing.DEFAULT_MIN_GAP_SEC == 180
 

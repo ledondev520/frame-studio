@@ -2,7 +2,6 @@
 from collections import OrderedDict
 import hashlib
 import json
-import os
 import threading
 import time
 import urllib.error
@@ -12,8 +11,7 @@ import media
 import stream_opt
 import usage_ledger
 
-MODEL = os.environ.get('H3_IMAGE_DIRECTOR_MODEL', 'gemini-3.8-flash').strip() or 'gemini-3.8-flash'
-THINKING_LEVEL = os.environ.get('H3_IMAGE_DIRECTOR_THINKING', 'LOW').strip().upper() or 'LOW'
+MODEL = 'gemini-4-hydrogen'
 SIZES = {'square': (2048, 2048), 'landscape': (2048, 1536), 'portrait': (1536, 2048)}
 
 _CACHE_LOCK = threading.Lock()
@@ -134,7 +132,7 @@ def plan(d, keys, fail, emit=None):
     gen_cfg = {
         'responseMimeType': 'application/json',
         'responseSchema': {'type': 'ARRAY', 'items': {'type': 'STRING'}, 'minItems': 2, 'maxItems': max_items},
-        'thinkingConfig': {'thinkingLevel': THINKING_LEVEL},
+        'thinkingConfig': {'thinkingLevel': 'MEDIUM'},
         'maxOutputTokens': 16384,
     }
     if d.get('avoid'):
@@ -143,7 +141,7 @@ def plan(d, keys, fail, emit=None):
     body = {
         'systemInstruction': {'parts': [{'text':
             'You are an art director writing one precise prompt for a text-to-image model (Nano Banana). '
-            'Return one JSON array with three strings: first a vivid, concise readable Chinese description (80-180 chars), second a thorough, coherent English visual prompt (140-260 words, at least 200 characters), and third a short 2-3 word lowercase English hyphenated filename slug (max 24 chars, a-z and hyphens only, e.g. tea-house). ' + auto_hint +
+            'Return one JSON array with three strings: first a rich, detailed readable Chinese description without character count limits, second a thorough, richly elaborated coherent English visual prompt without word count limits, and third a short 2-3 word lowercase English hyphenated filename slug (max 24 chars, a-z and hyphens only, e.g. tea-house). ' + auto_hint +
             'Preserve the user’s subject, count, relationships, style, setting and constraints. Elaborate subject appearance and action, '
             'spatial arrangement, foreground/background, composition, viewpoint, lighting, color palette, material texture and atmosphere. '
             'Describe one still image, not a video or shot sequence. Use concrete visible details rather than quality-tag lists. '
@@ -176,13 +174,13 @@ def plan(d, keys, fail, emit=None):
             if prefer_gemini:
                 try:
                     director._reset_chunk_cb(chunk_cb)
-                    raw = director._call_gemini_text(body, model_name=MODEL, thinking_level=THINKING_LEVEL, on_chunk=chunk_cb) or ''
+                    raw = director._call_gemini_text(body, model_name=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb) or ''
                 except (urllib.error.HTTPError, director.StreamTransientError, TimeoutError, urllib.error.URLError):
                     raw = ''
             if not raw and director._vertex_cooled(MODEL):
                 try:
                     director._reset_chunk_cb(chunk_cb)
-                    raw = director._call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level=THINKING_LEVEL, on_chunk=chunk_cb) or ''
+                    raw = director._call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb) or ''
                 except Exception:
                     raw = ''
             if not raw:
@@ -216,7 +214,7 @@ def plan(d, keys, fail, emit=None):
                 director._cool_vertex(MODEL, 60)
                 try:
                     director._reset_chunk_cb(chunk_cb)
-                    fb = director._call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level=THINKING_LEVEL, on_chunk=chunk_cb)
+                    fb = director._call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb)
                     if fb:
                         values = stream_opt.json_loads(fb)
                         if isinstance(values, list) and 2 <= len(values) <= max_items:
@@ -231,7 +229,7 @@ def plan(d, keys, fail, emit=None):
             if e.code in (429, 500, 502, 503, 504):
                 try:
                     director._reset_chunk_cb(chunk_cb)
-                    fb = director._call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level=THINKING_LEVEL, on_chunk=chunk_cb)
+                    fb = director._call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb)
                     if fb:
                         values = stream_opt.json_loads(fb)
                         if isinstance(values, list) and 2 <= len(values) <= max_items:
@@ -246,7 +244,7 @@ def plan(d, keys, fail, emit=None):
             if e.code in (429, 500, 502, 503, 504):
                 try:
                     director._reset_chunk_cb(chunk_cb)
-                    fb = director._call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level=THINKING_LEVEL, on_chunk=chunk_cb)
+                    fb = director._call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb)
                     if fb:
                         values = stream_opt.json_loads(fb)
                         if isinstance(values, list) and 2 <= len(values) <= max_items:

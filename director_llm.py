@@ -13,7 +13,7 @@ import http_pool
 import media
 import stream_opt
 
-DEFAULT_MODEL = os.environ.get('H3_DIRECTOR_MODEL', 'gemini-3.8-flash').strip() or 'gemini-3.8-flash'
+DEFAULT_MODEL = 'gemini-4-hydrogen'
 DEFAULT_INSPIRE_MODEL = 'gemini-4-neon'
 DEFAULT_INSPIRE_THINKING = 'HIGH'
 VERTEX_FALLBACKS = (

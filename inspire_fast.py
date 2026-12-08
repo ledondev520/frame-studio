@@ -8,14 +8,14 @@ import director, http_pool, imgapi, media, refs as refs_mod, stream_opt, usage_l
 FAST_MODEL = 'gemini-3.8-flash'
 EXPAND_MODEL = 'gemini-3.8-flash'
 TARGET_WINNERS = 3
-SINGLE_THINKING = os.environ.get('H3_INSPIRE_SINGLE_THINKING', 'LOW').strip().upper() or 'LOW'
+SINGLE_THINKING = os.environ.get('H3_INSPIRE_SINGLE_THINKING', 'MEDIUM').strip().upper() or 'MEDIUM'
 
 _FLASH_HEDGER = stream_opt.TTFTAdaptiveHedger(
-    window_size=128, cold_start_sec=2.2, min_delay_sec=0.6, max_delay_sec=8.0,
+    window_size=128, cold_start_sec=2.5, min_delay_sec=0.6, max_delay_sec=8.0,
     percentile=0.95, budget_ratio=0.15, bucket_cap=3.0, initial_tokens=1.0, cb_cooldown_sec=30.0,
 )
 _NEON_HEDGER = stream_opt.TTFTAdaptiveHedger(
-    window_size=128, cold_start_sec=2.8, min_delay_sec=1.0, max_delay_sec=10.0,
+    window_size=128, cold_start_sec=3.5, min_delay_sec=1.2, max_delay_sec=12.0,
     percentile=0.90, budget_ratio=0.15, bucket_cap=3.0, initial_tokens=1.0, cb_cooldown_sec=30.0,
 )
 

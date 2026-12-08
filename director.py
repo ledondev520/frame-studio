@@ -14,7 +14,6 @@ import media
 import stream_opt
 
 MODEL = director_llm.DEFAULT_MODEL
-PLAN_THINKING = os.environ.get('H3_DIRECTOR_THINKING', 'LOW').strip().upper() or 'LOW'
 INSPIRE_MODEL = director_llm.DEFAULT_INSPIRE_MODEL
 INSPIRE_THINKING = director_llm.DEFAULT_INSPIRE_THINKING
 VERTEX_FALLBACKS = director_llm.VERTEX_FALLBACKS
@@ -211,7 +210,7 @@ def _build_plan_prompts(brief, total, suggested, flow):
             '- 第 1 项为 continuous/story/dialogue/mood 四者之一。\n'
             '- 第 2 项为“hd|英文短主题名”或“fast|英文短主题名”（竖线后用 2–3 个简短小写英文连字符词概括核心主题作下载文件名，24字符内，如 hd|tea-pour；默认选 hd）。\n'
             '- 后续每项严格格式为：“秒数|中文分镜提示词”（竖线前为整数 10 或 15，总和严格等于总秒数，无需输出英文段落或 ||| 分隔符）。\n'
-            '每段中文分镜控制在 140–260 字，精炼具象且信息饱满：写清景别与运镜轨迹、人物/主体外观动作演进、前中后景构图、光影色温与材质细节、真实环境声景与克制配乐（含原语言台词引号，不加字幕标签、不写 <Picture 1> 等占位符），避免冗长重复导致截断。'
+            '分镜脚本不要限制字数，请尽可能丰富、详尽地展开和不断增补细节：充分描写景别与运镜轨迹、人物神态与肢体微动作演进、前中后景空间调度、光影色温与材质细节、真实环境声效层次以及自然完整的对白语气（含原语言台词引号，不加字幕标签、不写 <Picture 1> 等占位符），保持人物与时空连贯，并完整保留用户指定内容。'
             + FLOW_RULES
         )
         return instructions, '', '', ['flow-slim']
@@ -234,7 +233,7 @@ def _build_plan_prompts(brief, total, suggested, flow):
         '不要把中文台词或招牌翻成英文。不要输出字段标签、引用编号、<Picture 1> 等图片占位标签或工具指令，对齐句与编号由实际运行模式自动添加。'
         '每个片段从本地 0 秒开始，后续连续片段从上一段末帧的确切姿势、人物位置和机位继续。'
         '同一首配乐跨段保持速度、乐器与节拍；无音乐/仅环境声要求优先。'
-        '每段中英文描述保持精炼饱满、结构清晰（单段控制在合理篇幅，避免冗长重复触发截断），保留画幅、声音与人物约束。'
+        '中文分镜与英文多模态描述均不限制字数和词数，请按叙事与画面张力充分展开、持续增补丰富细节，保留画幅、声音与人物约束。'
     )
     return instructions, sep, dyn_ctx, skill_sources
 
@@ -273,7 +272,7 @@ def plan(d, keys, fail, emit=None, data=None):
     gen_cfg = {
         'responseMimeType': 'application/json',
         'responseSchema': {'type': 'ARRAY', 'items': {'type': 'STRING'}, 'minItems': 3, 'maxItems': 14},
-        'thinkingConfig': {'thinkingLevel': PLAN_THINKING},
+        'thinkingConfig': {'thinkingLevel': 'MEDIUM'},
         'maxOutputTokens': 16384,
     }
     if d.get('avoid'):
@@ -309,13 +308,13 @@ def plan(d, keys, fail, emit=None, data=None):
                 if prefer_gemini:
                     try:
                         _reset_chunk_cb(chunk_cb)
-                        raw = director_llm.call_gemini_hedged(body, model_name=MODEL, thinking_level=PLAN_THINKING, on_chunk=chunk_cb, hedger=_PLAN_HEDGER) or ''
+                        raw = director_llm.call_gemini_hedged(body, model_name=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb, hedger=_PLAN_HEDGER) or ''
                     except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
                         raw = ''
                 if not raw and _vertex_cooled(MODEL):
                     try:
                         _reset_chunk_cb(chunk_cb)
-                        fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level=PLAN_THINKING, on_chunk=chunk_cb)
+                        fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb)
                         if fb is not None:
                             raw = fb
                     except Exception:
@@ -339,7 +338,7 @@ def plan(d, keys, fail, emit=None, data=None):
                             _cool_vertex(MODEL, 60)
                             try:
                                 _reset_chunk_cb(chunk_cb)
-                                fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level=PLAN_THINKING, on_chunk=chunk_cb)
+                                fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb)
                                 if fb is not None:
                                     raw = fb
                                     break
@@ -353,7 +352,7 @@ def plan(d, keys, fail, emit=None, data=None):
                         if e.code in (401, 403, 429, 500, 502, 503, 504):
                             try:
                                 _reset_chunk_cb(chunk_cb)
-                                fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level=PLAN_THINKING, on_chunk=chunk_cb)
+                                fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb)
                                 if fb is not None:
                                     raw = fb
                                     break
@@ -367,7 +366,7 @@ def plan(d, keys, fail, emit=None, data=None):
                         if e.code in (429, 500, 502, 503, 504):
                             try:
                                 _reset_chunk_cb(chunk_cb)
-                                fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level=PLAN_THINKING, on_chunk=chunk_cb)
+                                fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb)
                                 if fb is not None:
                                     raw = fb
                                     break
