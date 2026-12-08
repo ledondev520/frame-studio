@@ -373,8 +373,30 @@ def run_planner(srv, images=False):
             try:
                 plan_in = {**dict(r), 'avoid': avoid, '_data': srv.DATA}
                 director.pop_usage()
-                result = image_director.plan(plan_in, srv.KEYS, srv.fail, progress) if images else director.plan(plan_in, srv.KEYS, srv.fail, progress)
-                u_meta = director.pop_usage() or {'provider': 'vertex', 'model': result.get('model') or 'vertex', 'key_label': 'vertex'}
+                plan_ck = None
+                cached_hit = None
+                if not images and not avoid and hasattr(srv, '_prompt_cache_key'):
+                    try:
+                        plan_ck = srv._prompt_cache_key('plan_video_job', {
+                            'brief': r['brief'] or r['prompt'], 'seconds': r['seconds'],
+                            'aspect': r['aspect'], 'audio_mode': r['audio_mode'],
+                            'renderer': r['renderer'], 'engine': r['engine'],
+                            'frame': r['frame'], 'refs': r['refs'], 'model': director.MODEL,
+                        }, srv.DATA)
+                        if plan_ck:
+                            with srv._read_db() as rc:
+                                hit = usage_ledger.cache_peek(rc, plan_ck)
+                            if hit is not None and isinstance(hit[0], dict) and isinstance(hit[0].get('shots'), list):
+                                cached_hit = hit
+                    except Exception:
+                        plan_ck = None
+                if cached_hit is not None:
+                    result = cached_hit[0]
+                    est_saved = cached_hit[1]
+                    u_meta = {'provider': 'cache', 'model': 'prompt_cache', 'key_label': 'sqlite', 'cost_usd': 0.0, 'saved_usd': est_saved}
+                else:
+                    result = image_director.plan(plan_in, srv.KEYS, srv.fail, progress) if images else director.plan(plan_in, srv.KEYS, srv.fail, progress)
+                    u_meta = director.pop_usage() or {'provider': 'vertex', 'model': result.get('model') or 'vertex', 'key_label': 'vertex'}
                 qual = 'hd' if r['precision'] == 'bf16' else (r['quality'] or result['quality'])
                 eng = (r['engine'] if 'engine' in r.keys() else None) or 'auto'
                 wait_target = {'api': 'Gemini API', 'gemini': 'Gemini API', 'openai': 'OpenAI', 'h3': 'GPU'}.get(eng, 'Flow' if r['renderer'] == 'flow' else 'GPU')
@@ -388,14 +410,21 @@ def run_planner(srv, images=False):
                         "state='queued',updated=?,message=? WHERE id=? AND state='planning'",
                         (srv.pack(result['shots']), qual, result['route'], result['model'], plan_slug, plan_aspect, plan_aspect, srv.now(), '创作描述已完成，等待 ' + wait_target, r['id']),
                     )
-                    usage_ledger.record(
+                    cost_val = usage_ledger.record(
                         c, action='plan_image' if images else 'plan_video', job_id=r['id'],
                         visitor=r['visitor'], client_ip=r['client_ip'], user_id=r['user_id'],
                         elapsed_ms=int((time.monotonic() - start) * 1000),
                         ttft_ms=int(first * 1000) if first is not None else 0, **u_meta,
                     )
+                    if plan_ck:
+                        if cached_hit is not None:
+                            usage_ledger.cache_hit(c, plan_ck)
+                        else:
+                            usage_ledger.cache_put(c, plan_ck, 'plan_video_job', result, est_saved_usd=cost_val, ttl=getattr(srv, 'PROMPT_CACHE_TTL', 1200))
                 if r['renderer'] == 'flow' or images:
                     db_runtime.notify_wake(srv.DATA, 'flow')
+                else:
+                    db_runtime.notify_wake(srv.DATA, 'autowake')
                 if not plan_slug:
                     slug_wake.set()
                 print('director model=%s first_s=%s total_s=%.3f shots=%d' % (result['model'], first, time.monotonic() - start, len(result['shots'])), flush=True)

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import threading
@@ -21,8 +22,9 @@ import stream_opt
 import usage_ledger
 
 MAX_SHOTS = 12
+STORYBOARD_THINKING = os.environ.get('H3_STORYBOARD_THINKING', 'LOW').strip().upper() or 'LOW'
 
-_SB_HEDGER = stream_opt.TTFTAdaptiveHedger(cold_start_sec=4.5, min_delay_sec=2.0, max_delay_sec=10.0, percentile=0.90)
+_SB_HEDGER = stream_opt.TTFTAdaptiveHedger(cold_start_sec=3.5, min_delay_sec=1.5, max_delay_sec=9.0, percentile=0.90)
 _ORIG_FAST_JSON = inspire_fast._call_fast_json
 
 _BIBLE_CACHE = OrderedDict()
@@ -699,14 +701,14 @@ def plan_storyboard(d, keys, data_dir, fail, on_event=None):
                     on_event({'type': 'shot', 'index': idx, 'shot': norm, 'template': tpl_key})
 
         parsed, usage = _gemini_stream_plan(
-            keys, body, model='gemini-4-neon', thinking='MEDIUM',
+            keys, body, model='gemini-4-neon', thinking=STORYBOARD_THINKING,
             on_chunk=_on_plan_chunk, on_thought=_on_plan_thought, on_reset=_on_plan_reset,
             media_bundle=media_bundle, system_text=sys_prompt, shared_text_bytes=shared_text_b,
             timeout=(65 if max_n > 6 else 55),
         )
     else:
         parsed, usage = _gemini_json_call(
-            keys, body, model='gemini-4-neon', thinking='MEDIUM', timeout=(60 if max_n > 6 else 50), hedge=True,
+            keys, body, model='gemini-4-neon', thinking=STORYBOARD_THINKING, timeout=(60 if max_n > 6 else 50), hedge=True,
             media_bundle=media_bundle, system_text=sys_prompt, shared_text_bytes=shared_text_b,
         )
     if not isinstance(parsed, dict) or not isinstance(parsed.get('shots'), list) or not parsed['shots']:

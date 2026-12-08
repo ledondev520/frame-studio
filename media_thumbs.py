@@ -353,7 +353,7 @@ def make_preview(media_mod, data, r, db=None):
         ]
         pid, tid = os.getpid(), threading.get_ident()
         pv_enc = [
-            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '31', '-maxrate', '380k', '-bufsize', '760k',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '31', '-maxrate', '380k', '-bufsize', '760k',
             '-threads', '2', '-pix_fmt', 'yuv420p', '-force_key_frames', 'expr:gte(t,n_forced*2)',
             '-c:a', 'aac', '-b:a', '48k', '-movflags', '+faststart', '-f', 'mp4', str(tmp),
         ]

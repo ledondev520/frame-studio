@@ -14,6 +14,7 @@ import media
 import stream_opt
 
 MODEL = director_llm.DEFAULT_MODEL
+PLAN_THINKING = os.environ.get('H3_DIRECTOR_THINKING', 'LOW').strip().upper() or 'LOW'
 INSPIRE_MODEL = director_llm.DEFAULT_INSPIRE_MODEL
 INSPIRE_THINKING = director_llm.DEFAULT_INSPIRE_THINKING
 VERTEX_FALLBACKS = director_llm.VERTEX_FALLBACKS
@@ -272,7 +273,7 @@ def plan(d, keys, fail, emit=None, data=None):
     gen_cfg = {
         'responseMimeType': 'application/json',
         'responseSchema': {'type': 'ARRAY', 'items': {'type': 'STRING'}, 'minItems': 3, 'maxItems': 14},
-        'thinkingConfig': {'thinkingLevel': 'MEDIUM'},
+        'thinkingConfig': {'thinkingLevel': PLAN_THINKING},
         'maxOutputTokens': 16384,
     }
     if d.get('avoid'):
@@ -308,13 +309,13 @@ def plan(d, keys, fail, emit=None, data=None):
                 if prefer_gemini:
                     try:
                         _reset_chunk_cb(chunk_cb)
-                        raw = director_llm.call_gemini_hedged(body, model_name=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb, hedger=_PLAN_HEDGER) or ''
+                        raw = director_llm.call_gemini_hedged(body, model_name=MODEL, thinking_level=PLAN_THINKING, on_chunk=chunk_cb, hedger=_PLAN_HEDGER) or ''
                     except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
                         raw = ''
                 if not raw and _vertex_cooled(MODEL):
                     try:
                         _reset_chunk_cb(chunk_cb)
-                        fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb)
+                        fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level=PLAN_THINKING, on_chunk=chunk_cb)
                         if fb is not None:
                             raw = fb
                     except Exception:
@@ -338,7 +339,7 @@ def plan(d, keys, fail, emit=None, data=None):
                             _cool_vertex(MODEL, 60)
                             try:
                                 _reset_chunk_cb(chunk_cb)
-                                fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb)
+                                fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level=PLAN_THINKING, on_chunk=chunk_cb)
                                 if fb is not None:
                                     raw = fb
                                     break
@@ -352,7 +353,7 @@ def plan(d, keys, fail, emit=None, data=None):
                         if e.code in (401, 403, 429, 500, 502, 503, 504):
                             try:
                                 _reset_chunk_cb(chunk_cb)
-                                fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb)
+                                fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level=PLAN_THINKING, on_chunk=chunk_cb)
                                 if fb is not None:
                                     raw = fb
                                     break
@@ -366,7 +367,7 @@ def plan(d, keys, fail, emit=None, data=None):
                         if e.code in (429, 500, 502, 503, 504):
                             try:
                                 _reset_chunk_cb(chunk_cb)
-                                fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level='MEDIUM', on_chunk=chunk_cb)
+                                fb = _call_vertex_fallbacks(keys, body, preferred_model=MODEL, thinking_level=PLAN_THINKING, on_chunk=chunk_cb)
                                 if fb is not None:
                                     raw = fb
                                     break
