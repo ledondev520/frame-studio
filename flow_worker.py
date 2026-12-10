@@ -33,6 +33,7 @@ VIDEO_API_RPM = max(0, int(os.environ.get('H3_VIDEO_API_RPM', '8')))
 OVERFLOW_IMAGE = os.environ.get('H3_FLOW_OVERFLOW_IMAGE', '1') != '0'
 OVERFLOW_VIDEO = os.environ.get('H3_FLOW_OVERFLOW_VIDEO', '1') != '0'
 FLOW_VIDEO_ONLY = os.environ.get('H3_FLOW_VIDEO_ONLY', '1') != '0'
+FLOW_IMAGE_VIA_API = os.environ.get('H3_FLOW_IMAGE_VIA_API', '0') != '0'
 FLOW_COOLDOWN_OVERFLOW = os.environ.get('H3_FLOW_COOLDOWN_OVERFLOW', '1') != '0'
 PACER = flow_pacing.FlowPacer()
 _cap = os.environ.get('H3_FLOW_MAX_CREDITS_PER_CLIP', '100')
@@ -362,7 +363,7 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             img_engs = [e for e, ok in (('gemini', has_v_img or has_gem), ('openai', has_oai)) if ok]
             if (FLOW_VIDEO_ONLY or (allow_overflow and OVERFLOW_IMAGE)) and has_img_api:
                 img_engs.append('auto')
-            if allow_cooldown_overflow and FLOW_COOLDOWN_OVERFLOW and has_img_api:
+            if ((FLOW_IMAGE_VIA_API and FLOW_VIDEO_ONLY) or (allow_cooldown_overflow and FLOW_COOLDOWN_OVERFLOW)) and has_img_api:
                 img_engs.append('flow')
             if img_engs:
                 parts.append(f"(precision='image-bf16' AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in img_engs)}) AND COALESCE(quality,'') NOT IN ('refine_pro','refine_upscale'))")
@@ -390,7 +391,10 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
         only = ' AND (' + ' OR '.join(parts) + ')'
     elif flow_only:
         if FLOW_VIDEO_ONLY and has_img_api:
-            only = " AND ((COALESCE(precision,'quantized')!='image-bf16' AND COALESCE(engine,'auto') IN ('auto','flow')) OR (precision='image-bf16' AND (engine='flow' OR (COALESCE(engine,'auto')='auto' AND COALESCE(quality,'') IN ('refine_pro','refine_upscale')))))"
+            if FLOW_IMAGE_VIA_API:
+                only = " AND ((COALESCE(precision,'quantized')!='image-bf16' AND COALESCE(engine,'auto') IN ('auto','flow')) OR (precision='image-bf16' AND COALESCE(quality,'') IN ('refine_pro','refine_upscale') AND COALESCE(engine,'auto') IN ('auto','flow')))"
+            else:
+                only = " AND ((COALESCE(precision,'quantized')!='image-bf16' AND COALESCE(engine,'auto') IN ('auto','flow')) OR (precision='image-bf16' AND (engine='flow' OR (COALESCE(engine,'auto')='auto' AND COALESCE(quality,'') IN ('refine_pro','refine_upscale')))))"
         else:
             only = " AND COALESCE(engine,'auto') IN ('auto','flow')"
     with server.ro_db() as rc:
@@ -412,7 +416,9 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             return None
         vid_api_name = videoapi.VERTEX_NAME if has_v_vid else videoapi.NAME
         if api_only and eng in ('auto', 'flow'):
-            img_lbl = (imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini'] if has_gem else imgapi.NAMES['openai']) if eng == 'flow' else (imgapi.NAMES['openai'] if has_oai else imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini'])
+            img_asp = RATIOS.get(((r['aspect'] if 'aspect' in r.keys() else '') or '').strip().lower(), '')
+            prefer_vertex_img = (eng == 'flow') or (bool(img_asp) and img_asp not in imgapi.OPENAI_SIZE)
+            img_lbl = (imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini'] if has_gem else imgapi.NAMES['openai']) if prefer_vertex_img else (imgapi.NAMES['openai'] if has_oai else imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini'])
             gpu_label = img_lbl if r['precision'] == 'image-bf16' else vid_api_name
         else:
             gpu_label = (imgapi.NAMES[eng] if eng in ('gemini', 'openai') else IMAGE_NAME) if r['precision'] == 'image-bf16' else (vid_api_name if eng == 'api' else VIDEO_NAME)
@@ -621,7 +627,7 @@ def main():
                     eng = job_engine(job)
                     is_img = job['precision'] == 'image-bf16'
                     force = eng in ('auto', 'flow')
-                    reason = flow_pacing.overflow_note(eng, is_img, force, cool_reason, FLOW_VIDEO_ONLY, imgapi.has_vertex_video())
+                    reason = flow_pacing.overflow_note(eng, is_img, force, cool_reason, FLOW_VIDEO_ONLY, imgapi.has_vertex_video(), flow_image_via_api=FLOW_IMAGE_VIA_API)
                     with _api_state_lock:
                         _api_active += 1
                         if not is_img:
@@ -662,7 +668,7 @@ def main():
         f'api_workers={API_WORKERS} video_api_max={VIDEO_API_MAX} video_api_rpm={VIDEO_API_RPM} '
         f'vertex_img={imgapi.has_vertex_image()} vertex_vid={imgapi.has_vertex_video()} '
         f'gemini_keys={len(imgapi.gemini_keys())} openai_keys={len(imgapi.openai_keys())} '
-        f'overflow_img={OVERFLOW_IMAGE} overflow_vid={OVERFLOW_VIDEO} flow_video_only={FLOW_VIDEO_ONLY} '
+        f'overflow_img={OVERFLOW_IMAGE} overflow_vid={OVERFLOW_VIDEO} flow_video_only={FLOW_VIDEO_ONLY} flow_img_api={FLOW_IMAGE_VIA_API} '
         f'flow_max_hr={PACER.max_per_hour} flow_gap={PACER.min_gap_sec}s waf_cool={PACER.waf_cooldown_sec}s cool_ov={FLOW_COOLDOWN_OVERFLOW}',
         flush=True,
     )

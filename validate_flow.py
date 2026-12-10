@@ -966,6 +966,22 @@ def run():
             pc_seed = flow_pacing.FlowPacer(max_per_hour=8, min_gap_sec=180, waf_cooldown_sec=2400)
             pc_seed.seed_from_db(server.ro_db, fw.PROFILE)
             assert pc_seed.slot_status(fw.PROFILE)['hourly_used'] >= 1
+            # 16:9 / 9:16 auto images must route Vertex->Gemini first (never OpenAI square fallback); FLOW_IMAGE_VIA_API routes engine='flow' images to API while keeping Flow dedicated to video & 4K refine.
+            img('auto-169', engine='auto', aspect='16:9'); img('auto-916', engine='auto', aspect='9:16'); seen_req.clear()
+            for jid_w in ('auto-169', 'auto-916'):
+                jw = fw.claim(api_only=True, allow_overflow=False); assert jw and jw['id'] == jid_w and 'Vertex AI' in (jw['gpu'] or ''), dict(jw or {})
+                fw.work(jw, force_api=True, overflow_reason='')
+                assert row(jid_w)['state'] == 'done' and 'Vertex AI' in (row(jid_w)['gpu'] or ''), dict(row(jid_w))
+            assert not any('/images/' in x[0] for x in seen_req), '16:9 and 9:16 auto images must skip OpenAI to preserve exact aspect'
+            img('fimg-via-api', engine='flow', aspect='16:9'); add('fvid-stay-flow', 'flow', [{'seconds': 5, 'prompt': 'mist river'}]); colset('fvid-stay-flow', engine='flow')
+            with patch.object(fw, 'FLOW_IMAGE_VIA_API', True):
+                assert fw.claim(flow_only=True)['id'] == 'fvid-stay-flow'
+                assert fw.claim(flow_only=True) is None, 'FLOW_IMAGE_VIA_API keeps normal engine=flow images off Flow browser slots'
+                j_fa = fw.claim(api_only=True, allow_overflow=False, allow_cooldown_overflow=False)
+                assert j_fa and j_fa['id'] == 'fimg-via-api' and 'Vertex AI' in (j_fa['gpu'] or ''), dict(j_fa or {})
+                fw.work(j_fa, force_api=True, overflow_reason=flow_pacing.overflow_note('flow', True, True, '', True, True, flow_image_via_api=True))
+                assert row('fimg-via-api')['state'] == 'done' and 'Vertex AI' in (row('fimg-via-api')['gpu'] or '') and not row('fimg-via-api')['note'], dict(row('fimg-via-api'))
+            with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='fvid-stay-flow'")
             imgapi.VERTEX_KEYS_DIR = str(root / 'no-vertex'); imgapi.VERTEX_SA_FILE = str(root / 'no-sa.json'); imgapi._vertex_tok.update(token='', exp=0.0, src='')
             os.environ.pop('GEMINI_API_KEY', None); fw.PACER.reset()
         dump = json.dumps([list(map(str, x)) for x in sqlite3.connect(root / 'studio.sqlite').execute('SELECT * FROM jobs')], ensure_ascii=False)

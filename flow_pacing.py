@@ -241,9 +241,11 @@ def parse_credits(text):
     return int(m.group(1).replace(',', '')) if m else None
 
 
-def overflow_note(eng, is_img, force, cool_reason, flow_video_only, has_vertex_video):
+def overflow_note(eng, is_img, force, cool_reason, flow_video_only, has_vertex_video, flow_image_via_api=False):
     """Build user-facing Chinese progress/note text for API overflow jobs."""
     if eng == 'flow':
+        if is_img and flow_image_via_api and flow_video_only and not cool_reason:
+            return ''
         why = cool_reason or '冷却限流中'
         if is_img:
             return f'Flow {why}，已自动转 Vertex AI / 图像 API 生成'

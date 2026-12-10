@@ -707,7 +707,8 @@ def gemini(prompt, aspect, refs, model=None, image_size=None):
 
 
 def openai_once(key, prompt, aspect, refs, key_label='primary', quality=None, _attempts=2):
-    fields = {'model': OPENAI_MODEL, 'prompt': prompt, 'size': OPENAI_SIZE.get(aspect, '1024x1024'), 'n': 1, **({'quality': quality} if quality else {})}
+    size = OPENAI_SIZE.get(aspect) or ('1536x1024' if aspect == '16:9' else '1024x1536' if aspect == '9:16' else '1024x1024')
+    fields = {'model': OPENAI_MODEL, 'prompt': prompt, 'size': size, 'n': 1, **({'quality': quality} if quality else {})}
     auth = {'Authorization': 'Bearer ' + key}
     if refs:   # image-to-image: stream multipart/form-data from disk in 64 KiB chunks with exact Content-Length
         with stream_opt.StreamingMultipartBody(fields, [('image[]', p, mime(p)) for p in refs]) as mp:

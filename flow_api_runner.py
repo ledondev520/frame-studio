@@ -341,6 +341,13 @@ def stitch(job, fp, shots, *, async_join_report=False):
         tmp.unlink(missing_ok=True)
 
 
+def _auto_image_providers(eng, aspect):
+    """Preserve exact 16:9/9:16 (and Flow Nano Banana) via Vertex->Gemini before OpenAI."""
+    if eng == 'flow' or aspect not in imgapi.OPENAI_SIZE:
+        return ('vertex', 'gemini', 'openai')
+    return ('openai', 'vertex', 'gemini')
+
+
 def process_image(job, scratch, profile=None, home=None, force_api=False, overflow_reason=''):
     fw = _fw()
     shot = json.loads(job['shots'])[0]
@@ -364,7 +371,7 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
             _note_api_ok('image')
             _record_usage(job, action='render_image', **u_meta)
     elif eng in ('gemini', 'openai') or force_api:
-        providers = (eng,) if eng in ('gemini', 'openai') else (('vertex', 'gemini', 'openai') if eng == 'flow' else ('openai', 'vertex', 'gemini'))
+        providers = (eng,) if eng in ('gemini', 'openai') else _auto_image_providers(eng, aspect)
         msg = overflow_reason or f'正在通过 {imgapi.NAMES.get(eng, imgapi.NAMES[providers[0]])} 生成图片'
         fw.beat(job, 25, msg)
         try:
@@ -410,7 +417,7 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
             fw.beat(job, 30, 'Flow 风控冷却，自动切换图像 API 生成' if waf_fb else 'Flow 不可用，改用图像 API 生成')
             try:
                 t_fb = time.monotonic()
-                fb_provs = ('vertex', 'gemini', 'openai') if eng == 'flow' else ('openai', 'vertex', 'gemini')
+                fb_provs = _auto_image_providers(eng, aspect)
                 name, trail = imgapi.render(prompt, aspect, files, out, providers=fb_provs)
                 _note_api_ok('image')
                 u = imgapi.pop_usage() or {'provider': fb_provs[0], 'model': imgapi.GEMINI_MODEL, 'image_count': 1}
