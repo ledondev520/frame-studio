@@ -120,6 +120,8 @@ def run():
         api('create', req(3, kind='image', aspect='square'), owner=False, status=503)       # signed out and no image API keys configured
         api('create', req(3, kind='image', aspect='square'), status=503)
         fw.set_auth(True); assert health()['flow'] == 'ok'
+        from validate_strict_flow import check_contract, validate_strict_upload
+        check_contract(api, health, root, fw, server)
         st = json.loads(api('state'))['flow']
         assert st == {'online': True, 'video_api': False, 'image_gemini': False, 'image_openai': False, 'credits': None, 'credits_seen': None, 'accounts': [], 'video': 'Flow Omni 1.2 Flash', 'image': 'Flow Nano Banana 2.1'}, st
         assert json.loads(api('state', owner=False))['flow'] == st
@@ -869,7 +871,7 @@ def run():
             def admin_post(path, payload):
                 rq = urllib.request.Request(base + path, data=json.dumps(payload).encode(), method='POST', headers={'Authorization': 'Bearer admin-shared-flow-token-0123456789', 'Content-Type': 'application/json'})
                 return json.loads(urllib.request.urlopen(rq, timeout=5).read())
-            # Queue archived CLI image (16:9, nano-pro, flow-only) and archived CLI 5s i2v video (16:9, flow-only)
+            validate_strict_upload(base, png, server)
             cli_img = admin_post('create', {'kind': 'image', 'engine': 'flow', 'direct': True, 'aspect': '16:9', 'model': 'nano-pro', 'archived': True, 'slug': 'flow-cli-img', 'prompt': 'cat banner', 'refs': [up_ref], 'request_id': 'cli-flow-img-00000001'})['job']
             cli_vid = admin_post('create', {'kind': 'video', 'engine': 'flow', 'aspect': '16:9', 'archived': True, 'slug': 'flow-cli-vid', 'prompt': 'cat wave', 'shots': [{'prompt': 'cat waves paw', 'seconds': 5, 'frame': up_ref}], 'request_id': 'cli-flow-vid-00000001'})['job']
             assert cli_img['state'] == 'queued' and cli_img['aspect'] == '16:9' and cli_img['engine'] == 'flow'
@@ -880,18 +882,24 @@ def run():
             # Interactive web job (archived=0) submitted AFTER CLI jobs must jump ahead in flow_only claim priority!
             web_vid = json.loads(api('create', {'kind': 'video', 'engine': 'flow', 'aspect': '16:9', 'prompt': 'web priority', 'shots': [{'prompt': 'tea pour', 'seconds': 5}], 'request_id': 'web-prio-vid-00000001'}))['job']
             c1 = fw.claim(flow_only=True); assert c1 and c1['id'] == web_vid['id'], f'web job should preempt archived CLI jobs, got {c1 and c1["id"]}'
-            fw.work(c1)
+            with patch.object(server.decision_qa, 'schedule_job') as qa:
+                fw.work(c1)
+                qa.assert_not_called()
             c2 = fw.claim(flow_only=True); assert c2 and c2['id'] in (cli_img['id'], cli_vid['id']); fw.work(c2)
             c3 = fw.claim(flow_only=True); assert c3 and c3['id'] in (cli_img['id'], cli_vid['id']) and c3['id'] != c2['id']; fw.work(c3)
             assert row(cli_img['id'])['state'] == 'done' and row(cli_vid['id'])['state'] == 'done'
             cr_img = json.loads(urllib.request.urlopen(urllib.request.Request(base + 'creation/' + cli_img['id'], headers={'Authorization': 'Bearer admin-shared-flow-token-0123456789'}), timeout=5).read())['job']
             assert cr_img['state'] == 'done' and cr_img['watch_token']
+            for created in (cli_img, cli_vid, web_vid):
+                assert created['strict_flow'] and created['actual_provider'] == 'unknown'
+                completed = json.loads(api('creation/' + created['id']))['job']
+                assert completed['actual_provider'] == completed['requested_engine'] == 'flow'
+                assert completed['strict_flow'] and len(completed['generation_usage']) == 1
             png_bytes = urllib.request.urlopen(urllib.request.Request(base + 'media/' + cli_img['id'] + '?download=1', headers={'Authorization': 'Bearer admin-shared-flow-token-0123456789'}), timeout=5).read()
             assert png_bytes.startswith(b'\x89PNG\r\n\x1a\n'), 'admin bearer can download archived CLI image directly'
             logged = calls()
             assert any(a[:2] == ['image', 'i2i'] and '--aspect' in a and a[a.index('--aspect') + 1] == '16:9' and '--model' in a and a[a.index('--model') + 1] == 'nano-pro' for a in logged), logged[-4:]
             assert any(a[:2] == ['video', 'i2v'] and '--duration' in a and a[a.index('--duration') + 1] == '5' and '--aspect' in a and a[a.index('--aspect') + 1] == '16:9' for a in logged), logged[-4:]
-            # Gentle Flow pacing, WAF cooldown, and automatic API overflow during cooldown (including engine='flow').
             import flow_pacing, flow_parallel
             clk = [10000.0]
             pc = flow_pacing.FlowPacer(max_per_hour=2, min_gap_sec=180, waf_cooldown_sec=2400, waf_cooldown_max_sec=3600, now_fn=lambda: clk[0])
@@ -929,7 +937,6 @@ def run():
             assert not did_c and not claim_hits
             ac0 = json.loads(api('state'))['flow']['accounts'][0]
             assert ac0['cooldown_reason'] == '风控冷却中' and ac0['cooling_until'] > 0, ac0
-            # End-to-end WAF refusal & cooldown API overflow for engine='flow' image (Vertex-first preserves 16:9!) and video.
             imgapi.VERTEX_KEYS_DIR = str(vdir); imgapi.VERTEX_SA_FILE = ''; imgapi._vertex_tok.update(token='', exp=0.0, src='')
             os.environ['GEMINI_API_KEY'] = GKEY; am.update(vertex='ok', gemini='ok', openai='ok', vvideo='ok', video='ok', vtok='ok')
             fw.PACER.reset(); fw.set_auth(True); mode('waf'); seen_req.clear()
@@ -937,36 +944,36 @@ def run():
             j_wi = fw.claim(flow_only=True); assert j_wi and j_wi['id'] == 'waf-flow-img'
             fw.work(j_wi)
             r_wi = row('waf-flow-img')
-            assert r_wi['state'] == 'done' and 'Vertex AI' in (r_wi['gpu'] or '') and '风控' in (r_wi['note'] or ''), dict(r_wi)
-            assert not any(x[0].endswith('/images/generations') for x in seen_req), 'engine=flow image overflow uses Vertex before OpenAI to keep 16:9'
+            assert r_wi['state'] == 'failed' and not seen_req, dict(r_wi)
             assert fw.signed_in() is True and not fw.PACER.can_claim(fw.PROFILE), 'WAF cooldown keeps login valid while pausing Flow slot'
             fw.PACER.reset(); add('waf-flow-vid', 'flow', [{'seconds': 10, 'prompt': 'lantern rain'}]); colset('waf-flow-vid', engine='flow')
             j_wv = fw.claim(flow_only=True); assert j_wv and j_wv['id'] == 'waf-flow-vid'
             fw.work(j_wv)
             r_wv = row('waf-flow-vid')
-            assert r_wv['state'] == 'done' and fw.videoapi.VERTEX_NAME in (r_wv['gpu'] or '') and not fw.PACER.can_claim(fw.PROFILE), dict(r_wv)
-            # Pre-charge Flow UI/migrated-host exit 27 (image) & exit 37 (video) fail over to API without triggering WAF cooldown or auth loss.
+            assert r_wv['state'] == 'failed' and not seen_req and not fw.PACER.can_claim(fw.PROFILE), dict(r_wv)
+            # Pre-charge UI errors also fail closed, without triggering WAF cooldown or auth loss.
             fw.PACER.reset(); mode('exit27'); img('e27-flow-img', engine='flow', aspect='16:9')
             fw.work(fw.claim(flow_only=True))
-            assert row('e27-flow-img')['state'] == 'done' and 'Vertex AI' in (row('e27-flow-img')['gpu'] or '') and fw.PACER.can_claim(fw.PROFILE) and fw.signed_in()
+            assert row('e27-flow-img')['state'] == 'failed' and not seen_req and fw.PACER.can_claim(fw.PROFILE) and fw.signed_in()
             mode('exit37'); add('e37-flow-vid', 'flow', [{'seconds': 10, 'prompt': 'harbor dusk'}]); colset('e37-flow-vid', engine='flow')
             fw.work(fw.claim(flow_only=True))
-            assert row('e37-flow-vid')['state'] == 'done' and fw.videoapi.VERTEX_NAME in (row('e37-flow-vid')['gpu'] or '') and fw.PACER.can_claim(fw.PROFILE) and fw.signed_in()
-            # Cooldown overflow claims queued engine='flow' image & video without touching gflow.
+            assert row('e37-flow-vid')['state'] == 'failed' and not seen_req and fw.PACER.can_claim(fw.PROFILE) and fw.signed_in()
+            # Both remain available only to browser workers, including under cooldown.
             img('cool-flow-img', engine='flow', aspect='16:9')
             add('cool-flow-vid', 'flow', [{'seconds': 10, 'prompt': 'bamboo mist'}]); colset('cool-flow-vid', engine='flow')
-            assert fw.claim(api_only=True, allow_overflow=True, allow_cooldown_overflow=False) is None
-            j_ci = fw.claim(api_only=True, allow_overflow=True, allow_cooldown_overflow=True)
-            assert j_ci and j_ci['id'] == 'cool-flow-img'; fw.work(j_ci, force_api=True, overflow_reason='Flow 风控冷却中，已自动转 Vertex AI / 图像 API 生成')
-            assert row('cool-flow-img')['state'] == 'done' and 'Vertex AI' in (row('cool-flow-img')['gpu'] or '')
-            j_cv = fw.claim(api_only=True, allow_overflow=True, allow_cooldown_overflow=True)
-            assert j_cv and j_cv['id'] == 'cool-flow-vid'; fw.work(j_cv, force_api=True, overflow_reason='Flow 风控冷却中，已自动转 Vertex AI 视频生成')
-            assert row('cool-flow-vid')['state'] == 'done' and fw.videoapi.VERTEX_NAME in (row('cool-flow-vid')['gpu'] or '')
+            for cooldown in (False, True):
+                assert fw.claim(api_only=True, allow_overflow=True, allow_cooldown_overflow=cooldown) is None
+            assert row('cool-flow-vid')['tries'] == row('cool-flow-img')['tries'] == 0
+            for name in ('cool-flow-vid', 'cool-flow-img'):
+                job = fw.claim(flow_only=True)
+                assert job['id'] == name
+                fw.work(job, force_api=True)
+                assert row(name)['state'] == 'failed' and not seen_req
             # seed_from_db restores recent 1h Flow calls and ignores stale WAF older than latest OK.
             pc_seed = flow_pacing.FlowPacer(max_per_hour=8, min_gap_sec=180, waf_cooldown_sec=2400)
             pc_seed.seed_from_db(server.ro_db, fw.PROFILE)
             assert pc_seed.slot_status(fw.PROFILE)['hourly_used'] >= 1
-            # 16:9 / 9:16 auto images must route Vertex->Gemini first (never OpenAI square fallback); FLOW_IMAGE_VIA_API routes engine='flow' images to API while keeping Flow dedicated to video & 4K refine.
+            # 16:9 / 9:16 auto images must route Vertex->Gemini first (never OpenAI square fallback); the legacy switch cannot override a Flow pin.
             img('auto-169', engine='auto', aspect='16:9'); img('auto-916', engine='auto', aspect='9:16'); seen_req.clear()
             for jid_w in ('auto-169', 'auto-916'):
                 jw = fw.claim(api_only=True, allow_overflow=False); assert jw and jw['id'] == jid_w and 'Vertex AI' in (jw['gpu'] or ''), dict(jw or {})
@@ -976,12 +983,10 @@ def run():
             img('fimg-via-api', engine='flow', aspect='16:9'); add('fvid-stay-flow', 'flow', [{'seconds': 5, 'prompt': 'mist river'}]); colset('fvid-stay-flow', engine='flow')
             with patch.object(fw, 'FLOW_IMAGE_VIA_API', True):
                 assert fw.claim(flow_only=True)['id'] == 'fvid-stay-flow'
-                assert fw.claim(flow_only=True) is None, 'FLOW_IMAGE_VIA_API keeps normal engine=flow images off Flow browser slots'
-                j_fa = fw.claim(api_only=True, allow_overflow=False, allow_cooldown_overflow=False)
-                assert j_fa and j_fa['id'] == 'fimg-via-api' and 'Vertex AI' in (j_fa['gpu'] or ''), dict(j_fa or {})
-                fw.work(j_fa, force_api=True, overflow_reason=flow_pacing.overflow_note('flow', True, True, '', True, True, flow_image_via_api=True))
-                assert row('fimg-via-api')['state'] == 'done' and 'Vertex AI' in (row('fimg-via-api')['gpu'] or '') and not row('fimg-via-api')['note'], dict(row('fimg-via-api'))
-            with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id='fvid-stay-flow'")
+                assert fw.claim(api_only=True, allow_cooldown_overflow=True, allow_overflow=True) is None
+                assert fw.claim(flow_only=True)['id'] == 'fimg-via-api'
+                assert not flow_pacing.overflow_note('flow', True, True, 'cooldown', True, True, flow_image_via_api=True)
+            with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id IN ('fvid-stay-flow','fimg-via-api')")
             imgapi.VERTEX_KEYS_DIR = str(root / 'no-vertex'); imgapi.VERTEX_SA_FILE = str(root / 'no-sa.json'); imgapi._vertex_tok.update(token='', exp=0.0, src='')
             os.environ.pop('GEMINI_API_KEY', None); fw.PACER.reset()
         dump = json.dumps([list(map(str, x)) for x in sqlite3.connect(root / 'studio.sqlite').execute('SELECT * FROM jobs')], ensure_ascii=False)

@@ -122,6 +122,8 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
     references = [] if frame else ref_files(shot.get('refs'))
 
     def call_api(flow_why='', parallel_note=''):
+        if eng == 'flow':
+            raise flow_cli.ClipError('指定 Flow 的视频不可转入其他通道', pre_charge=True)
         with server.ro_db() as c:
             if ix in api_shots(c, job['id'], spec):
                 raise flow_cli.ClipDeliveryError('此镜已有 Gemini API 提交记录，请核对结果后再生成')
@@ -219,8 +221,7 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
             if exc.profile is None and exc.home is None and (profile is not None or home is not None):
                 exc.profile, exc.home = profile, home
             fw._mark_auth_lost(exc)
-        allow_fb = (eng == 'auto') or (eng == 'flow' and exc.failover and fw.FLOW_COOLDOWN_OVERFLOW)
-        if (not allow_fb) or isinstance(exc, flow_cli.ClipDeliveryError) or not exc.pre_charge:
+        if eng != 'auto' or isinstance(exc, flow_cli.ClipDeliveryError) or not exc.pre_charge:
             raise
         if job['parent'] or end_frame or not videoapi.available():
             raise
@@ -267,6 +268,9 @@ def finish(job, tmp, sha, image=False, note='', by='Google Flow', name=None):
         except OSError:
             pass
         media.signal_preview_wake(server.DATA)
+    # Automatic QA would make a separate metered call. User-initiated QA stays independent.
+    if _fw().job_engine(job) == 'flow':
+        return
     try:
         server.decision_qa.schedule_job(server.db, server.ro_db, server.DATA, job['id'])
     except Exception:
@@ -343,7 +347,7 @@ def stitch(job, fp, shots, *, async_join_report=False):
 
 def _auto_image_providers(eng, aspect):
     """Preserve exact 16:9/9:16 (and Flow Nano Banana) via Vertex->Gemini before OpenAI."""
-    if eng == 'flow' or aspect not in imgapi.OPENAI_SIZE:
+    if aspect not in imgapi.OPENAI_SIZE:
         return ('vertex', 'gemini', 'openai')
     return ('openai', 'vertex', 'gemini')
 
@@ -359,6 +363,8 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
         raw_aspect = 'portrait' if re.search(r'竖屏|竖图|竖版|9:16|3:4|抖音|小红书|portrait', prompt, re.I) else ('square' if re.search(r'1:1|方图|方形|square', prompt, re.I) else 'landscape')
     aspect = fw.RATIOS.get(raw_aspect, '4:3')
     eng = fw.job_engine(job)
+    if force_api and eng == 'flow':
+        raise flow_cli.ClipError('指定 Flow 的图片不可转入其他通道', pre_charge=True)
     qual = (job['quality'] if 'quality' in job.keys() else '') or ''
     by, name, note = 'Google Flow', None, ''
     imgapi.pop_last_sha()  # clear any stale TLS digest before rendering
@@ -381,7 +387,7 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
             u = imgapi.pop_usage() or {'provider': providers[0], 'model': imgapi.OPENAI_MODEL if providers[0] == 'openai' else imgapi.GEMINI_MODEL, 'image_count': 1}
             _record_usage(job, action='render_image', elapsed_ms=int((time.monotonic() - t_img) * 1000), **u)
         except imgapi.Failed as f:
-            if (eng == 'auto' or (eng == 'flow' and force_api)) and getattr(f, 'retryable', False):
+            if eng == 'auto' and getattr(f, 'retryable', False):
                 delay = _note_api_backoff('image', f.code, f.retry_after)
                 raise flow_cli.ClipError(f'图像 API 繁忙，已自动排回队尾重试：{f}'[:340], requeue=True, pre_charge=True, auth_lost=False, retry_after=delay)
             raise flow_cli.ClipError(str(f)[:340])
@@ -405,7 +411,7 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
             raise
         except Exception as e:
             waf_fb = isinstance(e, flow_cli.ClipError) and e.failover and fw.FLOW_COOLDOWN_OVERFLOW and e.pre_charge and bool(imgapi.has_vertex_image() or imgapi.gemini_key() or imgapi.openai_keys())
-            if eng == 'flow' and not waf_fb:
+            if eng == 'flow':
                 raise
             why = str(e) if isinstance(e, flow_cli.ClipError) else f'渲染出错 {type(e).__name__}'
             if isinstance(e, flow_cli.ClipError) and e.auth_lost:

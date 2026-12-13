@@ -84,6 +84,7 @@ def setup(c):
       elapsed_ms INTEGER NOT NULL DEFAULT 0,
       ttft_ms INTEGER NOT NULL DEFAULT 0
     );
+    CREATE INDEX IF NOT EXISTS usage_job_action_idx ON usage_events(job_id, action) WHERE job_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS usage_day_idx ON usage_events(day, ts DESC);
     CREATE INDEX IF NOT EXISTS usage_ts_id_idx ON usage_events(ts DESC, id DESC);
     CREATE INDEX IF NOT EXISTS usage_actor_idx ON usage_events(user_id, client_ip, day);

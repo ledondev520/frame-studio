@@ -306,7 +306,7 @@ def run_slugger_once(srv):
     with srv.ro_db() as c:
         rows = c.execute(
             "SELECT id,brief,prompt,shots,precision,slug,state FROM jobs "
-            "WHERE (slug IS NULL OR slug='') AND state IN ('queued','running','done') "
+            "WHERE (slug IS NULL OR slug='') AND state IN ('queued','running','done') AND COALESCE(engine,'auto')!='flow' "
             "ORDER BY created DESC LIMIT 35"
         ).fetchall()
     # Prioritize active jobs over done jobs in Python so SQLite uses idx_jobs_slug_empty cleanly.

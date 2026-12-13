@@ -159,7 +159,9 @@ def test_http_and_sqlite_flow():
         r2 = 'b' * 32
         (ref_dir / f'{r1}.png').write_bytes(png_1x1)
         (ref_dir / f'{r2}.png').write_bytes(png_1x1)
-        # Mark flow online so /api/create with refs/frames routes to flow cleanly
+        # Simulate the authenticated renderer and its independent Flow-only capability.
+        heartbeat = server.DATA / '.flow-heartbeat.json'
+        heartbeat.write_text(json.dumps({'seen': server.now(), 'pid': 1, 'strict_flow': True}))
         with server.db() as c:
             c.execute("INSERT OR REPLACE INTO flow_status(id,seen,auth,model,image_model,cap,message,video_api) VALUES(1,?,1,'omni','nano',50,'',1)", (server.now(),))
             c.execute("INSERT OR REPLACE INTO ref_owners(id,visitor,created) VALUES(?,NULL,?),(?,NULL,?)", (r1, server.now(), r2, server.now()))
@@ -346,6 +348,7 @@ def test_http_and_sqlite_flow():
             assert st == 400, f'engine=api with end_frame must return 400, got {st}'
 
             with server.db() as c:
+                heartbeat.unlink()
                 c.execute("UPDATE flow_status SET auth=0, video_api=0, seen=? WHERE id=1", (server.now() - 400,))
                 c.execute("UPDATE jobs SET updated=? WHERE id=?", (server.now() - 400, job['id']))
                 server.flow_fallback(c)

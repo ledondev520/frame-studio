@@ -117,7 +117,7 @@ def _write_heartbeat_file(data_dir, t):
     try:
         hb = Path(data_dir) / HEARTBEAT_FILE
         tmp = Path(data_dir) / f'{HEARTBEAT_FILE}.{os.getpid()}.{threading.get_ident()}.tmp'
-        payload = json.dumps({'seen': int(t), 'pid': os.getpid()}, separators=(',', ':')).encode('utf-8')
+        payload = json.dumps({'seen': int(t), 'pid': os.getpid(), 'strict_flow': True}, separators=(',', ':')).encode('utf-8')
         try:
             tmp.write_bytes(payload)
         except FileNotFoundError:
@@ -363,8 +363,6 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             img_engs = [e for e, ok in (('gemini', has_v_img or has_gem), ('openai', has_oai)) if ok]
             if (FLOW_VIDEO_ONLY or (allow_overflow and OVERFLOW_IMAGE)) and has_img_api:
                 img_engs.append('auto')
-            if ((FLOW_IMAGE_VIA_API and FLOW_VIDEO_ONLY) or (allow_cooldown_overflow and FLOW_COOLDOWN_OVERFLOW)) and has_img_api:
-                img_engs.append('flow')
             if img_engs:
                 parts.append(f"(precision='image-bf16' AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in img_engs)}) AND COALESCE(quality,'') NOT IN ('refine_pro','refine_upscale'))")
                 parts.append(f"(precision='image-bf16' AND COALESCE(quality,'') IN ('refine_pro','refine_upscale') AND COALESCE(engine,'auto') IN ('gemini','openai'))")
@@ -372,8 +370,6 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             vid_engs = ['api'] if has_vid_api else []
             if allow_overflow and OVERFLOW_VIDEO and has_vid_api:
                 vid_engs.append('auto')
-            if allow_cooldown_overflow and FLOW_COOLDOWN_OVERFLOW and has_vid_api:
-                vid_engs.append('flow')
             if vid_engs:
                 parts.append(f"(COALESCE(precision,'quantized')!='image-bf16' AND parent IS NULL AND COALESCE(quality,'') NOT IN ('refine_upscale','refine_pro') AND COALESCE(engine,'auto') IN ({','.join(repr(e) for e in vid_engs)}))")
         if not parts:
@@ -391,10 +387,9 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
         only = ' AND (' + ' OR '.join(parts) + ')'
     elif flow_only:
         if FLOW_VIDEO_ONLY and has_img_api:
-            if FLOW_IMAGE_VIA_API:
-                only = " AND ((COALESCE(precision,'quantized')!='image-bf16' AND COALESCE(engine,'auto') IN ('auto','flow')) OR (precision='image-bf16' AND COALESCE(quality,'') IN ('refine_pro','refine_upscale') AND COALESCE(engine,'auto') IN ('auto','flow')))"
-            else:
-                only = " AND ((COALESCE(precision,'quantized')!='image-bf16' AND COALESCE(engine,'auto') IN ('auto','flow')) OR (precision='image-bf16' AND (engine='flow' OR (COALESCE(engine,'auto')='auto' AND COALESCE(quality,'') IN ('refine_pro','refine_upscale')))))"
+            # Browser slots retain explicit Flow images even when auto images go to the API pool.
+            only = (" AND (engine='flow' OR (COALESCE(engine,'auto')='auto' AND "
+                    "(COALESCE(precision,'quantized')!='image-bf16' OR COALESCE(quality,'') IN ('refine_pro','refine_upscale'))))")
         else:
             only = " AND COALESCE(engine,'auto') IN ('auto','flow')"
     with server.ro_db() as rc:
@@ -415,9 +410,9 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
                 c.execute(TO_GPU + 'WHERE id=?', (n + '，已自动回退 H3 GPU', n + '，已自动回退 H3 GPU', t, r['id']))
             return None
         vid_api_name = videoapi.VERTEX_NAME if has_v_vid else videoapi.NAME
-        if api_only and eng in ('auto', 'flow'):
+        if api_only and eng == 'auto':
             img_asp = RATIOS.get(((r['aspect'] if 'aspect' in r.keys() else '') or '').strip().lower(), '')
-            prefer_vertex_img = (eng == 'flow') or (bool(img_asp) and img_asp not in imgapi.OPENAI_SIZE)
+            prefer_vertex_img = bool(img_asp) and img_asp not in imgapi.OPENAI_SIZE
             img_lbl = (imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini'] if has_gem else imgapi.NAMES['openai']) if prefer_vertex_img else (imgapi.NAMES['openai'] if has_oai else imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini'])
             gpu_label = img_lbl if r['precision'] == 'image-bf16' else vid_api_name
         else:
@@ -442,6 +437,8 @@ def work(job, profile=None, home=None, force_api=False, overflow_reason='', slot
     t_job = time.monotonic()
     kind = 'image' if job['precision'] == 'image-bf16' else 'video'
     try:
+        if force_api and eng == 'flow':
+            raise ClipError('指定 Flow 的任务不可转入其他通道', pre_charge=True)
         process(job, profile=profile, home=home, force_api=force_api, overflow_reason=overflow_reason, async_join_report=async_join_report)
         with _api_state_lock:
             _rate_retries.pop(job['id'], None)
@@ -457,7 +454,7 @@ def work(job, profile=None, home=None, force_api=False, overflow_reason='', slot
     except ClipError as e:
         if e.auth_lost:
             _mark_auth_lost(e, fallback_slot=slot, fallback_global=(slot is None))
-        if e.requeue and not e.auth_lost and (eng == 'auto' or (eng == 'flow' and force_api)):
+        if e.requeue and not e.auth_lost and eng == 'auto':
             with _api_state_lock:
                 n = _rate_retries.get(job['id'], 0) + 1
                 _rate_retries[job['id']] = n
@@ -626,7 +623,7 @@ def main():
                 if job:
                     eng = job_engine(job)
                     is_img = job['precision'] == 'image-bf16'
-                    force = eng in ('auto', 'flow')
+                    force = eng == 'auto'
                     reason = flow_pacing.overflow_note(eng, is_img, force, cool_reason, FLOW_VIDEO_ONLY, imgapi.has_vertex_video(), flow_image_via_api=FLOW_IMAGE_VIA_API)
                     with _api_state_lock:
                         _api_active += 1

@@ -456,7 +456,7 @@ def run_image_refine(job, qual, shot, prompt, aspect, files, out, scratch, eng, 
                 lbl = f'Flow {sc} 无损精修'
                 return lbl, lbl, f'已完成 Flow 原生 {sc} 无损超分精修', None
         except Exception as exc:
-            if exc.__class__.__name__ == 'LeaseLost':
+            if exc.__class__.__name__ == 'LeaseLost' or eng == 'flow':
                 raise
             print('flow image upscale fallback to Pro 2K:', type(exc).__name__, imgapi.scrub(exc), flush=True)
 
@@ -483,6 +483,8 @@ def run_image_refine(job, qual, shot, prompt, aspect, files, out, scratch, eng, 
             print('flow nano-pro fallback to API Pro 2K:', type(exc).__name__, imgapi.scrub(exc), flush=True)
             out.unlink(missing_ok=True)
 
+    if eng == 'flow':
+        raise RuntimeError('指定 Flow 的精修无法完成，未切换通道')
     beat_fn(job, 25, '正在通过高阶 Pro 2K 图像模型精修')
     t0 = time.monotonic()
     name, trail = imgapi.render_pro(prompt, aspect, files, out)

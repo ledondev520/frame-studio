@@ -10,7 +10,7 @@ if __name__ == '__main__':
 import bg_workers, checkpoints, db_runtime, db_schema, decision_qa, director, fleet, gcs_store
 import http_transport, image_director, media, model_cache, openai_tools, packager, preparation
 import refine, refs, sampling, shot_relay, shot_tasks, sse_hub, static_assets, storyboard, stream_opt
-import studio_query, studio_routes, usage_ledger
+import strict_flow, studio_query, studio_routes, usage_ledger
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get('STUDIO_DATA', '/var/lib/h3-studio'))
@@ -116,6 +116,8 @@ def flow_fallback(c): return bg_workers.flow_fallback(c, sys.modules[__name__])
 
 def pick_renderer(c, kind, visitor, parent, engine='auto'):
     fs = flow_state(c)
+    if engine == 'flow' and not strict_flow.available(DATA, now()):
+        fail(503, '尚未确认专用 Flow 通道，未创建任务。')
     if kind == 'image':
         if engine not in IMAGE_ENGINES: fail(400, '无效的图片生成引擎')
         if engine == 'flow':
@@ -490,7 +492,10 @@ class Handler(BaseHTTPRequestHandler):
         if p == '/api/events' and self.command in ('GET', 'HEAD'):
             return sse_hub.handle_events(self, cookie_attr, sys.modules[__name__])
         if p == '/api/health' and self.command in ('GET', 'HEAD'):
-            return self.send(200, {'ok': True, 'service': 'feimu-studio', 'flow': flow_health(), 'gcs': gcs_store.enabled(KEYS), 'packager': packager.enabled(KEYS)})
+            health = flow_health()
+            return self.send(200, {'ok': True, 'service': 'feimu-studio', 'flow': health,
+                                   'strict_flow': health == 'ok' and strict_flow.available(DATA, now()),
+                                   'gcs': gcs_store.enabled(KEYS), 'packager': packager.enabled(KEYS)})
         if p == '/api/state' and self.command == 'GET':
             return studio_query.handle_state(self, qs, cookie_attr, sys.modules[__name__])
         if p == '/api/jobs' and self.command == 'GET':
@@ -524,8 +529,11 @@ class Handler(BaseHTTPRequestHandler):
             return packager.handle_http(self, p, qs, db, DATA, KEYS, fail, _throttle, valid_origin, valid_watch, watch_token, ORIGIN, PREFIX, PUBLIC_ORIGIN, digest)
         if p == '/api/transcribe' and self.command == 'POST':
             return openai_tools.handle_transcribe_http(self, db, fail, _throttle, valid_origin, MAX_IP_UPLOADS, usage_ledger)
-        if p == '/api/upload' and self.command == 'POST':
+        if p in ('/api/upload', '/api/upload/flow') and self.command == 'POST':
             if not valid_origin(self.headers.get('Origin')) and not self.admin_bearer(): fail(403, '来源不匹配')
+            flow_upload = p == '/api/upload/flow'
+            if flow_upload and (flow_health() != 'ok' or not strict_flow.available(DATA, now())):
+                fail(503, '尚未确认专用 Flow 通道，未上传素材。')
             n_up = int(self.headers.get('Content-Length') or '0')
             extra_hdr = None
             keep_refs = None
@@ -543,7 +551,8 @@ class Handler(BaseHTTPRequestHandler):
             out = refs.save(self, DATA, fail, keep=keep_refs)
             with db() as c:
                 _bind_ref(c, out.get('id'), visitor)
-            bg_workers.prewarm_ref_async(DATA, out.get('id'))
+            if not flow_upload:  # A Flow-only reference must not be prewarmed into Gemini's file cache.
+                bg_workers.prewarm_ref_async(DATA, out.get('id'))
             return self.send(200, out, hdr=extra_hdr)
 
         if self.command == 'POST':
@@ -560,6 +569,10 @@ class Handler(BaseHTTPRequestHandler):
         if p.startswith('/api/worker/'):
             return studio_routes.handle_worker(self, p, d, sys.modules[__name__])
         if self.command == 'POST' and not valid_origin(self.headers.get('Origin')) and not self.admin_bearer(): fail(403, '来源不匹配')
+        if p in ('/api/create/flow', '/api/jobs/flow') and self.command == 'POST':
+            if d.get('engine') != 'flow' or d.get('strict_flow') is not True:
+                fail(400, '此入口仅接受明确指定的专用 Flow 请求')
+            p = p.removesuffix('/flow')  # Keep the same ACL, quota, request id and creation transaction.
         if p == '/api/director' and self.command == 'POST':
             return studio_routes.handle_director(self, d, sys.modules[__name__])
         if p in ('/api/inspire', '/api/inspire/prompts', '/api/inspire/safe-rewrite') and self.command == 'POST':
@@ -609,14 +622,18 @@ class Handler(BaseHTTPRequestHandler):
                 if not r: fail(404, '没有此任务')
                 cr_ready = media.ready(DATA, r, KEYS) if r['state'] == 'done' else False
                 cr_prev = media.preview_status(DATA, r, KEYS) if (cr_ready and r['precision'] != 'image-bf16') else None
+                evidence = strict_flow.receipt(c, r)
                 cr_sig = (r['state'], r['progress'], r['updated'], r['media_sha'], r['message'], r['note'], r['gpu'], cr_ready, cr_prev, len(r['shots'] or ''), r['qa_json'] if 'qa_json' in r.keys() else '')
+                if evidence: cr_sig += (evidence,)
                 cr_etag = 'j1-' + hashlib.sha256(pack_bytes(cr_sig)).hexdigest()[:16]
                 if req_cetag and req_cetag == cr_etag:
                     return self.send(200, {'unchanged': True, 'etag': cr_etag})
-                out = {'job': jobrow(r, c=c), 'etag': cr_etag}
+                out = {'job': {**jobrow(r, c=c), **evidence}, 'etag': cr_etag}
             return self.send(200, out)
 
         if p == '/api/refine' and self.command == 'POST':
+            if d.get('engine') == 'flow':
+                fail(400, '此精修入口不支持指定 Flow，未创建任务。')
             return studio_routes.handle_refine(self, d, cookie_attr, sys.modules[__name__])
         if p == '/api/refine/prewarm' and self.command == 'POST':
             return studio_routes.handle_refine_prewarm(self, d, sys.modules[__name__])
@@ -837,7 +854,10 @@ class Handler(BaseHTTPRequestHandler):
             silent_arch = 1 if (visitor is None and d.get('archived') is True) else 0
             state_v, route_v, shots_v, msg_v, eff_asp = 'planning', None, '[]', '已收到创意，等待编排', aspect
             eff_q, eff_am = explicit_q, raw_am
-            if kind == 'image' and (rl or d.get('direct') is True):
+            # Explicit Flow bypasses metered planning. Preserve supplied shots, frame and references.
+            if engine == 'flow' and kind == 'video' and not custom_shots:
+                custom_shots = [{'prompt': brief, 'seconds': n} for n in director.flow_split(sec)]
+            if kind == 'image' and (rl or d.get('direct') is True or engine == 'flow'):
                 eff_asp = aspect if aspect in (*image_director.SIZES, *FLOW_IMAGE_ASPECTS) else ('portrait' if re.search(r'9:16|3:4|竖屏|竖图|竖版|抖音|小红书|portrait', brief, re.I) else ('square' if re.search(r'1:1|方图|方形|square', brief, re.I) else 'landscape'))
                 msg_v = '等待 ' + ({'gemini': 'Gemini API', 'openai': 'OpenAI', 'flow': 'Flow'}.get(engine, 'OpenAI' if fs['image_openai'] else 'Gemini API' if fs['image_gemini'] else 'Flow')) + ' 生成'
                 img_mod = s(d.get('model'), 40) if engine == 'flow' else ''
@@ -856,20 +876,21 @@ class Handler(BaseHTTPRequestHandler):
             t_now = now()
             c.execute(
                 """INSERT INTO jobs(precision,visitor,client_ip,id,request,parent,brief,prompt,seconds,total_seconds,
-                   state,progress,shots,message,created,updated,audio_mode,quality,route,aspect,renderer,engine,note,frame,refs,slug,archived)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (mode, visitor, req_ip, jid, req, parent, brief, prompt, sec, total, state_v, shots_v, msg_v, t_now, t_now, eff_am, eff_q, route_v, eff_asp, rd, engine, note, frame, pack(rl) if rl else None, job_slug, silent_arch),
+                   state,progress,shots,message,created,updated,audio_mode,quality,route,aspect,renderer,engine,note,frame,refs,slug,archived,strict_flow)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (mode, visitor, req_ip, jid, req, parent, brief, prompt, sec, total, state_v, shots_v, msg_v, t_now, t_now, eff_am, eff_q, route_v, eff_asp, rd, engine, note, frame, pack(rl) if rl else None, job_slug, silent_arch, int(engine == 'flow')),
             )
             db_runtime.mark_write_hint('job_created', jid, visitor or '__owner__')
             r = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
         plan_wake.set()
         slug_wake.set()
-        return {'job': jobrow(r, c=c)}, (r['state'] == 'queued' and r['renderer'] == 'flow')
+        return {'job': {**jobrow(r, c=c), **strict_flow.receipt(c, r)}}, (r['state'] == 'queued' and r['renderer'] == 'flow')
 
     def _handle_jobs_post(self, c, d, visitor):
         mode = precision(d)
         engine = d.get('engine') or 'auto'
         if engine not in VIDEO_ENGINES: fail(400, '无效的视频生成引擎')
+        if mode != 'quantized' and engine == 'flow': fail(400, '指定 Flow 不支持此精度')
         quality = d.get('quality', 'hd' if mode == 'bf16' else 'standard')
         if mode == 'bf16' and quality != 'hd': fail(400, 'BF16 使用原始 768p 配置')
         audio_mode = d.get('audio_mode', 'original')
@@ -901,14 +922,14 @@ class Handler(BaseHTTPRequestHandler):
             t_now = now()
             c.execute(
                 """INSERT INTO jobs(id,visitor,client_ip,request,prompt,shots,seconds,state,progress,message,created,updated,
-                   parent,brief,quality,audio_mode,precision,renderer,engine,slug)
-                   VALUES(?,?,?,?,?,?,?,'queued',0,?,?,?,?,?,?,?,?,?,?,?)""",
-                (jid, visitor, req_ip, req, prompt, pack(shots), sec, '已保存，等待 ' + ('Gemini API' if engine == 'api' else 'Flow' if rd == 'flow' else 'GPU'), t_now, t_now, parent, brief, quality, audio_mode, mode, rd, engine, job_slug),
+                   parent,brief,quality,audio_mode,precision,renderer,engine,slug,strict_flow)
+                   VALUES(?,?,?,?,?,?,?,'queued',0,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (jid, visitor, req_ip, req, prompt, pack(shots), sec, '已保存，等待 ' + ('Gemini API' if engine == 'api' else 'Flow' if rd == 'flow' else 'GPU'), t_now, t_now, parent, brief, quality, audio_mode, mode, rd, engine, job_slug, int(engine == 'flow')),
             )
             db_runtime.mark_write_hint('job_created', jid, visitor or '__owner__')
             r = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
         slug_wake.set()
-        return {'job': jobrow(r, c=c)}, (r['state'] == 'queued' and r['renderer'] == 'flow')
+        return {'job': {**jobrow(r, c=c), **strict_flow.receipt(c, r)}}, (r['state'] == 'queued' and r['renderer'] == 'flow')
 
     def handle_req(self):
         try: self.dispatch()
