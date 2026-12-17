@@ -1,12 +1,14 @@
 """Gentle per-slot pacing, WAF cooldown, and cooldown-overflow helpers for Google Flow."""
 import json
 import os
+import random
 import re
 import threading
 import time
 
 DEFAULT_MAX_PER_HOUR = 8
 DEFAULT_MIN_GAP_SEC = 180
+DEFAULT_JITTER_SEC = 45
 DEFAULT_WAF_COOLDOWN_SEC = 2400
 DEFAULT_WAF_COOLDOWN_MAX_SEC = 3600
 WAF_STREAK_RESET_SEC = 7200
@@ -46,21 +48,33 @@ def is_precharge_ui_fail(code, charged, detail):
 class FlowPacer:
     """Thread-safe rolling hourly budget, minimum inter-call gap, and WAF cooldown per Flow account slot."""
 
-    def __init__(self, *, max_per_hour=None, min_gap_sec=None, waf_cooldown_sec=None,
-                 waf_cooldown_max_sec=None, now_fn=time.time):
+    def __init__(self, *, max_per_hour=None, min_gap_sec=None, jitter_sec=None,
+                 waf_cooldown_sec=None, waf_cooldown_max_sec=None, now_fn=time.time, jitter_fn=None):
         self.max_per_hour = _env_int('H3_FLOW_MAX_PER_HOUR', DEFAULT_MAX_PER_HOUR) if max_per_hour is None else max(0, int(max_per_hour))
         self.min_gap_sec = _env_int('H3_FLOW_MIN_GAP_SEC', DEFAULT_MIN_GAP_SEC) if min_gap_sec is None else max(0, int(min_gap_sec))
+        if jitter_sec is not None:
+            self.jitter_sec = max(0, int(jitter_sec))
+        elif min_gap_sec is None and now_fn is time.time:
+            self.jitter_sec = _env_int('H3_FLOW_JITTER_SEC', DEFAULT_JITTER_SEC)
+        else:
+            self.jitter_sec = 0
         self.waf_cooldown_sec = _env_int('H3_FLOW_WAF_COOLDOWN_SEC', DEFAULT_WAF_COOLDOWN_SEC) if waf_cooldown_sec is None else max(0, int(waf_cooldown_sec))
         self.waf_cooldown_max_sec = _env_int('H3_FLOW_WAF_COOLDOWN_MAX_SEC', DEFAULT_WAF_COOLDOWN_MAX_SEC) if waf_cooldown_max_sec is None else max(0, int(waf_cooldown_max_sec))
         self._now = now_fn
+        self._jitter_fn = jitter_fn or (lambda cap: random.uniform(0.0, float(cap)) if cap > 0 else 0.0)
         self._lock = threading.Lock()
         self._slots = {}
+
+    def _draw_jitter(self):
+        if self.jitter_sec <= 0:
+            return 0.0
+        return round(min(float(self.jitter_sec), max(0.0, float(self._jitter_fn(self.jitter_sec)))), 2)
 
     def _entry(self, name):
         key = str(name or 'default')
         ent = self._slots.get(key)
         if ent is None:
-            ent = {'calls': [], 'last_done': 0.0, 'waf_until': 0.0, 'waf_streak': 0, 'last_waf': 0.0}
+            ent = {'calls': [], 'last_done': 0.0, 'gap_jitter': 0.0, 'waf_until': 0.0, 'waf_streak': 0, 'last_waf': 0.0}
             self._slots[key] = ent
         return ent
 
@@ -102,6 +116,8 @@ class FlowPacer:
                 latest_ok_by_slot[lbl] = max(latest_ok_by_slot.get(lbl, 0.0), ts)
             for ent in self._slots.values():
                 self._prune(ent, now)
+                if ent['last_done'] > 0 and ent['gap_jitter'] == 0.0:
+                    ent['gap_jitter'] = self._draw_jitter()
             waf_ts = float(waf_row[0]) if (waf_row and waf_row[0]) else 0.0
             if waf_ts > 0 and self.waf_cooldown_sec > 0:
                 latest_ok = latest_ok_by_slot.get(str(default_profile), 0.0)
@@ -119,6 +135,7 @@ class FlowPacer:
             self._prune(ent, now)
             ent['calls'].append(now)
             ent['last_done'] = now
+            ent['gap_jitter'] = self._draw_jitter()
             ent['waf_streak'] = 0
 
     def note_waf(self, slot_name):
@@ -150,7 +167,8 @@ class FlowPacer:
                 hour_rem = max(0.0, (ent['calls'][0] + HOUR_WINDOW_SEC) - now)
             gap_rem = 0.0
             if self.min_gap_sec > 0 and ent['last_done'] > 0:
-                gap_rem = max(0.0, (ent['last_done'] + self.min_gap_sec) - now)
+                eff_gap = self.min_gap_sec + float(ent.get('gap_jitter') or 0.0)
+                gap_rem = max(0.0, (ent['last_done'] + eff_gap) - now)
         wait_sec, reason = 0.0, ''
         if waf_rem >= hour_rem and waf_rem >= gap_rem and waf_rem > 0:
             wait_sec, reason = waf_rem, '风控冷却中'
@@ -183,7 +201,8 @@ class FlowPacer:
                 hour_rem = max(0.0, (ent['calls'][0] + HOUR_WINDOW_SEC) - now)
             gap_rem = 0.0
             if self.min_gap_sec > 0 and ent['last_done'] > 0:
-                gap_rem = max(0.0, (ent['last_done'] + self.min_gap_sec) - now)
+                eff_gap = self.min_gap_sec + float(ent.get('gap_jitter') or 0.0)
+                gap_rem = max(0.0, (ent['last_done'] + eff_gap) - now)
         return max(waf_rem, hour_rem, gap_rem)
 
     def min_pool_cooldown(self, slots, slots_lock):

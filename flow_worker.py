@@ -666,7 +666,7 @@ def main():
         f'vertex_img={imgapi.has_vertex_image()} vertex_vid={imgapi.has_vertex_video()} '
         f'gemini_keys={len(imgapi.gemini_keys())} openai_keys={len(imgapi.openai_keys())} '
         f'overflow_img={OVERFLOW_IMAGE} overflow_vid={OVERFLOW_VIDEO} flow_video_only={FLOW_VIDEO_ONLY} flow_img_api={FLOW_IMAGE_VIA_API} '
-        f'flow_max_hr={PACER.max_per_hour} flow_gap={PACER.min_gap_sec}s waf_cool={PACER.waf_cooldown_sec}s cool_ov={FLOW_COOLDOWN_OVERFLOW}',
+        f'flow_max_hr={PACER.max_per_hour} flow_gap={PACER.min_gap_sec}s flow_jitter={PACER.jitter_sec}s waf_cool={PACER.waf_cooldown_sec}s cool_ov={FLOW_COOLDOWN_OVERFLOW}',
         flush=True,
     )
 

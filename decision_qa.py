@@ -1,4 +1,4 @@
-"""Async post-completion multimodal visual QA via Gemini Decisions API (gemini-decision-1).
+"""Async post-completion multimodal visual QA via Gemini Decisions API (gemini-decision-2).
 
 Uses ONLY the configured Gemini AI Studio keys in imgapi.rotated_gemini_keys() (never xmj
 or Vertex pool), runs asynchronously after job completion with zero blocking on rendering,
@@ -28,7 +28,7 @@ try:
 except ImportError:
     _PILImage = None
 
-MODEL = os.environ.get('H3_DECISION_QA_MODEL', 'gemini-decision-1')
+MODEL = os.environ.get('H3_DECISION_QA_MODEL', 'gemini-decision-2')
 DECISIONS_BASE = os.environ.get('H3_DECISIONS_BASE', 'https://generativelanguage.googleapis.com/v1beta')
 DEFAULT_DAILY_CAP_USD = 0.50
 TIMEOUT = 25

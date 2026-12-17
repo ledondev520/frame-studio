@@ -601,7 +601,24 @@ def test_flow_worker_heartbeat_stitch_and_credits():
             with patch.object(fw, 'PACER', pacer2):
                 w = fw._compute_slot_wake(slot)
             assert 1.1 <= w <= 1.3, w
-            print(f'PASS flow_worker: Contract B 50 beats -> 1 SQLite write, async stitch delivered in {pub_ms:.1f}ms (vs 220ms join_report), async credits tick={tick_ms:.1f}ms busy=False, dyn_wake={w:.2f}s')
+            # Randomized inter-call jitter adds bounded 0..jitter_sec padding on top of min_gap_sec
+            clk_j = [5000.0]
+            pacer_j = flow_pacing.FlowPacer(
+                max_per_hour=8, min_gap_sec=180, jitter_sec=45,
+                now_fn=lambda: clk_j[0], jitter_fn=lambda cap: 37.0,
+            )
+            pacer_j.note_call('acc-j')
+            clk_j[0] += 185.0
+            assert not pacer_j.can_claim('acc-j') and abs(pacer_j.next_ready_delay('acc-j') - 32.0) < 0.05
+            clk_j[0] += 33.0
+            assert pacer_j.can_claim('acc-j')
+            old_j_env = os.environ.pop('H3_FLOW_JITTER_SEC', None)
+            try:
+                assert flow_pacing.FlowPacer().jitter_sec == flow_pacing.DEFAULT_JITTER_SEC == 45
+            finally:
+                if old_j_env is not None:
+                    os.environ['H3_FLOW_JITTER_SEC'] = old_j_env
+            print(f'PASS flow_worker: Contract B 50 beats -> 1 SQLite write, async stitch delivered in {pub_ms:.1f}ms (vs 220ms join_report), async credits tick={tick_ms:.1f}ms busy=False, dyn_wake={w:.2f}s, jitter=ok')
         finally:
             fw.CAP = old_cap
             server.DATA, server.KEYS = old_data, old_keys

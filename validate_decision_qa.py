@@ -92,8 +92,9 @@ with tempfile.TemporaryDirectory() as td:
         )
 
     # 3. Verify cost table calculation ($0.10/1M input, $0 output)
-    est = usage_ledger.estimate_cost('gemini', 'gemini-decision-1', input_tokens=1_000_000, output_tokens=0)
+    est = usage_ledger.estimate_cost('gemini', 'gemini-decision-2', input_tokens=1_000_000, output_tokens=0)
     assert est == 0.1, f'unexpected cost {est}'
+    assert usage_ledger.estimate_cost('gemini', 'gemini-decision-1', input_tokens=1_000_000, output_tokens=0) == 0.1
 
     # 4. Run live evaluate_job against mock server
     res = decision_qa.evaluate_job(server.db, server.ro_db, server.DATA, jid)
@@ -102,7 +103,7 @@ with tempfile.TemporaryDirectory() as td:
     assert qa['verdict'] == 'PASS' and qa['score'] == 2.65 and qa['input_tokens'] == 700, qa
     assert abs(qa['cost_usd'] - 0.00007) < 1e-9, qa
     assert captured['path'] == '/v1beta/decisions', captured
-    assert captured['body']['model'] == 'gemini-decision-1', captured
+    assert captured['body']['model'] == 'gemini-decision-2', captured
 
     # 5. Verify cached second call + jobrow exposure + usage_events ledger
     res2 = decision_qa.evaluate_job(server.db, server.ro_db, server.DATA, jid)
@@ -112,7 +113,7 @@ with tempfile.TemporaryDirectory() as td:
         jr = server.jobrow(row, c=c)
         assert jr['qa']['verdict'] == 'PASS', jr['qa']
         ev = c.execute("SELECT action, model, input_tokens, output_tokens, cost_usd FROM usage_events WHERE job_id=?", (jid,)).fetchone()
-        assert ev and ev['action'] == 'qa_decision' and ev['model'] == 'gemini-decision-1' and ev['output_tokens'] == 0, dict(ev)
+        assert ev and ev['action'] == 'qa_decision' and ev['model'] == 'gemini-decision-2' and ev['output_tokens'] == 0, dict(ev)
 
     # 5b. Verify prompt preflight detects meta_layout_text_leak and logs usage
     pf = decision_qa.check_prompt_preflight(
@@ -125,7 +126,7 @@ with tempfile.TemporaryDirectory() as td:
     assert any(f['name'] == 'meta_layout_text_leak' for f in pf['preflight']['flags']), pf
     with server.ro_db() as c:
         pev = c.execute("SELECT action, model, input_tokens, output_tokens FROM usage_events WHERE action='prompt_preflight'").fetchone()
-        assert pev and pev['model'] == 'gemini-decision-1' and pev['input_tokens'] == 300, dict(pev)
+        assert pev and pev['model'] == 'gemini-decision-2' and pev['input_tokens'] == 300, dict(pev)
 
     # 6. Verify daily USD cap stops further paid calls (both QA and preflight)
     os.environ['H3_DECISION_QA_DAILY_CAP_USD'] = '0.00001'
