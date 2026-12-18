@@ -10,7 +10,7 @@ prompt) and reports it in flow_status / GET /api/health. Flow jobs are only clai
 verified session exists. The one human step is the Google sign-in:  python3 flow_worker.py login
 
 Service:      xvfb-run -a python3 flow_worker.py      (deploy/h3-flow.service)
-Quote only:   python3 flow_worker.py quote [seconds] [t2v|i2v|r2v]   (free: cap 0 refuses before anything is submitted)
+Estimate:     python3 flow_worker.py quote [seconds] [t2v|i2v|r2v] [--project SCRATCH_ID]
 """
 import json, os, re, secrets, shutil, signal, sys, threading, time
 from pathlib import Path
@@ -696,7 +696,13 @@ def main():
 if __name__ == '__main__':
     cmd = sys.argv[1:2]
     if cmd == ['quote']:
-        quote(int(sys.argv[2]) if sys.argv[2:3] else 8, sys.argv[3] if sys.argv[3:4] in (['t2v'], ['i2v'], ['r2v']) else 't2v')
+        import argparse
+        parser = argparse.ArgumentParser(description='默认只做本地估算。指定空白测试项目时读取页面报价')
+        parser.add_argument('seconds', type=int, nargs='?', default=8)
+        parser.add_argument('kind', choices=['t2v', 'i2v', 'r2v'], nargs='?', default='t2v')
+        parser.add_argument('--project', help='原工位账号下专用的空白测试项目 ID')
+        options = parser.parse_args(sys.argv[2:])
+        quote(options.seconds, options.kind, options.project)
     elif cmd == ['login']:
         login()
     else:

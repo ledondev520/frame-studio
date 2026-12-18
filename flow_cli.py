@@ -2,13 +2,16 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 import db_runtime
+import director
 import flow_pacing
+import flow_runtime
 import imgapi
 import media
 import server
@@ -64,6 +67,30 @@ def env(home=None):
     }
 
 
+def _command(binary, args, environment):
+    if args[0] not in ('image', 'video', 'inspect-quote'):
+        return [binary, *args]
+    try:
+        cli = flow_runtime.generation_cli(binary)
+    except (OSError, RuntimeError) as exc:
+        raise ClipError('Flow 页面驱动校验失败，请检查安装。未提交生成') from exc
+    # Only this child uses the slash-command editor. A capped video reads
+    # the settings label twice, including after binding the frame and prompt.
+    environment['GFLOW_CLI_AGENT_CENTRIC_COMPOSER'] = '1'
+    if args[0] == 'inspect-quote':
+        executable = shutil.which(cli)
+        if not executable:
+            raise ClipError('未找到 Flow 工位驱动')
+        return [str(Path(executable).with_name('python')), '-IB', str(Path(__file__).with_name('flow_quote.py')), *args[1:]]
+    options = args[:args.index('--')] if '--' in args else args
+    if args[0] == 'video':
+        caps = [i for i, value in enumerate(options) if value.split('=', 1)[0] == '--max-credits']
+        if (len(caps) != 1 or caps[0] + 1 >= len(options) or options[caps[0]] != '--max-credits'
+                or not re.fullmatch('[1-9][0-9]*', options[caps[0] + 1])):
+            raise ClipError('Flow 视频缺少有效积分上限。未提交生成')
+    return [cli, *args]
+
+
 def run(args, job=None, limit=None, home=None):
     """gflow in its own process group (it spawns the browser): heartbeat while waiting, kill the whole group on timeout/stop."""
     fw = _fw()
@@ -71,13 +98,14 @@ def run(args, job=None, limit=None, home=None):
         limit = fw.CLIP_TIMEOUT
     if fw._stopping.is_set():
         raise SystemExit(0)
+    environment = fw.env(home)
     p = subprocess.Popen(
-        [fw.BIN, *args],
+        _command(fw.BIN, args, environment),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=fw.env(home),
+        env=environment,
         start_new_session=True,
     )
     end, next_beat = time.monotonic() + limit, time.monotonic() + 20.0
@@ -133,7 +161,7 @@ def clip_args(sec, aspect, out, cap, frame=None, refs=(), profile=None, end_fram
 def image_args(aspect, out, refs=(), profile=None, model=None):
     """t2i from text; i2i when reference images are given (each --ref is a local path, uploaded by gflow)."""
     fw = _fw()
-    a = ['image', 'i2i' if refs else 't2i']
+    a = ['image', 'i2i' if refs else 't2i', '--provider', 'flow']
     for r in refs:
         a += ['--ref', str(r)]
     return a + [
@@ -204,7 +232,13 @@ def render(job, args, out, what, profile=None, home=None):
                 raise FlowUnavailable(f'Flow 已确认生成失败（{detail}）', profile=profile, home=home)
             raise ClipDeliveryError(f'Flow 未能生成这个镜头（{detail}），请核对生成记录')
         if code == 45:
-            raise ClipError(f"单镜报价 {e.get('quoted')} 积分，超过上限 {fw.CAP}，未扣积分：{why}", pre_charge=True)
+            if charged != 'no':
+                raise ClipDeliveryError('Flow 积分状态待核对，请先查原任务')
+            if type(e.get('quoted')) is not int:
+                raise ClipError('Flow 页面报价不可读或已变化，未提交生成')
+            raise ClipError(f"单镜报价 {e['quoted']} 积分，超过上限 {fw.CAP}，未扣积分", pre_charge=True)
+        if code == 23 and charged == 'no':
+            raise ClipError('Flow 编辑器的控件或素材状态与预期不符（退出码 23），已停止，未扣积分')
         if code in (3, 8, 12, 14) or nxt == 'reauth':
             if charged == 'no':
                 raise FlowUnavailable('Google Flow 登录已失效，服务端正在恢复，稍后自动重试', requeue=True, profile=profile, home=home)
@@ -305,24 +339,27 @@ def lock_home(target=None):
     subprocess.run(['chmod', '-R', 'go-rwx', target or fw.HOME], check=False)
 
 
-def quote(seconds=8, kind='t2v'):
-    """Free: cap 0 makes gflow refuse right after reading Flow's own quote, before anything is submitted."""
+def quote(seconds=8, kind='t2v', project=None):
+    """Local estimate by default. Only an explicit scratch project can open the settings reader."""
     fw = _fw()
-    scratch = server.DATA / 'flow-scratch'
-    scratch.mkdir(parents=True, mode=0o700, exist_ok=True)
-    png = scratch / 'quote.png'
-    if kind != 't2v':
-        subprocess.run(['ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x240', '-frames:v', '1', str(png)], check=True)
-    code, o, err = fw.run(
-        fw.clip_args(seconds, '16:9', scratch / 'quote.mp4', 0, png if kind == 'i2v' else None, [png] if kind == 'r2v' else ()) + ['--', 'quote only'],
-        limit=300,
-    )
-    e = envelope(o)
-    if code == 45:
-        print(f"quote: {e.get('quoted')} credits for {fw.MODEL} {fw.clip_len(seconds)}s; refused before submit, charged: {e.get('charged')}")
-    else:
-        print(f'UNEXPECTED exit {code}; charged={e.get("charged", "?")}: {(o or err)[-300:]}')
-        sys.exit(1)
+    if kind not in ('t2v', 'i2v', 'r2v'):
+        raise ValueError('未知的 Flow 生成模式')
+    duration = fw.clip_len(seconds)
+    spec = f'{fw.MODEL} {kind} {duration}s {fw.RESOLUTION}'
+    if project is None:
+        if fw.MODEL != 'omni-1.2-flash' or fw.RESOLUTION != '720p':
+            sys.exit('该配置没有本地估价，未提交生成')
+        print(f'本地估算 {director.flow_credits(duration)} 积分，{spec}。未访问 Flow，实际以提交前页面报价为准')
+        return
+    code, output, _ = fw.run(['inspect-quote', project, fw.PROFILE, kind, fw.MODEL,
+                              str(duration), fw.RESOLUTION, str(fw.CAP)], limit=120)
+    data = envelope(output)
+    if code or type(data.get('quote')) is not int or data['quote'] < 0 or data.get('submitted') is not False:
+        stage = data.get('stage')
+        if stage not in ('browser', 'project', 'settings', 'price', 'draft'):
+            stage = 'unknown'
+        sys.exit(f'未能核实 Flow 页面报价（{stage}），请检查工位环境和项目状态')
+    print(f"Flow 页面报价 {data['quote']} 积分，{spec}。未提交生成")
 
 
 def login():

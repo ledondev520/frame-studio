@@ -303,7 +303,7 @@ def run():
         # 6. Quote-only is free by construction; clip lengths follow the model.
         mode('ok'); buf = io.StringIO()
         with contextlib.redirect_stdout(buf): fw.quote(8)
-        assert 'quote: 80 credits' in buf.getvalue() and calls()[-1][calls()[-1].index('--max-credits') + 1] == '0', buf.getvalue()
+        assert '本地估算 24 积分' in buf.getvalue() and not calls(), buf.getvalue()
         assert [fw.clip_len(x) for x in (1, 5, 9, 15, 20)] == [3, 5, 9, 15, 15]
         fw.MODEL = 'veo-lite'; assert [fw.clip_len(x) for x in (1, 5, 10, 15)] == [4, 6, 8, 8]; fw.MODEL = 'omni-1.2-flash'
         # 7. Director: 10 s .. 2 min, split into Flow segments of 10 or 15 s, cheapest first, with continuity rules.
@@ -424,10 +424,9 @@ def run():
             expire_flow(c)
         with server.db() as c: server.flow_fallback(c); assert c.execute("SELECT renderer FROM jobs WHERE id='refbad'").fetchone()[0] == 'flow', 'stale reference jobs wait for Flow'
         fw.beat()
-        # free quotes of the reference paths (cap 0: refused before submit, nothing charged)
-        for kind_, cmd_ in (('i2v', 'i2v'), ('r2v', 'r2v')):
-            mode('ok'); fw.quote(8, kind_); g = [x for x in calls() if x[0] == 'video']
-            assert len(g) == 1 and g[0][1] == cmd_ and g[0][g[0].index('--max-credits') + 1] == '0', g
+        for kind_ in ('i2v', 'r2v'):
+            mode('ok'); fw.quote(8, kind_)
+            assert not calls(), 'estimates must not start gflow or upload reference media'
         # 10. Image fallback chain: Flow Nano Banana, then Gemini API, then OpenAI (env-gated). Same prompt, same references, silent to the
         #     user, and the job records which renderer actually made the image. A local fake API stands in for both services.
         ff('-f', 'lavfi', '-i', 'testsrc=size=96x128', '-frames:v', '1', str(root / 'out.png')); ff('-f', 'lavfi', '-i', 'testsrc=size=96x128', '-frames:v', '1', str(root / 'out.jpg'))

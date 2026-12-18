@@ -101,6 +101,10 @@ echo "[h3-deploy] Running pre-deploy validation checks..."
   python3 validate_comfy_workflow.py >/dev/null
   python3 validate_images.py >/dev/null
   python3 validate_flow.py >/dev/null
+  python3 validate_flow_ui.py >/dev/null
+  if [ -x "$BASE_DIR/flow-venv/bin/gflow" ]; then
+    python3 flow_runtime.py --base "$BASE_DIR" >/dev/null
+  fi
   python3 validate_planning.py >/dev/null
   python3 validate_model_cache.py >/dev/null
   python3 validate_gcs.py >/dev/null

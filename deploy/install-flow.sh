@@ -13,6 +13,9 @@ for tool in xvfb-run xauth ffmpeg; do command -v "$tool" >/dev/null || { echo "m
 [ -x "$VENV/bin/python" ] || python3 -m venv --without-pip "$VENV"
 "$UV" pip install --quiet --python "$VENV/bin/python" "gflow-cli==$GFLOW_VERSION"
 "$VENV/bin/gflow" --version
+# Generation has a separately pinned UI driver. Reinstalling the login CLI
+# must not replace the adapter used by an in-flight video or a later shot.
+python3 "$(dirname "$(readlink -f "$0")")/../flow_runtime.py" --base "$BASE" --install "$UV"
 # The sign-in profile is made with Playwright's bundled Chromium ('internal'), which is what generation then opens.
 # Chromium 160 (Playwright 1.66) for gflow 0.119.0; a profile written by a newer Chromium is refused (exit 11), so the Mac must run the same gflow version.
 # Playwright >=1.66 bundles a Node runtime that requires libatomic.so.1 on Linux hosts.

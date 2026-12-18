@@ -2,6 +2,7 @@
 """End-to-end validation for prompt_compiler, storyboard engine, end_frame bridge, OTIO export & HTTP API."""
 import http.client
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -21,6 +22,8 @@ import storyboard
 import storyboard_export as sb_exp
 
 # Never read live host keys or hit external Vertex/Gemini endpoints during on-host pre-deploy checks.
+for name in imgapi.SECRETS:
+    os.environ.pop(name, None)
 imgapi.VERTEX_KEYS_DIR = imgapi.VERTEX_SA_FILE = imgapi.GEMINI_ENV = imgapi.OPENAI_ENV = '/nonexistent'
 
 
@@ -465,6 +468,7 @@ def test_http_and_sqlite_flow():
             assert [t['shot_id'] for t in ordered['tasks']] == ['SHOT-002', 'SHOT-001'], ordered['tasks']
 
             # Verify NDJSON streaming response on POST /api/storyboard/plan
+            assert not imgapi.sticky_gemini_keys(), 'The streaming test must use the offline fixture'
             orig_call2 = inspire_fast._call_fast_json
             inspire_fast._call_fast_json = fake_fast_json
             try:
@@ -478,10 +482,10 @@ def test_http_and_sqlite_flow():
                 nd_raw = resp.read().decode('utf-8')
                 conn.close()
                 evs = [json.loads(ln) for ln in nd_raw.splitlines() if ln.strip()]
-                assert resp.status == 200 and 'ndjson' in (resp.getheader('Content-Type') or ''), (resp.status, nd_raw)
-                assert any(e.get('type') == 'status' for e in evs) and any(e.get('type') == 'done' and len(e['storyboard']['shots']) == 2 for e in evs), evs
+                assert resp.status == 200 and 'ndjson' in (resp.getheader('Content-Type') or ''), resp.status
+                assert any(e.get('type') == 'status' for e in evs) and any(e.get('type') == 'done' and len(e['storyboard']['shots']) == 2 for e in evs), [e.get('type') for e in evs]
                 done_sb = next(e['storyboard'] for e in evs if e.get('type') == 'done')
-                assert done_sb['include_vo'] is False and all(s['audio']['mode'] == 'separate' for s in done_sb['shots']), done_sb
+                assert done_sb['include_vo'] is False and all(s['audio']['mode'] == 'separate' for s in done_sb['shots'])
             finally:
                 inspire_fast._call_fast_json = orig_call2
 

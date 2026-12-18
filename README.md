@@ -36,10 +36,18 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **GCP `$100/月` 抵扣金** | Vertex AI 创意发散、`Nano Banana 2.1` 生图、`Omni 1.2 Flash` 视频溢出（双项目 429 自动切换） | `STUDIO_KEYS/vertex-pool.json` | 视频约 `$0.07/秒`；生图约 `$0.034–0.067/张` |
 | **Colab Pro+ / Ultra GPU** | 无头 A100/H100 跑开源 MiniMax H3 BF16 与 2K/4K 精修，`autowake/` 按需唤醒、空闲自动回收 | `colab-worker-bf16.ipynb` + `STUDIO_KEYS/colab-project` | 仅任务期消耗 Compute Units |
-| **Google Flow 积分池**（可选） | 默认承接视频，单账号 `8 次/小时`、`180s` 间隔、风控自动冷却 `40–60 分钟` 并无缝转 API | `flow_worker.py` / `H3_FLOW_*` | 会员积分，超频自动走 API |
+| **Google Flow 积分池**（可选） | 单账号默认每小时 8 次，间隔 180 秒，风控时冷却 40–60 分钟 | `flow_worker.py` / `H3_FLOW_*` | 指定 Flow 只用会员通道，自动模式可按配置转 API |
 | **OpenAI Image API**（可选） | 主备双 Key 按账单重置日自动轮换，快速概念图与语音转写 | `H3_OPENAI_API_KEY(_2)` | 按量兜底 |
 
 > 密钥与多项目池放在 `STUDIO_KEYS`（默认 `/etc/h3-studio` 或 `./data/secrets`，权限 `0600`），不入 Git。
+
+## Flow 网页驱动
+
+会员图生视频使用 Flow 编辑器。新版编辑器用 `/animate` 绑定首尾帧，文生视频和参考图视频使用 `/video`，生图使用 `/image`。旧版编辑器仍使用设置面板。视频提交前读取页面积分，绑定媒体和提示后再检查一次。读不到、前后不一致或超过单镜上限时停止。扣分状态不明时查原任务和用量，禁止重新创建。
+
+`deploy/install-flow.sh` 将登录与生成驱动分开安装。同一版本号可能包含不同的页面适配代码。已有工位可在发布前执行 `python3 flow_runtime.py --install "$(command -v uv)"` 安装指定修订，再用 `python3 flow_runtime.py` 校验。源码归档及关键模块均按 SHA-256 校验。更新基础环境不会覆盖生成驱动。
+
+`python3 flow_worker.py quote 3 i2v` 只做本地估算。加 `--project <测试项目ID>` 可在原工位用户、浏览器挂载及登录配置下读两次页面报价，固定横屏、单份。使用已有的专用空白测试项目。读取器不上传图片、不输入创作提示、不调用生成命令，操作设置时拦截网络写请求。独立终端缺少服务的浏览器挂载时应回到原工位运行，勿修改目录权限。
 
 ## 目录
 
