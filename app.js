@@ -747,10 +747,10 @@ window.addEventListener('load', () => {
     const conn = navigator.connection;
     if (conn && (conn.saveData || /^(?:slow-2g|2g)$/.test(conn.effectiveType || ''))) return;
     const urls = [
-      'css/refine.css?v=clean87',
-      'js/modals-lazy.js?v=clean87',
-      'css/sheet.css?v=clean87',
-      'js/explore-sheet.js?v=clean87'
+      'css/refine.css?v=clean88',
+      'js/modals-lazy.js?v=clean88',
+      'css/sheet.css?v=clean88',
+      'js/explore-sheet.js?v=clean88'
     ];
     urls.forEach((u, idx) => {
       setTimeout(() => {

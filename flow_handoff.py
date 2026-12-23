@@ -9,6 +9,7 @@ import sqlite3
 import time
 import urllib.request
 
+import flow_retry
 import server
 
 
@@ -81,11 +82,10 @@ def guard(fw, job, args, out, profile, home, started):
     from flow_cli import ClipDeliveryError
     key = fingerprint(args)
     with server.ro_db() as c:
-        prior = c.execute("""SELECT 1 FROM flow_handoffs WHERE input_hash=? AND profile=? AND created>?
-            AND state!='returned' AND (armed_at IS NOT NULL OR mode='recover') LIMIT 1""",
-                          (key,profile,started-86400)).fetchone()
+        # Already queued duplicates must not run just because the original was reconciled.
+        prior = flow_retry.blocked_until(c, key, profile, started, requested_at=job['created'])
     if prior:
-        raise ClipDeliveryError('同一素材已有未确认的网页任务，请核原单，未重复提交')
+        raise ClipDeliveryError(flow_retry.PENDING)
     if needs_check(profile):
         if fw.PACER.waf_remaining(profile) > 0:
             raise ClipDeliveryError('Flow 风控冷却尚未结束，未提交')
@@ -188,7 +188,7 @@ def exchange(fw, job, args, out, profile, home, started, mode, reason):
                 fw.beat(job, msg=msg)
                 next_beat = now + 15
             with server.ro_db() as c:
-                r = c.execute('SELECT state,expires,result,digest FROM flow_handoffs WHERE id=?', (ticket,)).fetchone()
+                r = c.execute('SELECT state,expires,result,digest,armed_at FROM flow_handoffs WHERE id=?', (ticket,)).fetchone()
             if r['state'] == 'returned':
                 artifact = server.DATA / 'flow-inbox' / ticket
                 with artifact.open('rb') as f:
@@ -200,6 +200,10 @@ def exchange(fw, job, args, out, profile, home, started, mode, reason):
             if r['state'] == 'checked' and mode == 'check':
                 return True
             if r['state'] == 'stopped':
+                if r['result'] == 'not-generated':
+                    raise ClipDeliveryError(flow_retry.CONFIRMED)
+                if r['result'] in ('no-match', 'uncertain') and (mode == 'recover' or r['armed_at'] is not None):
+                    raise ClipDeliveryError(flow_retry.PENDING)
                 if r['result'] in ('restricted', 'auth') and mode != 'check':
                     delay = fw.PACER.note_waf(profile)
                     hold(profile, delay)

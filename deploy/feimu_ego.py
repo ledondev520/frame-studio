@@ -151,7 +151,7 @@ def fast(claim):
         # if the browser, operator or transport dies between the two rounds.
         status, stage = 'REVIEW_ONLY','arm'
         record(stage,quote=q,confirm=second)
-        if request(dict(base,action='arm',quote=q,confirm=second))!='CLICK_ONCE':
+        if request(dict(base,action='arm',quote=q,confirm=second,project=ready['project']))!='CLICK_ONCE':
             return handoff(status,stage)
         stage = 'submit'
         record(stage)
@@ -201,14 +201,20 @@ def main():
     actions.add_parser('pending')
     actions.add_parser('claim')
     actions.add_parser('fast')
-    for name in ['arm','checked','finish','stop']:
+    for name in ['arm','checked','finish','stop','confirm-empty']:
         sub = actions.add_parser(name)
         sub.add_argument('ticket')
         if name!='stop':
             sub.add_argument('--account',required=True)
         if name=='arm':
+            sub.add_argument('--project')
             sub.add_argument('--quote',type=int,required=True)
             sub.add_argument('--confirm',type=int,required=True)
+        if name=='confirm-empty':
+            sub.add_argument('--project',required=True)
+            sub.add_argument('--evidence',choices=('failed','inputs-only'),required=True)
+            sub.add_argument('--no-output',action='store_true',required=True)
+            sub.add_argument('--no-pending',action='store_true',required=True)
         if name=='finish':
             sub.add_argument('--matched',action='store_true',required=True)
             sub.add_argument('--source',required=True)
@@ -231,6 +237,12 @@ def main():
         folder = home(req['ticket'])
         if not (folder/'task.json').is_file():
             raise ValueError('No local claim')
+        if req['action']=='confirm-empty':
+            task = json.loads((folder/'task.json').read_text())
+            if (task['ticket']!=req['ticket'] or task['account']!=req['account']
+                    or task['expires']<=time.time() or task['mode'] not in ('recover','submit')):
+                raise ValueError('Stale or mismatched original')
+            req['input_hash'] = task['input_hash']
         if source:
             if source.is_symlink() or not source.is_file() or source.resolve().parent!=folder.resolve():
                 raise ValueError('Copy the exact downloaded artwork into the claim folder first')

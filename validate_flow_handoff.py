@@ -4,8 +4,10 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +16,7 @@ import flow_bridge as bridge
 import flow_cli
 import flow_handoff as relay
 import flow_pacing
+import flow_retry
 import flow_worker as fw
 import server
 
@@ -30,7 +33,7 @@ class TestRelay(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         for p in (patch.object(server,'DATA',self.root), patch.object(server,'KEYS',self.root),
-                  patch.dict(os.environ,H3_FLOW_EGO_PROFILE=PROFILE,H3_FLOW_EGO_MIN_WAIT='30'),
+                  patch.dict(os.environ,H3_FLOW_HOME=str(self.root),H3_FLOW_EGO_PROFILE=PROFILE,H3_FLOW_EGO_MIN_WAIT='30'),
                   patch.object(fw,'PROFILE',PROFILE),patch.object(fw,'HOME',str(self.root)),
                   patch.object(fw,'PACER',flow_pacing.FlowPacer(min_gap_sec=0,waf_cooldown_sec=0)),
                   patch.object(fw,'_stopping',__import__('threading').Event())):
@@ -133,16 +136,175 @@ class TestRelay(unittest.TestCase):
         job = self.take()
         with patch.object(relay,'signal',side_effect=wake),patch.object(fw._stopping,'wait',return_value=False), \
                 patch.object(fw,'run',return_value=failure(9,'maybe','transport-timeout')) as run:
-            with self.assertRaisesRegex(flow_cli.ClipDeliveryError,'no-match'):
+            with self.assertRaisesRegex(flow_cli.ClipDeliveryError,'还未确认'):
                 fw.render(job,self.args,self.out,'test')
             run.assert_called_once()
         with server.db() as c:
             c.execute("UPDATE jobs SET state='failed'")
         self.jid = 'b'*32
         self.add()
-        with patch.object(fw,'run') as run,self.assertRaisesRegex(flow_cli.ClipDeliveryError,'同一素材'):
+        with patch.object(fw,'run') as run,self.assertRaisesRegex(flow_cli.ClipDeliveryError,'还未确认'):
             fw.render(self.take(),self.args,self.out,'test')
         run.assert_not_called()
+
+    def journal(self):
+        project = '1' * 36
+        with sqlite3.connect(self.root/'gflow.db') as db:
+            db.executescript("""
+                CREATE TABLE operations (command,status,error_type,profile_name,prompt,completed_at,
+                    flow_operation_id,flow_batch_id,flow_project_id);
+                CREATE TABLE assets (profile_name,kind,status,model,flow_media_generation_id,flow_project_id);
+            """)
+            db.execute("INSERT INTO operations VALUES ('image upload','succeeded',NULL,?,NULL,datetime('now'),NULL,NULL,?)",
+                       (PROFILE,project))
+            db.execute("""INSERT INTO operations VALUES ('image i2i','failed','transport-timeout',?,
+                'test prompt',datetime('now'),NULL,NULL,?)""",(PROFILE,project))
+            db.execute("INSERT INTO assets VALUES (?,'image','ready',NULL,NULL,?)",(PROFILE,project))
+        return project
+
+    def confirmation(self, ticket, project, evidence='inputs-only'):
+        return dict(action='confirm-empty', ticket=ticket, account=PROFILE, project=project,
+                    input_hash=relay.fingerprint(self.args), evidence=evidence, no_pending=True, no_output=True)
+
+    def test_verified_empty_allows_manual_retry_immediately(self):
+        project = self.journal()
+        def wake(ticket):
+            packet,_ = bridge.claim()
+            self.assertEqual(packet['project'], project)
+            req = self.confirmation(ticket, project)
+            for bad in (dict(no_pending=False),dict(no_output=1),dict(account='wrong'),
+                        dict(project='other-project'),dict(input_hash='wrong'),dict(evidence='no-match')):
+                with self.assertRaises(ValueError):
+                    bridge.update({**req,**bad})
+            with self.assertRaises(ValueError):
+                bridge.update(dict(action='stop',ticket=ticket,reason='not-generated'))
+            self.assertEqual(bridge.update(req),'CONFIRMED_EMPTY')
+            with self.assertRaises(ValueError):
+                bridge.update(req)
+            return True
+        with patch.object(relay,'latest_project',return_value=project), patch.object(relay,'signal',side_effect=wake), \
+                patch.object(fw._stopping,'wait',return_value=False), \
+                patch.object(fw,'run',return_value=failure(9,'maybe','transport-timeout')) as run:
+            fw.work(self.take())
+            run.assert_called_once()
+        with server.ro_db() as c:
+            job = c.execute("SELECT * FROM jobs").fetchone()
+            self.assertEqual((job['state'], job['message']), ('failed', flow_retry.CONFIRMED))
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM jobs').fetchone()[0],1)
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM usage_events').fetchone()[0],0)
+            self.assertFalse(flow_retry.image_hold(c, job['id'], server.now()))
+        self.jid = 'b'*32
+        self.add()
+        def render(*args,**kw):
+            self.out.write_bytes(b'original output')
+            return 0,'',''
+        with patch.object(fw,'run',side_effect=render) as run:
+            self.assertEqual(fw.render(self.take(), self.args, self.out, 'test'), self.out)
+            run.assert_called_once()
+
+    def test_closed_case_reconciliation_is_scoped_and_preserves_history(self):
+        project = self.journal()
+        job = self.take()
+        ticket = self.ticket(job,'recover','timeout')
+        bridge.claim()
+        bridge.update(dict(ticket=ticket,action='stop',reason='no-match'))
+        fw.release(job,'failed','no-match')
+        req = self.confirmation(ticket,project)
+        with self.assertRaises(ValueError):
+            bridge.update(req)
+        with server.db() as c:
+            c.execute("UPDATE flow_handoffs SET payload='{}',expires=0")
+            row = c.execute('SELECT * FROM flow_handoffs').fetchone()
+            self.assertTrue(flow_retry.image_hold(c,self.jid,server.now()))
+            self.assertFalse(flow_retry.image_hold(c,self.jid,row['created']+86400))
+            with self.assertRaises(ValueError):
+                flow_retry.confirm(c,row,dict(req,project='wrong-project'),server.now(),retrospective=True)
+            self.assertEqual(flow_retry.confirm(c,row,req,server.now(),retrospective=True),'CONFIRMED_EMPTY')
+            self.assertFalse(flow_retry.image_hold(c,self.jid,server.now()))
+            self.assertTrue(flow_retry.blocked_until(c,row['input_hash'],PROFILE,server.now(),
+                                                     requested_at=row['created']-1))
+            self.assertEqual(c.execute('SELECT result FROM flow_handoffs').fetchone()[0],'no-match')
+        self.jid = 'b'*32
+        self.add()
+        self.ticket(self.take(),'recover','timeout')
+        with server.ro_db() as c:
+            self.assertTrue(flow_retry.image_hold(c,job['id'],server.now()))
+            self.assertFalse(flow_retry.blocked_until(c,row['input_hash'],'other',server.now()))
+
+    def test_no_unlock_with_conflicting_evidence(self):
+        project = self.journal()
+        with patch.object(relay,'latest_project',return_value=project):
+            ticket = self.ticket(self.take(),'recover','timeout')
+        bridge.claim()
+        with sqlite3.connect(self.root/'gflow.db') as db:
+            db.execute("UPDATE operations SET flow_operation_id='pending' WHERE command='image i2i'")
+        with self.assertRaises(ValueError):
+            bridge.update(self.confirmation(ticket,project))
+        with sqlite3.connect(self.root/'gflow.db') as db:
+            db.execute("UPDATE operations SET flow_operation_id=NULL")
+            db.execute("UPDATE assets SET flow_media_generation_id='media'")
+        with self.assertRaises(ValueError):
+            bridge.update(self.confirmation(ticket,project))
+        with server.db() as c:
+            c.execute("UPDATE jobs SET media_sha='delivered'")
+        with self.assertRaises(ValueError):
+            bridge.update(self.confirmation(ticket,project,'failed'))
+        with server.ro_db() as c:
+            self.assertTrue(flow_retry.image_hold(c,self.jid,server.now()))
+
+    def test_armed_requires_explicit_failure_and_cannot_click_again(self):
+        job = self.take()
+        ticket = self.ticket(job)
+        bridge.claim()
+        req = self.confirmation(ticket,'project-123')
+        arm = dict(ticket=ticket,action='arm',account=PROFILE,quote=0,confirm=0,project=req['project'])
+        self.assertEqual(bridge.update(arm),'CLICK_ONCE')
+        with self.assertRaises(ValueError):
+            bridge.update(req)
+        with self.assertRaises(ValueError):
+            bridge.update(dict(req,project='mismatch',evidence='failed'))
+        self.assertEqual(bridge.update(dict(req,evidence='failed')),'CONFIRMED_EMPTY')
+        with self.assertRaises(ValueError):
+            bridge.update(arm)
+        with server.ro_db() as c:
+            self.assertFalse(flow_retry.image_hold(c,self.jid,server.now()))
+
+    def test_confirmed_provider_failure_does_not_create_handoff_or_resubmit(self):
+        response = json.dumps(dict(error=dict(generation_status='MEDIA_GENERATION_STATUS_FAILED',
+                                              charged='no', next_action='retry')))
+        with patch.object(fw,'run',return_value=(9,response,'')) as run, patch.object(relay,'signal') as wake:
+            fw.work(self.take())
+            run.assert_called_once()
+            wake.assert_not_called()
+        with server.ro_db() as c:
+            self.assertEqual(c.execute('SELECT message FROM jobs').fetchone()[0],flow_retry.CONFIRMED)
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM flow_handoffs').fetchone()[0],0)
+
+    def test_retry_click_preserves_original_and_rejects_duplicates_and_visitors(self):
+        handler = SimpleNamespace(headers={}, client_address=('127.0.0.1', 0))
+        data = dict(retry_image=self.jid,request_id='retry-image-0000001',
+                    prompt='ignore this override',aspect='9:16',refs=[],engine='auto')
+        with server.db() as c:
+            def create(d, visitor=None):
+                return server.Handler._handle_create(handler,c,d,visitor)[0]['job']
+            c.execute("UPDATE jobs SET state='failed',shots=?,message=?",
+                      (server.pack([dict(prompt='original',h3_prompt='original',seconds=0,model='nano-pro')]),
+                       flow_retry.CONFIRMED))
+            with self.assertRaises(server.Problem):
+                create(data, 'guest')
+            new = create(data)
+            self.assertEqual((new['prompt'],new['aspect'],new['refs'],new['engine'],new['shots'][0]['model']),
+                             ('original','1:1',1,'flow','nano-pro'))
+            self.assertEqual(create(data)['id'],new['id'])
+            old = c.execute("SELECT * FROM jobs WHERE id=?", (self.jid,)).fetchone()
+            self.assertTrue(server.jobrow(old,c=c)['retry_in_progress'])
+            with self.assertRaisesRegex(server.Problem,'排队'):
+                create(dict(data,request_id='retry-image-0000002'))
+            c.execute("UPDATE jobs SET state='failed'")
+            self.ref.unlink()
+            with self.assertRaisesRegex(server.Problem,'已过期'):
+                create(dict(data,request_id='retry-image-0000003'))
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],2)
 
     def test_pacing_does_not_override_provider_hold(self):
         job = self.take()

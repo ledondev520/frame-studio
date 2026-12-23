@@ -10,7 +10,7 @@ if __name__ == '__main__':
 import bg_workers, checkpoints, db_runtime, db_schema, decision_qa, director, fleet, gcs_store
 import http_transport, image_director, media, model_cache, openai_tools, packager, preparation
 import refine, refs, sampling, shot_relay, shot_tasks, sse_hub, static_assets, storyboard, stream_opt
-import strict_flow, studio_query, studio_routes, usage_ledger
+import flow_retry, strict_flow, studio_query, studio_routes, usage_ledger
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get('STUDIO_DATA', '/var/lib/h3-studio'))
@@ -194,6 +194,14 @@ def jobrow(r, internal=False, c=None, slim=False, fleet_ctx=None, now_ts=None):
     x['note'] = r['note'] or ''
     x['frame'] = bool(r['frame'])
     x['refs'] = len(json.loads(r['refs'] or '[]')) if r['refs'] else 0
+    if x['refs'] and flow_retry.can_retry_image(r):
+        x['retry_flow_image'] = True
+        if c is not None and (until := flow_retry.image_hold(c, r['id'], t)):
+            x['retry_blocked_until'] = until
+            x['message'] = flow_retry.PENDING
+        elif c is not None and flow_retry.active_image(c, r):
+            x['retry_in_progress'] = True
+            x['message'] = flow_retry.ACTIVE
     x['qa'] = decision_qa.parse_qa(r['qa_json']) if 'qa_json' in rkeys else None
     x['can_upscale'] = refine.source_can_upscale(r)
     x['refine_mode'] = 'upscale' if x['quality'] in ('refine_upscale', 'refine_2k', 'refine_4k') else ('remaster' if x['quality'] == 'refine_pro' else '')
@@ -771,6 +779,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, out, hdr=extra_hdr)
 
     def _handle_create(self, c, d, visitor):
+        if 'retry_image' in d:
+            d = flow_retry.image_request(c, d, visitor, now(), fail)
         kind = d.get('kind', 'video')
         aspect = d.get('aspect', 'landscape')
         valid_aspects = ('auto', *image_director.SIZES, *(FLOW_IMAGE_ASPECTS if kind == 'image' else FLOW_VIDEO_ASPECTS))

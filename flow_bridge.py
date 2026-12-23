@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+import flow_retry
 import server
 
 
@@ -58,7 +59,9 @@ def claim():
 def update(req):
     action, ticket = req['action'], req['ticket']
     with server.db() as c:
-        row = live(c, ticket, ('claimed','armed') if action=='stop' else ('claimed',))
+        row = live(c, ticket, ('claimed','armed') if action in ('stop','confirm-empty') else ('claimed',))
+        if action == 'confirm-empty':
+            return flow_retry.confirm(c, row, req, server.now())
         if action == 'stop':
             require(req['reason'] in REASONS)
             c.execute("UPDATE flow_handoffs SET state='stopped',result=? WHERE id=?", (req['reason'], ticket))
@@ -81,8 +84,11 @@ def update(req):
         require(type(quote) is int and type(second) is int and 0 <= quote == second <= packet['cap'], 'quote mismatch')
         require(packet['kind'] != 'video' or packet['cap'] > 0)
         # Reserve before returning the permission. A lost SSH reply cannot be replayed.
-        c.execute("UPDATE flow_handoffs SET state='armed',armed_at=?,quote=? WHERE id=?",
-                  (server.now(),quote,ticket))
+        if req.get('project'):
+            require(re.fullmatch('[a-zA-Z0-9_-]{8,160}', req['project']), 'invalid project')
+            packet['project'] = req['project']
+        c.execute("UPDATE flow_handoffs SET state='armed',armed_at=?,quote=?,payload=? WHERE id=?",
+                  (server.now(),quote,json.dumps(packet),ticket))
         return 'CLICK_ONCE'
 
 

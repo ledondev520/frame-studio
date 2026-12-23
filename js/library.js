@@ -26,6 +26,7 @@ function conciseQueueMsg(j) {
 
 function conciseRunStage(j) {
   const s = String(j.message || '').trim();
+  if (j.browser_handoff && s.includes('只查原作品')) return L('正在核对原作品，不会重复生成', 'Checking the original without resubmitting');
   if (j.recovering) return L('任务回报中断，正在检查并自动恢复…', 'Heartbeat paused, checking and recovering…');
   if (j.kind === 'image') {
     if (j.progress >= 92) return L('正在保存图片…', 'Saving image…');
@@ -287,7 +288,12 @@ async function rerunJob(j) {
       seconds: isImage ? 0 : snapDuration(j.seconds), parent: isImage ? '' : (j.parent || ''), request_id: crypto.randomUUID()
     });
     let r;
-    try { r = await api('create', makeBody(keepRefs)); } catch (err) {
+    const retryOriginal = j.retry_flow_image && !blockKind;
+    try {
+      r = retryOriginal
+        ? await api('create/flow', { retry_image: j.id, engine: 'flow', strict_flow: true, request_id: crypto.randomUUID() })
+        : await api('create', makeBody(keepRefs));
+    } catch (err) {
       if (keepRefs && String(err?.message || '').includes('参考图无效或已过期')) r = await api('create', makeBody(false));
       else throw err;
     }
@@ -304,6 +310,8 @@ async function rerunJob(j) {
       const msg = [diagnosis ? L(`反思：${diagnosis}`, `Cause: ${diagnosis}`) : '', summary ? L(`改写：${summary}`, `Fix: ${summary}`) : ''].filter(Boolean).join(' → ') || L('已按安全策略改写提示词并重新提交。', 'Prompt safely rewritten and resubmitted.');
       if (typeof showFloatToast === 'function') showFloatToast(msg, 6200);
       showJobsMsg(msg, 6500);
+    } else if (retryOriginal) {
+      showJobsMsg(L('已按原提示词、参考图和画幅重新提交。', 'Retried with the original prompt, images and aspect ratio.'), 5000);
     } else {
       showJobsMsg(L('已用相同创意重新发起任务，正在生成全新提示词…', 'Rerunning with the same brief and a fresh prompt…'), 5000);
     }
@@ -407,12 +415,14 @@ function buildJobCard(j, cardIdx = 99) {
     : ((j.renderer === 'flow' || j.renderer === 'refine_gpu')
         ? (j.gpu || flowInfo?.video || '')
         : (j.quality === 'hd_fast' ? 'H3 · 768p' : j.quality === 'fast' ? 'H3 · 448p' : j.quality === 'hd' ? 'H3 · 768p' : 'H3'));
+  const cardAspect = /^(?:1:1|3:4|4:3|9:16|16:9)$/.test(j.aspect)
+    ? j.aspect : aspectLabel(inferAspectFromJob(j), isImage ? 'image' : 'video');
   const specItems = isImage
-    ? [aspectLabel(inferAspectFromJob(j), 'image')]
+    ? [cardAspect]
     : [
         L((j.total_seconds || j.seconds) + ' 秒', (j.total_seconds || j.seconds) + 's'),
         j.shots?.length ? L(j.shots.length + ' 镜', j.shots.length + (j.shots.length === 1 ? ' shot' : ' shots')) : '',
-        aspectLabel(inferAspectFromJob(j), 'video'),
+        cardAspect,
         j.precision === 'bf16' ? 'BF16' : ''
       ].filter(Boolean);
   for (const item of specItems) specs.append(tx('span', item, 'spec'));
@@ -543,15 +553,17 @@ function buildJobCard(j, cardIdx = 99) {
 
   if (failed) {
     const busy = rerunningJobs.has(j.id);
+    const pending = j.retry_blocked_until > Date.now() / 1000 + serverClockOffset;
     const isSafetyFail = typeof classifySafetyBlock === 'function' && Boolean(classifySafetyBlock(j.message));
     const rb = isSafetyFail
       ? iconBtn('refresh', busy ? L('改写中…', 'Rewriting…') : L('反思改写重试', 'Reflect & Retry'), 'actBtn actPrimary' + (busy ? ' isSpin' : ''), 14)
       : tx('button', '', 'actBtn iconOnlyBtn' + (busy ? ' isSpin' : ''));
     rb.type = 'button';
-    rb.disabled = busy;
+    rb.disabled = Boolean(busy || pending || j.retry_in_progress);
     if (!isSafetyFail) {
-      rb.title = L('重试', 'Retry');
-      rb.setAttribute('aria-label', L('重试', 'Retry'));
+      rb.title = j.retry_in_progress ? L('已重新提交', 'Retry in progress')
+        : pending ? L('原任务结果未确认', 'Previous result unconfirmed') : L('重试', 'Retry');
+      rb.setAttribute('aria-label', rb.title);
       rb.append(svgIcon('refresh', 14));
     } else {
       rb.title = L('反思安全拦截原因、改写提示词并重试', 'Reflect on safety block, rewrite prompt, and retry');

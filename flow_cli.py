@@ -12,6 +12,7 @@ import db_runtime
 import director
 import flow_handoff
 import flow_pacing
+import flow_retry
 import flow_runtime
 import imgapi
 import media
@@ -265,6 +266,11 @@ def render(job, args, out, what, profile=None, home=None):
                 raise
         if args[0] == 'video' and e.get('type') == 'https://gflow-cli.dev/errors/content-policy':
             raise ClipDeliveryError(f'Flow 拒绝了这段内容：{why}')
+        if (relay and args[0] == 'image' and e.get('generation_status') == 'MEDIA_GENERATION_STATUS_FAILED'
+                and not e.get('media_id') and charged == 'no' and code != 4
+                and e.get('type') != 'https://gflow-cli.dev/errors/content-policy'):
+            # A terminal failure is already conclusive. Do not create a recovery hold or retry inline.
+            raise ClipDeliveryError(flow_retry.CONFIRMED)
         if args[0] == 'video' and e.get('generation_status') == 'MEDIA_GENERATION_STATUS_FAILED':
             reasons = [str(r).strip() for r in (e.get('failure_reasons') or [e.get('error_message') or '']) if str(r).strip()]
             detail = imgapi.scrub(', '.join(reasons))[:180] or why
@@ -277,7 +283,7 @@ def render(job, args, out, what, profile=None, home=None):
             raise ClipDeliveryError(f'Flow 未能生成这个镜头（{detail}），请核对生成记录')
         if relay and charged != 'no' and (code in (9, 23) or not e or re.search(
                 r'timeout|timed out|within [0-9]+s|after submit|download', str(e), re.I)):
-            return handoff('recover', 'timeout')
+            return handoff('recover', 'download' if charged == 'yes' or e.get('media_id') else 'timeout')
         if relay and flow_handoff.pre_submit(code, e):
             return handoff('submit', 'editor')
         if code == 45:

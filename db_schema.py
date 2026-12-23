@@ -297,6 +297,10 @@ def setup_schema(c):
         result TEXT, armed_at INTEGER, input_hash TEXT);
     CREATE INDEX IF NOT EXISTS handoff_pending ON flow_handoffs(state,expires);
     CREATE INDEX IF NOT EXISTS handoff_job ON flow_handoffs(job,lease);
+    CREATE INDEX IF NOT EXISTS handoff_input ON flow_handoffs(input_hash,profile,created);
+    CREATE TABLE IF NOT EXISTS flow_no_output(
+        ticket TEXT PRIMARY KEY REFERENCES flow_handoffs(id), checked INTEGER NOT NULL,
+        evidence TEXT NOT NULL CHECK(evidence IN ('failed','inputs-only')));
     CREATE TABLE IF NOT EXISTS flow_holds(profile TEXT PRIMARY KEY, until_ts INTEGER NOT NULL, review INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS pairs(verifier TEXT PRIMARY KEY, device TEXT, gpu TEXT, code TEXT UNIQUE, expiry INTEGER, approved INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY,gpu TEXT,seen INTEGER);

@@ -2,6 +2,10 @@
 
 // ---------- Status / Error Cleaning & User-Facing Messages ----------
 const DIRECT_STATUS_RULES = [
+  [/已核实本次未生成/, '已核实本次未生成，可以手动重试。', 'No output was produced. You can retry now.'],
+  [/上次生成结果还未确认|网页接管未完成.*(?:no-match|uncertain)/, '上次生成结果还未确认，为避免重复生成，暂不能重试。', 'The previous result is unconfirmed. Retry is paused to avoid duplicates.'],
+  [/同一素材已有未确认的网页任务/, '本次请求因原任务结果未确认而被拦截，未重复提交。', 'This duplicate was blocked because the previous result was unconfirmed.'],
+  [/相同的图片正在生成或排队/, '相同的图片正在生成或排队，请勿重复提交。', 'The same image is already queued or rendering.'],
   [/^(?:已直连|等待)\s*(?:Flow|Gemini\s*API|OpenAI|图像\s*API)\s*生成/i, '排队生成中…', 'Queued…'],
   [/^已保存[，,]\s*等待/, '排队生成中…', 'Queued…'],
   [/^(?:创作描述已完成|分镜已就绪)[，,]\s*等待/i, '分镜已就绪，排队生成中…', 'Storyboard ready, queued…'],

@@ -14,7 +14,7 @@ function ensureRefineCss() {
     const lk = document.createElement('link');
     lk.id = 'refineLazyCss';
     lk.rel = 'stylesheet';
-    lk.href = 'css/refine.css?v=clean87';
+    lk.href = 'css/refine.css?v=clean88';
     lk.onload = () => resolve();
     lk.onerror = () => { _refineCssPromise = null; resolve(); };
     document.head.append(lk);
@@ -29,7 +29,7 @@ function loadModalsLazy() {
   if (_modalsLazyPromise) return Promise.all([cssP, _modalsLazyPromise]).then(() => {});
   _modalsLazyPromise = new Promise((resolve, reject) => {
     const s = document.createElement('script');
-    s.src = 'js/modals-lazy.js?v=clean87';
+    s.src = 'js/modals-lazy.js?v=clean88';
     s.async = true;
     s.onload = () => resolve();
     s.onerror = () => {
@@ -297,6 +297,9 @@ function jobCardStructSig(j) {
   return [
     j.id,
     j.state,
+    j.state === 'failed' ? j.message : '',
+    j.retry_blocked_until || 0,
+    j.retry_in_progress ? 1 : 0,
     j.recovering ? 1 : 0,
     j.media_ready ? 1 : 0,
     j.media_ver || '',

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
-TARGET_VER = "clean87"
+TARGET_VER = "clean88"
 
 
 def _run_node(script: str) -> dict:
