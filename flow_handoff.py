@@ -146,7 +146,8 @@ def signal(ticket):
     if not url.startswith('https://relay.t3.codes/'):
         raise ValueError('Invalid signal endpoint')
     body = json.dumps({'event': 'feimu.flow.handoff.v1', 'delivery': ticket}).encode()
-    req = urllib.request.Request(url, body, {'Content-Type': 'application/json'})
+    req = urllib.request.Request(url, body, {'Content-Type': 'application/json',
+                                            'User-Agent': 'Feimu-Studio/1.0 (Flow Handoff)'})
     with urllib.request.build_opener(NoRedirect).open(req, timeout=8) as response:
         return 200 <= response.status < 300
 
@@ -210,8 +211,9 @@ def exchange(fw, job, args, out, profile, home, started, mode, reason):
                 try:
                     if signal(ticket):
                         signals = 3
-                except (OSError, ValueError):
-                    pass  # Ambiguous transport: replay only the same wake id, never the job.
+                except (OSError, ValueError) as error:
+                    # No URL or response body in logs: the relay URL is itself a credential.
+                    print('flow handoff wake failed', type(error).__name__, getattr(error, 'code', ''), flush=True)
                 next_signal = now + 25
             fw._stopping.wait(2)
         raise ClipDeliveryError('网页接管等待超时或已停止，请核原单，勿重复生成')

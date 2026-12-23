@@ -238,6 +238,16 @@ class TestRelay(unittest.TestCase):
         self.assertFalse(relay.pre_submit(23,dict(charged='maybe',detail='ui-selector-drift')))
         self.assertFalse(relay.pre_submit(23,dict(charged='no',detail='selector',operation_id='old')))
 
+    def test_wake_discloses_only_delivery_nonce(self):
+        (self.root/'flow-ego-hook').write_text('https://relay.t3.codes/fixture')
+        with patch('urllib.request.build_opener') as opener:
+            post = opener.return_value.open
+            post.return_value.__enter__.return_value.status = 202
+            self.assertTrue(relay.signal('nonce'))
+            request = post.call_args.args[0]
+            self.assertTrue(request.get_header('User-agent').startswith('Feimu-Studio/'))
+            self.assertEqual(json.loads(request.data),{'event':'feimu.flow.handoff.v1','delivery':'nonce'})
+
 
 if __name__ == '__main__':
     unittest.main()
