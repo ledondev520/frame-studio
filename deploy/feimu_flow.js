@@ -127,9 +127,16 @@ function renderSignal({tile,num,video,thumb,player}) {
         const tiles = [...document.querySelectorAll(tile)];
         if (tiles.length>num && tiles.every(i => i.complete && i.naturalWidth)) return 'ready';
     }
+    // The media tab shows a summary, not the error card in the chat view.
+    // Inspect the icon and its reply in the same row without opening chat.
+    const failed = el => !!el && /^出了点问题[，,]\s*请重试[。.]?$/.test(el.innerText.trim());
+    for (const row of document.querySelectorAll('flow-agent-response-header .header-row')) {
+        const icon = row.querySelector('mat-icon.error-icon');
+        if (icon?.getClientRects().length && icon.textContent.trim() === 'report' &&
+            failed(row.querySelector('.reply[aria-live="polite"] flow-markdown-content'))) return 'render-error';
+    }
     const errors = document.querySelectorAll('.error-header flow-markdown-content.error-text');
-    return [...errors].some(el => el.getClientRects().length &&
-        /^出了点问题[，,]\s*请重试[。.]?$/.test(el.innerText.trim())) ? 'render-error' : false;
+    return [...errors].some(el => el.getClientRects().length && failed(el)) ? 'render-error' : false;
 }
 
 async function runFlow(folder, phase, marker, warmLane) {

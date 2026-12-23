@@ -338,6 +338,20 @@ const matches = new Map();
 global.document = {querySelectorAll:sel=>matches.get(sel)||[]};
 matches.set(EDITOR,[errorNode]);
 assert.equal(renderSignal(pending),false);
+const summary = 'flow-agent-response-header .header-row';
+const icon = {textContent:'report',getClientRects:()=>[{}]};
+const reply = {innerText:'出了点问题，请重试。'};
+const row = (marker,text)=>({getClientRects:()=>[{}],querySelector:s=>({
+    'mat-icon.error-icon':marker,'.reply[aria-live="polite"] flow-markdown-content':text
+})[s]});
+for (const card of [row(null,reply),row(icon,null),row(icon,{innerText:'正在生成'}),
+                    row({...icon,getClientRects:()=>[]},reply)]) {
+    matches.set(summary,[card]);
+    assert.equal(renderSignal(pending),false);
+}
+matches.set(summary,[row(icon,reply)]);
+assert.equal(renderSignal(pending),'render-error');
+matches.delete(summary);
 matches.set('.error-header flow-markdown-content.error-text',[{...errorNode,getClientRects:()=>[]}]);
 assert.equal(renderSignal(pending),false);
 matches.set('.error-header flow-markdown-content.error-text',[errorNode]);
