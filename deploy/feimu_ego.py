@@ -12,6 +12,7 @@ import sys
 import time
 
 BASE = Path.home()/'.local/share/feimu-ego/work'
+SCRIPT = BASE.parent/'feimu_flow.js'
 COMMAND = ['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','-o','ServerAliveInterval=15',
            '-o','ServerAliveCountMax=3',os.environ.get('FEIMU_EGO_HOST','lax-vps'),
            'runuser -u h3-studio -- /usr/bin/python3 -B /opt/h3-studio/current/flow_bridge.py']
@@ -77,8 +78,120 @@ def cleanup():
         if time.time()-folder.stat().st_mtime<86400:
             continue
         for path in folder.iterdir():
-            if re.fullmatch(r'(task\.json|prompt\.txt|input-\d+\.(jpg|jpeg|png|webp))',path.name):
+            if re.fullmatch(r'(task\.json|prompt\.txt|input-\d+\.(jpg|jpeg|png|webp)|ready\.json)',path.name):
                 path.unlink(missing_ok=True)
+
+
+def browser(folder, phase, expires):
+    # Only a fixed program and private local paths cross the JS boundary. The
+    # prompt, assets and operator profile are read as data inside the round.
+    budget = min({'prepare':180, 'submit':600, 'close':15}[phase], int(expires-time.time()))
+    if budget < 1:
+        raise ValueError('expired')
+    marker = 'FEIMU_'+os.urandom(12).hex()+' '
+    args = json.dumps([str(folder), phase, marker])
+    code = SCRIPT.read_text()+'\nawait runFlow(...'+args+');\n'
+    proc = subprocess.run(['ego-browser','nodejs'], input=code, capture_output=True,
+                          text=True, timeout=budget, check=True)
+    # Some Ego Lite builds route console.log to stderr along with notices.
+    lines = [s[len(marker):] for out in (proc.stdout,proc.stderr)
+             for s in out.splitlines() if s.startswith(marker)]
+    if len(lines)!=1:
+        raise ValueError('unconfirmed browser round')
+    return json.loads(lines[0])
+
+
+def supported(t):
+    if t['mode']!='submit' or t['reason'] not in ('driver','editor','pacing'):
+        return False
+    roles = [i['role'] for i in t['inputs']]
+    if t['kind']=='image':
+        return (t['method']=='i2i' and t['model'] in ('nano2.1','nano2','nano-pro')
+                and t['cap']==0 and roles==['ref']*len(roles) and 1<=len(roles)<=7)
+    return (t['kind']=='video' and t['model']=='omni-1.2-flash' and t['resolution']=='720p'
+            and t['cap']>0 and t['seconds']>0 and (
+                (t['method']=='t2v' and not roles) or
+                (t['method']=='r2v' and 1<=len(roles)<=7 and roles==['ref']*len(roles)) or
+                (t['method']=='i2v' and roles in (['initial-frame'],['initial-frame','end-frame']))))
+
+
+def fast(claim):
+    if not claim:
+        return 'EMPTY'
+    folder = home(claim['ticket'])
+    t = json.loads((folder/'task.json').read_text())
+    if not supported(t):
+        return dict(claim, status='MANUAL', stage=t['mode'])
+    journal = folder/'fast.jsonl'
+    def record(stage, **extra):
+        with journal.open('a') as f:
+            print(json.dumps(dict(at=time.time(),stage=stage,**extra)),file=f)
+    def handoff(status, stage):
+        record(stage, status=status)
+        return dict(claim, status=status, stage=stage, space='feimu-'+t['ticket'][:12])
+
+    if journal.exists():
+        return dict(claim, status='REVIEW_ONLY', stage='already-started')
+    journal.touch(exist_ok=False,mode=0o600)
+    base = dict(ticket=t['ticket'],account=t['account'])
+    status, stage = 'MANUAL', 'prepare'
+    try:
+        if t['expires']<=time.time()+90:
+            return handoff('STOP_ONLY','expired')
+        record(stage)
+        ready = browser(folder,stage,t['expires'])
+        if ready.get('error'):
+            return handoff('STOP_ONLY' if ready['error'] in ('auth','restricted','quote','expired')
+                           else status, ready['error'])
+        q, second = ready['quote'], ready['confirm']
+        if (type(q) is not int or type(second) is not int or not 0<=q==second<=t['cap']
+                or ready['account']!=t['account'] or t['expires']<=time.time()+90):
+            return handoff('STOP_ONLY','quote')
+        # From this point a lost reply can never trigger another click, even
+        # if the browser, operator or transport dies between the two rounds.
+        status, stage = 'REVIEW_ONLY','arm'
+        record(stage,quote=q,confirm=second)
+        if request(dict(base,action='arm',quote=q,confirm=second))!='CLICK_ONCE':
+            return handoff(status,stage)
+        stage = 'submit'
+        record(stage)
+        result = browser(folder,stage,t['expires'])
+        if result.get('error'):
+            return handoff(status,result['error'])
+        stage = 'download'
+        record(stage,elapsed=result.get('elapsed'))
+        name = result['file']
+        if name not in (('result.mp4',) if t['kind']=='video' else ('result.jpg','result.png','result.webp')):
+            return handoff(status,stage)
+        path = folder/name
+        if path.is_symlink() or not path.is_file() or not 0<path.stat().st_size<=256*1024**2:
+            return handoff(status,stage)
+        with path.open('rb') as f:
+            digest = hashlib.file_digest(f,'sha256').hexdigest()
+        for item in t['inputs']:
+            with (folder/item['name']).open('rb') as f:
+                if hashlib.file_digest(f,'sha256').hexdigest()==digest:
+                    return handoff(status,'input-copy')
+        if (not re.fullmatch(r'[a-zA-Z0-9_-]{8,160}',result['source'])
+                or result['project']!=ready['project'] or result['account']!=t['account']
+                or result['source']==result['project'] or result['matched'] is not True):
+            return handoff(status,'no-match')
+        stage, status = 'finish','RECEIPT_ONLY'
+        record(stage)
+        req = dict(base,action='finish',matched=True,source=result['source'],project=result['project'],
+                   size=path.stat().st_size,digest=digest)
+        if request(req,path)!='RETURNED':
+            return handoff(status,stage)
+    except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
+        return handoff(status,stage)
+    record('returned')
+    try:
+        browser(folder,'close',time.time()+15)
+        path.unlink()
+        (folder/'ready.json').unlink(missing_ok=True)
+    except (OSError,ValueError,subprocess.SubprocessError):
+        return handoff('RETURNED','cleanup')
+    return 'RETURNED'
 
 
 def main():
@@ -87,6 +200,7 @@ def main():
     actions = parser.add_subparsers(dest='action',required=True)
     actions.add_parser('pending')
     actions.add_parser('claim')
+    actions.add_parser('fast')
     for name in ['arm','checked','finish','stop']:
         sub = actions.add_parser(name)
         sub.add_argument('ticket')
@@ -106,8 +220,12 @@ def main():
             sub.add_argument('reason')
     req = vars(parser.parse_args())
     BASE.mkdir(mode=0o700,parents=True,exist_ok=True)
-    if req['action']=='claim':
+    if req['action'] in ('claim','fast'):
         cleanup()
+    if req['action']=='fast':
+        answer = fast(request({'action':'claim'}))
+        print(json.dumps(answer,ensure_ascii=False) if isinstance(answer,dict) else answer)
+        return
     source = req.pop('file',None)
     if 'ticket' in req:
         folder = home(req['ticket'])
