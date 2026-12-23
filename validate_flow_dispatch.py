@@ -4,7 +4,10 @@ import hashlib
 import io
 import json
 import os
+from pathlib import Path
+import select
 import subprocess
+import sys
 import threading
 import unittest
 from unittest.mock import patch
@@ -17,6 +20,7 @@ import flow_handoff as relay
 import flow_worker as fw
 import server
 import validate_flow_handoff as fixtures
+from deploy import feimu_ego as client
 
 PROFILE = fixtures.PROFILE
 
@@ -56,6 +60,140 @@ class TwoWorkers(unittest.TestCase):
     def pair(self, **kw):
         self.add('b')
         return self.ticket(self.take(1),'first',**kw), self.ticket(self.take(2),'second',**kw)
+
+    def start_listener(self, lane):
+        # Real private bridge and IPC stream, with a temporary database and no SSH.
+        p=subprocess.Popen([sys.executable,'-B',bridge.__file__],stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0,
+                           env=dict(os.environ,STUDIO_DATA=str(self.fixture.root),STUDIO_KEYS=str(self.fixture.root)))
+        def close():
+            if p.poll() is None:
+                p.kill()
+            p.communicate(timeout=5)
+        self.addCleanup(close)
+        p.stdin.write(json.dumps(dict(action='listen',lane=lane)).encode()+b'\n')
+        self.expect(p,b'READY')
+        return p
+
+    def expect(self, p, value):
+        self.assertTrue(select.select([p.stdout],[],[],6)[0], 'bridge timed out')
+        self.assertEqual(p.stdout.readline().strip(),value)
+
+    def post(self, lane):
+        job=self.take(lane)
+        packet=relay.manifest(self.fixture.args,'submit',PROFILE,self.fixture.root,server.now())
+        packet.update(lane=lane,dispatch=dict(gap=10,hourly=0,cooldown=60))
+        return relay.create(job,PROFILE,'submit','parallel',packet,1200)
+
+    def test_stream_delivers_once_and_routes_manual_to_existing_ticket(self):
+        p=self.start_listener(2)
+        ticket=self.post(2)
+        self.assertFalse(bridge.claim(lane=1)[0])
+        self.assertTrue(db_runtime.notify_wake(server.DATA,'flow-ego-2'))
+        self.expect(p,b'OFFER')
+        with server.ro_db() as c:
+            self.assertEqual(bridge.pending(c,2)['id'],ticket)
+        temp=self.fixture.root/'work'
+        temp.mkdir()
+        (self.fixture.root/'profile.json').write_text('{}')
+        with patch.object(client,'BASE',temp),patch.object(client.subprocess,'run'), \
+                patch.object(client,'SCRIPT',Path(__file__)):
+            with patch.object(client,'fast',return_value=dict(status='MANUAL')) as fast:
+                client.offer(2,p.stdout,p.stdin)
+                fast.assert_called_once()
+            self.expect(p,b'READY')
+            self.assertEqual((client.home(ticket)/'input-0.png').read_bytes(),self.fixture.ref.read_bytes())
+            alert,_=bridge.claim(operator=True)
+            result=client.fast(alert)
+            self.assertEqual((result['ticket'],result['status']),(ticket,'MANUAL'))
+            self.assertFalse(bridge.claim(operator=True)[0])
+            req=dict(action='arm',ticket=ticket,account=PROFILE,project='operator-project',quote=0,confirm=0)
+            self.assertEqual(bridge.update(req),'CLICK_ONCE')
+            with self.assertRaises(ValueError):
+                bridge.update(req)
+
+    def test_disconnect_before_ack_never_consumes_ticket(self):
+        p=self.start_listener(1)
+        ticket=self.post(1)
+        self.assertTrue(db_runtime.notify_wake(server.DATA,'flow-ego-1'))
+        self.expect(p,b'OFFER')
+        p.stdin.write(b'DECLINE\n')
+        self.assertEqual(p.wait(timeout=6),0)
+        self.assertEqual(bridge.claim(operator=True)[0]['ticket'],ticket)
+        self.assertFalse(bridge.claim()[0])
+
+    def test_disconnect_after_transfer_forbids_generation(self):
+        p=self.start_listener(1)
+        ticket=self.post(1)
+        db_runtime.notify_wake(server.DATA,'flow-ego-1')
+        self.expect(p,b'OFFER')
+        p.stdin.write(b'TAKE\n')
+        with patch.object(client,'BASE',self.fixture.root):
+            self.assertEqual(client.unpack(p.stdout)['ticket'],ticket)
+            p.stdin.write(b'UNKNOWN\n')
+            self.expect(p,b'READY')
+            alert,_=bridge.claim(operator=True)
+            self.assertEqual(client.fast(alert)['status'],'RECEIPT_ONLY')
+        with self.assertRaises(ValueError):
+            bridge.update(dict(action='arm',ticket=ticket,account=PROFILE,project='operator-project',quote=0,confirm=0))
+
+    def test_already_armed_cannot_be_downgraded(self):
+        ticket=self.post(1)
+        self.assertEqual(bridge.claim(lane=1)[0]['ticket'],ticket)
+        req=dict(action='arm',ticket=ticket,account=PROFILE,project='unique-project',quote=0,confirm=0)
+        self.assertEqual(bridge.update(req),'CLICK_ONCE')
+        bridge.pass_to_operator(ticket,'MANUAL')
+        self.assertEqual(bridge.claim(operator=True)[0],f'ASSIST:{ticket}:REVIEW_ONLY')
+        with self.assertRaises(ValueError):
+            bridge.update(req)
+
+    def test_stale_listener_escalates_without_second_lease(self):
+        job=self.take(2)
+        clock=[100.0]
+        woke=[]
+        def advance(seconds):
+            clock[0]+=seconds
+            return False
+        def signal(ticket):
+            woke.append((clock[0],ticket))
+            req,_=bridge.claim(operator=True)
+            self.assertEqual(req['ticket'],ticket)
+            bridge.update(dict(ticket=ticket,action='stop',reason='unavailable'))
+            return True
+        channel=db_runtime.WakeChannel(db_runtime.wake_socket_path(server.DATA,'flow-ego-2'))
+        with channel,patch.object(relay,'signal',side_effect=signal), \
+                patch.object(relay.time,'monotonic',side_effect=lambda:clock[0]), \
+                patch.object(fw._stopping,'wait',side_effect=advance):
+            with self.assertRaises(flow_cli.ClipDeliveryError):
+                relay.exchange(fw,job,self.fixture.args,self.fixture.out,PROFILE,self.fixture.root,
+                               server.now(),'submit','parallel')
+            self.assertTrue(channel.wait(0))
+        self.assertEqual([ts for ts,_ in woke],[106])
+        self.assertFalse(bridge.claim()[0])
+
+    def test_operator_notification_is_not_a_new_submission(self):
+        job=self.take(1)
+        sent=[]
+        def consume(_):
+            if not sent:
+                packet,_=bridge.claim(lane=1)
+                bridge.pass_to_operator(packet['ticket'],'REVIEW_ONLY')
+            return False
+        def assist(nonce):
+            sent.append(nonce)
+            alert,_=bridge.claim(operator=True)
+            _,ticket,status=alert.split(':')
+            self.assertEqual(nonce,ticket+'-help')
+            self.assertEqual(status,'REVIEW_ONLY')
+            bridge.update(dict(ticket=ticket,action='stop',reason='uncertain'))
+            return True
+        with db_runtime.WakeChannel(db_runtime.wake_socket_path(server.DATA,'flow-ego-1')), \
+                patch.object(relay,'signal',side_effect=assist),patch.object(fw._stopping,'wait',side_effect=consume):
+            with self.assertRaises(flow_cli.ClipDeliveryError):
+                relay.exchange(fw,job,self.fixture.args,self.fixture.out,PROFILE,self.fixture.root,
+                               server.now(),'submit','parallel')
+        self.assertEqual(len(sent),1)
+        self.assertFalse(bridge.claim(operator=True)[0])
 
     def test_competing_claims_cap_two(self):
         self.add('b')

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
@@ -118,6 +119,8 @@ def supported(t):
 def fast(claim):
     if not claim:
         return 'EMPTY'
+    if isinstance(claim,str):
+        return operator_notice(claim)
     folder = home(claim['ticket'])
     t = json.loads((folder/'task.json').read_text())
     if not supported(t):
@@ -205,6 +208,132 @@ def fast(claim):
     return 'RETURNED'
 
 
+def operator_notice(message):
+    """Resume the existing ticket only. This path never calls the generation script."""
+    match = re.fullmatch(r'ASSIST:([a-f0-9]{32}):(MANUAL|REVIEW_ONLY|STOP_ONLY|RECEIPT_ONLY)',message)
+    if not match:
+        raise ValueError('Unknown handoff notice')
+    ticket,status = match.groups()
+    folder = home(ticket)
+    if not (folder/'task.json').is_file():
+        return dict(status='RECEIPT_ONLY',ticket=ticket,stage='incomplete-transfer')
+    task = json.loads((folder/'task.json').read_text())
+    if task['ticket']!=ticket or task['expires']<=time.time():
+        raise ValueError('Expired or mismatched handoff. Do not submit.')
+    journal = folder/'fast.jsonl'
+    events = [json.loads(s) for s in journal.read_text().splitlines()] if journal.exists() else []
+    if status=='MANUAL' and ((folder/'click.once').exists() or any(e['stage']=='arm' for e in events)):
+        status='REVIEW_ONLY'
+    notice = dict(status=status,ticket=ticket,mode=task['mode'],reason=task['reason'],
+                  folder=str(folder),expires=task['expires'],stage=events[-1]['stage'] if events else task['mode'])
+    if events:
+        notice['space']='feimu-'+ticket[:12]
+    return notice
+
+
+def worker_state(lane, state, **extra):
+    # Only write on transitions. Idle keepalives do not touch the SSD.
+    dest=BASE.parent/f'worker-{lane}.json'
+    tmp=dest.with_suffix(f'.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(dict(lane=lane,pid=os.getpid(),at=time.time(),state=state,**extra)))
+    os.replace(tmp,dest)
+
+
+def offer(lane, reader, writer):
+    """The resident operator accepts one server-assigned job, never an arbitrary webhook payload."""
+    wake = time.time()
+    subprocess.run(['ego-browser','skill'],check=True,timeout=4,capture_output=True)
+    if not SCRIPT.is_file() or not (BASE.parent/'profile.json').is_file():
+        raise ValueError('Missing browser configuration')
+    worker_state(lane,'offered')
+    writer.write(b'TAKE\n')
+    writer.flush()
+    claim = unpack(reader)
+    if not claim:
+        return
+    if not isinstance(claim,dict):
+        raise ValueError('Invalid offer')
+    folder = home(claim['ticket'])
+    task = json.loads((folder/'task.json').read_text())
+    if (task.get('lane')!=lane or task.get('reason')!='parallel' or task.get('mode')!='submit'
+            or task['ticket']!=folder.name):
+        raise ValueError('Mismatched standby lane')
+    started = time.time()
+    (folder/'worker.json').write_text(json.dumps(dict(lane=lane,wake=wake,ready=started)))
+    worker_state(lane,'working',wake=wake)
+    response = fast(claim)
+    status = response.get('status') if isinstance(response,dict) else response
+    if status not in ('RETURNED','MANUAL','REVIEW_ONLY','STOP_ONLY','RECEIPT_ONLY'):
+        status='RECEIPT_ONLY'
+    writer.write(status.encode('ascii')+b'\n')
+    writer.flush()
+    worker_state(lane,status,wake=wake,ready=started)
+    cleanup()
+
+
+def listen(lane):
+    with subprocess.Popen(COMMAND,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as p:
+        try:
+            p.stdin.write(json.dumps(dict(action='listen',lane=lane)).encode()+b'\n')
+            p.stdin.flush()
+            ready=False
+            while True:
+                line=p.stdout.readline(80)
+                if line==b'READY\n':
+                    if not ready:
+                        worker_state(lane,'ready')
+                    ready=True
+                elif ready and line==b'OFFER\n':
+                    ready=False
+                    offer(lane,p.stdout,p.stdin)
+                else:
+                    raise ConnectionError('Standby disconnected')
+        finally:
+            if p.poll() is None:
+                p.kill()
+
+
+def serve(lane):
+    backoff = 3
+    while True:
+        begin = time.monotonic()
+        try:
+            cleanup()
+            listen(lane)
+        except (OSError,ValueError,subprocess.SubprocessError,KeyError,TypeError) as error:
+            worker_state(lane,'reconnecting',error=type(error).__name__)
+        # A dropped SSH session is disposable. Never replay a prior task.
+        if time.monotonic()-begin>=60:
+            backoff=3
+        time.sleep(backoff)
+        backoff=min(60,backoff*2)
+
+
+def install_worker(lane):
+    """User-session launchd job. Only the assigned Helium operator starts its lane."""
+    label=f'local.feimu.ego.{lane}'
+    domain=f'gui/{os.getuid()}'
+    dest=Path.home()/'Library'/'LaunchAgents'/(label+'.plist')
+    executable=Path.home()/'.local/bin/feimu-ego'
+    if not executable.samefile(__file__) or not SCRIPT.is_file() or not (BASE.parent/'profile.json').is_file():
+        raise ValueError('Private bridge installation incomplete')
+    path=f'{executable.parent}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+    data=plistlib.dumps(dict(Label=label,RunAtLoad=True,KeepAlive=True,ThrottleInterval=15,
+        ProgramArguments=[str(executable),'serve',str(lane)],
+        EnvironmentVariables={'PATH':path,'HOME':str(Path.home())},
+        ProcessType='Background',LimitLoadToSessionType='Aqua',Umask=0o077))
+    dest.parent.mkdir(exist_ok=True,parents=True)
+    if not dest.exists():
+        with dest.open('xb') as f:
+            f.write(data)
+    if dest.is_symlink() or dest.read_bytes()!=data:
+        raise ValueError('Existing launcher does not match')
+    check=subprocess.run(['launchctl','print',domain+'/'+label],capture_output=True)
+    if check.returncode:
+        subprocess.run(['launchctl','bootstrap',domain,str(dest)],check=True,capture_output=True)
+    print('INSTALLED',lane)
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
@@ -212,6 +341,9 @@ def main():
     actions.add_parser('pending')
     actions.add_parser('claim')
     actions.add_parser('fast')
+    for name in ('install-worker','serve'):
+        sub=actions.add_parser(name)
+        sub.add_argument('lane',type=int,choices=(1,2))
     for name in ['arm','checked','finish','stop','confirm-empty']:
         sub = actions.add_parser(name)
         sub.add_argument('ticket')
@@ -237,10 +369,14 @@ def main():
             sub.add_argument('reason')
     req = vars(parser.parse_args())
     BASE.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if req['action']=='install-worker':
+        return install_worker(req['lane'])
+    if req['action']=='serve':
+        return serve(req['lane'])
     if req['action'] in ('claim','fast'):
         cleanup()
     if req['action']=='fast':
-        answer = fast(request({'action':'claim'}))
+        answer = fast(request({'action':'claim','operator':True}))
         print(json.dumps(answer,ensure_ascii=False) if isinstance(answer,dict) else answer)
         return
     source = req.pop('file',None)

@@ -9,6 +9,7 @@ import sqlite3
 import time
 import urllib.request
 
+import db_runtime
 import flow_dispatch
 import flow_retry
 import server
@@ -186,6 +187,11 @@ def exchange(fw, job, args, out, profile, home, started, mode, reason):
         start = time.monotonic()
         next_beat = next_signal = 0
         signals = 0
+        helping = False
+        if reason=='parallel' and db_runtime.notify_wake(server.DATA,'flow-ego-'+str(packet['lane'])):
+            # An idle SSH listener can claim immediately. Keep the ordinary
+            # webhook if the connection was stale or the operator is absent.
+            next_signal = start + 6
         while not fw._stopping.is_set():
             now = time.monotonic()
             if now >= next_beat:
@@ -223,10 +229,13 @@ def exchange(fw, job, args, out, profile, home, started, mode, reason):
                 continue
             if server.now() >= r['expires'] or (r['state']=='pending' and now-start >= 240):
                 break
-            if r['state']=='pending' and signals < 3 and now >= next_signal:
+            wants_help = r['state'] in ('claimed','armed') and (r['result'] or '').startswith('assist:')
+            if wants_help and not helping:
+                helping, signals, next_signal = True, 0, 0
+            if (r['state']=='pending' or wants_help) and signals < 3 and now >= next_signal:
                 signals += 1
                 try:
-                    if signal(ticket):
+                    if signal(ticket+'-help' if wants_help else ticket):
                         signals = 3
                 except (OSError, ValueError) as error:
                     # No URL or response body in logs: the relay URL is itself a credential.

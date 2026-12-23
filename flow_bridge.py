@@ -1,15 +1,18 @@
 """Private, single-command SSH transport. Never routed by the HTTP server."""
 import hashlib
+import fcntl
 import json
 import math
 import os
 from pathlib import Path
 import re
+import select
 import subprocess
 import sys
 import tempfile
 import time
 
+import db_runtime
 import flow_dispatch
 import flow_retry
 import server
@@ -34,14 +37,29 @@ def live(c, ticket, states):
     return row
 
 
-def pending(c):
+def pending(c, lane=None):
     now = server.now()
-    return c.execute(LIVE+" AND h.state='pending' ORDER BY h.created LIMIT 1", (now, now)).fetchone()
+    match = ""
+    values = [now, now]
+    if lane is not None:
+        require(type(lane) is int and lane in (1,2))
+        match = """ AND h.mode='submit' AND h.reason='parallel'
+                    AND json_extract(h.payload,'$.lane')=?"""
+        values.append(lane)
+    return c.execute(LIVE+" AND h.state='pending'"+match+" ORDER BY h.created LIMIT 1", values).fetchone()
 
 
-def claim():
+def claim(lane=None, operator=False):
     with server.db() as c:
-        row = pending(c)
+        if operator and lane is None:
+            now = server.now()
+            help_row = c.execute(LIVE+""" AND h.state IN ('claimed','armed') AND h.result LIKE 'assist:%'
+                                  ORDER BY h.created LIMIT 1""",(now,now)).fetchone()
+            if help_row:
+                status = help_row['result'].split(':',1)[1]
+                c.execute("UPDATE flow_handoffs SET result=? WHERE id=?",('operator:'+status,help_row['id']))
+                return 'ASSIST:'+help_row['id']+':'+status, []
+        row = pending(c,lane)
         if not row:
             return {}, []
         ticket = row['id']
@@ -54,7 +72,8 @@ def claim():
             require(path.suffix.lower() in ('.png','.jpg','.jpeg','.webp') and 0 < path.stat().st_size <= 32*1024**2)
             item.update(name=f'input-{i}{path.suffix.lower()}', size=path.stat().st_size)
             inputs.append(path)
-        c.execute("UPDATE flow_handoffs SET state='claimed' WHERE id=?", (ticket,))
+        c.execute("UPDATE flow_handoffs SET state='claimed',result=? WHERE id=?",
+                  ('resident' if lane else None,ticket))
     return packet, inputs
 
 
@@ -84,6 +103,7 @@ def update(req):
             c.execute("UPDATE flow_handoffs SET state='checked' WHERE id=?", (ticket,))
             return 'CHECKED'
         require(action=='arm' and row['mode']=='submit' and row['expires'] > server.now()+90)
+        require(row['result'] in (None,'resident','operator:MANUAL'), 'check the existing submission')
         require(row['reason'] in ('driver','editor','pacing','parallel'))
         require(not c.execute("SELECT 1 FROM flow_holds WHERE profile=? AND (until_ts>? OR review=1)",
                               (row['profile'], server.now())).fetchone(), 'account cooling')
@@ -164,17 +184,78 @@ def receive(req, src):
             live(c,ticket,(row['state'],))
             require(not c.execute("SELECT 1 FROM flow_handoffs WHERE digest=?", (sha,)).fetchone(), 'file already used')
             os.replace(tmp, folder/ticket)
-            c.execute("UPDATE flow_handoffs SET state='returned',digest=?,source=? WHERE id=?", (sha,source,ticket))
+            c.execute("UPDATE flow_handoffs SET state='returned',result=NULL,digest=?,source=? WHERE id=?", (sha,source,ticket))
         return 'RETURNED'
     finally:
         tmp.unlink(missing_ok=True)
 
 
+def send_packet(answer, inputs):
+    print(json.dumps(answer, separators=(',',':')), flush=True)
+    for file, item in zip(inputs, answer.get('inputs',[]) if inputs else []):
+        with file.open('rb') as f:
+            transfer(f, sys.stdout.buffer, item['size'])
+    sys.stdout.buffer.flush()
+
+
+def pass_to_operator(ticket, status):
+    """Preserve the original lease. A lost connection can never authorize a second generation."""
+    if status not in ('MANUAL','REVIEW_ONLY','STOP_ONLY','RECEIPT_ONLY'):
+        status = 'RECEIPT_ONLY'
+    with server.db() as c:
+        c.execute("""UPDATE flow_handoffs SET result='assist:' ||
+                     CASE WHEN armed_at IS NOT NULL AND ?='MANUAL' THEN 'REVIEW_ONLY' ELSE ? END
+                     WHERE id=? AND state IN ('claimed','armed') AND result='resident'""",
+                  (status,status,ticket))
+
+
+def listen(lane):
+    """One private SSH stream per lane. A local datagram is only a hint to re-check SQLite."""
+    require(type(lane) is int and lane in (1,2))
+    name = 'flow-ego-'+str(lane)
+    path = db_runtime.wake_socket_path(server.DATA,name)
+    release = Path(__file__).resolve()
+    with (server.DATA/('.'+name+'.lock')).open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with db_runtime.WakeChannel(path) as channel:
+            while Path(__file__).resolve()==release:
+                print('READY',flush=True)
+                if not channel.wait(15):
+                    if select.select([sys.stdin.buffer],[],[],0)[0]:
+                        return
+                    continue
+                with server.ro_db() as c:
+                    if not pending(c,lane):
+                        continue
+                print('OFFER',flush=True)
+                # Do not change the job state on a dead connection, or if
+                # the browser operator is unable to run on this Mac.
+                if not select.select([sys.stdin.buffer],[],[],5)[0] or sys.stdin.buffer.readline(32)!=b'TAKE\n':
+                    return
+                packet, files = claim(lane=lane)
+                if not packet:
+                    send_packet({},[])
+                    continue
+                outcome = ''
+                try:
+                    send_packet(packet,files)
+                    if select.select([sys.stdin.buffer],[],[],max(1,packet['expires']-server.now()))[0]:
+                        outcome = sys.stdin.buffer.readline(40).decode('ascii').strip()
+                finally:
+                    # No-op after a committed finish/stop, even when that
+                    # acknowledgment never arrived at the client.
+                    pass_to_operator(packet['ticket'],outcome)
+                if not outcome:
+                    return
+
+
 def main():
     req = json.loads(sys.stdin.buffer.readline(4096))
     action, inputs = req['action'], []
+    if action=='listen':
+        return listen(req.get('lane'))
     if action=='claim':
-        answer, inputs = claim()
+        answer, inputs = claim(operator=req.get('operator') is True)
     elif action=='pending':
         with server.ro_db() as c:
             answer = bool(pending(c))
@@ -189,10 +270,7 @@ def main():
             require(time.monotonic()+answer[1] <= until, 'submission window unavailable')
             time.sleep(answer[1])
             answer = update(req)
-    print(json.dumps(answer, separators=(',',':')), flush=True)
-    for file, item in zip(inputs, answer.get('inputs',[]) if inputs else []):
-        with file.open('rb') as f:
-            transfer(f, sys.stdout.buffer, item['size'])
+    send_packet(answer,inputs)
 
 
 if __name__=='__main__':
