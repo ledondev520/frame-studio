@@ -95,6 +95,37 @@ class FastHandoff(unittest.TestCase):
         with self.assertRaises(ValueError):
             ego.operator_notice(notice)
 
+    def test_project_handoff_requires_original_notice_once(self):
+        ticket=self.task['ticket']
+        self.task.update(reason='parallel',lane=1)
+        self.ready={'error':'project'}
+        (self.folder/'page.json').write_text('{"space":"feimu-flow-A"}')
+        self.assertEqual(self.run_fast()['status'],'MANUAL')
+        with self.assertRaises(ValueError):
+            ego.resume_project(ticket,'original')
+        notice=ego.operator_notice('ASSIST:'+ticket+':MANUAL')
+        self.assertTrue(notice['resume_existing_project'])
+        with patch.object(ego,'browser',return_value={'error':'page-held'}) as browser, \
+                patch.object(ego,'request') as request:
+            self.assertEqual(ego.resume_project(ticket,'original')['status'],'STOP_ONLY')
+            self.assertEqual(browser.call_args.args[1],'resume-project')
+            with self.assertRaises(ValueError):
+                ego.resume_project(ticket,'original')
+            self.assertEqual(browser.call_count,1)
+            request.assert_not_called()
+
+    def test_armed_project_can_only_be_reviewed(self):
+        self.task.update(reason='parallel',lane=1)
+        (self.folder/'page.json').write_text('{"space":"feimu-flow-A"}')
+        self.result={'error':'project'}
+        self.run_fast()
+        ticket=self.claim['ticket']
+        notice=ego.operator_notice('ASSIST:'+ticket+':MANUAL')
+        self.assertEqual(notice['status'],'REVIEW_ONLY')
+        self.assertNotIn('resume_existing_project',notice)
+        with self.assertRaises(ValueError):
+            ego.resume_project(ticket,'original')
+
     def test_resident_page_lifecycle(self):
         code = JS.read_text()+r"""
 const assert = require('node:assert/strict');
@@ -111,10 +142,19 @@ async function createTaskSpace(name) {
         url:async()=>page.href,
         goto:async url=>{events.push('goto');page.href=url},
         snapshot:async()=>{},waitForSelector:async()=>{},
-        waitForURL:async url=>assert.equal(url,page.href),
+        waitForFunction:async(fn,origin)=>{
+            global.location=new URL(page.href);
+            global.document={querySelector:s=>s.includes('.agent-chat-page') || s.includes('.empty-project-message')};
+            assert(fn(origin));
+        },
         evaluate:async(fn,arg)=>arg===ACCOUNT ?
-            {accounts:[`name (${user}@gmail.com)`],notices:'',blocked:false}:101,
-        click:async selector=>{assert.equal(selector,CREATE_PROJECT);events.push('project');throw Error('fixture')},
+            {accounts:[`name (${user}@gmail.com)`],notices:'',blocked:false}:
+            fn.toString().includes('location.href')?page.href:101,
+        click:async selector=>{
+            if (selector===CREATE_PROJECT) events.push('project');
+            else events.push(selector);
+            throw Error('fixture');
+        },
         cdp:async(method,params)=>{
             if(method==='Page.getNavigationHistory') return {currentIndex:2, entries:[
                 {id:10,url:replace ? 'https://foreign.invalid/' : FLOW+'/'},
@@ -157,6 +197,10 @@ async function round(phase,lane) {
     opener='agent';user='wrong';
     assert.equal((await round('warm',1)).error,'auth');
     user='example';
+    p.href=FLOW+'/project/original/chat/new';
+    assert.deepEqual(await projectScreen(p),{project:'original',chat:true});
+    p.href=FLOW+'/project/original';
+    assert.deepEqual(await projectScreen(p),{project:'original',chat:false});
     p.href=FLOW+'/project/original/edit/result01';
     assert.equal((await round('warm',1)).error,'page-held');
     const ready={space:'feimu-flow-A',account:'example',project:'original'};
@@ -176,6 +220,13 @@ async function round(phase,lane) {
     assert.deepEqual(events,['back','goto']);
     assert.equal((await round('prepare')).stage,'project');
     assert.deepEqual(events,['back','goto','project']);
+    p.href=FLOW+'/project/original/chat/new';
+    const resume={ticket:t.ticket,space:ready.space,project:'original'};
+    save('resume-project.json',{...resume,project:'different'});
+    assert.equal((await round('resume-project')).error,'project');
+    save('resume-project.json',resume);
+    assert.equal((await round('resume-project')).stage,'project-link');
+    assert.deepEqual(events,['back','goto','project','loc=href:/project/original']);
     spaces.delete('feimu-flow-A');
     assert.equal((await round('submit')).error,'page-missing');
     assert.equal((await round('close')).error,'page-missing');

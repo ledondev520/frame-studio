@@ -79,14 +79,15 @@ def cleanup():
         if time.time()-folder.stat().st_mtime<86400:
             continue
         for path in folder.iterdir():
-            if re.fullmatch(r'(task\.json|prompt\.txt|input-\d+\.(jpg|jpeg|png|webp)|ready\.json|page\.json)',path.name):
+            if re.fullmatch(r'(task\.json|prompt\.txt|input-\d+\.(jpg|jpeg|png|webp)|ready\.json|page\.json|resume-project\.json)',path.name):
                 path.unlink(missing_ok=True)
 
 
 def browser(folder, phase, expires, *, warm_lane=None):
     # Only a fixed program and private local paths cross the JS boundary. The
     # prompt, assets and operator profile are read as data inside the round.
-    budget = min({'prepare':180, 'submit':600, 'close':35, 'warm':40}[phase], int(expires-time.time()))
+    budget = min({'prepare':180, 'resume-project':180, 'submit':600, 'close':35, 'warm':40}[phase],
+                 int(expires-time.time()))
     if budget < 1:
         raise ValueError('expired')
     marker = 'FEIMU_'+os.urandom(12).hex()+' '
@@ -151,6 +152,32 @@ def fast(claim):
     if not supported(t):
         return dict(claim, status='MANUAL', stage=t['mode'])
     journal = folder/'fast.jsonl'
+    if journal.exists():
+        return dict(claim, status='REVIEW_ONLY', stage='already-started')
+    journal.touch(exist_ok=False,mode=0o600)
+    return execute_claim(claim,t,'prepare')
+
+
+def resume_project(ticket, project):
+    """Continue one confirmed, unarmed operator handoff inside its existing empty project."""
+    folder = home(ticket)
+    task = json.loads((folder/'task.json').read_text())
+    events = [json.loads(line) for line in (folder/'fast.jsonl').read_text().splitlines()]
+    if (not re.fullmatch('[a-zA-Z0-9_-]{8,160}',project) or task['ticket']!=ticket
+            or task['reason']!='parallel' or not supported(task) or task['expires']<=time.time()+90
+            or not (folder/'page.json').is_file() or not (folder/'manual-project.once').is_file()
+            or (folder/'ready.json').exists() or (folder/'click.once').exists()
+            or [e['stage'] for e in events]!=['prepare','project'] or events[-1].get('status')!='MANUAL'):
+        raise ValueError('Not an unarmed project handoff. Do not submit.')
+    with (folder/'resume-project.json').open('x') as handle:
+        json.dump(dict(ticket=ticket,space=page_space(task),project=project),handle)
+    claim=dict(ticket=ticket,folder=str(folder),mode=task['mode'],reason=task['reason'],expires=task['expires'])
+    return execute_claim(claim,task,'resume-project')
+
+
+def execute_claim(claim,t,stage):
+    folder = home(t['ticket'])
+    journal = folder/'fast.jsonl'
     def record(stage, **extra):
         with journal.open('a') as f:
             print(json.dumps(dict(at=time.time(),stage=stage,**extra)),file=f)
@@ -170,11 +197,8 @@ def fast(claim):
             status='STOP_ONLY'
         return handoff(status,reason)
 
-    if journal.exists():
-        return dict(claim, status='REVIEW_ONLY', stage='already-started')
-    journal.touch(exist_ok=False,mode=0o600)
     base = dict(ticket=t['ticket'],account=t['account'])
-    status, stage = 'MANUAL', 'prepare'
+    status = 'MANUAL'
     try:
         if t['expires']<=time.time()+90:
             return handoff('STOP_ONLY','expired')
@@ -257,6 +281,11 @@ def operator_notice(message):
         notice['space']=page_space(task)
         if status=='MANUAL' and notice['stage'] in ('page-held','page-missing'):
             notice['status']='STOP_ONLY'
+        if (status=='MANUAL' and task['reason']=='parallel' and (folder/'page.json').is_file()
+                and [e['stage'] for e in events]==['prepare','project'] and events[-1].get('status')=='MANUAL'
+                and not (folder/'ready.json').exists() and not (folder/'resume-project.json').exists()):
+            (folder/'manual-project.once').touch(mode=0o600,exist_ok=False)
+            notice['resume_existing_project']=True
     return notice
 
 
@@ -370,6 +399,9 @@ def main():
     actions.add_parser('pending')
     actions.add_parser('claim')
     actions.add_parser('fast')
+    resume=actions.add_parser('resume-project')
+    resume.add_argument('ticket')
+    resume.add_argument('--project',required=True)
     for name in ('install-worker','serve','warm-page'):
         sub=actions.add_parser(name)
         sub.add_argument('lane',type=int,choices=(1,2))
@@ -404,6 +436,10 @@ def main():
         return serve(req['lane'])
     if req['action']=='warm-page':
         print(json.dumps(warm_page(req['lane'])))
+        return
+    if req['action']=='resume-project':
+        answer=resume_project(req['ticket'],req['project'])
+        print(json.dumps(answer,ensure_ascii=False) if isinstance(answer,dict) else answer)
         return
     if req['action'] in ('claim','fast'):
         cleanup()

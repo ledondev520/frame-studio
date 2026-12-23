@@ -92,10 +92,26 @@ async function returnToHome(page, project) {
     ensure(await page.url() === here, 'page-held');
     if (home) {
         await page.cdp('Page.navigateToHistoryEntry', {entryId:home.id});
-        await page.waitForURL(FLOW+'/', {timeout:10000});
+        await page.waitForFunction(origin => location.origin === origin && location.pathname === '/',
+            FLOW, {timeout:10000});
     } else {
         await page.goto(FLOW+'/');
     }
+}
+
+// Flow can switch to /chat/new without a document navigation. Wait for the
+// routed screen itself, not a load event. Never click New a second time.
+async function projectScreen(page) {
+    await page.waitForFunction(origin => {
+        if (location.origin !== origin) return true;
+        const path = location.pathname;
+        if (!/^\/project\/[a-zA-Z0-9_-]{8,160}(?:\/chat\/new)?$/.test(path)) return false;
+        return path.endsWith('/chat/new') ? !!document.querySelector('.agent-chat-page, .chat-prompt-dock')
+            : !!document.querySelector('.empty-project-message .empty-project-text');
+    }, FLOW, {timeout:30000});
+    const href = await page.evaluate(() => location.href);
+    const {project} = projectPath(href);
+    return {project,chat:new URL(href).pathname.endsWith('/chat/new')};
 }
 
 async function runFlow(folder, phase, marker, warmLane) {
@@ -171,21 +187,34 @@ async function runFlow(folder, phase, marker, warmLane) {
     }
 
     async function openProject(profile) {
-        if (lane) {
-            await fs.writeFile(folder+'/page.json',JSON.stringify({space}),{flag:'wx',mode:0o600});
+        const continuing = phase==='resume-project';
+        let original;
+        if (continuing) {
+            stage = 'resume-project';
+            original = await read('resume-project.json');
+            ensure(lane && original.space===space && original.ticket===t.ticket,'page-held');
+            page = (await laneTab(space,profile,false)).page;
+            await guard();
+            ensure(projectPath(await page.url()).project===original.project,'project');
+        } else {
+            if (lane) {
+                await fs.writeFile(folder+'/page.json',JSON.stringify({space}),{flag:'wx',mode:0o600});
+            }
+            await openHome(profile);
+            stage = 'project';
+            await click(CREATE_PROJECT);
         }
-        await openHome(profile);
-        stage = 'project';
-        await click(CREATE_PROJECT);
-        await page.waitForURL('**/project/**',{timeout:20000});
-        const project = projectPath(await page.url()).project;
-        if (new URL(await page.url()).pathname !== '/project/'+project) {
+        const {project,chat} = await projectScreen(page);
+        if (continuing) ensure(project===original.project,'project');
+        if (chat) {
+            stage = 'project-link';
             const link = 'loc=href:/project/'+project;
             await wait(link);
             await click(link);
             await page.waitForFunction(id => location.pathname === '/project/'+id, project, {timeout:12000});
         }
-        await wait('.empty-project-message .empty-project-text');
+        stage = 'empty-project';
+        await wait('.empty-project-message .empty-project-text',20000);
         await wait(ACCOUNT);
         await guard(project);
         stage = 'command';
@@ -484,7 +513,7 @@ async function runFlow(folder, phase, marker, warmLane) {
             typeof t.prompt==='string' && t.prompt.trim() && t.method in COMMAND && MODEL[t.model] &&
             /^\d+:\d+$/.test(t.aspect) && t.account===profile.account && profile.profileId,'profile');
         valid();
-        if (phase==='prepare') return send(await prepare(profile));
+        if (phase==='prepare' || phase==='resume-project') return send(await prepare(profile));
         ensure(phase==='submit','phase');
         return send(await submit());
     } catch (error) {
