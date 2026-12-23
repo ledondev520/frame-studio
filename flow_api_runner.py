@@ -269,7 +269,7 @@ def finish(job, tmp, sha, image=False, note='', by='Google Flow', name=None):
             pass
         media.signal_preview_wake(server.DATA)
     # Automatic QA would make a separate metered call. User-initiated QA stays independent.
-    if _fw().job_engine(job) == 'flow':
+    if _fw().job_engine(job) in ('flow', 'vertex'):
         return
     try:
         server.decision_qa.schedule_job(server.db, server.ro_db, server.DATA, job['id'])
@@ -376,15 +376,19 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
         if u_meta:
             _note_api_ok('image')
             _record_usage(job, action='render_image', **u_meta)
-    elif eng in ('gemini', 'openai') or force_api:
-        providers = (eng,) if eng in ('gemini', 'openai') else _auto_image_providers(eng, aspect)
+    elif eng in ('vertex', 'gemini', 'openai') or force_api:
+        providers = (eng,) if eng in ('vertex', 'gemini', 'openai') else _auto_image_providers(eng, aspect)
         msg = overflow_reason or f'正在通过 {imgapi.NAMES.get(eng, imgapi.NAMES[providers[0]])} 生成图片'
         fw.beat(job, 25, msg)
         try:
             t_img = time.monotonic()
+            imgapi.pop_usage()
             name, trail = imgapi.render(prompt, aspect, files, out, providers=providers)
             _note_api_ok('image')
-            u = imgapi.pop_usage() or {'provider': providers[0], 'model': imgapi.OPENAI_MODEL if providers[0] == 'openai' else imgapi.GEMINI_MODEL, 'image_count': 1}
+            u = imgapi.pop_usage()
+            if eng == 'vertex' and (not u or u.get('provider') != 'vertex'):
+                raise flow_cli.ClipDeliveryError('Vertex AI 图片计量未确认，请核对原任务，勿重复生成')
+            u = u or {'provider': providers[0], 'model': imgapi.OPENAI_MODEL if providers[0] == 'openai' else imgapi.GEMINI_MODEL, 'image_count': 1}
             _record_usage(job, action='render_image', elapsed_ms=int((time.monotonic() - t_img) * 1000), **u)
         except imgapi.Failed as f:
             if eng == 'auto' and getattr(f, 'retryable', False):

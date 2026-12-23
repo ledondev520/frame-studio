@@ -152,8 +152,6 @@ def plan(d, keys, fail, emit=None, on_thought=None):
         'contents': [{'role': 'user', 'parts': list(base_parts)}],
         'generationConfig': gen_cfg,
     }
-    project = director._resolve_project(keys)
-    url = f'https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/publishers/google/models/{MODEL}:generateContent'
     import imgapi as _imgapi
     prefer_gemini = len(_imgapi.sticky_gemini_keys()) >= 2
 
@@ -187,7 +185,8 @@ def plan(d, keys, fail, emit=None, on_thought=None):
                 except Exception:
                     raw = ''
             if not raw:
-                raw = director.generate(url, keys / 'vertex-api-key', body, partial if emit else None)
+                raw = director.director_llm.generate_plan(
+                    keys, director.PROJECT, MODEL, body, partial if emit else None, director.generate)
             values = stream_opt.json_loads(raw)
             if not isinstance(values, list) or not 2 <= len(values) <= max_items:
                 if director.REFUSAL_RE.search(raw):

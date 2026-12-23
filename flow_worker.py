@@ -117,7 +117,8 @@ def _write_heartbeat_file(data_dir, t):
     try:
         hb = Path(data_dir) / HEARTBEAT_FILE
         tmp = Path(data_dir) / f'{HEARTBEAT_FILE}.{os.getpid()}.{threading.get_ident()}.tmp'
-        payload = json.dumps({'seen': int(t), 'pid': os.getpid(), 'strict_flow': True}, separators=(',', ':')).encode('utf-8')
+        payload = json.dumps({'seen': int(t), 'pid': os.getpid(), 'strict_flow': True,
+                              'vertex_images': imgapi.has_vertex_image()}, separators=(',', ':')).encode('utf-8')
         try:
             tmp.write_bytes(payload)
         except FileNotFoundError:
@@ -360,7 +361,7 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
     if api_only:
         parts = []
         if allow_image:
-            img_engs = [e for e, ok in (('gemini', has_v_img or has_gem), ('openai', has_oai)) if ok]
+            img_engs = [e for e, ok in (('vertex', has_v_img), ('gemini', has_v_img or has_gem), ('openai', has_oai)) if ok]
             if (FLOW_VIDEO_ONLY or (allow_overflow and OVERFLOW_IMAGE)) and has_img_api:
                 img_engs.append('auto')
             if img_engs:
@@ -416,7 +417,7 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             img_lbl = (imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini'] if has_gem else imgapi.NAMES['openai']) if prefer_vertex_img else (imgapi.NAMES['openai'] if has_oai else imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini'])
             gpu_label = img_lbl if r['precision'] == 'image-bf16' else vid_api_name
         else:
-            gpu_label = (imgapi.NAMES[eng] if eng in ('gemini', 'openai') else IMAGE_NAME) if r['precision'] == 'image-bf16' else (vid_api_name if eng == 'api' else VIDEO_NAME)
+            gpu_label = imgapi.NAMES.get(eng, IMAGE_NAME) if r['precision'] == 'image-bf16' else (vid_api_name if eng == 'api' else VIDEO_NAME)
         return c.execute(
             "UPDATE jobs SET state='running',message=?,progress=0,wid=?,gpu=?,lease=?,deadline=?,updated=?,tries=tries+1 "
             "WHERE id=? AND state='queued' AND renderer='flow' RETURNING *",

@@ -164,11 +164,16 @@ def hold_keys():
 def gemini_keys():
     out = []
     seen = set()
+    allowed = os.environ.get('H3_GEMINI_SLOTS')
+    labels = None if allowed is None else {x.strip() for x in allowed.split(',')}
     for i, n in enumerate(GEMINI_KEY_NAMES):
+        label = 'primary' if i == 0 else f'key{i + 1}'
+        if labels is not None and label not in labels:
+            continue
         k = secret(n, GEMINI_ENV)
         if k and k not in seen:
             seen.add(k)
-            out.append(('primary' if i == 0 else f'key{i + 1}', k))
+            out.append((label, k))
     return out
 
 
@@ -426,6 +431,11 @@ def vertex_slots(keys_dir=None, *, need_sa=False, need_key=False):
             kp = kdir / 'vertex-api-key'
             if proj and (vkey or sa):
                 slots.append({'label': 'vertex', 'project': proj, 'api_key': vkey, 'api_key_path': kp if _file_sig(kp) is not None else None, 'sa': sa})
+    # Apply after cache lookup and legacy fallback. An empty allowlist pauses Vertex.
+    allowed = os.environ.get('H3_VERTEX_PROJECTS')
+    if allowed is not None:
+        projects = {p.strip() for p in allowed.split(',') if p.strip()}
+        slots = [s for s in slots if s['project'] in projects]
     if need_sa:
         return [s for s in slots if s['sa']]
     if need_key:
@@ -600,6 +610,7 @@ def vertex_image(prompt, aspect, refs, model=None, image_size=None):
     if not raw_slots:
         raise Unavailable('未配置 Vertex 图像 API')
     slots = ordered_vertex_slots(raw_slots, scope='image')
+    pinned_text = not refs and os.environ.get('H3_TEXT_IMAGE_VERTEX_ONLY') == '1'
     mod = model or GEMINI_MODEL
     img_cfg = {'aspectRatio': aspect, **({'imageSize': image_size} if image_size else {})}
     bundle = stream_opt.SharedMediaBundle([(p, mime(p)) for p in refs], style='camel')
@@ -626,7 +637,7 @@ def vertex_image(prompt, aspect, refs, model=None, image_size=None):
             if bundle:
                 payload.reset()
             h = hdrs if hdrs is not None else {'Authorization': 'Bearer ' + vertex_access_token(slot['sa']), 'x-goog-user-project': proj}
-            d = post(url, h, req_body, attempts=(1 if has_next else 2))
+            d = post(url, h, req_body, attempts=(1 if pinned_text or has_next else 2))
             for cand in d.get('candidates') or []:
                 for part in (cand.get('content') or {}).get('parts') or []:
                     inline = part.get('inlineData') or part.get('inline_data') or {}
@@ -643,6 +654,9 @@ def vertex_image(prompt, aspect, refs, model=None, image_size=None):
                         return base64.b64decode(inline['data']), ('' if slot['label'] == 'vertex' else slot['label']), notes
             raise Failed('没有返回图片（可能被安全策略拦截）')
         except Failed as e:
+            if pinned_text and e.code not in (401, 403, 429):
+                # A transport error after submission cannot prove non-acceptance.
+                raise
             if e.code in (401, 403, 429):
                 cool_vertex_slot('image', slot['label'], proj, 120 if e.code in (401, 403) else 60)
             tag = mode if len(slots) == 1 else f"{slot['label']}/{mode}"

@@ -302,10 +302,29 @@ def _call_vertex_model(
 def _vertex_key_slots(keys, current_project=DEFAULT_PROJECT):
     import imgapi
     slots = [s for s in imgapi.vertex_slots(keys, need_key=True) if s.get('api_key_path')]
-    if slots:
+    if slots or 'H3_VERTEX_PROJECTS' in os.environ:
         return slots
     kp, proj = Path(keys) / 'vertex-api-key', resolve_project(keys, current_project)
     return [{'label': 'vertex', 'project': proj, 'api_key_path': kp}] if (kp.is_file() and proj and proj != DEFAULT_PROJECT) else []
+
+
+def primary_vertex_slot(keys, current_project=DEFAULT_PROJECT):
+    """Always pair the planning endpoint with the key from the same enabled project."""
+    if 'H3_VERTEX_PROJECTS' in os.environ:
+        return next(iter(_vertex_key_slots(keys, current_project)), None)
+    return {'project': resolve_project(keys, current_project), 'label': 'vertex',
+            'api_key_path': Path(keys) / 'vertex-api-key'}
+
+
+def generate_plan(keys, current_project, model, body, emit, gen_fn):
+    slot = primary_vertex_slot(keys, current_project)
+    if not slot:
+        raise RuntimeError('当前没有启用的 Vertex AI 项目')
+    url = f"https://aiplatform.googleapis.com/v1/projects/{slot['project']}/locations/global/publishers/google/models/{model}:generateContent"
+    result = gen_fn(url, slot['api_key_path'], body, emit)
+    if isinstance(getattr(_usage_tls, 'last', None), dict):
+        _usage_tls.last['key_label'] = slot['label']
+    return result
 
 
 def _call_gemini_text(body, on_raw=None, on_thought=None, model_name=None, thinking_level=None, on_chunk=None):
@@ -618,8 +637,7 @@ def _call_text_model(
 ):
     """Prefer multi-key Gemini Developer API pool (>=2 keys) for Gemini 4 Neon, falling back to Vertex and single-key order."""
     import imgapi
-    key_path = Path(keys) / 'vertex-api-key'
-    proj = resolve_project(keys, current_project)
+    slot = primary_vertex_slot(keys, current_project)
     gkeys = imgapi.sticky_gemini_keys()
     has_gkeys = bool(gkeys)
     if len(gkeys) >= 2:
@@ -630,7 +648,7 @@ def _call_text_model(
                 return direct
         except (urllib.error.HTTPError, StreamTransientError, TimeoutError, urllib.error.URLError):
             pass
-    if key_path.is_file() and proj and proj != DEFAULT_PROJECT:
+    if slot and slot['api_key_path'].is_file() and slot['project'] and slot['project'] != DEFAULT_PROJECT:
         if _vertex_cooled(inspire_model) and has_gkeys:
             _reset_chunk_cb(on_chunk)
             fb = _call_vertex_fallbacks(
@@ -642,7 +660,8 @@ def _call_text_model(
         try:
             _reset_chunk_cb(on_chunk)
             return _call_vertex_model(
-                proj, key_path, inspire_model, body, on_raw, on_thought,
+                slot['project'], slot['api_key_path'], inspire_model, body, on_raw, on_thought,
+                key_label=slot['label'],
                 with_thinking=True, thinking_level=inspire_thinking,
                 stream_timeout=18 if has_gkeys else 60, on_chunk=on_chunk, gen_fn=gen_fn,
             )

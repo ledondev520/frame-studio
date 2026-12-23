@@ -41,6 +41,12 @@ flowchart LR
 
 > 密钥与多项目池放在 `STUDIO_KEYS`（默认 `/etc/h3-studio` 或 `./data/secrets`，权限 `0600`），不入 Git。
 
+## 按素材选择生成渠道
+
+在网页服务和生成服务同时配置 `H3_TEXT_IMAGE_VERTEX_ONLY=1` 后，新图片请求使用 `engine=auto` 即可按素材分流。纯文字只走 Vertex AI，带参考图走会员 Flow。视频沿用 Flow 优先的自动策略。需要锁定纯文字生图时可传 `engine=vertex`。若旧客户端把文生图锁定到 Flow，服务会在创建前拒绝请求，避免未经授权的计费。已创建任务保留原渠道。
+
+`H3_VERTEX_PROJECTS` 可限定允许使用的 Vertex 项目，`H3_GEMINI_SLOTS` 可限定允许使用的 Gemini 通道（`primary`、`key2` 等）。值用逗号分隔，未设置时沿用原配置，空值停用相应服务。两项均须在网页服务和生成服务同步设置。切换前先确认项目的实际结算归属和赠金。用 `/api/health` 查看分流开关与工位可用状态，用原任务的 `actual_provider` 与 `generation_usage` 确认实际生成渠道。
+
 ## Flow 网页驱动
 
 会员图生视频使用 Flow 编辑器。新版编辑器用 `/animate` 绑定首尾帧，文生视频和参考图视频使用 `/video`，生图使用 `/image`。旧版编辑器仍使用设置面板。视频提交前读取页面积分，绑定媒体和提示后再检查一次。读不到、前后不一致或超过单镜上限时停止。扣分状态不明时查原任务和用量，禁止重新创建。

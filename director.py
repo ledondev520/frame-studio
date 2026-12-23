@@ -294,8 +294,6 @@ def plan(d, keys, fail, emit=None, data=None, on_thought=None):
         if shots and emit:
             emit(shots)
 
-    proj = _resolve_project(keys)
-    endpoint = f'https://aiplatform.googleapis.com/v1/projects/{proj}/locations/global/publishers/google/models/{MODEL}:generateContent' if proj != PROJECT else URL
     import imgapi as _imgapi
     prefer_gemini = len(_imgapi.sticky_gemini_keys()) >= 2
     if not _gate.acquire(timeout=90 if d.get('id') else 2):
@@ -327,7 +325,7 @@ def plan(d, keys, fail, emit=None, data=None, on_thought=None):
                         break
                     try:
                         _reset_chunk_cb(chunk_cb)
-                        raw = generate(endpoint, keys / 'vertex-api-key', body, partial if emit else None)
+                        raw = director_llm.generate_plan(keys, PROJECT, MODEL, body, partial if emit else None, generate)
                         break
                     except urllib.error.HTTPError as e:
                         detail = ''

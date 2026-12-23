@@ -986,6 +986,8 @@ def run():
                 assert fw.claim(flow_only=True)['id'] == 'fimg-via-api'
                 assert not flow_pacing.overflow_note('flow', True, True, 'cooldown', True, True, flow_image_via_api=True)
             with server.db() as c: c.execute("UPDATE jobs SET state='cancelled' WHERE id IN ('fvid-stay-flow','fimg-via-api')")
+            from validate_image_routing import check_image_routing
+            check_image_routing(api, health, fw, server, vdir, a_id, am, seen_req)
             imgapi.VERTEX_KEYS_DIR = str(root / 'no-vertex'); imgapi.VERTEX_SA_FILE = str(root / 'no-sa.json'); imgapi._vertex_tok.update(token='', exp=0.0, src='')
             os.environ.pop('GEMINI_API_KEY', None); fw.PACER.reset()
         dump = json.dumps([list(map(str, x)) for x in sqlite3.connect(root / 'studio.sqlite').execute('SELECT * FROM jobs')], ensure_ascii=False)
