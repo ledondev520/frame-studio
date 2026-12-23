@@ -47,6 +47,12 @@ flowchart LR
 
 `H3_VERTEX_PROJECTS` 可限定允许使用的 Vertex 项目，`H3_GEMINI_SLOTS` 可限定允许使用的 Gemini 通道（`primary`、`key2` 等）。值用逗号分隔，未设置时沿用原配置，空值停用相应服务。两项均须在网页服务和生成服务同步设置。切换前先确认项目的实际结算归属和赠金。用 `/api/health` 查看分流开关与工位可用状态，用原任务的 `actual_provider` 与 `generation_usage` 确认实际生成渠道。
 
+纯文字生图锁定 Vertex 时，项目明确返回 429 会跳过该项目的其他凭据。最终仍限流时，保留同一订单和渠道，延迟重试最多两次。超时、连接中断或 5xx 不自动重投。等待期间其他订单仍可领取。
+
+## 发布期间的 HTTP 连接
+
+系统服务通过 `FileDescriptorStoreMax=1` 保留本机 HTTP 监听端口。正常重启时，新连接排队等候下一版接手。已建立的连接不转交。已安装的服务可单独为 `h3-studio.service` 配置该选项，使用 `systemctl show h3-studio -p NFileDescriptorStore` 确认已保留一个监听端口。首次启用前应确认当前版本和回退版本都支持交接。直接运行 Python 仍可正常启动。
+
 ## Ego Lite 双工位和异常接管（可选）
 
 设置生成服务的 `H3_FLOW_EGO_PROFILE` 指向本机已验证的同一会员配置。只有工作台所有者的常规参考图生图和视频可交接。访客、纯文字生图、精修、独立 API 任务保持隔离。不要在仓库放账号、连接地址或凭据。

@@ -10,6 +10,7 @@ WorkingDirectory=/opt/h3-studio/current
 StateDirectory=h3-flow
 StateDirectoryMode=0700
 Environment=HOME=/var/lib/h3-flow
+Environment=XDG_DATA_HOME=/var/lib/h3-flow/.local/share
 Environment=H3_FLOW_HOME=/var/lib/h3-flow
 Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/h3-studio/flow-browsers
 # Models and the per-clip credit ceiling are configuration, not user choices. Override with a drop-in, e.g.

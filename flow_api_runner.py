@@ -391,6 +391,12 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
             u = u or {'provider': providers[0], 'model': imgapi.OPENAI_MODEL if providers[0] == 'openai' else imgapi.GEMINI_MODEL, 'image_count': 1}
             _record_usage(job, action='render_image', elapsed_ms=int((time.monotonic() - t_img) * 1000), **u)
         except imgapi.Failed as f:
+            if (eng == 'vertex' and not files and os.environ.get('H3_TEXT_IMAGE_VERTEX_ONLY') == '1'
+                    and f.code == 429 and f.retryable):
+                # Pinned text images never switch provider. A timeout or 5xx
+                # leaves acceptance unknown and must not reach this branch.
+                raise flow_cli.ClipError('Vertex AI 暂时限流', requeue=True, pre_charge=True,
+                                         retry_after=f.retry_after) from f
             if eng == 'auto' and getattr(f, 'retryable', False):
                 delay = _note_api_backoff('image', f.code, f.retry_after)
                 raise flow_cli.ClipError(f'图像 API 繁忙，已自动排回队尾重试：{f}'[:340], requeue=True, pre_charge=True, auth_lost=False, retry_after=delay)

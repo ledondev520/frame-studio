@@ -430,6 +430,9 @@ class Handler(BaseHTTPRequestHandler):
         mark = getattr(self.server, '_mark_idle', None)
         if mark: mark(self.connection, True)
         try: super().handle_one_request()
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            # The peer can disappear between keep-alive requests, before dispatch.
+            self.close_connection = True
         finally:
             if mark: mark(self.connection, False)
 

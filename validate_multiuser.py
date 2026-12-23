@@ -6,18 +6,41 @@ import urllib.error
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock
 
 import server
 
 
+def test_peer_reset():
+    # A keep-alive peer reset while reading the next request is a disconnect.
+    h = object.__new__(server.Handler)
+    h.server = Mock(_stopping=None)
+    h.connection = object()
+    h.rfile = Mock()
+    for error in (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+        h.close_connection = False
+        h.rfile.readline.side_effect = error()
+        h.handle_one_request()
+        assert h.close_connection
+        h.server._mark_idle.assert_called_with(h.connection, False)
+    h.rfile.readline.side_effect = RuntimeError('other fault')
+    try:
+        h.handle_one_request()
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('unexpected exceptions must remain visible')
+
+
 def run():
+    test_peer_reset()
     with tempfile.TemporaryDirectory() as tmp:
         server.DATA = server.KEYS = Path(tmp)
         server.setup()
         (server.KEYS / 'worker-key').write_text('capacity-test-only')
-        http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        # Use the production listener and backlog for the concurrent claim burst.
+        http = server.StudioHTTPServer(('127.0.0.1', 0), server.Handler)
         server.ORIGIN = f'http://127.0.0.1:{http.server_port}'
         threading.Thread(target=http.serve_forever, daemon=True).start()
 

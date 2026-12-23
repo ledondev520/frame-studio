@@ -47,6 +47,7 @@ def check_image_routing(api, health, fw, server, vdir, ref_id, modes, seen):
             assert not seen and json.loads(api('creation/' + failed['id']))['job']['state'] == 'failed'
             post.assert_called_once()
             assert post.call_args.kwargs['attempts'] == 1
+        check_vertex_limits(api, fw, server, body, seen, project)
         with patch.dict(os.environ, H3_VERTEX_PROJECTS=''):
             fw.beat(force_db=True)
             assert not health()['vertex_images'] and not imgapi.vertex_slots()
@@ -61,3 +62,53 @@ def check_image_routing(api, health, fw, server, vdir, ref_id, modes, seen):
             with server.db() as c:
                 c.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (ref['id'],))
     print('PASS text-only Vertex, reference Flow, project allowlists, receipts and no paid fallback')
+
+
+def check_vertex_limits(api, fw, server, body, seen, project):
+    def create(suffix):
+        return json.loads(api('create', dict(body, request_id='quota-sample-'+suffix)))['job']['id']
+
+    def row(jid):
+        with server.ro_db() as c:
+            return c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+
+    limited = imgapi.Failed('HTTP 429', code=429, retry_after=31, retryable=True)
+    jid = create('first')
+    with patch.object(imgapi, 'post', side_effect=limited) as post:
+        fw.work(fw.claim(api_only=True))
+        post.assert_called_once()
+    waiting = row(jid)
+    assert waiting['state']=='queued' and waiting['engine']=='vertex' and waiting['lease'] is None
+    assert waiting['tries']==1 and waiting['queue_at'] >= waiting['updated']+31
+    assert not fw.claim(api_only=True) and not fw.claim(flow_only=True)
+    # A delayed job must not block a different request or create a duplicate.
+    assert create('first') == jid
+    other = create('second')
+    seen.clear()
+    immediate = fw.claim(api_only=True)
+    assert immediate['id'] == other
+    fw.work(immediate)
+    with patch.object(server, 'now', return_value=waiting['queue_at']):
+        resumed = fw.claim(api_only=True)
+    assert resumed['id']==jid and resumed['tries']==2
+    fw.work(resumed)
+    assert len(seen)==2 and all(f'/projects/{project}/' in r[0] for r in seen)
+    actual = json.loads(api('creation/'+jid))['job']
+    assert actual['state']=='done' and actual['actual_provider']=='vertex'
+    assert len(actual['generation_usage'])==1
+    jid = create('persist')
+    with patch.object(imgapi, 'post', side_effect=limited):
+        for attempt in (1,2,3):
+            with patch.object(server,'now',return_value=row(jid)['queue_at'] or server.now()):
+                job = fw.claim(api_only=True)
+            assert job['id']==jid and job['tries']==attempt
+            fw.work(job)
+            assert row(jid)['state']==('failed' if attempt==3 else 'queued')
+    assert not fw.claim(api_only=True)
+    for code in (0, 400, 503, 504):
+        jid = create('ambiguous-'+str(code))
+        with patch.object(imgapi,'post',side_effect=imgapi.Failed('no receipt',code=code,retryable=True)) as post:
+            fw.work(fw.claim(api_only=True))
+            post.assert_called_once()
+        assert row(jid)['state']=='failed' and not fw.claim(api_only=True)
+    print('PASS Vertex 429 same-job bounded retries, no early claims, duplicate receipts or ambiguous replay')

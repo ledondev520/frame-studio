@@ -12,7 +12,7 @@ verified session exists. The one human step is the Google sign-in:  python3 flow
 Service:      xvfb-run -a python3 flow_worker.py      (deploy/h3-flow.service)
 Estimate:     python3 flow_worker.py quote [seconds] [t2v|i2v|r2v] [--project SCRATCH_ID]
 """
-import json, os, re, secrets, shutil, signal, sys, threading, time
+import json, os, random, re, secrets, shutil, signal, sys, threading, time
 from pathlib import Path
 if __name__ == '__main__':
     sys.modules.setdefault('flow_worker', sys.modules[__name__])
@@ -325,14 +325,14 @@ def release(job, state, msg):
         db_runtime.notify_wake(server.DATA, 'flow')
 
 
-def requeue_tail(job, msg):
+def requeue_tail(job, msg, *, delay=0):
     """Send a confirmed pre-charge rate-limited/transient job to the tail of the flow queue so Flow or a cooled-down API retries it."""
     t = server.now()
     with server.db() as c:
         c.execute(
             "UPDATE jobs SET state='queued',message=?,gpu=NULL,lease=NULL,wid=NULL,deadline=NULL,updated=?,queue_at=?,"
-            "tries=MAX(COALESCE(tries,0)-1,0) WHERE id=? AND lease=? AND state='running'",
-            (msg[:360], t, t, job['id'], job['lease']),
+            "tries=MAX(COALESCE(tries,0)-?,0) WHERE id=? AND lease=? AND state='running'",
+            (msg[:360], t, t+delay, 0 if delay else 1, job['id'], job['lease']),
         )
     db_runtime.notify_wake(server.DATA, 'flow')
 
@@ -398,12 +398,13 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             only += (" AND visitor IS NULL AND engine='flow' AND COALESCE(quality,'') NOT IN ('refine_upscale','refine_pro')"
                      " AND (precision!='image-bf16' OR COALESCE(refs,'[]')!='[]')")
             worker_id = 'flow:ego'
+    ready = " WHERE state='queued' AND renderer='flow' AND (queue_at IS NULL OR queue_at<=?)" + only
     with server.ro_db() as rc:
-        if not rc.execute("SELECT 1 FROM jobs WHERE state='queued' AND renderer='flow'" + only + " LIMIT 1").fetchone():
+        if not rc.execute("SELECT 1 FROM jobs" + ready + " LIMIT 1", (t,)).fetchone():
             return None
     with server.db() as c:
         order = "COALESCE(archived,0) ASC," + ("CASE WHEN shots LIKE '%\"end_frame\"%' THEN 0 ELSE 1 END,COALESCE(precision,'quantized')='image-bf16' ASC,COALESCE(queue_at,created),id" if (flow_only and FLOW_VIDEO_ONLY) else "precision='image-bf16' DESC,COALESCE(queue_at,created),id")
-        rows = c.execute("SELECT * FROM jobs WHERE state='queued' AND renderer='flow'" + only + " ORDER BY " + order + " LIMIT 16").fetchall()
+        rows = c.execute("SELECT * FROM jobs" + ready + " ORDER BY " + order + " LIMIT 16", (t,)).fetchall()
         r = next((cand for cand in rows if not (api_only and cand['precision'] != 'image-bf16' and not _video_refs_ok_for_api(cand))), None)
         if not r:
             return None
@@ -473,6 +474,14 @@ def work(job, profile=None, home=None, force_api=False, overflow_reason='', slot
     except ClipError as e:
         if e.auth_lost:
             _mark_auth_lost(e, fallback_slot=slot, fallback_global=(slot is None))
+        if eng == 'vertex' and kind == 'image' and e.requeue and e.pre_charge and not e.auth_lost:
+            # Count claims in SQLite so a worker restart cannot renew the retry budget.
+            if job['tries'] < 3:
+                delay = max(e.retry_after, 10 * job['tries'] + random.randint(0, 4))
+                requeue_tail(job, f'{e}，将在 {delay} 秒后重试（第 {job["tries"]} 次，共 2 次）', delay=delay)
+            else:
+                release(job, 'failed', f'{e}，已重试 2 次，请稍后再试。')
+            return
         if e.requeue and not e.auth_lost and eng == 'auto':
             with _api_state_lock:
                 n = _rate_retries.get(job['id'], 0) + 1

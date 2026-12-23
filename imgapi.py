@@ -629,8 +629,12 @@ def vertex_image(prompt, aspect, refs, model=None, image_size=None):
         if slot['sa']:
             attempts.append((slot, 'sa', None))
     notes = []
+    limited_projects = set()
+    retry_after = 0
     for n, (slot, mode, hdrs) in enumerate(attempts):
         proj = slot['project']
+        if proj in limited_projects:
+            continue
         url = f'{VERTEX_BASE}/v1/projects/{proj}/locations/global/publishers/google/models/{mod}:generateContent'
         has_next = n + 1 < len(attempts)
         try:
@@ -657,6 +661,12 @@ def vertex_image(prompt, aspect, refs, model=None, image_size=None):
             if pinned_text and e.code not in (401, 403, 429):
                 # A transport error after submission cannot prove non-acceptance.
                 raise
+            if pinned_text and e.code == 429:
+                # An API key and service account in the same project share
+                # its capacity. Never submit again immediately under the other credential.
+                limited_projects.add(proj)
+                retry_after = max(retry_after, e.retry_after)
+                has_next = any(other['project'] not in limited_projects for other, _, _ in attempts[n+1:])
             if e.code in (401, 403, 429):
                 cool_vertex_slot('image', slot['label'], proj, 120 if e.code in (401, 403) else 60)
             tag = mode if len(slots) == 1 else f"{slot['label']}/{mode}"
@@ -666,7 +676,8 @@ def vertex_image(prompt, aspect, refs, model=None, image_size=None):
                 or bool(re.search(r'quota|billing|insufficient|resource_exhausted', f'{e.reason} {e}', re.I))
             )
             if not can_next:
-                raise Failed('；'.join(notes), code=e.code, reason=e.reason, retry_after=e.retry_after, retryable=e.retryable)
+                raise Failed('；'.join(notes), code=e.code, reason=e.reason,
+                             retry_after=max(retry_after, e.retry_after), retryable=e.retryable)
 
 
 def gemini_once(key, prompt, aspect, refs, key_label='primary', model=None, image_size=None, _media_bundle=None, _attempts=2):

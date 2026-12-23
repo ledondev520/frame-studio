@@ -8,6 +8,7 @@ WorkingDirectory=/opt/h3-studio/current
 ExecStart=/usr/bin/python3 -B /opt/h3-studio/current/server.py
 Restart=on-failure
 RestartSec=3
+FileDescriptorStoreMax=1
 StateDirectory=h3-studio
 StateDirectoryMode=0700
 UMask=0077

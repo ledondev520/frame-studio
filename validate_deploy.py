@@ -1,5 +1,5 @@
 """Verify externalized GCP config, graceful SIGTERM drain, and atomic auto-deploy + rollback."""
-import json, os, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, types, urllib.request
+import array, json, os, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, types, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -63,6 +63,64 @@ def test_graceful_sigterm_drain():
             if proc.poll() is None:
                 proc.kill()
     print('PASS server.py exits cleanly with code 0 on SIGTERM')
+
+
+def test_listener_handoff():
+    """Simulate the service manager keeping only the listening socket between processes."""
+    import http_transport
+    child = r"""
+import os, sys
+fd = int(sys.argv[2])
+if fd >= 0:
+    if fd != 3:
+        os.dup2(fd, 3)
+        os.close(fd)
+    os.environ.update(LISTEN_PID=str(os.getpid()), LISTEN_FDS='1', LISTEN_FDNAMES='h3-studio-http')
+from http.server import BaseHTTPRequestHandler
+from http_transport import StudioHTTPServer
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'ok')
+    def log_message(self, *args): pass
+with StudioHTTPServer(('127.0.0.1',int(sys.argv[1])),Health) as srv:
+    print(srv.server_port, flush=True)
+    srv.timeout = 4
+    srv.handle_request()
+"""
+    with tempfile.TemporaryDirectory() as td, socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as notify:
+        path = str(Path(td)/'notify')
+        notify.bind(path)
+        notify.settimeout(4)
+        env = dict(os.environ,NOTIFY_SOCKET=path)
+        def start(port,fd=-1):
+            return subprocess.Popen([sys.executable,'-c',child,str(port),str(fd)],cwd=ROOT,env=env,
+                                    stdout=subprocess.PIPE,pass_fds=() if fd<0 else (fd,))
+        def stored():
+            data, rights, *_ = notify.recvmsg(256,socket.CMSG_SPACE(4))
+            assert data == f'FDSTORE=1\nFDNAME={http_transport.LISTENER_NAME}'.encode()
+            level,kind,fds=rights[0]
+            assert (level,kind)==(socket.SOL_SOCKET,socket.SCM_RIGHTS)
+            return socket.socket(fileno=array.array('i',fds)[0])
+        with start(0) as first:
+            port=int(first.stdout.readline())
+            listener=stored()
+            with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health',timeout=4) as resp:
+                assert resp.read()==b'ok'
+            assert first.wait(timeout=6)==0
+        # The old process is gone. A new client connects before its replacement starts.
+        with listener, socket.create_connection(('127.0.0.1',port),timeout=4) as waiting:
+            waiting.sendall(b'GET /api/health HTTP/1.0\r\n\r\n')
+            with start(port, listener.fileno()) as second:
+                assert int(second.stdout.readline())==port
+                with stored() as returned:
+                    assert returned.getsockname()==listener.getsockname()
+                with waiting.makefile('rb') as response:
+                    wire=response.read()
+                    assert b' 200 ' in wire and wire.endswith(b'ok'), wire
+                assert second.wait(timeout=6)==0
+    print('PASS a real HTTP request queued across a listener handoff')
 
 
 def test_atomic_autodeploy_and_rollback():
@@ -171,4 +229,5 @@ def test_atomic_autodeploy_and_rollback():
 if __name__ == '__main__':
     test_project_resolution()
     test_graceful_sigterm_drain()
+    test_listener_handoff()
     test_atomic_autodeploy_and_rollback()

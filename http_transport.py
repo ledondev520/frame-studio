@@ -1,4 +1,5 @@
 """Selectors-multiplexed Keep-Alive StudioHTTPServer (zero-thread idle sockets, SSE handoff) & Gzip response helpers."""
+import array
 import gzip
 import os
 import selectors
@@ -12,6 +13,7 @@ import db_runtime
 import sse_hub
 
 GZIP_MIN_BYTES = 1024
+LISTENER_NAME = 'h3-studio-http'
 _COMPRESSIBLE_TYPES = (
     'application/json',
     'application/javascript',
@@ -90,6 +92,40 @@ def handle_one_or_pipelined(handler):
             break
 
 
+def _inherited_listener(address):
+    """Adopt only the loopback listener that this service stored on its last run."""
+    if (os.environ.get('LISTEN_PID') != str(os.getpid())
+            or os.environ.get('LISTEN_FDS') != '1'
+            or os.environ.get('LISTEN_FDNAMES') != LISTENER_NAME):
+        return None
+    listener = socket.socket(fileno=3)
+    if (listener.family != socket.AF_INET or listener.type != socket.SOCK_STREAM
+            or listener.getsockname() != address or address[0] != '127.0.0.1'):
+        listener.close()
+        raise RuntimeError('Unexpected studio listener')
+    listener.set_inheritable(False)
+    for name in ('LISTEN_FDS', 'LISTEN_PID', 'LISTEN_FDNAMES'):
+        os.environ.pop(name, None)
+    return listener
+
+
+def _store_listener(listener):
+    # systemd retains the listening queue across a restart. No connected
+    # client sockets, request bodies or application state are transferred.
+    path = os.environ.get('NOTIFY_SOCKET', '')
+    if not path.startswith(('/', '@')) or listener.getsockname()[0] != '127.0.0.1':
+        return
+    if path.startswith('@'):
+        path = '\0' + path[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+            notify.connect(path)
+            notify.sendmsg([f'FDSTORE=1\nFDNAME={LISTENER_NAME}'.encode()],
+                           [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [listener.fileno()]))])
+    except OSError as exc:
+        print('Studio listener handoff unavailable:', type(exc).__name__, flush=True)
+
+
 class StudioHTTPServer(ThreadingHTTPServer):
     """Bounded worker pool with selectors-managed idle Keep-Alive sockets (eliminates 65s threadpool starvation)."""
 
@@ -97,6 +133,18 @@ class StudioHTTPServer(ThreadingHTTPServer):
     request_queue_size = 256
     _selector_keepalive = True
     _supports_socket_handoff = True
+
+    def server_bind(self):
+        listener = _inherited_listener(self.server_address)
+        if listener is None:
+            return super().server_bind()
+        self.socket.close()
+        self.socket = listener
+        self.server_name, self.server_port = listener.getsockname()
+
+    def server_activate(self):
+        super().server_activate()
+        _store_listener(self.socket)
 
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
@@ -291,6 +339,9 @@ class StudioHTTPServer(ThreadingHTTPServer):
         super().shutdown()
 
     def server_close(self):
+        # TCPServer can call this while __init__ is still binding the port.
+        if not hasattr(self, '_stopping'):
+            return super().server_close()
         self._stopping.set()
         sse_hub.HUB.close_all()
         self._wake_idle()
