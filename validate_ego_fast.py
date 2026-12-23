@@ -68,6 +68,130 @@ class FastHandoff(unittest.TestCase):
         self.assertEqual(self.run_fast(),'RETURNED')
         self.assertEqual(self.steps,['prepare','arm','submit','finish','close'])
 
+    def test_warm_page_never_claims_or_touches_a_busy_lane(self):
+        with patch.object(ego, 'BASE', self.folder), patch.object(ego,'request') as request, \
+                patch.object(ego, 'browser', return_value={'ready':True,'created':False}) as browser:
+            state = self.folder.parent/'worker-2.json'
+            state.write_text('{"state":"working"}')
+            with self.assertRaises(ValueError):
+                ego.warm_page(2)
+            browser.assert_not_called()
+            state.write_text('{"state":"ready"}')
+            self.assertFalse(ego.warm_page(2)['created'])
+            self.assertEqual(browser.call_args.args[1],'warm')
+            self.assertEqual(browser.call_args.kwargs['warm_lane'],2)
+            request.assert_not_called()
+
+    def test_operator_resumes_exact_page_even_after_upgrade(self):
+        self.task.update(reason='parallel',lane=2)
+        self.result={'error':'no-match'}
+        self.run_fast()
+        notice = 'ASSIST:'+self.task['ticket']+':REVIEW_ONLY'
+        self.assertEqual(ego.operator_notice(notice)['space'], 'feimu-'+'0'*12)
+        marker = self.folder/'page.json'
+        marker.write_text('{"space":"feimu-flow-B"}')
+        self.assertEqual(ego.operator_notice(notice)['space'], 'feimu-flow-B')
+        marker.write_text('{"space":"feimu-flow-A"}')
+        with self.assertRaises(ValueError):
+            ego.operator_notice(notice)
+
+    def test_resident_page_lifecycle(self):
+        code = JS.read_text()+r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const work = process.argv[2], folder = work+'/ticket';
+const spaces = new Map(), events = [];
+let owner = 'agent', opener = 'agent', user = 'example', replace = false;
+const listTaskSpaces = async () => [...spaces.keys()].map(name => ({name,ownership:owner}));
+const useTaskSpace = async name => spaces.get(name);
+async function createTaskSpace(name) {
+    assert(!spaces.has(name));
+    events.push('create:'+name);
+    const page = {
+        url:async()=>page.href,
+        goto:async url=>{events.push('goto');page.href=url},
+        snapshot:async()=>{},waitForSelector:async()=>{},
+        waitForURL:async url=>assert.equal(url,page.href),
+        evaluate:async(fn,arg)=>arg===ACCOUNT ?
+            {accounts:[`name (${user}@gmail.com)`],notices:'',blocked:false}:101,
+        click:async selector=>{assert.equal(selector,CREATE_PROJECT);events.push('project');throw Error('fixture')},
+        cdp:async(method,params)=>{
+            if(method==='Page.getNavigationHistory') return {currentIndex:2, entries:[
+                {id:10,url:replace ? 'https://foreign.invalid/' : FLOW+'/'},
+                {id:11,url:FLOW+'/project/original'}, {id:12,url:page.href}]};
+            assert.equal(method,'Page.navigateToHistoryEntry');
+            assert.equal(params.entryId,10);
+            events.push('back');page.href=FLOW+'/';
+        }
+    };
+    const task = {tabs:async()=>[{label:'p1',openedBy:opener}],page:()=>page,
+                  finish:async()=>events.push('finish:'+name)};
+    spaces.set(name,task);
+    return task;
+}
+async function round(phase,lane) {
+    const log = console.log;
+    let output;
+    console.log = line=>{output=JSON.parse(line)};
+    try {await runFlow(phase==='warm'?work:folder,phase,'',lane)} finally {console.log=log}
+    return output;
+}
+(async()=>{
+    fs.mkdirSync(folder);
+    const save = (file,data)=>fs.writeFileSync(folder+'/'+file,JSON.stringify(data)+'\n');
+    save('../../profile.json',{profileId:'sample',account:'example'});
+    const t = {reason:'parallel',mode:'submit',account:'example',lane:1,ticket:'a'.repeat(32),
+               method:'i2i',model:'nano2',aspect:'1:1',prompt:'demo',expires:Date.now()/1000+600};
+    save('task.json',t);
+    for(const i of [1,2]) {
+        assert.equal((await round('warm',i)).created,true);
+        assert.equal((await round('warm',i)).created,false);
+    }
+    assert.deepEqual(events,['create:feimu-flow-A','goto','create:feimu-flow-B','goto']);
+    events.length=0;
+    const p=spaces.get('feimu-flow-A').page();
+    owner='agentDelegatedToUser';
+    assert.equal((await round('warm',1)).error,'page-held');
+    owner='agent';opener='unknown';
+    assert.equal((await round('warm',1)).error,'page-held');
+    opener='agent';user='wrong';
+    assert.equal((await round('warm',1)).error,'auth');
+    user='example';
+    p.href=FLOW+'/project/original/edit/result01';
+    assert.equal((await round('warm',1)).error,'page-held');
+    const ready={space:'feimu-flow-A',account:'example',project:'original'};
+    save('ready.json',ready);
+    save('fast.jsonl',{stage:'finish'});
+    assert.equal((await round('close')).error,'receipt');
+    save('fast.jsonl',{stage:'returned'});
+    save('ready.json',{...ready,project:'other000'});
+    assert.equal((await round('close')).error,'project');
+    assert.deepEqual(events,[]);
+    save('ready.json',ready);
+    assert.equal((await round('close')).parked,true);
+    assert.equal((await round('warm',1)).created,false);
+    assert.deepEqual(events,['back']);
+    replace=true;p.href=FLOW+'/project/original/edit/result01';
+    assert.equal((await round('close')).parked,true);
+    assert.deepEqual(events,['back','goto']);
+    assert.equal((await round('prepare')).stage,'project');
+    assert.deepEqual(events,['back','goto','project']);
+    spaces.delete('feimu-flow-A');
+    assert.equal((await round('submit')).error,'page-missing');
+    assert.equal((await round('close')).error,'page-missing');
+    assert.equal(spaces.size,1);
+    assert.equal((await round('warm',1)).created,true);
+    save('ready.json',{account:'example',project:'original'});
+    await createTaskSpace('feimu-'+'a'.repeat(12));
+    assert.equal((await round('close')).closed,true);
+    assert.equal(events.at(-1),'finish:feimu-'+'a'.repeat(12));
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)/'work'
+            work.mkdir()
+            subprocess.run(['node','--input-type=commonjs','-',str(work)],input=code,text=True,check=True)
+
     def test_auth_error_immediately_holds_sibling(self):
         self.task.update(reason='parallel',lane=1)
         self.ready={'error':'auth'}

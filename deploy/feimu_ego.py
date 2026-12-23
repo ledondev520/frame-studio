@@ -79,18 +79,18 @@ def cleanup():
         if time.time()-folder.stat().st_mtime<86400:
             continue
         for path in folder.iterdir():
-            if re.fullmatch(r'(task\.json|prompt\.txt|input-\d+\.(jpg|jpeg|png|webp)|ready\.json)',path.name):
+            if re.fullmatch(r'(task\.json|prompt\.txt|input-\d+\.(jpg|jpeg|png|webp)|ready\.json|page\.json)',path.name):
                 path.unlink(missing_ok=True)
 
 
-def browser(folder, phase, expires):
+def browser(folder, phase, expires, *, warm_lane=None):
     # Only a fixed program and private local paths cross the JS boundary. The
     # prompt, assets and operator profile are read as data inside the round.
-    budget = min({'prepare':180, 'submit':600, 'close':15}[phase], int(expires-time.time()))
+    budget = min({'prepare':180, 'submit':600, 'close':35, 'warm':40}[phase], int(expires-time.time()))
     if budget < 1:
         raise ValueError('expired')
     marker = 'FEIMU_'+os.urandom(12).hex()+' '
-    args = json.dumps([str(folder), phase, marker])
+    args = json.dumps([str(folder), phase, marker, warm_lane])
     code = SCRIPT.read_text()+'\nawait runFlow(...'+args+');\n'
     proc = subprocess.run(['ego-browser','nodejs'], input=code, capture_output=True,
                           text=True, timeout=budget, check=True)
@@ -100,6 +100,31 @@ def browser(folder, phase, expires):
     if len(lines)!=1:
         raise ValueError('unconfirmed browser round')
     return json.loads(lines[0])
+
+
+def page_space(task):
+    # Existing in-flight tickets from before persistent pages have no marker.
+    marker = home(task['ticket'])/'page.json'
+    if marker.is_file():
+        lane = task.get('lane')
+        if task.get('reason') != 'parallel' or type(lane) is not int or lane not in (1, 2):
+            raise ValueError('No matching browser lane')
+        name = 'feimu-flow-' + ('A' if lane == 1 else 'B')
+        if json.loads(marker.read_text()).get('space') != name:
+            raise ValueError('Mismatched page. Leave the current tab untouched.')
+        return name
+    return 'feimu-'+task['ticket'][:12]
+
+
+def warm_page(lane):
+    """Open or check the idle home tab. No queue access, project or submit."""
+    state_file = BASE.parent/f'worker-{lane}.json'
+    if state_file.exists() and json.loads(state_file.read_text())['state'] != 'ready':
+        raise ValueError('Lane busy. Leave the current page untouched.')
+    result = browser(BASE,'warm',time.time()+45,warm_lane=lane)
+    if result.get('ready') is not True:
+        raise ValueError('Page not ready: '+result.get('error','unknown'))
+    return result
 
 
 def supported(t):
@@ -131,7 +156,7 @@ def fast(claim):
             print(json.dumps(dict(at=time.time(),stage=stage,**extra)),file=f)
     def handoff(status, stage):
         record(stage, status=status)
-        return dict(claim, status=status, stage=stage, space='feimu-'+t['ticket'][:12])
+        return dict(claim, status=status, stage=stage, space=page_space(t))
 
     def page_error(status, reason):
         if reason in ('auth','restricted'):
@@ -141,7 +166,7 @@ def fast(claim):
                 request(dict(base, action='hold', reason=reason))
             except (OSError,ValueError,subprocess.SubprocessError):
                 record('hold-unconfirmed')
-        if status=='MANUAL' and reason in ('auth','restricted','quote','expired'):
+        if status=='MANUAL' and reason in ('auth','restricted','quote','expired','page-held','page-missing'):
             status='STOP_ONLY'
         return handoff(status,reason)
 
@@ -200,7 +225,9 @@ def fast(claim):
         return handoff(status,stage)
     record('returned')
     try:
-        browser(folder,'close',time.time()+15)
+        closed = browser(folder,'close',time.time()+40)
+        if closed.get('error'):
+            return handoff('RETURNED','cleanup')
         path.unlink()
         (folder/'ready.json').unlink(missing_ok=True)
     except (OSError,ValueError,subprocess.SubprocessError):
@@ -227,7 +254,9 @@ def operator_notice(message):
     notice = dict(status=status,ticket=ticket,mode=task['mode'],reason=task['reason'],
                   folder=str(folder),expires=task['expires'],stage=events[-1]['stage'] if events else task['mode'])
     if events:
-        notice['space']='feimu-'+ticket[:12]
+        notice['space']=page_space(task)
+        if status=='MANUAL' and notice['stage'] in ('page-held','page-missing'):
+            notice['status']='STOP_ONLY'
     return notice
 
 
@@ -341,7 +370,7 @@ def main():
     actions.add_parser('pending')
     actions.add_parser('claim')
     actions.add_parser('fast')
-    for name in ('install-worker','serve'):
+    for name in ('install-worker','serve','warm-page'):
         sub=actions.add_parser(name)
         sub.add_argument('lane',type=int,choices=(1,2))
     for name in ['arm','checked','finish','stop','confirm-empty']:
@@ -373,6 +402,9 @@ def main():
         return install_worker(req['lane'])
     if req['action']=='serve':
         return serve(req['lane'])
+    if req['action']=='warm-page':
+        print(json.dumps(warm_page(req['lane'])))
+        return
     if req['action'] in ('claim','fast'):
         cleanup()
     if req['action']=='fast':

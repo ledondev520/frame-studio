@@ -5,6 +5,7 @@ const TILE = 'img[alt="显示用户图片的图块"]';
 const VIDEO_THUMB = 'flow-video-tile img.thumbnail[alt="生成的视频缩略图"]';
 const VIDEO_PLAYER = 'flow-video-tile video[aria-label="生成的视频"]:not([hidden])';
 const ACCOUNT = 'a[href*="SignOutOptions"]';
+const CREATE_PROJECT = 'button.projects-grid-new-project-button';
 const EDITOR = 'div.ProseMirror[role="textbox"]';
 const TRIGGER = 'button[aria-label="设置触发器"]';
 const PANEL = 'flow-prompt-box-settings.settings-content-overlay';
@@ -65,12 +66,52 @@ function verifyEditor(state, t) {
         (MODEL[t.model]+'crop_'+aspect+duration+'x1').replace(/\s/g,''), 'model');
 }
 
-async function runFlow(folder, phase, marker) {
+// A lane owns one long-lived home tab. A project, its inputs and its click
+// authorization belong to just one ticket, even when the tab is reused.
+async function laneTab(name, profile, allowCreate) {
+    const matches = (await listTaskSpaces()).filter(s => s.name === name);
+    ensure(matches.length <= 1 && (!matches.length || matches[0].ownership === 'agent'), 'page-held');
+    const created = !matches.length;
+    ensure(!created || allowCreate, 'page-missing');
+    const task = created ? await createTaskSpace(name, {profileId:profile.profileId}) :
+        await useTaskSpace(name);
+    const tabs = await task.tabs();
+    ensure(tabs.length === 1 && tabs[0].label === 'p1' && tabs[0].openedBy === 'agent', 'page-held');
+    const page = task.page('p1');
+    if (created) await page.goto(FLOW+'/');
+    return {page,created};
+}
+
+async function returnToHome(page, project) {
+    // Prefer the Flow app's existing home history entry. If the app replaced
+    // it, navigate the same tab. Never follow arbitrary history destinations.
+    const here = await page.url();
+    ensure(projectPath(here,true).project === project, 'project');
+    const {entries,currentIndex} = await page.cdp('Page.getNavigationHistory');
+    const home = entries.slice(0,currentIndex).reverse().find(e => e.url === FLOW+'/');
+    ensure(await page.url() === here, 'page-held');
+    if (home) {
+        await page.cdp('Page.navigateToHistoryEntry', {entryId:home.id});
+        await page.waitForURL(FLOW+'/', {timeout:10000});
+    } else {
+        await page.goto(FLOW+'/');
+    }
+}
+
+async function runFlow(folder, phase, marker, warmLane) {
     const fs = await import('node:fs/promises');
     const read = async name => JSON.parse(await fs.readFile(folder+'/'+name, 'utf8'));
     const send = result => console.log(marker+JSON.stringify(result));
-    const t = await read('task.json');
-    const space = 'feimu-'+t.ticket.slice(0,12);
+    const warm = phase === 'warm';
+    const profile = await read(warm ? '../profile.json' : '../../profile.json');
+    const t = warm ? {account:profile.account,expires:Date.now()/1000+40} : await read('task.json');
+    // Rounds read this file independently. A ticket prepared before a hot
+    // upgrade must finish in its original temporary space, never in A or B.
+    const ready = phase === 'submit' || phase === 'close' ? await read('ready.json') : null;
+    const resident = warm || (t.reason === 'parallel' && (!ready || ready.space !== undefined));
+    const lane = resident ? (warm ? warmLane : t.lane) : null;
+    ensure(!resident || lane === 1 || lane === 2, 'lane');
+    const space = lane ? 'feimu-flow-'+(lane===1?'A':'B') : 'feimu-'+t.ticket.slice(0,12);
     let stage = 'profile', page;
     const before = Date.now();
     const valid = (reserve = 0) => ensure(Date.now()/1000 + reserve < t.expires, 'expired');
@@ -84,7 +125,7 @@ async function runFlow(folder, phase, marker) {
         await page.click(selector);
     };
     const hidden = selector => page.waitForSelector(selector, {state:'hidden', timeout:5000});
-    const guard = async project => {
+    const guard = async (project, leavingDetail=false) => {
         valid();
         const url = new URL(await page.url());
         ensure(url.origin === FLOW, 'auth');
@@ -97,22 +138,45 @@ async function runFlow(folder, phase, marker) {
         }), ACCOUNT);
         ensure(!state.blocked && !/验证身份|重新登录|人机验证|verify you are human|sign in again/i.test(state.notices),'auth');
         ensure(!/异常活动|暂时无法|操作频繁|限制使用|点数不足|unusual activity|rate limit|try again later/i.test(state.notices),'restricted');
+        // The full-screen result viewer can hide the account menu. Only the
+        // return trip after a confirmed delivery may leave this view.
+        if (leavingDetail && !state.accounts.length) return;
         const email = state.accounts[0]?.match(/\(([^()\s]+@gmail\.com)\)/i)?.[1];
         ensure(state.accounts.length === 1 && email === t.account+'@gmail.com', 'auth');
         return email.split('@')[0];
     };
 
-    async function openProject(profile) {
-        stage = 'home';
-        const task = await createTaskSpace(space, {profileId:profile.profileId});
-        page = task.page('p1');
-        await page.goto(FLOW+'/');
-        const create = 'button.projects-grid-new-project-button';
-        await wait(create,20000);
+    async function checkHome() {
+        const url = new URL(await page.url());
+        ensure(url.origin === FLOW, 'auth');
+        ensure(url.pathname === '/', 'page-held');
+        await wait(CREATE_PROJECT,20000);
         await wait(ACCOUNT);
         await guard();
+        ensure(new URL(await page.url()).pathname === '/', 'page-held');
+    }
+
+    async function openHome(profile) {
+        stage = 'home';
+        let created = true;
+        if (lane) {
+            ({page,created} = await laneTab(space,profile,true));
+        } else {
+            const task = await createTaskSpace(space, {profileId:profile.profileId});
+            page = task.page('p1');
+            await page.goto(FLOW+'/');
+        }
+        await checkHome();
+        return created;
+    }
+
+    async function openProject(profile) {
+        if (lane) {
+            await fs.writeFile(folder+'/page.json',JSON.stringify({space}),{flag:'wx',mode:0o600});
+        }
+        await openHome(profile);
         stage = 'project';
-        await click(create);
+        await click(CREATE_PROJECT);
         await page.waitForURL('**/project/**',{timeout:20000});
         const project = projectPath(await page.url()).project;
         if (new URL(await page.url()).pathname !== '/project/'+project) {
@@ -272,7 +336,7 @@ async function runFlow(folder, phase, marker) {
         ensure(quote === confirm,'quote');
         const state = await editor(project);
         valid(90);
-        await fs.writeFile(folder+'/ready.json',JSON.stringify({...state,project,quote,at:Date.now()}),{flag:'wx',mode:0o600});
+        await fs.writeFile(folder+'/ready.json',JSON.stringify({...state,space,project,quote,at:Date.now()}),{flag:'wx',mode:0o600});
         return {account:state.account,project,quote,confirm};
     }
 
@@ -378,8 +442,8 @@ async function runFlow(folder, phase, marker) {
 
     async function submit() {
         stage = 'resume';
-        const ready = await read('ready.json');
-        page = (await useTaskSpace(space)).page('p1');
+        ensure(ready.space===undefined || ready.space===space,'page-held');
+        page = lane ? (await laneTab(space,profile,false)).page : (await useTaskSpace(space)).page('p1');
         await page.snapshot();
         ensure(await price(ready.project,false)===ready.quote,'quote');
         const current = await editor(ready.project);
@@ -396,11 +460,26 @@ async function runFlow(folder, phase, marker) {
     }
 
     try {
+        if (warm) {
+            ensure(profile.profileId && profile.account, 'profile');
+            const created = await openHome(profile);
+            return send({ready:true,created,timeOrigin:await page.evaluate(()=>performance.timeOrigin)});
+        }
         if (phase==='close') {
+            if (lane) {
+                stage = 'park';
+                ensure(ready.space===space && ready.account===t.account && t.account===profile.account,'profile');
+                const log = await fs.readFile(folder+'/fast.jsonl','utf8');
+                ensure(JSON.parse(log.trim().split('\n').at(-1)).stage==='returned','receipt');
+                page = (await laneTab(space,profile,false)).page;
+                await guard(null,true);
+                await returnToHome(page,ready.project);
+                await checkHome();
+                return send({parked:true});
+            }
             await (await useTaskSpace(space)).finish({keep:[]});
             return send({closed:true});
         }
-        const profile = await read('../../profile.json');
         ensure(t.mode==='submit' && ['driver','editor','pacing','parallel'].includes(t.reason) &&
             typeof t.prompt==='string' && t.prompt.trim() && t.method in COMMAND && MODEL[t.model] &&
             /^\d+:\d+$/.test(t.aspect) && t.account===profile.account && profile.profileId,'profile');
