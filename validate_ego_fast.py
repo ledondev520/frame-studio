@@ -255,6 +255,13 @@ async function round(phase,lane) {
         self.assertEqual(self.run_fast()['status'],'REVIEW_ONLY')
         self.assertEqual(self.steps,['prepare','arm','submit','hold'])
 
+    def test_generation_error_is_only_a_review_signal(self):
+        self.task.update(reason='parallel',lane=2)
+        self.result={'error':'render-error'}
+        result=self.run_fast()
+        self.assertEqual((result['status'],result['stage']),('REVIEW_ONLY','render-error'))
+        self.assertEqual(self.steps,['prepare','arm','submit'])
+
     def test_read_only(self):
         for mode in ('recover','check'):
             self.task['mode']=mode
@@ -325,6 +332,21 @@ async function round(phase,lane) {
         code = JS.read_text()+r"""
 const assert = require('node:assert/strict');
 const t = {method:'i2i',model:'nano2.1',cap:0,aspect:'16:9',kind:'image',prompt:'story',inputs:[{}]};
+const errorNode = {innerText:'出了点问题，请重试。',getClientRects:()=>[{}]};
+const pending = {video:true,num:1,thumb:VIDEO_THUMB,player:VIDEO_PLAYER,tile:TILE};
+const matches = new Map();
+global.document = {querySelectorAll:sel=>matches.get(sel)||[]};
+matches.set(EDITOR,[errorNode]);
+assert.equal(renderSignal(pending),false);
+matches.set('.error-header flow-markdown-content.error-text',[{...errorNode,getClientRects:()=>[]}]);
+assert.equal(renderSignal(pending),false);
+matches.set('.error-header flow-markdown-content.error-text',[errorNode]);
+assert.equal(renderSignal(pending),'render-error');
+matches.set(VIDEO_THUMB,[{complete:true,naturalWidth:640}]);
+assert.equal(renderSignal(pending),'ready');
+assert.equal(renderSignal({...pending,video:false}),'render-error');
+matches.clear();
+assert.equal(renderSignal({...pending,video:false}),false);
 const state = {chip:'图片',active:true,summary:'Nano Banana 2.1 crop_16_9 x1',prompt:'story',
                tiles:['a'],assets:['a']};
 verifyEditor(state,t);

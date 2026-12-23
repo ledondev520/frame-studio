@@ -114,6 +114,24 @@ async function projectScreen(page) {
     return {project,chat:new URL(href).pathname.endsWith('/chat/new')};
 }
 
+// Runs in the page. A visible Flow error can request a review, never confirm
+// a failed generation, authorize a retry or act on text from the prompt.
+function renderSignal({tile,num,video,thumb,player}) {
+    const alerts = [...document.querySelectorAll('[role=alert], [role=alertdialog], [role=dialog], [role=status], mat-snack-bar-container')];
+    if (alerts.some(el => el.getClientRects().length &&
+        /异常活动|无法生成|验证身份|操作频繁|点数不足|生成失败|出了点问题[，,]\s*请重试|unusual activity|try again later/i.test(el.innerText))) return 'notice';
+    if (video) {
+        if ([...document.querySelectorAll(thumb)].some(i => i.complete && i.naturalWidth) ||
+            [...document.querySelectorAll(player)].some(v => v.readyState>=2 && v.videoWidth>0)) return 'ready';
+    } else {
+        const tiles = [...document.querySelectorAll(tile)];
+        if (tiles.length>num && tiles.every(i => i.complete && i.naturalWidth)) return 'ready';
+    }
+    const errors = document.querySelectorAll('.error-header flow-markdown-content.error-text');
+    return [...errors].some(el => el.getClientRects().length &&
+        /^出了点问题[，,]\s*请重试[。.]?$/.test(el.innerText.trim())) ? 'render-error' : false;
+}
+
 async function runFlow(folder, phase, marker, warmLane) {
     const fs = await import('node:fs/promises');
     const read = async name => JSON.parse(await fs.readFile(folder+'/'+name, 'utf8'));
@@ -403,16 +421,11 @@ async function runFlow(folder, phase, marker, warmLane) {
         const video = t.kind==='video';
         const limit = Math.min(video ? 420000 : 180000,t.expires*1000-Date.now()-45000);
         ensure(limit>0,'expired');
-        await page.waitForFunction(({tile,num,video,thumb,player}) => {
-            const alerts = [...document.querySelectorAll('[role=alert], [role=dialog], mat-snack-bar-container')];
-            if (alerts.some(el => /异常活动|无法生成|验证身份|操作频繁|点数不足|生成失败|unusual activity|try again later/i.test(el.innerText))) return true;
-            if (video) return [...document.querySelectorAll(thumb)].some(i => i.complete && i.naturalWidth)
-                || [...document.querySelectorAll(player)].some(v => v.readyState>=2 && v.videoWidth>0);
-            const tiles = [...document.querySelectorAll(tile)];
-            return tiles.length>num && tiles.every(i => i.complete && i.naturalWidth);
-        }, {tile:TILE,num:t.inputs.length,video,thumb:VIDEO_THUMB,player:VIDEO_PLAYER}, {timeout:limit});
+        const expected = {tile:TILE,num:t.inputs.length,video,thumb:VIDEO_THUMB,player:VIDEO_PLAYER};
+        await page.waitForFunction(renderSignal, expected, {timeout:limit});
         await page.snapshot();
         await guard(ready.project);
+        ensure(await page.evaluate(renderSignal, expected) === 'ready', 'render-error');
         stage = 'select';
         if (video) {
             // Flow creates a hidden video player on hover. The generated

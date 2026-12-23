@@ -305,6 +305,23 @@ class TwoWorkers(unittest.TestCase):
         with self.assertRaises(ValueError):
             bridge.update(b)
 
+    def test_video_waits_for_first_balance_after_restart(self):
+        with server.db() as c:
+            c.execute("UPDATE jobs SET precision='quantized',seconds=5 WHERE id=?", (self.initial,))
+            c.execute("UPDATE flow_status SET accounts=?", (json.dumps([
+                dict(name=PROFILE,online=True,credits=None),
+                dict(name='other',online=True,credits=100)]),))
+        for lane in (1,2):
+            self.assertIsNone(self.take(lane))
+        with server.db() as c:
+            self.assertEqual(tuple(c.execute("SELECT state,tries,lease FROM jobs WHERE id=?",
+                                            (self.initial,)).fetchone()),('queued',0,None))
+            c.execute("UPDATE flow_status SET accounts=?", (json.dumps([
+                dict(name=PROFILE,online=True,credits=30)]),))
+        job=self.take(2)
+        self.assertEqual((job['id'],job['tries'],job['ego_lane']),(self.initial,1,2))
+        self.assertIsNone(self.take(1))
+
     def test_driver_only_work_remains_exclusive(self):
         self.add('b')
         with server.db() as c:

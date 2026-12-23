@@ -31,6 +31,12 @@ def compatible(job):
             and (job['precision'] != 'image-bf16' or bool(json.loads(job['refs'] or '[]'))))
 
 
+def _balance(c, profile):
+    row = c.execute('SELECT accounts FROM flow_status WHERE id=1').fetchone()
+    return next((a.get('credits') for a in json.loads(row[0] or '[]')
+                 if a.get('name') == profile and a.get('online')), None) if row else None
+
+
 def admit(c, job, wid, lane, pacer, now):
     """Return the assigned worker ID, or None to leave the queue head untouched."""
     profile = wid.removeprefix('flow:')
@@ -53,6 +59,10 @@ def admit(c, job, wid, lane, pacer, now):
         (profile, now-600)).fetchone()
     if not paired(profile) or not compatible(job) or offline:
         return wid if lane == 1 and not live else None
+    # At startup the primary also launches the first balance refresh. Starting
+    # a video here can block that refresh until the grant has already failed.
+    if job['precision'] != 'image-bf16' and type(_balance(c, profile)) is not int:
+        return None
     limit = status['hourly_limit']
     if limit and status['hourly_used'] + len(live) >= limit:
         return None
@@ -102,9 +112,7 @@ def reserve(c, row, packet, req, now):
     if policy['hourly'] and used >= policy['hourly']:
         raise ValueError('hourly limit')
     if req['quote'] > 0:
-        balance = c.execute('SELECT accounts FROM flow_status WHERE id=1').fetchone()
-        credits = next((a.get('credits') for a in json.loads(balance[0] or '[]')
-                        if a.get('name')==profile and a.get('online')), None) if balance else None
+        credits = _balance(c, profile)
         reserved = c.execute("""SELECT COALESCE(SUM(quote),0) FROM flow_handoffs
             WHERE profile=? AND state='armed' AND expires>?""", (profile,now)).fetchone()[0]
         if type(credits) is not int or reserved + req['quote'] > credits:
