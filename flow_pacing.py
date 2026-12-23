@@ -154,6 +154,15 @@ class FlowPacer:
             ent['waf_until'] = max(ent['waf_until'], now + delay)
             return delay
 
+    def hold_until(self, slot_name, until):
+        with self._lock:
+            ent = self._entry(slot_name)
+            ent['waf_until'] = max(ent['waf_until'], until)
+
+    def waf_remaining(self, slot_name):
+        with self._lock:
+            return max(0, self._entry(slot_name)['waf_until'] - self._now())
+
     def slot_status(self, slot_name):
         """Return pacing/cooldown status dict for one Flow slot."""
         now = float(self._now())

@@ -1,0 +1,180 @@
+"""Private, single-command SSH transport. Never routed by the HTTP server."""
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+import server
+
+
+REASONS = ('restricted','auth','no-match','uncertain','model','quote','input','download','validation','unavailable')
+LIVE = """SELECT h.* FROM flow_handoffs h JOIN jobs j ON j.id=h.job AND j.lease=h.lease
+          WHERE j.state='running' AND j.wid='flow:ego' AND j.visitor IS NULL
+          AND j.deadline>? AND h.expires>?"""
+LIMIT = 256 * 1024**2
+
+
+def require(condition, message='stale or invalid request'):
+    if not condition:
+        raise ValueError(message)
+
+
+def live(c, ticket, states):
+    now = server.now()
+    row = c.execute(LIVE+' AND h.id=?', (now, now, ticket)).fetchone()
+    require(row and row['state'] in states)
+    return row
+
+
+def pending(c):
+    now = server.now()
+    return c.execute(LIVE+" AND h.state='pending' ORDER BY h.created LIMIT 1", (now, now)).fetchone()
+
+
+def claim():
+    with server.db() as c:
+        row = pending(c)
+        if not row:
+            return {}, []
+        ticket = row['id']
+        packet = json.loads(row['payload'])
+        packet.update(ticket=ticket, mode=row['mode'], reason=row['reason'], expires=row['expires'])
+        inputs = []
+        for i, item in enumerate(packet.get('inputs', [])):
+            path = Path(item.pop('path'))
+            require(path.resolve(strict=True).is_relative_to(server.DATA.resolve()) and not path.is_symlink())
+            require(path.suffix.lower() in ('.png','.jpg','.jpeg','.webp') and 0 < path.stat().st_size <= 32*1024**2)
+            item.update(name=f'input-{i}{path.suffix.lower()}', size=path.stat().st_size)
+            inputs.append(path)
+        c.execute("UPDATE flow_handoffs SET state='claimed' WHERE id=?", (ticket,))
+    return packet, inputs
+
+
+def update(req):
+    action, ticket = req['action'], req['ticket']
+    with server.db() as c:
+        row = live(c, ticket, ('claimed','armed') if action=='stop' else ('claimed',))
+        if action == 'stop':
+            require(req['reason'] in REASONS)
+            c.execute("UPDATE flow_handoffs SET state='stopped',result=? WHERE id=?", (req['reason'], ticket))
+            return 'STOPPED'
+        require(req.get('account') == row['profile'], 'wrong account')
+        if action == 'checked':
+            require(row['mode']=='check' and req.get('ready') is True)
+            if row['reason']=='recheck':
+                require(not c.execute('SELECT 1 FROM flow_holds WHERE profile=? AND until_ts>?',
+                                      (row['profile'],server.now())).fetchone(), 'still cooling')
+                c.execute('UPDATE flow_holds SET review=0 WHERE profile=?', (row['profile'],))
+            c.execute("UPDATE flow_handoffs SET state='checked' WHERE id=?", (ticket,))
+            return 'CHECKED'
+        require(action=='arm' and row['mode']=='submit' and row['expires'] > server.now()+90)
+        require(row['reason'] in ('driver','editor','pacing'))
+        require(not c.execute("SELECT 1 FROM flow_holds WHERE profile=? AND (until_ts>? OR review=1)",
+                              (row['profile'], server.now())).fetchone(), 'account cooling')
+        packet = json.loads(row['payload'])
+        quote, second = req.get('quote'), req.get('confirm')
+        require(type(quote) is int and type(second) is int and 0 <= quote == second <= packet['cap'], 'quote mismatch')
+        require(packet['kind'] != 'video' or packet['cap'] > 0)
+        # Reserve before returning the permission. A lost SSH reply cannot be replayed.
+        c.execute("UPDATE flow_handoffs SET state='armed',armed_at=?,quote=? WHERE id=?",
+                  (server.now(),quote,ticket))
+        return 'CLICK_ONCE'
+
+
+def transfer(src, dest, size):
+    while size:
+        block = src.read(min(size,1024**2))
+        require(block, 'truncated media')
+        dest.write(block)
+        size -= len(block)
+
+
+def validate(path, spec):
+    with path.open('rb') as f:
+        header = f.read(16)
+    image = spec['kind']=='image'
+    if image:
+        require(header.startswith((b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff')) or header[8:12]==b'WEBP', 'expected image')
+    else:
+        require(header[4:8]==b'ftyp', 'expected MP4')
+    result = subprocess.run(['ffprobe','-v','error','-protocol_whitelist','file','-select_streams','v:0',
+        '-show_entries','stream=width,height,codec_name:format=duration','-of','json',str(path)],
+        capture_output=True, timeout=20, check=True)
+    info = json.loads(result.stdout)
+    stream = info['streams'][0]
+    width, height = stream['width'], stream['height']
+    w, h = map(int, spec['aspect'].split(':'))
+    require(256 <= min(width,height) and max(width,height) <= 8192 and
+            math.isclose(width/height,w/h,rel_tol=.035), 'wrong size or aspect')
+    if image:
+        require(stream['codec_name'] in ('png','mjpeg','webp'))
+    else:
+        require(abs(float(info['format']['duration'])-spec['seconds']) <= .55, 'wrong duration')
+        if re.fullmatch(r'\d+p', spec['resolution'] or ''):
+            require(min(width,height)>=int(spec['resolution'][:-1]), 'wrong resolution')
+    subprocess.run(['ffmpeg','-v','error','-xerror','-nostdin','-protocol_whitelist','file','-threads','1',
+                    '-i',str(path),'-map','0:v:0','-f','null','-'], check=True,timeout=60,capture_output=True)
+
+
+def receive(req, src):
+    ticket, size, source = req['ticket'], req['size'], req['source']
+    require(re.fullmatch('[0-9a-f]{32}', ticket) and type(size) is int and 0<size<=LIMIT)
+    require(re.fullmatch(r'[a-zA-Z0-9_-]{8,160}',source), 'expected Flow project or asset id')
+    with server.ro_db() as c:
+        row = live(c, ticket, ('claimed','armed'))
+        require((row['mode'],row['state']) in (('submit','armed'),('recover','claimed')))
+        require(req.get('account') == row['profile'] and req.get('matched') is True)
+        spec = json.loads(row['payload'])
+        if spec.get('project'):
+            require(spec['project']==req.get('project'), 'project mismatch')
+    folder = server.DATA/'flow-inbox'
+    folder.mkdir(exist_ok=True,mode=0o700)
+    with tempfile.NamedTemporaryFile(dir=folder,delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        with tmp.open('wb') as f:
+            transfer(src, f, size)
+        with tmp.open('rb') as f:
+            sha = hashlib.file_digest(f, 'sha256').hexdigest()
+        require(sha == req['digest'], 'file changed')
+        validate(tmp, spec)
+        with server.db() as c:
+            live(c,ticket,(row['state'],))
+            require(not c.execute("SELECT 1 FROM flow_handoffs WHERE digest=?", (sha,)).fetchone(), 'file already used')
+            os.replace(tmp, folder/ticket)
+            c.execute("UPDATE flow_handoffs SET state='returned',digest=?,source=? WHERE id=?", (sha,source,ticket))
+        return 'RETURNED'
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def main():
+    req = json.loads(sys.stdin.buffer.readline(4096))
+    action, inputs = req['action'], []
+    if action=='claim':
+        answer, inputs = claim()
+    elif action=='pending':
+        with server.ro_db() as c:
+            answer = bool(pending(c))
+    elif action=='finish':
+        answer = receive(req,sys.stdin.buffer)
+    else:
+        answer = update(req)
+    print(json.dumps(answer, separators=(',',':')), flush=True)
+    for file, item in zip(inputs, answer.get('inputs',[]) if inputs else []):
+        with file.open('rb') as f:
+            transfer(f, sys.stdout.buffer, item['size'])
+
+
+if __name__=='__main__':
+    try:
+        main()
+    except ValueError as e:
+        sys.exit(str(e)[:90])
+    except Exception as e:
+        sys.exit(type(e).__name__)

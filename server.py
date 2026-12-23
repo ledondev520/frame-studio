@@ -189,6 +189,8 @@ def jobrow(r, internal=False, c=None, slim=False, fleet_ctx=None, now_ts=None):
     x['model'] = r['director_model']
     x['renderer'] = r['renderer'] if r['renderer'] in ('flow', 'refine_gpu') else ('flow' if x['kind'] == 'image' else 'h3')
     x['engine'] = (r['engine'] if 'engine' in rkeys else None) or 'auto'
+    if r['state'] == 'running' and 'wid' in rkeys and r['wid'] == 'flow:ego':
+        x['browser_handoff'] = True
     x['note'] = r['note'] or ''
     x['frame'] = bool(r['frame'])
     x['refs'] = len(json.loads(r['refs'] or '[]')) if r['refs'] else 0

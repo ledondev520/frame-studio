@@ -415,7 +415,7 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
             raise
         except Exception as e:
             waf_fb = isinstance(e, flow_cli.ClipError) and e.failover and fw.FLOW_COOLDOWN_OVERFLOW and e.pre_charge and bool(imgapi.has_vertex_image() or imgapi.gemini_key() or imgapi.openai_keys())
-            if eng == 'flow':
+            if eng == 'flow' or isinstance(e, flow_cli.ClipDeliveryError):
                 raise
             why = str(e) if isinstance(e, flow_cli.ClipError) else f'渲染出错 {type(e).__name__}'
             if isinstance(e, flow_cli.ClipError) and e.auth_lost:

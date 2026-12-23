@@ -10,6 +10,7 @@ from pathlib import Path
 
 import db_runtime
 import director
+import flow_handoff
 import flow_pacing
 import flow_runtime
 import imgapi
@@ -46,6 +47,10 @@ class ClipDeliveryError(ClipError):
     """A generated clip exists in Flow; do not submit another render."""
 
 
+class DriverUnavailable(ClipError):
+    """The local generation subprocess has not started."""
+
+
 def _fw():
     import flow_worker
     return flow_worker
@@ -73,7 +78,7 @@ def _command(binary, args, environment):
     try:
         cli = flow_runtime.generation_cli(binary)
     except (OSError, RuntimeError) as exc:
-        raise ClipError('Flow 页面驱动校验失败，请检查安装。未提交生成') from exc
+        raise DriverUnavailable('Flow 页面驱动校验失败，请检查安装。未提交生成') from exc
     # Only this child uses the slash-command editor. A capped video reads
     # the settings label twice, including after binding the frame and prompt.
     environment['GFLOW_CLI_AGENT_CENTRIC_COMPOSER'] = '1'
@@ -189,18 +194,42 @@ def recover_clip(job, media_id, out, profile=None, home=None):
 
 def render(job, args, out, what, profile=None, home=None):
     fw = _fw()
+    account = profile or fw.PROFILE
+    relay = flow_handoff.eligible(job, account)
+    started = server.now()
+
+    def handoff(mode, reason):
+        return flow_handoff.exchange(fw, job, args, out, account, home or fw.HOME, started, mode, reason)
+
+    if relay:
+        flow_handoff.guard(fw, job, args, out, account, home or fw.HOME, started)
+        if job['wid'] == 'flow:ego' or flow_handoff.local_delay(fw.PACER, account):
+            return handoff('submit', 'pacing')
+    reviewed = False
     # gflow changes the requested image extension to the format returned by Flow.
     outputs = [out, out.with_suffix('.jpg'), out.with_suffix('.jpeg')] if args[0] == 'image' else [out]
     for attempt in range(3):
         if args[0] == 'image':
             for candidate in outputs:
                 candidate.unlink(missing_ok=True)
-        code, o, err = fw.run(args, job, home=home)
+        started = server.now()
+        try:
+            code, o, err = fw.run(args, job, home=home)
+        except (DriverUnavailable, FileNotFoundError):
+            if relay:
+                return handoff('submit', 'driver')
+            raise
+        except ClipDeliveryError:
+            if relay:
+                return handoff('recover', 'timeout')
+            raise
         if code == 0:
             for candidate in outputs:
                 if candidate.is_file():
                     fw.PACER.note_call(profile or fw.PROFILE)
                     return candidate
+            if relay:
+                return handoff('recover', 'missing')
             if args[0] == 'video':
                 raise ClipDeliveryError('Flow 已结束但没有交付视频文件，请核对原片')
             raise ClipError(f'Flow {what}已结束，但没有找到输出文件')
@@ -211,6 +240,16 @@ def render(job, args, out, what, profile=None, home=None):
             delay = fw.PACER.note_waf(profile or fw.PROFILE)
             print(f'flow waf cooldown slot={profile or fw.PROFILE} delay={int(delay)}s detail={why[:120]}', flush=True)
             db_runtime.notify_wake(server.DATA, 'flow')
+            if flow_handoff.enabled(account):
+                flow_handoff.hold(account, delay)
+            if relay:
+                if charged != 'no':
+                    return handoff('recover', 'refusal')
+                if not reviewed and attempt < 2:
+                    reviewed = True
+                    flow_handoff.review_refusal(fw, job, args, out, account, home or fw.HOME, started)
+                    continue
+                raise ClipDeliveryError('Flow 再次拒绝请求，已停止，请核对原任务')
             if args[0] == 'video' and charged != 'no':
                 raise ClipDeliveryError(f'Flow 结果待核对（扣费状态 {charged}）：{why}')
             raise FlowWafRefusal(
@@ -218,7 +257,12 @@ def render(job, args, out, what, profile=None, home=None):
                 pre_charge=(charged == 'no'), profile=profile, home=home,
             )
         if args[0] == 'video' and e.get('type') == 'https://gflow-cli.dev/errors/media-download' and charged == 'yes':
-            return recover_clip(job, e.get('operation_id'), out, profile=profile, home=home)
+            try:
+                return recover_clip(job, e.get('operation_id'), out, profile=profile, home=home)
+            except ClipDeliveryError:
+                if relay:
+                    return handoff('recover', 'download')
+                raise
         if args[0] == 'video' and e.get('type') == 'https://gflow-cli.dev/errors/content-policy':
             raise ClipDeliveryError(f'Flow 拒绝了这段内容：{why}')
         if args[0] == 'video' and e.get('generation_status') == 'MEDIA_GENERATION_STATUS_FAILED':
@@ -231,6 +275,11 @@ def render(job, args, out, what, profile=None, home=None):
             ) for r in reasons):
                 raise FlowUnavailable(f'Flow 已确认生成失败（{detail}）', profile=profile, home=home)
             raise ClipDeliveryError(f'Flow 未能生成这个镜头（{detail}），请核对生成记录')
+        if relay and charged != 'no' and (code in (9, 23) or not e or re.search(
+                r'timeout|timed out|within [0-9]+s|after submit|download', str(e), re.I)):
+            return handoff('recover', 'timeout')
+        if relay and flow_handoff.pre_submit(code, e):
+            return handoff('submit', 'editor')
         if code == 45:
             if charged != 'no':
                 raise ClipDeliveryError('Flow 积分状态待核对，请先查原任务')

@@ -290,6 +290,14 @@ def setup_schema(c):
     CREATE TABLE IF NOT EXISTS worker_modes(id TEXT PRIMARY KEY,precision TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS flow_status(id INTEGER PRIMARY KEY CHECK(id=1),seen INTEGER,auth INTEGER,model TEXT,image_model TEXT,cap INTEGER,message TEXT);
     CREATE TABLE IF NOT EXISTS video_api_attempts(job TEXT NOT NULL,spec TEXT NOT NULL,shot INTEGER NOT NULL,PRIMARY KEY(job,spec,shot));
+    CREATE TABLE IF NOT EXISTS flow_handoffs(
+        id TEXT PRIMARY KEY, job TEXT NOT NULL, lease TEXT NOT NULL, profile TEXT NOT NULL,
+        mode TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL, created INTEGER NOT NULL,
+        expires INTEGER NOT NULL, payload TEXT NOT NULL, quote INTEGER, source TEXT, digest TEXT,
+        result TEXT, armed_at INTEGER, input_hash TEXT);
+    CREATE INDEX IF NOT EXISTS handoff_pending ON flow_handoffs(state,expires);
+    CREATE INDEX IF NOT EXISTS handoff_job ON flow_handoffs(job,lease);
+    CREATE TABLE IF NOT EXISTS flow_holds(profile TEXT PRIMARY KEY, until_ts INTEGER NOT NULL, review INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS pairs(verifier TEXT PRIMARY KEY, device TEXT, gpu TEXT, code TEXT UNIQUE, expiry INTEGER, approved INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY,gpu TEXT,seen INTEGER);
     CREATE TABLE IF NOT EXISTS drafts(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT,updated INTEGER);

@@ -17,6 +17,7 @@ from pathlib import Path
 if __name__ == '__main__':
     sys.modules.setdefault('flow_worker', sys.modules[__name__])
 import checkpoints, db_runtime, director, flow_api_runner, flow_cli, flow_pacing, flow_parallel, imgapi, media, refine, refs, server, usage_ledger, videoapi
+import flow_handoff
 
 _venv = Path('/opt/h3-studio/flow-venv/bin/gflow')
 BIN = os.environ.get('H3_FLOW_BIN') or (str(_venv) if _venv.is_file() else 'gflow')   # deploy/install-flow.sh puts it in the venv
@@ -393,6 +394,10 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
                     "(COALESCE(precision,'quantized')!='image-bf16' OR COALESCE(quality,'') IN ('refine_pro','refine_upscale'))))")
         else:
             only = " AND COALESCE(engine,'auto') IN ('auto','flow')"
+        if flow_handoff.local_delay(PACER, worker_id.removeprefix('flow:')):
+            only += (" AND visitor IS NULL AND engine='flow' AND COALESCE(quality,'') NOT IN ('refine_upscale','refine_pro')"
+                     " AND (precision!='image-bf16' OR COALESCE(refs,'[]')!='[]')")
+            worker_id = 'flow:ego'
     with server.ro_db() as rc:
         if not rc.execute("SELECT 1 FROM jobs WHERE state='queued' AND renderer='flow'" + only + " LIMIT 1").fetchone():
             return None
@@ -478,6 +483,11 @@ def work(job, profile=None, home=None, force_api=False, overflow_reason='', slot
     except SystemExit:
         with server.ro_db() as c:
             submitted = api_shots(c, job['id'], checkpoints.spec(job))
+            handed_off = c.execute("SELECT 1 FROM jobs WHERE id=? AND lease=? AND wid='flow:ego'",
+                                   (job['id'], job['lease'])).fetchone()
+        if handed_off:
+            release(job, 'failed', '网页接管中断，请核对原任务，勿重复生成')
+            raise
         if submitted:
             release(job, 'failed', 'Gemini API 提交后服务重启，请核对结果')
         elif video:
@@ -573,6 +583,7 @@ def main():
     lock_home()
     server.setup()
     PACER.seed_from_db(server.ro_db, PROFILE)
+    flow_handoff.restore(PACER)
     wake_path = db_runtime.wake_socket_path(server.DATA, 'flow')
     wake = db_runtime.WakeHub(wake_path, stop_event=stopping).start()
     _sig_once = [False]
@@ -604,7 +615,7 @@ def main():
                     auth_every=AUTH_EVERY, signed_out_every=SIGNED_OUT_EVERY, credits_every=CREDITS_EVERY,
                     credits_retry=CREDITS_RETRY, check_auth_fn=check_auth, check_credits_fn=check_credits,
                     claim_fn=claim, work_fn=_work_async, sync_slots_fn=sync_slots,
-                    can_claim_fn=lambda s: PACER.can_claim(s.name),
+                    can_claim_fn=lambda s: PACER.can_claim(s.name) or flow_handoff.local_delay(PACER, s.name),
                 )
             except Exception as exc:
                 print(f'flow slot {slot.name} error:', type(exc).__name__, imgapi.scrub(exc), flush=True)

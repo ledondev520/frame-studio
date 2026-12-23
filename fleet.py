@@ -8,6 +8,10 @@ FRESH=100
 # Flow renders on the VPS (video: owner's Flow worker, images: always): none of it is GPU demand.
 GPU="coalesce(renderer,'h3')='h3' AND coalesce(precision,'quantized')!='image-bf16'"
 def requeue_expired(c,t):
+    # The browser may already have submitted. Losing the worker never authorizes replay.
+    c.execute("""UPDATE jobs SET state='failed', message='网页接管中断，请核对原任务，勿重复生成',
+                 lease=NULL,deadline=NULL,wid=NULL,updated=?
+                 WHERE state='running' AND deadline<? AND wid='flow:ego'""",(t,t))
     c.execute("UPDATE jobs SET state='queued',progress=0,message='GPU 断线，保留已完成镜头并等待重新调度',lease=NULL,deadline=NULL,wid=NULL,updated=? WHERE state='running' AND deadline<?",(t,t))
 def requeue_device(c,device,t):
     # A confirmed runtime 404 fences off its lease immediately; checkpoints survive.

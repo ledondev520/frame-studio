@@ -61,6 +61,7 @@ jobs:
           python3 validate_images.py
           python3 validate_flow.py
           python3 validate_flow_ui.py
+          python3 validate_flow_handoff.py
           python3 validate_planning.py
           python3 validate_model_cache.py
           python3 validate_gcs.py
