@@ -15,7 +15,12 @@ def streaming():
  with tempfile.TemporaryDirectory() as tmp:
   keys=Path(tmp);(keys/'vertex-api-key').write_text('test-only')
   def response(req,**kw):requests.append(req);return io.BytesIO(wire)
-  with patch('urllib.request.urlopen',side_effect=response):result=image_director.plan({'prompt':'山间茶馆','aspect':'square'},keys,server.fail,seen.append)
+  # The production deployer can run this twice within the prompt cache TTL.
+  # A streaming test needs a cold, private cache and must never write its fixture to the site.
+  with patch.object(server,'DATA',keys/'data'),patch.object(server,'KEYS',keys):
+   server.setup()
+   image_director.clear_cache()
+   with patch('urllib.request.urlopen',side_effect=response):result=image_director.plan({'prompt':'山间茶馆','aspect':'square'},keys,server.fail,seen.append)
  assert result['model']=='gemini-4-hydrogen'
  assert result['shots'][0]['prompt']==description and result['shots'][0]['h3_prompt']==prompt.strip()
  assert len(seen)>=3 and seen[0][0]!=description and seen[-1]==[description,prompt],seen
