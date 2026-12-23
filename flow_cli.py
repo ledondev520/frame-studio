@@ -23,6 +23,10 @@ class LeaseLost(Exception):
     pass
 
 
+class Unclaimed(LeaseLost):
+    """The pending web ticket was atomically withdrawn before any operator got it."""
+
+
 class ClipError(Exception):
     def __init__(self, msg, requeue=False, pre_charge=False, auth_lost=False, retry_after=0, profile=None, home=None, failover=False):
         super().__init__(msg)
@@ -202,8 +206,12 @@ def render(job, args, out, what, profile=None, home=None):
     def handoff(mode, reason):
         return flow_handoff.exchange(fw, job, args, out, account, home or fw.HOME, started, mode, reason)
 
+    if job is not None and 'ego_lane' in job.keys() and not relay:
+        raise ClipDeliveryError('网页工位的账号或任务状态已变化，未提交')
     if relay:
         flow_handoff.guard(fw, job, args, out, account, home or fw.HOME, started)
+        if 'ego_lane' in job.keys():
+            return handoff('submit', 'parallel')
         if job['wid'] == 'flow:ego' or flow_handoff.local_delay(fw.PACER, account):
             return handoff('submit', 'pacing')
     reviewed = False

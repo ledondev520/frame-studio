@@ -228,7 +228,9 @@ class FlowPacer:
     def pool_state(self, slots, slots_lock):
         """Return (all_busy, all_cooling, cool_reason) across signed-in Flow slots."""
         with slots_lock:
-            signed = [(s.name, bool(s.busy and not getattr(s, 'claiming', False))) for s in slots if s.signed_in]
+            signed = [(s.name, bool(s.busy and not getattr(s, 'claiming', False)
+                        and (getattr(s, 'ego_workers', 1) == 1 or getattr(s, 'companion_busy', False))))
+                      for s in slots if s.signed_in]
         if not signed:
             return True, False, ''
         busy_flags, cool_reasons = [], []

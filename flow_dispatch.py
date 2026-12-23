@@ -1,0 +1,123 @@
+"""Shared admission for two Ego Lite projects on one real Flow account.
+
+The worker's two consumers share the same SQLite queue. The SSH bridge runs
+in separate processes, so final submission permission is serialized by the
+same BEGIN IMMEDIATE transaction as the ticket state change.
+"""
+import json
+import os
+import random
+
+import flow_retry
+import server
+
+
+def paired(profile):
+    """Explicit opt-in per installation. Never clone a login or count its balance twice."""
+    if not profile or profile != os.environ.get('H3_FLOW_EGO_PROFILE'):
+        return False
+    setting = os.getenv('H3_FLOW_EGO_WORKERS')
+    if setting is None:
+        try:
+            setting = (server.DATA / 'flow-ego-workers').read_text().strip()
+        except (OSError, UnicodeError):
+            return False
+    return setting == '2'
+
+
+def compatible(job):
+    return (job['engine'] in ('flow', 'auto', None) and job['visitor'] is None
+            and job['quality'] not in ('refine_pro', 'refine_upscale')
+            and (job['precision'] != 'image-bf16' or bool(json.loads(job['refs'] or '[]'))))
+
+
+def admit(c, job, wid, lane, pacer, now):
+    """Return the assigned worker ID, or None to leave the queue head untouched."""
+    profile = wid.removeprefix('flow:')
+    if lane not in (1, 2):
+        raise ValueError('Invalid browser worker')
+    status = pacer.slot_status(profile)
+    if not status['ready']:
+        return None
+    live = c.execute("""SELECT wid FROM jobs WHERE renderer='flow' AND state='running'
+                        AND wid IN (?, 'flow:ego')""", (wid,)).fetchall()
+    if len(live) >= 2 or any(r['wid'] != 'flow:ego' for r in live):
+        return None
+    hold = c.execute('SELECT until_ts,review FROM flow_holds WHERE profile=?', (profile,)).fetchone()
+    if hold and (hold['until_ts'] > now or (hold['review'] and (live or lane == 2))):
+        return None
+    # After an undelivered wake, subsequent work can use the ordinary driver
+    # exclusively. A claimed or armed ticket is never handed to another worker.
+    offline = c.execute("""SELECT 1 FROM flow_handoffs WHERE profile=? AND reason='parallel'
+        AND state='expired' AND result='unclaimed' AND created>? LIMIT 1""",
+        (profile, now-600)).fetchone()
+    if not paired(profile) or not compatible(job) or offline:
+        return wid if lane == 1 and not live else None
+    limit = status['hourly_limit']
+    if limit and status['hourly_used'] + len(live) >= limit:
+        return None
+    return 'flow:ego'
+
+
+def dispatch_policy(pacer):
+    # Read worker-side settings here. The SSH bridge has no service environment.
+    return dict(gap=pacer.min_gap_sec + random.randint(0, pacer.jitter_sec),
+                hourly=pacer.max_per_hour, cooldown=pacer.waf_cooldown_sec)
+
+
+def check_new(c, job, profile, packet, now):
+    """Close the race between the two preflight checks and ticket creation."""
+    from flow_cli import ClipDeliveryError
+    key = packet['input_hash']
+    if flow_retry.blocked_until(c, key, profile, now, requested_at=job['created']):
+        raise ClipDeliveryError(flow_retry.PENDING)
+    if c.execute("""SELECT 1 FROM flow_handoffs WHERE profile=? AND input_hash=?
+            AND state IN ('pending','claimed','armed') AND expires>? LIMIT 1""",
+            (profile,key,now)).fetchone():
+        raise ClipDeliveryError('相同内容正在由另一个工位处理，未重复生成')
+    if c.execute("""SELECT COUNT(*) FROM flow_handoffs WHERE profile=?
+            AND state IN ('pending','claimed','armed') AND expires>?""",(profile,now)).fetchone()[0] >= 2:
+        raise ClipDeliveryError('网页工位已满，未提交生成')
+
+
+def reserve(c, row, packet, req, now):
+    """Called only after all lease, account, hold and price checks. No sleeps under a lock."""
+    policy = packet.get('dispatch')
+    if not policy:
+        if row['reason']=='parallel':
+            raise ValueError('missing submission policy')
+        return 0
+    profile = row['profile']
+    if not req.get('project') or c.execute("""SELECT 1 FROM flow_handoffs WHERE profile=?
+            AND id!=? AND state='armed' AND json_extract(payload,'$.project')=? LIMIT 1""",
+            (profile,row['id'],req['project'])).fetchone():
+        raise ValueError('missing or shared project')
+    if c.execute("""SELECT 1 FROM flow_handoffs WHERE profile=? AND input_hash=? AND id!=?
+            AND state='armed' AND expires>?""",(profile,row['input_hash'],row['id'],now)).fetchone():
+        raise ValueError('already submitted')
+    # Count every grant, including lost replies, across restarts. Older non-Ego
+    # renders are accounted for by the worker's shared, seeded pacer.
+    previous, used = c.execute("""SELECT MAX(armed_at),COUNT(*) FROM flow_handoffs
+        WHERE profile=? AND armed_at>?""", (profile,now-3600)).fetchone()
+    if policy['hourly'] and used >= policy['hourly']:
+        raise ValueError('hourly limit')
+    if req['quote'] > 0:
+        balance = c.execute('SELECT accounts FROM flow_status WHERE id=1').fetchone()
+        credits = next((a.get('credits') for a in json.loads(balance[0] or '[]')
+                        if a.get('name')==profile and a.get('online')), None) if balance else None
+        reserved = c.execute("""SELECT COALESCE(SUM(quote),0) FROM flow_handoffs
+            WHERE profile=? AND state='armed' AND expires>?""", (profile,now)).fetchone()[0]
+        if type(credits) is not int or reserved + req['quote'] > credits:
+            raise ValueError('insufficient unreserved credits')
+    if previous and policy['gap']:
+        # Timestamps are integral. Round up so a second boundary cannot shorten the interval.
+        return max(0, previous + policy['gap'] + 1 - now)
+    return 0
+
+
+def mark_restriction(c, row, now):
+    """Block the sibling immediately, before the worker's next two-second poll."""
+    policy = json.loads(row['payload']).get('dispatch', {})
+    c.execute("""INSERT INTO flow_holds(profile,until_ts,review) VALUES(?,?,1)
+        ON CONFLICT(profile) DO UPDATE SET until_ts=MAX(until_ts,excluded.until_ts),review=1""",
+        (row['profile'],now+policy.get('cooldown',0)+1))

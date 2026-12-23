@@ -17,7 +17,7 @@ from pathlib import Path
 if __name__ == '__main__':
     sys.modules.setdefault('flow_worker', sys.modules[__name__])
 import checkpoints, db_runtime, director, flow_api_runner, flow_cli, flow_pacing, flow_parallel, imgapi, media, refine, refs, server, usage_ledger, videoapi
-import flow_handoff
+import flow_dispatch, flow_handoff
 
 _venv = Path('/opt/h3-studio/flow-venv/bin/gflow')
 BIN = os.environ.get('H3_FLOW_BIN') or (str(_venv) if _venv.is_file() else 'gflow')   # deploy/install-flow.sh puts it in the venv
@@ -352,7 +352,7 @@ def _video_refs_ok_for_api(job):
     return True
 
 
-def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, allow_overflow=False, allow_cooldown_overflow=False, allow_video=True, allow_image=True):
+def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, allow_overflow=False, allow_cooldown_overflow=False, allow_video=True, allow_image=True, lane=0):
     t = server.now()
     worker_id = wid or ('flow:api' if api_only else WID)
     only = ''
@@ -394,7 +394,7 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
                     "(COALESCE(precision,'quantized')!='image-bf16' OR COALESCE(quality,'') IN ('refine_pro','refine_upscale'))))")
         else:
             only = " AND COALESCE(engine,'auto') IN ('auto','flow')"
-        if flow_handoff.local_delay(PACER, worker_id.removeprefix('flow:')):
+        if not lane and flow_handoff.local_delay(PACER, worker_id.removeprefix('flow:')):
             only += (" AND visitor IS NULL AND engine='flow' AND COALESCE(quality,'') NOT IN ('refine_upscale','refine_pro')"
                      " AND (precision!='image-bf16' OR COALESCE(refs,'[]')!='[]')")
             worker_id = 'flow:ego'
@@ -407,6 +407,12 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
         r = next((cand for cand in rows if not (api_only and cand['precision'] != 'image-bf16' and not _video_refs_ok_for_api(cand))), None)
         if not r:
             return None
+        if lane:
+            if not flow_only or api_only or not wid:
+                raise ValueError('Expected a browser worker')
+            worker_id = flow_dispatch.admit(c, r, wid, lane, PACER, t)
+            if not worker_id:
+                return None
         eng = job_engine(r)
         if (r['tries'] or 0) >= MAX_TRIES:
             n = 'Flow 任务多次中断，已停止以免重复扣除积分'
@@ -423,11 +429,14 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             gpu_label = img_lbl if r['precision'] == 'image-bf16' else vid_api_name
         else:
             gpu_label = imgapi.NAMES.get(eng, IMAGE_NAME) if r['precision'] == 'image-bf16' else (vid_api_name if eng == 'api' else VIDEO_NAME)
-        return c.execute(
+        claimed = c.execute(
             "UPDATE jobs SET state='running',message=?,progress=0,wid=?,gpu=?,lease=?,deadline=?,updated=?,tries=tries+1 "
             "WHERE id=? AND state='queued' AND renderer='flow' RETURNING *",
             (f'{gpu_label} 已领取任务', worker_id, gpu_label, secrets.token_urlsafe(24), t + 900, t, r['id']),
         ).fetchone()
+        if lane and worker_id == 'flow:ego' and claimed:
+            return dict(claimed, ego_lane=lane)
+        return claimed
 
 
 def gpu_ok(job):
@@ -451,6 +460,10 @@ def work(job, profile=None, home=None, force_api=False, overflow_reason='', slot
         print(f'flow job done id={job["id"][:8]} kind={kind} slot={profile or ("api" if force_api else PROFILE)} dur={time.monotonic() - t_job:.1f}s', flush=True)
         if slot is not None and not force_api:
             db_runtime.notify_wake(server.DATA, 'flow')
+    except flow_cli.Unclaimed:
+        # Scratch files have been removed. A late webhook cannot claim the
+        # withdrawn ticket. Requeue under the original lease only.
+        release(job, 'queued', '网页无人领取，已交回原队列')
     except LeaseLost:
         print('lease lost', job['id'], flush=True)
     except ClipDeliveryError as e:
@@ -528,15 +541,17 @@ def _mark_auth_lost(exc, fallback_slot=None, fallback_global=False):
 
 def sync_slots(slots):
     with _slots_lock:
-        snap = [(s.name, bool(s.signed_in), s.credits, s.msg) for s in slots]
-    any_ok = any(ok for _, ok, _, _ in snap)
-    msgs = [m for _, ok, _, m in snap if not ok and m]
-    known = [cr for _, ok, cr, _ in snap if ok and cr is not None]
+        snap = [(s.name, bool(s.signed_in), s.credits, s.msg, getattr(s,'ego_workers',1)) for s in slots]
+    any_ok = any(ok for _, ok, _, _, _ in snap)
+    msgs = [m for _, ok, _, m, _ in snap if not ok and m]
+    known = [cr for _, ok, cr, _, _ in snap if ok and cr is not None]
     total_cr = sum(known) if known else None
     accts = []
-    for n, ok, cr, _ in snap:
+    for n, ok, cr, _, workers in snap:
         ps = PACER.slot_status(n)
         item = {'name': n, 'online': ok, 'credits': cr, 'hourly_used': ps['hourly_used'], 'hourly_limit': ps['hourly_limit']}
+        if workers == 2:
+            item['ego_workers'] = 2
         if ps['cooling_until']:
             item['cooling_until'] = ps['cooling_until']
             item['cooldown_reason'] = ps['reason']
@@ -605,7 +620,7 @@ def main():
     def _work_async(job, **kw):
         return work(job, async_join_report=True, **kw)
 
-    def flow_slot_loop(slot):
+    def flow_slot_loop(slot, paired=False):
         next_auth, next_credits = 0.0, 0.0
         while not stopping.is_set():
             did_work = False
@@ -614,12 +629,35 @@ def main():
                     slot, slots, _slots_lock, stopping=stopping, next_auth=next_auth, next_credits=next_credits,
                     auth_every=AUTH_EVERY, signed_out_every=SIGNED_OUT_EVERY, credits_every=CREDITS_EVERY,
                     credits_retry=CREDITS_RETRY, check_auth_fn=check_auth, check_credits_fn=check_credits,
-                    claim_fn=claim, work_fn=_work_async, sync_slots_fn=sync_slots,
-                    can_claim_fn=lambda s: PACER.can_claim(s.name) or flow_handoff.local_delay(PACER, s.name),
+                    claim_fn=lambda **kw: claim(lane=1 if paired else 0, **kw),
+                    work_fn=_work_async, sync_slots_fn=sync_slots,
+                    can_claim_fn=lambda s: PACER.can_claim(s.name) or (not paired and flow_handoff.local_delay(PACER, s.name)),
                 )
             except Exception as exc:
                 print(f'flow slot {slot.name} error:', type(exc).__name__, imgapi.scrub(exc), flush=True)
             if not did_work:
+                wake.wait(_compute_slot_wake(slot))
+
+    def companion_loop(slot):
+        # A second consumer, never a second account. Only the primary probes
+        # session/credit state or runs the original local browser driver.
+        while not stopping.is_set():
+            job = None
+            try:
+                with _slots_lock:
+                    ready = slot.signed_in and not stopping.is_set() and PACER.can_claim(slot.name)
+                    slot.companion_busy = ready
+                if ready:
+                    job = claim(wid='flow:'+slot.name, flow_only=True, lane=2)
+                    if job:
+                        _work_async(job, profile=slot.name, home=slot.home, slot=slot)
+                        sync_slots(slots)
+            except Exception as exc:
+                print('Flow companion error:', type(exc).__name__, imgapi.scrub(exc), flush=True)
+            finally:
+                with _slots_lock:
+                    slot.companion_busy = False
+            if not job:
                 wake.wait(_compute_slot_wake(slot))
 
     def api_loop(idx):
@@ -659,12 +697,19 @@ def main():
                 continue
             lock_home(home)
             slot = FlowSlot(name, home)
+            paired = flow_dispatch.paired(name)
+            slot.ego_workers = 2 if paired else 1
             with _slots_lock:
                 slots.append(slot)
                 slot_keys.add((name, home))
-            t = threading.Thread(target=flow_slot_loop, args=(slot,), name=f'flow-{name}', daemon=True)
+            t = threading.Thread(target=flow_slot_loop, args=(slot,paired), name=f'flow-{name}', daemon=True)
             t.start()
             threads.append(t)
+            if paired:
+                companion = threading.Thread(target=companion_loop, args=(slot,), name='flow-ego-2', daemon=True)
+                companion.start()
+                threads.append(companion)
+                print('Flow Ego Lite workers=2, shared account pacing', flush=True)
             print(f'flow slot started: profile={name} home={home}', flush=True)
 
     ensure_slots()
@@ -692,7 +737,7 @@ def main():
             with _api_state_lock:
                 api_idle = (_api_active == 0)
             with _slots_lock:
-                flow_idle = not any(s.busy for s in slots)
+                flow_idle = not any(s.busy or getattr(s,'companion_busy',False) for s in slots)
             if flow_idle and api_idle:
                 stopping.set()
                 break

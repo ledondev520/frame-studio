@@ -9,6 +9,7 @@ import sqlite3
 import time
 import urllib.request
 
+import flow_dispatch
 import flow_retry
 import server
 
@@ -18,11 +19,9 @@ def enabled(profile):
 
 
 def eligible(job, profile):
-    return (enabled(profile) and job is not None and 'visitor' in job.keys() and job['visitor'] is None
-            and job['renderer'] == 'flow' and job['engine'] in ('auto', 'flow', None)
-            and job['state'] == 'running' and bool(job['lease'])
-            and job['quality'] not in ('refine_pro', 'refine_upscale')
-            and (job['precision'] != 'image-bf16' or bool(json.loads(job['refs'] or '[]'))))
+    return (enabled(profile) and job is not None and 'visitor' in job.keys()
+            and job['renderer'] == 'flow' and flow_dispatch.compatible(job)
+            and job['state'] == 'running' and bool(job['lease']))
 
 
 def local_delay(pacer, profile):
@@ -158,6 +157,8 @@ def create(job, profile, mode, reason, payload, ttl):
     if mode not in ('submit','recover','check') or not eligible(job, profile):
         raise ValueError('Ineligible handoff')
     with server.db() as c:
+        if mode == 'submit':
+            flow_dispatch.check_new(c, job, profile, payload, now)
         changed = c.execute("""UPDATE jobs SET wid='flow:ego',updated=?,deadline=? WHERE id=?
             AND state='running' AND renderer='flow' AND lease=? AND deadline>? AND visitor IS NULL""",
             (now, now + 900, job['id'], job['lease'], now)).rowcount
@@ -171,10 +172,13 @@ def create(job, profile, mode, reason, payload, ttl):
 
 def exchange(fw, job, args, out, profile, home, started, mode, reason):
     """Wait under the original worker lease so publishing, stitching and accounting stay unchanged."""
-    from flow_cli import ClipDeliveryError, LeaseLost
+    from flow_cli import ClipDeliveryError, LeaseLost, Unclaimed
     ticket = None
     try:
         packet = manifest(args, mode, profile, home, started)
+        if reason == 'parallel':
+            packet['dispatch'] = flow_dispatch.dispatch_policy(fw.PACER)
+            packet['lane'] = job['ego_lane']
         ttl = 480 if mode == 'check' else 1200
         ticket = create(job, profile, mode, reason, packet, ttl)
         msg = {'check':'Ego Lite 正在核对 Flow 账号状态', 'recover':'Ego Lite 只查原作品，不会重新生成',
@@ -208,6 +212,15 @@ def exchange(fw, job, args, out, profile, home, started, mode, reason):
                     delay = fw.PACER.note_waf(profile)
                     hold(profile, delay)
                 raise ClipDeliveryError('网页接管未完成，请核对原任务，勿重复创建（' + r['result'] + '）')
+            if reason=='parallel' and r['state']=='pending' and now-start >= 240:
+                with server.db() as c:
+                    # An operator can win this race. Only an untouched ticket
+                    # can be withdrawn and sent back to the original queue.
+                    withdrawn = c.execute("""UPDATE flow_handoffs SET state='expired',result='unclaimed'
+                                 WHERE id=? AND state='pending' AND armed_at IS NULL""", (ticket,)).rowcount
+                if withdrawn:
+                    raise Unclaimed()
+                continue
             if server.now() >= r['expires'] or (r['state']=='pending' and now-start >= 240):
                 break
             if r['state']=='pending' and signals < 3 and now >= next_signal:

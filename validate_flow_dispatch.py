@@ -1,0 +1,203 @@
+"""Two real queue consumers and isolated bridge receipts. No online access."""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import io
+import json
+import os
+import subprocess
+import threading
+import unittest
+from unittest.mock import patch
+
+import db_runtime
+import flow_bridge as bridge
+import flow_cli
+import flow_dispatch as dispatch
+import flow_handoff as relay
+import flow_worker as fw
+import server
+import validate_flow_handoff as fixtures
+
+PROFILE = fixtures.PROFILE
+
+
+class TwoWorkers(unittest.TestCase):
+    def setUp(self):
+        # Reuse the real temporary schema and owner reference from the original lease tests.
+        self.fixture = fixtures.TestRelay()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp()
+        self.addCleanup(db_runtime.close_thread_connections)
+        self.enterContext(patch.dict(os.environ,H3_FLOW_EGO_WORKERS='2'))
+        self.initial = self.fixture.jid
+        fw.PACER.max_per_hour=0
+
+    def add(self, letter):
+        self.fixture.jid=letter*32
+        self.fixture.add()
+        with server.db() as c:
+            c.execute("UPDATE jobs SET shots=?,prompt=? WHERE id=?",
+                      (json.dumps([dict(prompt=letter,seconds=0)]),letter,self.fixture.jid))
+
+    def take(self, lane):
+        return fw.claim(wid='flow:'+PROFILE, flow_only=True,lane=lane)
+
+    def ticket(self, job, prompt, *, gap=10, hourly=0, video=False):
+        args=self.fixture.args[:-1]+[prompt]
+        packet=relay.manifest(args,'submit',PROFILE,self.fixture.root,server.now())
+        packet.update(lane=job['ego_lane'],dispatch=dict(gap=gap,hourly=hourly,cooldown=60))
+        if video:
+            packet.update(kind='video',cap=30)
+        ticket=relay.create(job,PROFILE,'submit','parallel',packet,1200)
+        self.assertEqual(bridge.claim()[0]['ticket'],ticket)
+        cost=24 if video else 0
+        return dict(action='arm',account=PROFILE,ticket=ticket,project='project-'+prompt,quote=cost,confirm=cost)
+
+    def pair(self, **kw):
+        self.add('b')
+        return self.ticket(self.take(1),'first',**kw), self.ticket(self.take(2),'second',**kw)
+
+    def test_competing_claims_cap_two(self):
+        self.add('b')
+        self.add('c')
+        def claim(i):
+            try:
+                return self.take(i)
+            finally:
+                db_runtime.close_thread_connections()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            rows=[r for r in pool.map(claim,[1,2,1]) if r]
+        self.assertEqual(len(rows),2)
+        self.assertEqual(len({r['lease'] for r in rows}),2)
+        self.assertEqual({r['id'] for r in rows},{self.initial,'b'*32})
+        with server.ro_db() as c:
+            self.assertEqual(tuple(c.execute("SELECT state,tries FROM jobs WHERE id=?",('c'*32,)).fetchone()),('queued',0))
+
+    def test_real_queue_overlap_distinct_results(self):
+        self.add('b')
+        self.add('c')
+        barrier=threading.Barrier(2,timeout=12)
+        def wake(ticket):
+            barrier.wait()
+            packet, files=bridge.claim()
+            self.assertEqual(packet['reason'],'parallel')
+            self.assertEqual(files,[self.fixture.ref])
+            lane=packet['lane']
+            req=dict(action='arm',ticket=packet['ticket'],project='project-'+str(lane),
+                     account=PROFILE,quote=0,confirm=0)
+            self.assertEqual(bridge.update(req),'CLICK_ONCE')
+            barrier.wait()
+            self.assertIsNone(self.take(1))
+            color='red' if packet['prompt']=='b' else 'blue'
+            buf=subprocess.check_output(['ffmpeg','-v','error','-f','lavfi','-i','color='+color+':s=512x512',
+                    '-frames:v','1','-threads','1','-c:v','png','-f','image2pipe','-'])
+            result=bridge.receive(dict(req,action='finish',matched=True,source='fixture-'+color,
+                digest=hashlib.sha256(buf).hexdigest(),size=len(buf)),io.BytesIO(buf))
+            self.assertEqual(result,'RETURNED')
+            return True
+        def consume(lane):
+            try:
+                fw.work(self.take(lane),profile=PROFILE,home=str(self.fixture.root))
+            finally:
+                db_runtime.close_thread_connections()
+        with patch.object(relay,'signal',side_effect=wake), patch.object(fw,'run') as driver, \
+                patch.object(fw._stopping,'wait',return_value=False),ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(consume,[1,2]))
+            driver.assert_not_called()
+        with server.ro_db() as c:
+            rows=c.execute("""SELECT j.id,j.state,j.tries,j.media_sha,h.source FROM jobs j
+                JOIN flow_handoffs h ON j.id=h.job ORDER BY j.id""").fetchall()
+            self.assertEqual([(r[0],r[1],r[2],r[4]) for r in rows],[
+                (self.initial,'done',1,'fixture-blue'),('b'*32,'done',1,'fixture-red')])
+            self.assertNotEqual(rows[0][3],rows[1][3])
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM usage_events WHERE provider='flow'").fetchone()[0],2)
+        self.assertEqual(self.take(1)['id'],'c'*32)
+
+    def test_same_input_cannot_start_twice(self):
+        self.add('b')
+        self.ticket(self.take(1),'same')
+        with self.assertRaises(flow_cli.ClipDeliveryError):
+            self.ticket(self.take(2),'same')
+
+    def test_same_project_cannot_arm_twice(self):
+        a,b=self.pair(gap=0)
+        self.assertEqual(bridge.update(a),'CLICK_ONCE')
+        for project in (a['project'],None):
+            with self.assertRaises(ValueError):
+                bridge.update(dict(b,project=project))
+
+    def test_simultaneous_permissions_are_staggered(self):
+        a,b=self.pair()
+        def arm(req):
+            try:
+                return bridge.update(req)
+            finally:
+                db_runtime.close_thread_connections()
+        now=server.now()
+        with patch.object(server,'now',return_value=now),ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(arm,[a,b]))
+        self.assertCountEqual(results,['CLICK_ONCE',('wait',11)])
+        second=[a,b][results.index(('wait',11))]
+        with patch.object(server,'now',return_value=now+11):
+            self.assertEqual(bridge.update(second),'CLICK_ONCE')
+        with self.assertRaises(ValueError):
+            bridge.update(second)
+
+    def test_hold_during_wait_blocks_other_lane(self):
+        a,b=self.pair()
+        self.assertEqual(bridge.update(a),'CLICK_ONCE')
+        self.assertEqual(bridge.update(b)[0],'wait')
+        self.assertEqual(bridge.update(dict(a,action='hold',reason='restricted')),'HELD')
+        with self.assertRaises(ValueError):
+            bridge.update(b)
+        with server.ro_db() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM flow_handoffs WHERE armed_at IS NOT NULL").fetchone()[0],1)
+
+    def test_hourly_limit_is_shared(self):
+        a,b=self.pair(gap=0,hourly=1)
+        self.assertEqual(bridge.update(a),'CLICK_ONCE')
+        with self.assertRaises(ValueError):
+            bridge.update(b)
+
+    def test_same_balance_not_promised_twice(self):
+        a,b=self.pair(gap=0,video=True)
+        with server.db() as c:
+            c.execute("UPDATE flow_status SET accounts=?",(json.dumps([dict(name=PROFILE,credits=30,online=True)]),))
+        self.assertEqual(bridge.update(a),'CLICK_ONCE')
+        with self.assertRaises(ValueError):
+            bridge.update(b)
+
+    def test_driver_only_work_remains_exclusive(self):
+        self.add('b')
+        with server.db() as c:
+            c.execute("UPDATE jobs SET quality='refine_pro' WHERE id=?",(self.initial,))
+        self.assertIsNone(self.take(2))
+        self.assertEqual(self.take(1)['wid'],'flow:'+PROFILE)
+        self.assertIsNone(self.take(2))
+
+    def test_disabled_and_unrelated_accounts(self):
+        with patch.dict(os.environ,H3_FLOW_EGO_WORKERS='1'):
+            self.assertFalse(dispatch.paired(PROFILE))
+            self.assertIsNone(self.take(2))
+        self.assertFalse(dispatch.paired('another'))
+        with server.db() as c:
+            c.execute("UPDATE jobs SET engine='vertex'")
+        self.assertIsNone(self.take(1))
+        self.assertIsNone(self.take(2))
+
+    def test_unclaimed_only_returns_to_original_driver(self):
+        job=self.take(1)
+        clock=[100.0]
+        def advance(_):
+            clock[0]+=241
+            return False
+        with patch.object(relay,'signal',return_value=True), patch.object(relay.time,'monotonic',side_effect=lambda:clock[0]), \
+                patch.object(fw._stopping,'wait',side_effect=advance):
+            fw.work(job,profile=PROFILE,home=str(self.fixture.root))
+        self.assertEqual(bridge.claim(),({},[]))
+        self.assertIsNone(self.take(2))
+        self.assertEqual(self.take(1)['wid'],'flow:'+PROFILE)
+
+
+if __name__=='__main__':
+    unittest.main()

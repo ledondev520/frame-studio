@@ -8,7 +8,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
+import flow_dispatch
 import flow_retry
 import server
 
@@ -59,11 +61,17 @@ def claim():
 def update(req):
     action, ticket = req['action'], req['ticket']
     with server.db() as c:
-        row = live(c, ticket, ('claimed','armed') if action in ('stop','confirm-empty') else ('claimed',))
+        row = live(c, ticket, ('claimed','armed') if action in ('stop','hold','confirm-empty') else ('claimed',))
+        if action == 'hold':
+            require(req.get('account') == row['profile'] and req.get('reason') in ('auth','restricted'))
+            flow_dispatch.mark_restriction(c,row,server.now())
+            return 'HELD'
         if action == 'confirm-empty':
             return flow_retry.confirm(c, row, req, server.now())
         if action == 'stop':
             require(req['reason'] in REASONS)
+            if req['reason'] in ('restricted','auth'):
+                flow_dispatch.mark_restriction(c,row,server.now())
             c.execute("UPDATE flow_handoffs SET state='stopped',result=? WHERE id=?", (req['reason'], ticket))
             return 'STOPPED'
         require(req.get('account') == row['profile'], 'wrong account')
@@ -76,13 +84,16 @@ def update(req):
             c.execute("UPDATE flow_handoffs SET state='checked' WHERE id=?", (ticket,))
             return 'CHECKED'
         require(action=='arm' and row['mode']=='submit' and row['expires'] > server.now()+90)
-        require(row['reason'] in ('driver','editor','pacing'))
+        require(row['reason'] in ('driver','editor','pacing','parallel'))
         require(not c.execute("SELECT 1 FROM flow_holds WHERE profile=? AND (until_ts>? OR review=1)",
                               (row['profile'], server.now())).fetchone(), 'account cooling')
         packet = json.loads(row['payload'])
         quote, second = req.get('quote'), req.get('confirm')
         require(type(quote) is int and type(second) is int and 0 <= quote == second <= packet['cap'], 'quote mismatch')
         require(packet['kind'] != 'video' or packet['cap'] > 0)
+        delay = flow_dispatch.reserve(c,row,packet,req,server.now())
+        if delay:
+            return ('wait',delay)
         # Reserve before returning the permission. A lost SSH reply cannot be replayed.
         if req.get('project'):
             require(re.fullmatch('[a-zA-Z0-9_-]{8,160}', req['project']), 'invalid project')
@@ -171,6 +182,13 @@ def main():
         answer = receive(req,sys.stdin.buffer)
     else:
         answer = update(req)
+        # Wait outside the write transaction. Recheck the live lease, holds
+        # and budget on every wake. Never retry an issued or ambiguous grant.
+        until = time.monotonic()+30
+        while isinstance(answer,tuple) and answer[0]=='wait':
+            require(time.monotonic()+answer[1] <= until, 'submission window unavailable')
+            time.sleep(answer[1])
+            answer = update(req)
     print(json.dumps(answer, separators=(',',':')), flush=True)
     for file, item in zip(inputs, answer.get('inputs',[]) if inputs else []):
         with file.open('rb') as f:

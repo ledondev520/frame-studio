@@ -102,7 +102,7 @@ def browser(folder, phase, expires):
 
 
 def supported(t):
-    if t['mode']!='submit' or t['reason'] not in ('driver','editor','pacing'):
+    if t['mode']!='submit' or t['reason'] not in ('driver','editor','pacing','parallel'):
         return False
     roles = [i['role'] for i in t['inputs']]
     if t['kind']=='image':
@@ -130,6 +130,18 @@ def fast(claim):
         record(stage, status=status)
         return dict(claim, status=status, stage=stage, space='feimu-'+t['ticket'][:12])
 
+    def page_error(status, reason):
+        if reason in ('auth','restricted'):
+            # Tell the other worker immediately. Leave the ticket and page
+            # available for the operator to reconcile an already issued click.
+            try:
+                request(dict(base, action='hold', reason=reason))
+            except (OSError,ValueError,subprocess.SubprocessError):
+                record('hold-unconfirmed')
+        if status=='MANUAL' and reason in ('auth','restricted','quote','expired'):
+            status='STOP_ONLY'
+        return handoff(status,reason)
+
     if journal.exists():
         return dict(claim, status='REVIEW_ONLY', stage='already-started')
     journal.touch(exist_ok=False,mode=0o600)
@@ -141,8 +153,7 @@ def fast(claim):
         record(stage)
         ready = browser(folder,stage,t['expires'])
         if ready.get('error'):
-            return handoff('STOP_ONLY' if ready['error'] in ('auth','restricted','quote','expired')
-                           else status, ready['error'])
+            return page_error(status,ready['error'])
         q, second = ready['quote'], ready['confirm']
         if (type(q) is not int or type(second) is not int or not 0<=q==second<=t['cap']
                 or ready['account']!=t['account'] or t['expires']<=time.time()+90):
@@ -157,7 +168,7 @@ def fast(claim):
         record(stage)
         result = browser(folder,stage,t['expires'])
         if result.get('error'):
-            return handoff(status,result['error'])
+            return page_error(status,result['error'])
         stage = 'download'
         record(stage,elapsed=result.get('elapsed'))
         name = result['file']

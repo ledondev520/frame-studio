@@ -63,6 +63,23 @@ class FastHandoff(unittest.TestCase):
         self.assertEqual(self.steps,['prepare','arm','submit','finish','close'])
         self.assertFalse((self.folder/'result.jpg').exists())
 
+    def test_parallel_ticket_uses_same_single_click_path(self):
+        self.task.update(reason='parallel',lane=2)
+        self.assertEqual(self.run_fast(),'RETURNED')
+        self.assertEqual(self.steps,['prepare','arm','submit','finish','close'])
+
+    def test_auth_error_immediately_holds_sibling(self):
+        self.task.update(reason='parallel',lane=1)
+        self.ready={'error':'auth'}
+        self.assertEqual(self.run_fast()['status'],'STOP_ONLY')
+        self.assertEqual(self.steps,['prepare','hold'])
+
+    def test_after_click_restriction_never_retries(self):
+        self.task.update(reason='parallel',lane=2)
+        self.result={'error':'restricted'}
+        self.assertEqual(self.run_fast()['status'],'REVIEW_ONLY')
+        self.assertEqual(self.steps,['prepare','arm','submit','hold'])
+
     def test_read_only(self):
         for mode in ('recover','check'):
             self.task['mode']=mode

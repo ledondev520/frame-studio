@@ -355,7 +355,7 @@ async function runFlow(folder, phase, marker) {
             return send({closed:true});
         }
         const profile = await read('../../profile.json');
-        ensure(t.mode==='submit' && ['driver','editor','pacing'].includes(t.reason) &&
+        ensure(t.mode==='submit' && ['driver','editor','pacing','parallel'].includes(t.reason) &&
             typeof t.prompt==='string' && t.prompt.trim() && t.method in COMMAND && MODEL[t.model] &&
             /^\d+:\d+$/.test(t.aspect) && t.account===profile.account && profile.profileId,'profile');
         valid();

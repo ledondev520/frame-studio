@@ -62,6 +62,7 @@ jobs:
           python3 validate_flow.py
           python3 validate_flow_ui.py
           python3 validate_flow_handoff.py
+          python3 validate_flow_dispatch.py
           node --check deploy/feimu_flow.js
           python3 validate_ego_fast.py
           python3 validate_planning.py
