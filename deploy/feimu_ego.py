@@ -83,15 +83,15 @@ def cleanup():
                 path.unlink(missing_ok=True)
 
 
-def browser(folder, phase, expires, *, warm_lane=None):
+def browser(folder, phase, expires, *, warm_lane=None, confirmed_project=None):
     # Only a fixed program and private local paths cross the JS boundary. The
     # prompt, assets and operator profile are read as data inside the round.
-    budget = min({'prepare':180, 'resume-project':180, 'submit':600, 'close':35, 'warm':40}[phase],
+    budget = min({'prepare':180, 'resume-project':180, 'submit':600, 'close':35, 'warm':40, 'park-empty':25}[phase],
                  int(expires-time.time()))
     if budget < 1:
         raise ValueError('expired')
     marker = 'FEIMU_'+os.urandom(12).hex()+' '
-    args = json.dumps([str(folder), phase, marker, warm_lane])
+    args = json.dumps([str(folder), phase, marker, warm_lane, confirmed_project])
     code = SCRIPT.read_text()+'\nawait runFlow(...'+args+');\n'
     proc = subprocess.run(['ego-browser','nodejs'], input=code, capture_output=True,
                           text=True, timeout=budget, check=True)
@@ -126,6 +126,26 @@ def warm_page(lane):
     if result.get('ready') is not True:
         raise ValueError('Page not ready: '+result.get('error','unknown'))
     return result
+
+
+def park_confirmed(folder, task, req, response):
+    """Only after the bridge acknowledges this exact failed project. Never retry a receipt."""
+    if (response != 'CONFIRMED_EMPTY' or req.get('action') != 'confirm-empty'
+            or req.get('evidence') != 'failed' or task.get('mode') != 'submit'
+            or task.get('reason') != 'parallel' or task['expires'] <= time.time() + 25
+            or task['ticket'] != folder.name or req['ticket'] != task['ticket']
+            or req['account'] != task['account'] or not (folder/'page.json').is_file()):
+        return False
+    lane = task['lane']
+    space = page_space(task)
+    state = json.loads((BASE.parent/f'worker-{lane}.json').read_text())
+    if state.get('state') != 'ready' or state.get('lane') != lane:
+        return False
+    if (folder/'ready.json').is_file():
+        ready = json.loads((folder/'ready.json').read_text())
+        if ready.get('space') != space or ready.get('project') != req['project']:
+            return False
+    return browser(folder, 'park-empty', task['expires'], confirmed_project=req['project']).get('parked') is True
 
 
 def supported(t):
@@ -467,6 +487,14 @@ def main():
                 req['digest']=hashlib.file_digest(f,'sha256').hexdigest()
             req['size']=source.stat().st_size
     response = request(req,source)
+    if req['action']=='confirm-empty' and response=='CONFIRMED_EMPTY':
+        print(response,flush=True)
+        try:
+            if task.get('reason')=='parallel' and not park_confirmed(folder,task,req,response):
+                print('原单已确认未生成，首页待核对。请保留现场，勿重发。',file=sys.stderr)
+        except (KeyError,TypeError,OSError,ValueError,subprocess.SubprocessError):
+            print('原单已确认未生成，首页未确认。请保留现场，勿重发。',file=sys.stderr)
+        return
     if isinstance(response,dict):
         print(json.dumps(response,ensure_ascii=False) if response else 'EMPTY')
     else:

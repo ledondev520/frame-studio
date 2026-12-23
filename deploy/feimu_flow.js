@@ -54,6 +54,18 @@ function checkSettings(settings, t) {
     return readCost(settings.cost, t);
 }
 
+// The settings overlay can appear before its selected values. Empty fields
+// are not evidence that the operator needs to change any of them.
+function imageSettingsReady(panel) {
+    const root = document.querySelector(panel);
+    if (!root) return false;
+    const model = root.querySelector('button[aria-label="选择模型系列"]')?.textContent;
+    const aspect = root.querySelector('button[aria-label^="宽高比："]')?.getAttribute('aria-label');
+    const count = root.querySelector('flow-toggles[aria-label="输出数量"] [role=radio][aria-checked=true]');
+    return /[a-zA-Z0-9]/.test((model || '').replace(/arrow_drop_down/g,'')) &&
+        /^宽高比：\s*\d+:\d+\s*$/.test(aspect || '') && !!count?.textContent.trim();
+}
+
 function verifyEditor(state, t) {
     ensure(state.chip === CHIP[COMMAND[t.method]] && state.active, 'editor');
     ensure(state.prompt === t.prompt, 'prompt');
@@ -139,7 +151,7 @@ function renderSignal({tile,num,video,thumb,player}) {
     return [...errors].some(el => el.getClientRects().length && failed(el)) ? 'render-error' : false;
 }
 
-async function runFlow(folder, phase, marker, warmLane) {
+async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     const fs = await import('node:fs/promises');
     const read = async name => JSON.parse(await fs.readFile(folder+'/'+name, 'utf8'));
     const send = result => console.log(marker+JSON.stringify(result));
@@ -264,7 +276,7 @@ async function runFlow(folder, phase, marker, warmLane) {
             const cost = root.querySelectorAll('flow-credit-cost-label.settings-credit-cost');
             return {
                 model:root.querySelector('button[aria-label="选择模型系列"]')?.textContent.trim() || '',
-                aspect:root.querySelector('button[aria-label^="宽高比："]')?.getAttribute('aria-label').slice(4)
+                aspect:root.querySelector('button[aria-label^="宽高比："]')?.getAttribute('aria-label').slice(4).trim()
                     || selected('宽高比').match(/\d+:\d+/)?.[0],
                 count:selected('输出数量'), resolution:selected('视频分辨率'),
                 seconds:parseInt(root.querySelector('.duration-slider-value')?.textContent,10),
@@ -274,12 +286,17 @@ async function runFlow(folder, phase, marker, warmLane) {
     }
 
     async function configure() {
+        if (t.kind === 'image') {
+            await page.waitForFunction(imageSettingsReady,PANEL,{timeout:8000});
+            await page.snapshot();
+        }
         const current = await readSettings();
         if (cleanModel(current.model) !== MODEL[t.model]) {
             await click('button[aria-label="选择模型系列"]');
             await wait('.flow-model-picker-panel');
             await click('loc=role:menuitem[name*="'+MODEL[t.model]+'"]');
             await hidden('.flow-model-picker-panel');
+            if (t.kind === 'image') await page.waitForFunction(imageSettingsReady,PANEL,{timeout:8000});
             await page.snapshot();
         }
         const model = await readSettings();
@@ -513,6 +530,36 @@ async function runFlow(folder, phase, marker, warmLane) {
             ensure(profile.profileId && profile.account, 'profile');
             const created = await openHome(profile);
             return send({ready:true,created,timeOrigin:await page.evaluate(()=>performance.timeOrigin)});
+        }
+        if (phase==='park-empty') {
+            stage = 'park-empty';
+            ensure(lane && t.mode==='submit' && t.account===profile.account &&
+                /^[a-zA-Z0-9_-]{8,160}$/.test(confirmedProject || '') &&
+                (await read('page.json')).space===space,'page-held');
+            page = (await laneTab(space,profile,false)).page;
+            await page.snapshot();
+            const here = await page.url();
+            const path = new URL(here).pathname;
+            ensure(path === '/project/'+confirmedProject ||
+                path.match(/^\/project\/([a-zA-Z0-9_-]+)\/chat\/[a-zA-Z0-9_-]{8,160}$/)?.[1] === confirmedProject,'project');
+            await guard();
+            const home = 'a[aria-label="前往首页"]';
+            const clear = await page.evaluate(({home,tile,inputs}) => {
+                const links = document.querySelectorAll(home);
+                const busy = '[role=progressbar],mat-spinner,mat-progress-bar,[aria-busy=true],'+
+                    '[role=dialog],[role=alertdialog],input[type=password],flow-video-tile,button[aria-label="下载媒体内容"]';
+                return links.length===1 && links[0].href===location.origin+'/' &&
+                    !document.querySelector(busy) && document.querySelectorAll(tile).length<=inputs;
+            },{home,tile:TILE,inputs:t.inputs.length});
+            const worker = await read('../../worker-'+lane+'.json');
+            ensure(clear && worker.lane===lane && worker.state==='ready' &&
+                (await laneTab(space,profile,false)).created===false && await page.url()===here,'page-held');
+            valid(12);
+            await page.click(home);
+            await page.waitForFunction(origin => location.origin===origin && location.pathname==='/',
+                FLOW,{timeout:10000});
+            await checkHome();
+            return send({parked:true});
         }
         if (phase==='close') {
             if (lane) {

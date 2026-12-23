@@ -82,6 +82,29 @@ class FastHandoff(unittest.TestCase):
             self.assertEqual(browser.call_args.kwargs['warm_lane'],2)
             request.assert_not_called()
 
+    def test_park_only_after_confirmed_empty(self):
+        work = self.folder/'work'
+        ticket = self.task['ticket']
+        folder = work/ticket
+        folder.mkdir(parents=True)
+        state = self.folder/'worker-1.json'
+        task = dict(self.task,reason='parallel',lane=1)
+        req = dict(action='confirm-empty',ticket=ticket,account=task['account'],project='original',evidence='failed')
+        (folder/'page.json').write_text(json.dumps(dict(space='feimu-flow-A')))
+        with patch.object(ego,'BASE',work),patch.object(ego,'browser',return_value={'parked':True}) as op:
+            for response in ('STOPPED','CLICK_ONCE','RETURNED',None):
+                self.assertFalse(ego.park_confirmed(folder,task,req,response))
+            state.write_text(json.dumps(dict(lane=1,state='working')))
+            self.assertFalse(ego.park_confirmed(folder,task,req,'CONFIRMED_EMPTY'))
+            state.write_text(json.dumps(dict(lane=1,state='ready')))
+            self.assertFalse(ego.park_confirmed(folder,task,dict(req,account='other'),'CONFIRMED_EMPTY'))
+            (folder/'ready.json').write_text(json.dumps(dict(space='feimu-flow-A',project='different')))
+            self.assertFalse(ego.park_confirmed(folder,task,req,'CONFIRMED_EMPTY'))
+            op.assert_not_called()
+            (folder/'ready.json').unlink()
+            self.assertTrue(ego.park_confirmed(folder,task,req,'CONFIRMED_EMPTY'))
+            op.assert_called_once_with(folder,'park-empty',task['expires'],confirmed_project='original')
+
     def test_operator_resumes_exact_page_even_after_upgrade(self):
         self.task.update(reason='parallel',lane=2)
         self.result={'error':'no-match'}
@@ -132,7 +155,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const work = process.argv[2], folder = work+'/ticket';
 const spaces = new Map(), events = [];
-let owner = 'agent', opener = 'agent', user = 'example', replace = false;
+let owner = 'agent', opener = 'agent', user = 'example', replace = false, blocked = false;
 const listTaskSpaces = async () => [...spaces.keys()].map(name => ({name,ownership:owner}));
 const useTaskSpace = async name => spaces.get(name);
 async function createTaskSpace(name) {
@@ -147,10 +170,11 @@ async function createTaskSpace(name) {
             global.document={querySelector:s=>s.includes('.agent-chat-page') || s.includes('.empty-project-message')};
             assert(fn(origin));
         },
-        evaluate:async(fn,arg)=>arg===ACCOUNT ?
+        evaluate:async(fn,arg)=>arg?.home ? !blocked : arg===ACCOUNT ?
             {accounts:[`name (${user}@gmail.com)`],notices:'',blocked:false}:
             fn.toString().includes('location.href')?page.href:101,
         click:async selector=>{
+            if (selector==='a[aria-label="前往首页"]') { events.push('home');page.href=FLOW+'/';return; }
             if (selector===CREATE_PROJECT) events.push('project');
             else events.push(selector);
             throw Error('fixture');
@@ -169,11 +193,11 @@ async function createTaskSpace(name) {
     spaces.set(name,task);
     return task;
 }
-async function round(phase,lane) {
+async function round(phase,lane,confirmed) {
     const log = console.log;
     let output;
     console.log = line=>{output=JSON.parse(line)};
-    try {await runFlow(phase==='warm'?work:folder,phase,'',lane)} finally {console.log=log}
+    try {await runFlow(phase==='warm'?work:folder,phase,'',lane,confirmed)} finally {console.log=log}
     return output;
 }
 (async()=>{
@@ -181,7 +205,7 @@ async function round(phase,lane) {
     const save = (file,data)=>fs.writeFileSync(folder+'/'+file,JSON.stringify(data)+'\n');
     save('../../profile.json',{profileId:'sample',account:'example'});
     const t = {reason:'parallel',mode:'submit',account:'example',lane:1,ticket:'a'.repeat(32),
-               method:'i2i',model:'nano2',aspect:'1:1',prompt:'demo',expires:Date.now()/1000+600};
+               method:'i2i',model:'nano2',aspect:'1:1',inputs:[{}],prompt:'demo',expires:Date.now()/1000+600};
     save('task.json',t);
     for(const i of [1,2]) {
         assert.equal((await round('warm',i)).created,true);
@@ -227,6 +251,17 @@ async function round(phase,lane) {
     save('resume-project.json',resume);
     assert.equal((await round('resume-project')).stage,'project-link');
     assert.deepEqual(events,['back','goto','project','loc=href:/project/original']);
+    save('page.json',{space:'feimu-flow-A'});
+    save('../../worker-1.json',{lane:1,state:'working'});
+    p.href=FLOW+'/project/original/chat/abcdefghijkl';
+    assert.equal((await round('park-empty',1,'other000')).error,'project');
+    assert.equal((await round('park-empty',1,'original')).error,'page-held');
+    save('../../worker-1.json',{lane:1,state:'ready'});
+    blocked=true;
+    assert.equal((await round('park-empty',1,'original')).error,'page-held');
+    blocked=false;
+    assert.equal((await round('park-empty',1,'original')).parked,true);
+    assert.deepEqual(events,['back','goto','project','loc=href:/project/original','home']);
     spaces.delete('feimu-flow-A');
     assert.equal((await round('submit')).error,'page-missing');
     assert.equal((await round('close')).error,'page-missing');
@@ -333,6 +368,14 @@ async function round(phase,lane) {
 const assert = require('node:assert/strict');
 const t = {method:'i2i',model:'nano2.1',cap:0,aspect:'16:9',kind:'image',prompt:'story',inputs:[{}]};
 const errorNode = {innerText:'出了点问题，请重试。',getClientRects:()=>[{}]};
+const controls = new Map();
+global.document = {querySelector:()=>({querySelector:sel=>controls.get(sel)})};
+assert.equal(imageSettingsReady(PANEL),false);
+controls.set('button[aria-label="选择模型系列"]',{textContent:'Nano Banana 2.1 arrow_drop_down'});
+controls.set('button[aria-label^="宽高比："]',{getAttribute:()=> '宽高比： 16:9'});
+assert.equal(imageSettingsReady(PANEL),false);
+controls.set('flow-toggles[aria-label="输出数量"] [role=radio][aria-checked=true]',{textContent:'x1'});
+assert.equal(imageSettingsReady(PANEL),true);
 const pending = {video:true,num:1,thumb:VIDEO_THUMB,player:VIDEO_PLAYER,tile:TILE};
 const matches = new Map();
 global.document = {querySelectorAll:sel=>matches.get(sel)||[]};
