@@ -1,13 +1,61 @@
 """Exercise opt-in routing on validate_flow's isolated HTTP, SQLite and fake provider fixtures."""
 import json
 import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import Mock, patch
 
 import director_llm
+import http_pool
 import imgapi
 
 
+def check_lost_receipt():
+    """The upstream reads the POST but disconnects before sending its receipt."""
+    arrivals = []
+
+    class Peer(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def do_POST(self):
+            arrivals.append((self.client_address, self.rfile.read(int(self.headers['Content-Length']))))
+            if self.path == '/generate':
+                self.close_connection = True
+                return
+            self.send_response(200)
+            self.send_header('Content-Length', '2')
+            self.end_headers()
+            self.wfile.write(b'{}')
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Peer) as peer:
+        threading.Thread(target=peer.serve_forever, daemon=True).start()
+        base = f'http://127.0.0.1:{peer.server_port}'
+        pool = http_pool.KeepAlivePool()
+        try:
+            with patch.object(http_pool, 'POOL', pool):
+                assert imgapi.post(base + '/warm', {}, b'{}', attempts=1, timeout=3) == {}
+                sent = Mock()
+                try:
+                    imgapi.open_post(base + '/generate', {}, b'only-once', attempts=1,
+                                     timeout=3, on_request_sent=sent)
+                except imgapi.Failed as exc:
+                    assert not exc.code
+                else:
+                    raise AssertionError('missing receipt must remain a failure')
+                assert [body for _, body in arrivals] == [b'{}', b'only-once'], len(arrivals)
+                assert arrivals[0][0] == arrivals[1][0] and pool.stats()['reused'] == 1
+                sent.assert_called_once_with()
+        finally:
+            pool.clear()
+            peer.shutdown()
+    print('PASS generation accepted without a receipt is not replayed on a pooled connection')
+
+
 def check_image_routing(api, health, fw, server, vdir, ref_id, modes, seen):
+    check_lost_receipt()
     project = 'demo-vertex-proj-2'
     policy = dict(H3_TEXT_IMAGE_VERTEX_ONLY='1', H3_VERTEX_PROJECTS=project,
                   H3_GEMINI_SLOTS='key2', GEMINI_API_KEY_2='mock-alternate')

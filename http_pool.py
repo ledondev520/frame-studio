@@ -275,7 +275,7 @@ class KeepAlivePool:
             on_request_sent()
         return conn.getresponse()
 
-    def open(self, req_or_url, timeout=60, *, on_request_sent=None):
+    def open(self, req_or_url, timeout=60, *, on_request_sent=None, allow_replay=True):
         """Execute an HTTP/HTTPS request using a pooled Keep-Alive connection."""
         if isinstance(req_or_url, urllib.request.Request):
             req = req_or_url
@@ -304,7 +304,9 @@ class KeepAlivePool:
             target = f'{target}?{parts.query}'
         key = (scheme, host, port)
 
-        can_replay = body is None or isinstance(body, (bytes, bytearray, memoryview)) or hasattr(body, 'reset')
+        can_replay = allow_replay and (
+            body is None or isinstance(body, (bytes, bytearray, memoryview)) or hasattr(body, 'reset')
+        )
         sent_fired = [False]
 
         def _fire_sent():
@@ -382,7 +384,7 @@ if hasattr(os, 'register_at_fork'):
     os.register_at_fork(after_in_child=_reset_after_fork)
 
 
-def urlopen(req_or_url, timeout=60, *, on_request_sent=None):
+def urlopen(req_or_url, timeout=60, *, on_request_sent=None, allow_replay=True):
     """Pooled Keep-Alive urlopen with automatic passthrough when urllib.request.urlopen is monkeypatched."""
     if urllib.request.urlopen is not _ORIG_URLOPEN:
         try:
@@ -390,7 +392,7 @@ def urlopen(req_or_url, timeout=60, *, on_request_sent=None):
         finally:
             if on_request_sent is not None:
                 on_request_sent()
-    return POOL.open(req_or_url, timeout=timeout, on_request_sent=on_request_sent)
+    return POOL.open(req_or_url, timeout=timeout, on_request_sent=on_request_sent, allow_replay=allow_replay)
 
 
 open_request = urlopen

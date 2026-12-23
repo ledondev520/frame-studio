@@ -574,7 +574,9 @@ def open_post(url, headers, body, ctype='application/json', *, attempts=2, timeo
                 hdrs['Content-Length'] = str(len(body))
             req = urllib.request.Request(url, data=body, headers=hdrs)
             if _open is http_pool.open_request:
-                return _open(req, timeout=timeout, on_request_sent=on_request_sent)
+                # A dropped connection can mean that only the receipt was lost.
+                # Leave retry decisions to the generation policy above the pool.
+                return _open(req, timeout=timeout, on_request_sent=on_request_sent, allow_replay=False)
             try:
                 return _open(req, timeout=timeout)
             finally:
