@@ -161,12 +161,16 @@ assert.equal(readCost('生成将消耗 0 个点数', t),0);
 for (const s of ['免费','生成将消耗 1 个点数','生成将消耗 0 个点数 + 订阅','']) {
     assert.throws(()=>readCost(s,t));
 }
-const video = {kind:'video',cap:24,model:'omni-1.2-flash',seconds:8,resolution:'720p',aspect:'9:16'};
+const video = {kind:'video',cap:24,model:'omni-1.2-flash',seconds:8,resolution:'720p',aspect:'9:16',prompt:'paper boat'};
 const settings = {count:'x1',model:'Omni 1.2 Flash arrow_drop_down',aspect:'9:16',resolution:'720p',
                   seconds:8,cost:'生成将消耗 24 个点数'};
 assert.equal(checkSettings(settings,video),24);
 for (const change of [{count:'x2'},{aspect:'16:9'},{resolution:'360p'},{seconds:10},
        {cost:'生成将消耗 48 个点数'}]) assert.throws(()=>checkSettings({...settings,...change},video));
+const info = {prompt:'paper boat',labels:['Omni 1.2 Flash','crop_9_169:16','9:16','8 秒','分辨率：720p']};
+verifyVideo(info,video);
+for (const change of [{model:'nano2'},{prompt:'different'},{aspect:'16:9'},{resolution:'360p'},
+       {seconds:5}]) assert.throws(()=>verifyVideo(info,{...video,...change}));
 assert.throws(()=>projectPath('https://example.org/project/aaaaaaaa'));
 assert.throws(()=>projectPath('https://flow.google.com/project/aaaaaaaa',true));
 assert.equal(projectPath('https://flow.google.com/project/aaaaaaaa/edit/bbbbbbbb',true).source,'bbbbbbbb');

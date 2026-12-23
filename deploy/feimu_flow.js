@@ -2,6 +2,8 @@
 // Never evaluate the prompt, interpolate it into selectors or press Enter.
 const FLOW = 'https://flow.google.com';
 const TILE = 'img[alt="显示用户图片的图块"]';
+const VIDEO_THUMB = 'flow-video-tile img.thumbnail[alt="生成的视频缩略图"]';
+const VIDEO_PLAYER = 'flow-video-tile video[aria-label="生成的视频"]:not([hidden])';
 const ACCOUNT = 'a[href*="SignOutOptions"]';
 const EDITOR = 'div.ProseMirror[role="textbox"]';
 const TRIGGER = 'button[aria-label="设置触发器"]';
@@ -33,6 +35,13 @@ function readCost(raw, t) {
 
 function cleanModel(s) {
     return s.replace(/^[^a-zA-Z0-9]+/u, '').replace(/\s*arrow_drop_down$/, '').trim();
+}
+
+function verifyVideo(info,t) {
+    const labels = info.labels.map(s => s.trim());
+    ensure(info.prompt.trim()===t.prompt.trim() && labels.includes(MODEL[t.model]) &&
+        labels.includes(t.aspect) && labels.includes(t.seconds+' 秒') &&
+        labels.includes('分辨率：'+t.resolution), 'no-match');
 }
 
 function checkSettings(settings, t) {
@@ -267,24 +276,55 @@ async function runFlow(folder, phase, marker) {
         return {account:state.account,project,quote,confirm};
     }
 
+    async function openVideo(project) {
+        const card = 'flow-video-tile';
+        const panel = 'flow-info-panel';
+        ensure(await page.evaluate(s => document.querySelectorAll(s).length===1,card),'no-match');
+        await page.hover(card);
+        const details = card+' button.footer-left[aria-haspopup="true"]';
+        await wait(details);
+        await click(details);
+        await wait(panel+' .metadata .metadata-row');
+        stage = 'match';
+        const info = await page.evaluate(s => {
+            const panels = document.querySelectorAll(s);
+            if (panels.length!==1) return {prompt:'',labels:[]};
+            const p = panels[0];
+            return {
+                prompt:[...p.querySelectorAll('flow-expandable-prompt .prompt-text .text-part')]
+                    .map(el => el.textContent).join(''),
+                labels:[...p.querySelectorAll('.metadata-row, .metadata-row span')].map(el=>el.textContent)
+            };
+        },panel);
+        verifyVideo(info,t);
+        await page.keyboard.press('Escape');
+        await hidden(panel);
+        await page.snapshot();
+        await guard(project);
+        await click(card);
+        await wait('button[aria-label="下载媒体内容"]');
+    }
+
     async function collect(ready) {
         stage = 'render';
         const video = t.kind==='video';
         const limit = Math.min(video ? 420000 : 180000,t.expires*1000-Date.now()-45000);
         ensure(limit>0,'expired');
-        await page.waitForFunction(({tile,num,video}) => {
+        await page.waitForFunction(({tile,num,video,thumb,player}) => {
             const alerts = [...document.querySelectorAll('[role=alert], [role=dialog], mat-snack-bar-container')];
             if (alerts.some(el => /异常活动|无法生成|验证身份|操作频繁|点数不足|生成失败|unusual activity|try again later/i.test(el.innerText))) return true;
-            if (video) return !!document.querySelector('video');
+            if (video) return [...document.querySelectorAll(thumb)].some(i => i.complete && i.naturalWidth)
+                || [...document.querySelectorAll(player)].some(v => v.readyState>=2 && v.videoWidth>0);
             const tiles = [...document.querySelectorAll(tile)];
             return tiles.length>num && tiles.every(i => i.complete && i.naturalWidth);
-        }, {tile:TILE,num:t.inputs.length,video}, {timeout:limit});
+        }, {tile:TILE,num:t.inputs.length,video,thumb:VIDEO_THUMB,player:VIDEO_PLAYER}, {timeout:limit});
         await page.snapshot();
         await guard(ready.project);
         stage = 'select';
         if (video) {
-            ensure(await page.evaluate(() => document.querySelectorAll('video').length===1),'no-match');
-            await click('video');
+            // Flow creates a hidden video player on hover. The generated
+            // thumbnail is the stable result marker, even in a background tab.
+            await openVideo(ready.project);
         } else {
             const tiles = await page.evaluate(s => [...document.querySelectorAll(s)].map(i=>i.src),TILE);
             const fresh = tiles.filter(src => !ready.tiles.includes(src));
@@ -292,11 +332,34 @@ async function runFlow(folder, phase, marker) {
                 ready.tiles.every(src=>tiles.includes(src)), 'no-match');
             await click('loc=css:'+TILE+' >> nth='+tiles.indexOf(fresh[0]));
         }
+        if (!video) await verifyImage(ready.project);
+        const {project,source} = projectPath(await page.url(),true);
+        ensure(project===ready.project,'no-match');
+        stage = 'download';
+        const download = 'button[aria-label="下载媒体内容"]';
+        await wait(download);
+        const current = projectPath(await page.url(),true);
+        ensure(current.source===source && current.project===project,'no-match');
+        await click(download);
+        const original = video ? 'loc=role:menuitem[name="720p 原始尺寸"]' :
+            'loc=role:menuitem[name*="原始大小"]';
+        await wait(original);
+        const pending = page.waitForEvent('download',{timeout:45000});
+        await click(original);
+        const dl = await pending;
+        const ext = dl.suggestedFilename().split('.').pop().toLowerCase().replace(/^jpeg$/,'jpg');
+        ensure(video ? ext==='mp4' : ['jpg','png','webp'].includes(ext),'download');
+        const file = 'result.'+ext;
+        await dl.saveAs(folder+'/'+file);
+        valid();
+        return {account:ready.account,matched:true,project,source,file,elapsed:Date.now()-before};
+    }
+
+    async function verifyImage(project) {
         stage = 'detail';
         const info = 'button[aria-label="显示资源信息"]';
         await wait(info);
-        const {project,source} = projectPath(await page.url(),true);
-        ensure(project===ready.project,'no-match');
+        ensure(projectPath(await page.url(),true).project===project,'no-match');
         await click(info);
         await page.waitForFunction(() => !!document.querySelector('[aria-label="素材资源信息"]'),
             undefined,{timeout:6000});
@@ -311,23 +374,6 @@ async function runFlow(folder, phase, marker) {
         },{prompt:t.prompt,model:MODEL[t.model],aspect:t.aspect});
         ensure(matched,'no-match');
         await page.keyboard.press('Escape');
-        stage = 'download';
-        const download = 'button[aria-label="下载媒体内容"]';
-        await wait(download);
-        const current = projectPath(await page.url(),true);
-        ensure(current.source===source && current.project===project,'no-match');
-        await click(download);
-        const original = 'loc=role:menuitem[name*="原始大小"]';
-        await wait(original);
-        const pending = page.waitForEvent('download',{timeout:45000});
-        await click(original);
-        const dl = await pending;
-        const ext = dl.suggestedFilename().split('.').pop().toLowerCase().replace(/^jpeg$/,'jpg');
-        ensure(video ? ext==='mp4' : ['jpg','png','webp'].includes(ext),'download');
-        const file = 'result.'+ext;
-        await dl.saveAs(folder+'/'+file);
-        valid();
-        return {account:ready.account,matched,project,source,file,elapsed:Date.now()-before};
     }
 
     async function submit() {
