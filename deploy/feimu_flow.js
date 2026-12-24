@@ -74,6 +74,36 @@ function assetKey(src) {
     return src.replace(/=s\d+(?:-rw)?$/, '');
 }
 
+// The editor route identifies an edit, not the gallery media. Compare only
+// the selected history step. Other thumbnails can show previous jobs.
+function verifySelection(selected, candidate) {
+    ensure(selected.length===1 && selected[0].id===candidate.id &&
+        !!candidate.src && assetKey(selected[0].src)===assetKey(candidate.src),'no-match');
+}
+
+// Upload completion does not change the picker selection reliably. Existing
+// projects can also contain many older files with names like input-0.png.
+function uploadOption(name) {
+    const matches=[...document.querySelectorAll('[role=option]')].filter(o=>
+        o.getClientRects().length && o.innerText.includes(name));
+    if (matches.length!==1) return null;
+    // In this picker aria-selected stays false while another file is in
+    // the preview. The active class follows the actual preview selection.
+    return {selected:matches[0].classList.contains('asset-item-active')};
+}
+
+function checkNewAttachment(state, history, uploaded, frame) {
+    const added=additions(state.cards,history,uploaded.length+1,false);
+    const fresh=added.filter(c=>!uploaded.includes(c.id));
+    ensure(fresh.length===1 && added.every(c=>!c.generated),'input');
+    const refs=frame?state.frames:state.assets;
+    const byId=new Map(added.map(c=>[c.id,assetKey(c.src)]));
+    const order=[...uploaded,fresh[0].id];
+    ensure(refs.length===order.length && order.every((id,i)=>byId.get(id) &&
+        byId.get(id)===assetKey(refs[i])),'input');
+    return order;
+}
+
 function verifyEditor(state, t) {
     ensure(state.chip === CHIP[COMMAND[t.method]] && state.active, 'editor');
     ensure(state.prompt === t.prompt, 'prompt');
@@ -141,7 +171,11 @@ function galleryState() {
     const cards = [...document.querySelectorAll('flow-image-tile,flow-video-tile')].map(el=>{
         const video = el.matches('flow-video-tile');
         const img = el.querySelector(video?'img.thumbnail':'img[data-media-id]');
-        const id = img?.getAttribute('data-media-id') || el.closest('[data-tile-id]')?.getAttribute('data-tile-id');
+        let id = img?.getAttribute('data-media-id') || el.getAttribute('data-media-id') ||
+            el.closest('[data-tile-id]')?.getAttribute('data-tile-id');
+        if (!id && video && img?.src.startsWith(location.origin+'/asb/')) {
+            id='thumb:'+new URL(img.src).pathname.slice(5).replace(/=s\d+(?:-rw)?$/, '');
+        }
         const generated=video || !!el.querySelector('button[aria-label="重复使用提示"]');
         return {id,video,generated,src:img?.src || '',loaded:!!(img?.complete && img.naturalWidth)};
     });
@@ -152,13 +186,16 @@ function galleryState() {
         .every(el=>el.scrollTop<=1);
     const all=filters.length===1 && (filters[0].getAttribute('aria-label') || filters[0].innerText).trim()==='所有媒体';
     const chat=location.pathname.includes('/chat/');
-    return {cards, empty, busy:!!visible(busy).length || (!chat && (!all || !top)),
+    const srcs=s=>visible(s).map(i=>i.complete && i.naturalWidth?i.src:null);
+    return {cards, empty, assets:srcs('img[alt="素材图片"],button[aria-label="素材"] img'),
+        frames:srcs('.frame-trigger img'), busy:!!visible(busy).length || (!chat && (!all || !top)),
         chip:visible('.direct-command-chip-label')[0]?.textContent.trim() || ''};
 }
 
 function ids(cards) {
     const values=cards.map(c => c.id);
-    ensure(values.every(id=>typeof id==='string' && /^[a-zA-Z0-9_-]{8,160}$/.test(id)) &&
+    ensure(values.every((id,i)=>typeof id==='string' && (/^[a-zA-Z0-9_-]{8,160}$/.test(id) ||
+        (cards[i].video && /^thumb:[a-zA-Z0-9_-]{8,2048}$/.test(id)))) &&
         values.length===new Set(values).size,'no-match');
     return values;
 }
@@ -218,7 +255,11 @@ function renderSignal({tile,num,video,thumb,player,known}) {
     if (known) {
         const nodes = document.querySelectorAll(video ? thumb : 'flow-image-tile img[data-media-id]');
         for (const img of nodes) {
-            const id = img.getAttribute('data-media-id') || img.closest('[data-tile-id]')?.getAttribute('data-tile-id');
+            let id = img.getAttribute('data-media-id') || img.closest('flow-video-tile')?.getAttribute('data-media-id') ||
+                img.closest('[data-tile-id]')?.getAttribute('data-tile-id');
+            if (!id && video && img.src?.startsWith(location.origin+'/asb/')) {
+                id='thumb:'+new URL(img.src).pathname.slice(5).replace(/=s\d+(?:-rw)?$/, '');
+            }
             if (id && !known.includes(id) && img.complete && img.naturalWidth) return 'ready';
         }
     } else if (video) {
@@ -255,6 +296,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     const space = lane ? 'feimu-flow-'+(lane===1?'A':'B') : 'feimu-'+t.ticket.slice(0,12);
     let stage = 'profile', page, bound;
     let history = ready?.history || [], imageResolution=ready?.imageResolution;
+    let uploaded = ready?.uploaded || [];
     const gallery = () => page.evaluate(galleryState);
     const assertPage = async () => {
         const u = new URL(await page.url());
@@ -467,6 +509,11 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         ensure(item.name.match(/^input-\d+\.(png|jpe?g|webp)$/) &&
             (await fs.stat(folder+'/'+item.name)).size === item.size, 'input');
         const frame = item.role !== 'ref';
+        // A private, unique hard link prevents a prior upload with the same
+        // basename from being selected. It contains no order or account ID.
+        const name=lane ? 'input-'+Date.now()+String(index)+'.'+item.name.split('.').pop() : item.name;
+        const upload=folder+'/'+name;
+        if (lane) await fs.link(folder+'/'+item.name,upload);
         const open = frame ? 'loc=role:button[name="'+(index ? '结束':'开始')+'"]' :
             'button[aria-label="在提示框中添加素材"]';
         await wait(open);
@@ -474,14 +521,29 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         await wait('button.sidebar-upload-btn');
         const pending = page.waitForFileChooser({timeout:10000});
         await click('button.sidebar-upload-btn');
-        await (await pending).setFiles(folder+'/'+item.name);
+        await (await pending).setFiles(upload);
         stage = 'bind';
         await page.waitForFunction(name => {
             const options = [...document.querySelectorAll('[role=option]')];
             return options.some(o => o.innerText.includes(name)) &&
                 !document.querySelector('[aria-label="正在加载预览"]') &&
                 !options.some(o => o.innerText.includes('正在上传'));
-        },item.name,{timeout:45000});
+        },name,{timeout:45000});
+        if (lane) {
+            await page.snapshot();
+            const option=await page.evaluate(uploadOption,name);
+            ensure(option,'input');
+            if (!option.selected) {
+                await click('loc=css:[role="option"]:has-text("'+name+'")');
+                await page.waitForFunction(name=>{
+                    const active=[...document.querySelectorAll('[role=option].asset-item-active')];
+                    return active.length===1 && active[0].innerText.includes(name);
+                },name,{timeout:6000});
+                await hidden('[aria-label="正在加载预览"]');
+                await page.snapshot();
+            }
+            ensure((await page.evaluate(uploadOption,name))?.selected,'input');
+        }
         const add = 'loc=role:button[name="添加到提示"]';
         await wait(add);
         await click(add);
@@ -492,7 +554,10 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             return ready(tile).filter(i=>!history.includes(i.getAttribute('data-media-id'))).length===num &&
                 ready(frame?'.frame-trigger img':asset).length===num;
         },{num:index+1,tile:TILE,frame,history,asset:ASSET},{timeout:25000});
-        if (lane) additions((await gallery()).cards,history,index+1,false);
+        if (lane) {
+            uploaded=checkNewAttachment(await gallery(),history,uploaded,frame);
+            await fs.unlink(upload);
+        }
         await page.snapshot();
     }
 
@@ -517,12 +582,12 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             const {cards,busy}=await gallery();
             ensure(!busy,'page-held');
             const fresh=additions(cards,history,t.inputs.length,false);
-            ensure(fresh.every(c=>!c.generated),'input');
+            ensure(fresh.length===uploaded.length && fresh.every(c=>!c.generated && uploaded.includes(c.id)),'input');
             state.tiles=fresh.map(c=>c.src);
             known=ids(cards);
         }
         verifyEditor(state,t);
-        return {account,tiles:state.tiles,assets:state.assets,history,known};
+        return {account,tiles:state.tiles,assets:state.assets,history,known,uploaded};
     }
 
     async function prepare(profile) {
@@ -591,7 +656,9 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             ensure(candidate.generated,'no-match');
             if (video) {
                 const attr='[data-media-id="'+candidate.id+'"]';
-                const selector='flow-video-tile:is(:has('+attr+'), [data-tile-id="'+candidate.id+'"] flow-video-tile)';
+                const selector=candidate.id.startsWith('thumb:') ?
+                    'flow-video-tile:has(img.thumbnail[src*="/asb/'+candidate.id.slice(6)+'"])' :
+                    'flow-video-tile:is('+attr+', :has('+attr+'), [data-tile-id="'+candidate.id+'"] flow-video-tile)';
                 await openVideo(ready.project,selector);
             } else {
                 await click('flow-image-tile img[data-media-id="'+candidate.id+'"]');
@@ -607,10 +674,11 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
                 ready.tiles.every(src=>tiles.includes(src)), 'no-match');
             await click('loc=css:'+TILE+' >> nth='+tiles.indexOf(fresh[0]));
         }
-        if (!video) await verifyImage(ready.project);
+        if (!video) await verifyImage(ready.project,candidate);
         const {project,source} = projectPath(await page.url(),true);
-        ensure(project===ready.project && (!candidate || source===candidate.id),'no-match');
-        if (lane) await fs.writeFile(folder+'/result-source.json',JSON.stringify({source,project}),{flag:'wx',mode:0o600});
+        ensure(project===ready.project && source!==project,'no-match');
+        const media=candidate && !candidate.id.startsWith('thumb:') ? candidate.id : source;
+        if (lane) await fs.writeFile(folder+'/result-source.json',JSON.stringify({source,project,media}),{flag:'wx',mode:0o600});
         stage = 'download';
         const download = 'button[aria-label="下载媒体内容"]';
         await wait(download);
@@ -628,26 +696,33 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         const file = 'result.'+ext;
         await dl.saveAs(folder+'/'+file);
         valid();
-        return {account:ready.account,matched:true,project,source,file,elapsed:Date.now()-before};
+        return {account:ready.account,matched:true,project,source:media,file,elapsed:Date.now()-before};
     }
 
-    async function verifyImage(project) {
+    async function verifyImage(project,candidate) {
         stage = 'detail';
         const info = 'button[aria-label="显示资源信息"]';
         await wait(info);
         ensure(projectPath(await page.url(),true).project===project,'no-match');
+        if (candidate) {
+            const selected='flow-tile-container.selected.high-emphasis flow-image-tile img[data-media-id]';
+            await wait(selected);
+            verifySelection(await page.evaluate(s=>[...document.querySelectorAll(s)]
+                .map(img=>({id:img.getAttribute('data-media-id'),src:img.src})),selected),candidate);
+        }
         await click(info);
         await page.waitForFunction(() => !!document.querySelector('[aria-label="素材资源信息"]'),
             undefined,{timeout:6000});
         await page.snapshot();
         stage = 'match';
-        const matched = await page.evaluate(({prompt,model,aspect}) => {
+        const matched = await page.evaluate(({prompt,model,aspect,resolution}) => {
             const info = document.querySelector('[aria-label="素材资源信息"]');
             const exact = [...info.querySelectorAll('*')].some(el =>
                 el.textContent.trim()===prompt.trim() || el.innerText?.trim()===prompt.trim());
             const labels = info.innerText.split('\n').map(s => s.trim());
-            return exact && labels.some(s=>s.endsWith(model)) && labels.includes(aspect);
-        },{prompt:t.prompt,model:MODEL[t.model],aspect:t.aspect});
+            return exact && labels.some(s=>s.endsWith(model)) && labels.includes(aspect) &&
+                (!resolution || labels.some(s=>s.endsWith(resolution)));
+        },{prompt:t.prompt,model:MODEL[t.model],aspect:t.aspect,resolution:imageResolution});
         ensure(matched,'no-match');
         await page.keyboard.press('Escape');
     }

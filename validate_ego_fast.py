@@ -268,6 +268,14 @@ async function round(phase,lane=1,confirmed) {
         shown=['fresh001',...old];
         assert.equal(renderSignal({known:old,video,thumb:VIDEO_THUMB}),'ready');
     }
+    const thumbnail={getAttribute:()=>null,closest:()=>null,src:FLOW+'/asb/videokey=s640-rw',complete:true,naturalWidth:640};
+    global.location=new URL(FLOW);
+    global.document={querySelectorAll:s=>s===VIDEO_THUMB?[thumbnail]:[]};
+    assert.deepEqual(ids([video('thumb:videokey')]),['thumb:videokey']);
+    assert.throws(()=>ids([video('thumb:bad/selector')]));
+    assert.throws(()=>ids([image('thumb:videokey')]));
+    assert.equal(renderSignal({known:['thumb:videokey'],video:true,thumb:VIDEO_THUMB}),false);
+    assert.equal(renderSignal({known:[],video:true,thumb:VIDEO_THUMB}),'ready');
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
         with tempfile.TemporaryDirectory() as td:
@@ -415,6 +423,32 @@ assert.equal(renderSignal({...pending,video:false}),false);
 const state = {chip:'图片',active:true,summary:'Nano Banana 2.1 crop_16_9 x1',prompt:'story',
                tiles:['a'],assets:['a']};
 verifyEditor(state,t);
+const filename='input-123451.png';
+const option=(name,selected)=>({innerText:name,getClientRects:()=>[{}],
+    getAttribute:()=> 'false',classList:{contains:c=>c==='asset-item-active' && selected}});
+let options=[option('input-0.png',true)];
+global.document={querySelectorAll:()=>options};
+assert.equal(uploadOption(filename),null);
+options.push(option(filename,false));
+assert.deepEqual(uploadOption(filename),{selected:false});
+options[1]=option(filename,true);
+assert.deepEqual(uploadOption(filename),{selected:true});
+options.push(option(filename,true));
+assert.equal(uploadOption(filename),null);
+const uploaded=(id,src)=>({id,src,loaded:true,generated:false,video:false});
+const attachments={cards:[uploaded('newimage','blue'),uploaded('oldimage','red')],assets:['blue']};
+assert.deepEqual(checkNewAttachment(attachments,['oldimage'],[],false),['newimage']);
+assert.throws(()=>checkNewAttachment({...attachments,assets:['red']},['oldimage'],[],false));
+const pair={cards:[uploaded('newframe','yellow'),...attachments.cards],frames:['blue','yellow']};
+assert.deepEqual(checkNewAttachment(pair,['oldimage'],['newimage'],true),['newimage','newframe']);
+assert.throws(()=>checkNewAttachment({...pair,frames:['yellow','blue']},['oldimage'],['newimage'],true));
+const candidate={id:'gallery123',src:FLOW+'/asb/same=s128-rw'};
+const selected={id:'gallery123',src:FLOW+'/asb/same=s1024-rw'};
+verifySelection([selected],candidate);
+for(const observed of [[],[selected,selected],[{...selected,id:'edit-or-other'}],
+    [{...selected,src:FLOW+'/asb/other=s1024-rw'}]]) {
+    assert.throws(()=>verifySelection(observed,candidate));
+}
 verifyEditor({...state,tiles:[FLOW+'/asb/ref=s300-rw'],assets:[FLOW+'/asb/ref=s64']},t);
 assert.throws(()=>verifyEditor({...state,tiles:[FLOW+'/asb/ref=s300'],assets:[FLOW+'/asb/other=s64']},t));
 verifyEditor({...state,summary:'Nano Banana 3 crop_landscape x1'},{...t,model:'nano3',aspect:'4:3'});
