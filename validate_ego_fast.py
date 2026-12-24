@@ -236,6 +236,50 @@ class FastHandoff(unittest.TestCase):
                 ego.install_worker()
             self.assertEqual(dest.read_bytes(),b'existing')
 
+    def test_virtual_gallery_and_temporary_loading(self):
+        code = JS.read_text()+r"""
+const assert=require('node:assert/strict');
+const tile=(id,extra={})=>({id,src:FLOW+'/asb/'+id+'=s256-rw',loaded:true,video:false,generated:false,...extra});
+const old=Array.from({length:29},(_,i)=>tile('oldimage'+i));
+const ref=tile('newimage01'), other=tile('newimage02'), generated=tile('newimage03',{generated:true});
+const view=(n)=>({cards:[ref,...old.slice(0,n)], assets:[ref.src.replace('256','64')], busy:false});
+const visible={getClientRects:()=>[{}],innerText:'',getAttribute:()=> '所有媒体'};
+global.location=new URL(FLOW+'/project/fixture01');
+global.document={querySelectorAll:s=>s===EDITOR || s==='button.filter-segment[aria-pressed="true"]' ||
+    s.includes('flow-pending-tile') ? [visible] : []};
+assert.equal(galleryState().busy,true);
+assert.throws(()=>checkIdle(galleryState()));
+(async()=>{
+    const history=ids(old);
+    assert.deepEqual(checkNewAttachment(view(25),history,[],false),[ref.id]);
+    assert.deepEqual(checkNewAttachment(view(29),history.slice(0,25),[],false),[ref.id]);
+    const previous=ids(view(25).cards);
+    assert.deepEqual(mergeGallery(previous,ids(view(29).cards)),ids(view(29).cards));
+    assert.deepEqual(mergeGallery(ids(view(29).cards),previous),ids(view(29).cards));
+    for(const cards of [[ref,...old.slice(1)],[other,ref,...old],[ref,ref,...old],
+                        [ref,old[0],old[2],old[1]],[ref],[generated,...old]]) {
+        assert.throws(()=>checkNewAttachment({...view(25),cards},history,[],false));
+    }
+    assert.throws(()=>mergeGallery(previous,ids([other,...old])));
+    assert.throws(()=>mergeGallery(previous,ids([ref,old[0],old[2]])));
+    assert.throws(()=>mergeGallery([],previous));
+    assert.throws(()=>checkNewAttachment({...view(25),assets:[old[0].src]},history,[],false));
+    let reads=0;
+    const stages=[{...view(25),cards:[tile(null),...old]},{...view(25),cards:[{...ref,loaded:false},...old]},view(25)];
+    const got=await settleGallery(async()=>stages[Math.min(reads++,2)],
+        s=>checkNewAttachment(s,history,[],false),4,1);
+    assert.deepEqual(got,[ref.id]);
+    assert.equal(reads,4);
+    reads=0;
+    await assert.rejects(settleGallery(async()=>{reads++;return view(25)},
+        ()=>ensure(false,'auth'),4,1),e=>e.flowReason==='auth');
+    assert.equal(reads,1);
+    await assert.rejects(settleGallery(async()=>view(25),()=>ensure(false,'no-match'),3,1),
+        e=>e.flowReason==='no-match');
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+        subprocess.run(['node','--input-type=commonjs','-'],input=code,text=True,check=True)
+
     def test_resident_page_lifecycle(self):
         code = JS.read_text()+r"""
 const assert = require('node:assert/strict');
@@ -246,6 +290,7 @@ const projects={1:{label:'p2',project:'project-A'},2:{label:'p1',project:'projec
 const profile={profileId:'sample',account:'example',projects};
 let owner='agent',opener='agent',user='example',active=true,missing=false,empty=true,busy=false;
 let duplicate=false,previous=FLOW+'/project/project-A',profileId='sample';
+let adjust='',loading=0;
 const image=id=>({id,video:false,loaded:true});
 const video=id=>({id,video:true,loaded:true});
 const cards=[image('image111'),video('video111')];
@@ -255,9 +300,27 @@ const page={
     href:previous,url:async()=>page.href,spaceId:33,
     snapshot:async()=>{},waitForSelector:async()=>{},
     waitForFunction:async(fn,url)=>{global.location=new URL(page.href);assert(fn(url))},
-    evaluate:async(fn,arg)=>arg===ACCOUNT?{accounts:['('+user+'@gmail.com)'],notices:'',blocked:false}:
-        fn===galleryState?{cards,empty,busy,chip:'图片'}:arg==='图片'?true:101,
-    click:async selector=>{events.push(selector);throw Error('end preflight')},
+    evaluate:async(fn,arg)=>{
+        if(arg===ACCOUNT)return {accounts:['('+user+'@gmail.com)'],notices:'',blocked:false};
+        if(fn===galleryState) {
+            const pending=loading>0;
+            if (pending) loading--;
+            return {cards,empty,busy:busy || !!adjust || pending,loading:pending,adjust,chip:'图片'};
+        }
+        if(adjust==='scroll' && String(fn).includes('scrollTop')) {
+            const el={scrollTop:53,getClientRects:()=>[{}]};
+            global.document={querySelectorAll:()=>[el]};
+            fn();
+            assert.equal(el.scrollTop,0);
+            events.push('top');adjust='';return;
+        }
+        return arg==='图片'?true:101;
+    },
+    click:async selector=>{
+        events.push(selector);
+        if (selector==='button.filter-segment[aria-label="所有媒体"]') {adjust='scroll';return}
+        throw Error('end preflight');
+    },
     cdp:async(method,params)=>{
         if(method==='Page.getNavigationHistory')return {currentIndex:2,entries:[
             {id:1,url:FLOW+'/'},{id:2,url:previous},{id:3,url:page.href}]};
@@ -320,6 +383,8 @@ async function round(phase,lane=1,confirmed) {
     }
     assert.equal((await round('warm')).error,'page-held');
     page.href=previous;
+    loading=2;
+    assert.equal((await round('warm')).ready,true);
     for (const fault of [()=>owner='agentDelegatedToUser',()=>opener='unknown',()=>active=false,
             ()=>duplicate=true,()=>empty=false,()=>busy=true,()=>profileId='wrong']) {
         fault();assert.equal((await round('warm')).error,'page-held');
@@ -338,7 +403,12 @@ async function round(phase,lane=1,confirmed) {
     assert.equal((await round('warm')).ready,true);
     page.href=previous;
     assert.deepEqual(events,[]);
+    adjust='filter';
+    assert.equal((await round('warm')).error,'page-held');
+    assert.equal((await round('keepalive')).error,'page-held');
+    assert.deepEqual(events,[]);
     assert.equal((await round('prepare')).stage,'settings');
+    assert.deepEqual(events.splice(0,2),['button.filter-segment[aria-label="所有媒体"]','top']);
     assert.deepEqual(events,[TRIGGER]);
     save('ready.json',{project:'project-A',account:'example',space:spaces[0]});
     assert.equal((await round('submit')).error,'page-held');
@@ -499,6 +569,18 @@ global.document={querySelectorAll:s=>s===EDITOR?[textbox]:
 assert.deepEqual(checkIdle(galleryState()),[]);
 selectedFilter.getAttribute=()=> '图片';
 assert.throws(()=>checkIdle(galleryState()));
+const allButton='button.filter-segment[aria-label="所有媒体"]';
+global.document={querySelectorAll:s=>s===EDITOR?[textbox]:
+    s==='button.filter-segment[aria-pressed="true"]'||s===allButton?[selectedFilter]:[]};
+assert.equal(galleryState().adjust,'filter');
+textbox.innerText='do not touch';
+assert.equal(galleryState().adjust,'');
+textbox.innerText='';
+const selectors=global.document.querySelectorAll;
+global.document.querySelectorAll=s=>s.includes('flow-pending-tile')?[textbox]:selectors(s);
+assert.equal(galleryState().adjust,'');
+assert.equal(galleryState().reason,'active');
+global.document.querySelectorAll=selectors;
 selectedFilter.getAttribute=()=> '所有媒体';
 textbox.innerText='unsent draft';
 assert.throws(()=>checkIdle(galleryState()));

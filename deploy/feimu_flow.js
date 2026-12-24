@@ -15,8 +15,8 @@ const COMMAND = { i2i:'image', t2v:'video', r2v:'video', i2v:'animate' };
 const CHIP = { image:'图片', video:'视频', animate:'生成动画' };
 const MODEL = { nano3:'Nano Banana 3', 'omni-1.2-flash':'Omni 1.2 Flash' };
 
-function ensure(ok, code) {
-    if (!ok) throw Object.assign(new Error(code), {flowReason:code});
+function ensure(ok, code, detail) {
+    if (!ok) throw Object.assign(new Error(code), {flowReason:code,detail});
 }
 
 function projectPath(raw, detail = false) {
@@ -111,10 +111,47 @@ function uploadOption(name) {
     return {selected:matches[0].classList.contains('asset-item-active')};
 }
 
+// The virtual grid can mount and unmount old rows while the prompt box
+// changes height. Its shared prefix, including the head, must stay identical.
+function mergeGallery(a,b) {
+    const [short,long]=a.length<=b.length?[a,b]:[b,a];
+    ensure((short.length || !long.length) && short.every((id,i)=>long[i]===id),'no-match');
+    return long;
+}
+
+function uploadCards(cards, history, count) {
+    const current=ids(cards);
+    const added=cards.slice(0,count);
+    ensure(added.length===count && added.every(c=>!history.includes(c.id) && !c.video && c.loaded),'no-match');
+    const old=mergeGallery(history,current.slice(count));
+    ensure(added.every(c=>!c.generated),'input');
+    return {added,known:[...current.slice(0,count),...old]};
+}
+
+// Retry observations only. Never repeat a click, an upload or a grant.
+async function settleGallery(read, inspect, limit=14, interval=180) {
+    let previous;
+    for (let i=0;i<limit;i++) {
+        const state=await read();
+        try {
+            const result=inspect(state);
+            const key=JSON.stringify(ids(state.cards));
+            if (previous===key) return result;
+            previous=key;
+        } catch (error) {
+            if (error.flowReason!=='no-match' || i+1===limit) throw error;
+            previous=undefined;
+        }
+        if (i+1<limit) await new Promise(resolve=>setTimeout(resolve,interval));
+    }
+    ensure(false,'no-match');
+}
+
 function checkNewAttachment(state, history, uploaded, frame) {
-    const added=additions(state.cards,history,uploaded.length+1,false);
+    ensure(!state.busy,'no-match');
+    const {added}=uploadCards(state.cards,history,uploaded.length+1);
     const fresh=added.filter(c=>!uploaded.includes(c.id));
-    ensure(fresh.length===1 && added.every(c=>!c.generated),'input');
+    ensure(fresh.length===1,'input');
     const refs=frame?state.frames:state.assets;
     const byId=new Map(added.map(c=>[c.id,assetKey(c.src)]));
     const order=[...uploaded,fresh[0].id];
@@ -157,12 +194,12 @@ async function laneTab(name, profile, lane, detail=false) {
     const entry = binding(profile,lane);
     const spaces = (await listTaskSpaces()).filter(s => s.name === name);
     ensure(spaces.length, 'page-missing');
-    ensure(spaces.length === 1 && spaces[0].ownership === 'agent' &&
-        spaces[0].profileId === profile.profileId, 'page-held');
+    ensure(spaces.length === 1 && spaces[0].profileId === profile.profileId,'page-held','space');
+    ensure(spaces[0].ownership === 'agent','page-held','ownership');
     const task = await useTaskSpace(name);
     const tabs = await task.tabs();
     const active = tabs.filter(t => t.active);
-    ensure(active.length===1 && active[0].label===entry.label && active[0].openedBy==='agent','page-held');
+    ensure(active.length===1 && active[0].label===entry.label && active[0].openedBy==='agent','page-held','tab');
     const tab = active[0];
     const same = tabs.filter(t => {
         try {
@@ -171,10 +208,10 @@ async function laneTab(name, profile, lane, detail=false) {
                 u.pathname.split('/')[2]===entry.project;
         } catch { return false; }
     });
-    ensure(same.length===1 && same[0]===tab,'page-held');
+    ensure(same.length===1 && same[0]===tab,'page-held','project');
     const page=task.page(entry.label);
     const here=await page.url();
-    ensure(here===tab.url && projectPath(here,detail).project===entry.project, 'page-held');
+    ensure(here===tab.url && projectPath(here,detail).project===entry.project,'page-held','route');
     return page;
 }
 
@@ -183,9 +220,9 @@ async function laneTab(name, profile, lane, detail=false) {
 function galleryState() {
     const visible = s => [...document.querySelectorAll(s)].filter(el=>el.getClientRects().length);
     const editors=visible('div.ProseMirror[role="textbox"]');
-    const busy = '[role=progressbar],mat-spinner,mat-progress-bar,[aria-busy=true],'+
+    const busy = 'flow-pending-tile,'+
         '[role=dialog],[role=alertdialog],input[type=password],button[aria-label*="停止生成"],'+
-        'button[aria-label*="停止回答"],[aria-label="正在加载预览"],flow-stop-icon-button,'+
+        'button[aria-label*="停止回答"],flow-stop-icon-button,'+
         'button[aria-label="停止"],flow-question-card,flow-tile-error';
     const cards = [...document.querySelectorAll('flow-image-tile,flow-video-tile')].map(el=>{
         const video = el.matches('flow-video-tile');
@@ -205,9 +242,16 @@ function galleryState() {
         .every(el=>el.scrollTop<=1);
     const all=filters.length===1 && (filters[0].getAttribute('aria-label') || filters[0].innerText).trim()==='所有媒体';
     const chat=location.pathname.includes('/chat/');
+    const blocked=!!visible(busy).length;
+    const loading=!blocked && empty && ((!chat && !filters.length) ||
+        !!visible('[role=progressbar],mat-spinner,mat-progress-bar,[aria-busy=true],[aria-label="正在加载预览"]').length);
+    const adjust=chat || !empty || blocked || loading ? '' :
+        !all ? (filters.length===1 && visible('button.filter-segment[aria-label="所有媒体"]').length===1?'filter':'') :
+        !top ? 'scroll' : '';
     const srcs=s=>visible(s).map(i=>i.complete && i.naturalWidth?i.src:null);
     return {cards, empty, assets:srcs('img[alt="素材图片"],button[aria-label="素材"] img'),
-        frames:srcs('.frame-trigger img'), busy:!!visible(busy).length || (!chat && (!all || !top)),
+        frames:srcs('.frame-trigger img'), busy:blocked || loading || (!chat && (!all || !top)), adjust, loading,
+        reason:blocked?'active':!empty?'editor':loading?'loading':(!chat && !all)?'filter':(!chat && !top)?'scroll':'',
         chip:visible('.direct-command-chip-label')[0]?.textContent.trim() || ''};
 }
 
@@ -316,7 +360,13 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     let stage = 'profile', page, bound;
     let history = ready?.history || [], imageResolution=ready?.imageResolution;
     let uploaded = ready?.uploaded || [];
-    const gallery = () => page.evaluate(galleryState);
+    let pageStatus;
+    const gallery = async () => {
+        const view=await page.evaluate(galleryState);
+        pageStatus={reason:view.reason || '',cards:view.cards.length,
+            pending:view.cards.filter(c=>!c.id || !c.loaded).length,attachments:view.assets?.length};
+        return view;
+    };
     const assertPage = async () => {
         const u = new URL(await page.url());
         ensure(u.origin === FLOW,'auth');
@@ -366,14 +416,48 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         ensure(new URL(await page.url()).pathname === '/', 'page-held');
     }
 
+    async function idleView(adjust=false) {
+        const moved=new Set();
+        // Only preparation may normalise the bound gallery. Keepalives,
+        // handoffs, drafts, progress indicators and user-owned tabs are read-only.
+        for (let i=0;adjust && i<3;i++) {
+            const view=await gallery();
+            if (view.loading) break;
+            ensure(view.empty && (!view.busy || view.adjust),'page-held');
+            if (!view.adjust || moved.has(view.adjust)) break;
+            await laneTab(space,profile,lane);
+            await guard(bound.project);
+            const current=await gallery();
+            ensure(current.empty && (!current.busy || current.adjust),'page-held');
+            if (current.adjust!==view.adjust) break;
+            moved.add(view.adjust);
+            if (view.adjust==='filter') {
+                await click('button.filter-segment[aria-label="所有媒体"]');
+                await wait('button.filter-segment[aria-label="所有媒体"][aria-pressed="true"]');
+            } else {
+                await page.evaluate(()=>{
+                    for (const el of document.querySelectorAll('cdk-virtual-scroll-viewport,.cdk-virtual-scrollable.page-container')) {
+                        if (el.getClientRects().length && el.scrollTop>1) el.scrollTop=0;
+                    }
+                });
+            }
+        }
+        const state=await settleGallery(gallery,s=>{
+            ensure(!s.loading,'no-match');
+            checkIdle(s);
+            return s;
+        });
+        await laneTab(space,profile,lane);
+        await guard();
+        return state;
+    }
+
     async function residentPage() {
         page=await laneTab(space,profile,lane);
         await wait(ACCOUNT);
         await guard();
         await wait(EDITOR);
-        const state=await gallery();
-        checkIdle(state);
-        return state;
+        return idleView(phase==='prepare');
     }
 
     async function openProject(profile) {
@@ -413,7 +497,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         await wait(EDITOR);
         await guard(project);
         if (lane) {
-            const state=await gallery();
+            const state=chat ? await idleView(true) : await gallery();
             history=checkIdle(state);
             chip=state.chip;
         } else {
@@ -571,13 +655,15 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         await click(add);
         await hidden(add);
         stage = 'thumbnail';
-        await page.waitForFunction(({num,tile,frame,history,asset}) => {
+        await page.waitForFunction(({num,tile,frame,history,asset,resident}) => {
             const ready = s => [...document.querySelectorAll(s)].filter(i => i.complete && i.naturalWidth);
-            return ready(tile).filter(i=>!history.includes(i.getAttribute('data-media-id'))).length===num &&
+            return (resident || ready(tile).filter(i=>!history.includes(i.getAttribute('data-media-id'))).length===num) &&
                 ready(frame?'.frame-trigger img':asset).length===num;
-        },{num:index+1,tile:TILE,frame,history,asset:ASSET},{timeout:25000});
+        },{num:index+1,tile:TILE,frame,history,asset:ASSET,resident:!!lane},{timeout:25000});
         if (lane) {
-            uploaded=checkNewAttachment(await gallery(),history,uploaded,frame);
+            uploaded=await settleGallery(gallery,s=>checkNewAttachment(s,history,uploaded,frame),30);
+            await laneTab(space,profile,lane);
+            await guard(project);
             await fs.unlink(upload);
         }
         await page.snapshot();
@@ -586,6 +672,11 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     async function editor(project) {
         stage = 'verify';
         const account = await guard(project);
+        const view=lane ? await settleGallery(gallery,s=>{
+            ensure(!s.loading,'no-match');
+            ensure(!s.busy,'page-held');
+            return uploadCards(s.cards,history,t.inputs.length);
+        }) : null;
         const state = await page.evaluate(({tile,editor,trigger,generate,frames,asset}) => {
             const srcs = s => [...document.querySelectorAll(s)].map(i => i.complete && i.naturalWidth ? i.src : null);
             const btn = document.querySelector(generate);
@@ -600,13 +691,11 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             };
         },{tile:TILE,editor:EDITOR,trigger:TRIGGER,generate:GENERATE,frames:t.method==='i2v',asset:ASSET});
         let known;
-        if (lane) {
-            const {cards,busy}=await gallery();
-            ensure(!busy,'page-held');
-            const fresh=additions(cards,history,t.inputs.length,false);
-            ensure(fresh.length===uploaded.length && fresh.every(c=>!c.generated && uploaded.includes(c.id)),'input');
-            state.tiles=fresh.map(c=>c.src);
-            known=ids(cards);
+        if (view) {
+            ensure(view.added.length===uploaded.length,'input');
+            state.tiles=uploaded.map(id=>view.added.find(c=>c.id===id)?.src);
+            ensure(state.tiles.every((src,i)=>src && assetKey(src)===assetKey(state.assets[i])),'input');
+            known=view.known;
         }
         verifyEditor(state,t);
         return {account,tiles:state.tiles,assets:state.assets,history,known,uploaded};
@@ -672,10 +761,14 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         stage = 'select';
         let candidate;
         if (lane) {
-            const {cards,busy}=await gallery();
-            ensure(!busy,'page-held');
-            [candidate]=additions(cards,ready.known,1,video);
-            ensure(candidate.generated,'no-match');
+            candidate=await settleGallery(gallery,s=>{
+                ensure(!s.busy,'no-match');
+                const [item]=additions(s.cards,ready.known,1,video);
+                ensure(item.generated,'no-match');
+                return item;
+            },24);
+            await laneTab(space,profile,lane);
+            await guard(ready.project);
             if (video) {
                 const attr='[data-media-id="'+candidate.id+'"]';
                 const selector=candidate.id.startsWith('thumb:') ?
@@ -758,9 +851,9 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         await page.snapshot();
         ensure(await price(ready.project,false)===ready.quote,'quote');
         const current = await editor(ready.project);
-        ensure(!lane || JSON.stringify(current.known)===JSON.stringify(ready.known),'no-match');
-        ensure(JSON.stringify(current.assets)===JSON.stringify(ready.assets) &&
-            JSON.stringify(current.tiles)===JSON.stringify(ready.tiles),'input');
+        if (lane) ready.known=mergeGallery(ready.known,current.known);
+        const sameAssets=(a,b)=>a.length===b.length && a.every((s,i)=>s && assetKey(s)===assetKey(b[i]));
+        ensure(sameAssets(current.assets,ready.assets) && sameAssets(current.tiles,ready.tiles),'input');
         if (lane) {
             await laneTab(space,profile,lane);
             await guard(ready.project);
@@ -846,6 +939,11 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
                 if (new URL(await page.url()).origin!==FLOW) reason = 'auth';
                 else if (await page.evaluate(() => /异常活动|unusual activity|操作频繁|try again later/i.test(document.body.innerText))) reason = 'restricted';
             } catch { /* lost tab or operator control */ }
+        }
+        if (lane && ['prepare','submit'].includes(phase) && ['no-match','page-held','input','thumbnail'].includes(reason)) {
+            const check={at:Date.now()/1000,stage:'page-check',step:stage,reason,view:pageStatus,
+                detail:error.flowReason ? error.detail : undefined};
+            await fs.appendFile(folder+'/fast.jsonl',JSON.stringify(check)+'\n',{mode:0o600}).catch(()=>{});
         }
         send({error:reason,stage});
     }
