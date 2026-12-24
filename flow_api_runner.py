@@ -410,7 +410,9 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
             fw.beat(job, 10, 'Flow 正在生成图片')
             requested = scratch / 'flow.png'
             t_fimg = time.monotonic()
-            img_mod = shot.get('model') if shot.get('model') in ('nano2', 'nano2.1', 'nano-pro', 'nano2-lite') else None
+            img_mod = shot.get('model') if shot.get('model') in server.FLOW_IMAGE_MODELS else None
+            if img_mod in fw.NAMES:
+                name = 'Flow ' + fw.NAMES[img_mod]
             source = fw.render(job, fw.image_args(aspect, requested, files, profile=profile, model=img_mod) + ['--', prompt], requested, '图片生成', profile=profile, home=home)
             imgapi.save_png(source, out)
             _record_usage(

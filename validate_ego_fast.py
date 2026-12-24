@@ -56,6 +56,13 @@ class FastHandoff(unittest.TestCase):
         with patch.object(ego,'request',request),patch.object(ego,'browser',browser):
             return ego.fast(self.claim)
 
+    def test_nano3_binds_once_at_zero_credits(self):
+        self.task.update(reason='parallel',lane=1,model='nano3')
+        self.assertTrue(ego.supported(self.task))
+        self.assertFalse(ego.supported(dict(self.task,cap=1)))
+        self.assertEqual(self.run_fast(),'RETURNED')
+        self.assertEqual(self.steps,['prepare','arm','submit','finish','close'])
+
     def test_success_once(self):
         self.assertEqual(ego.fast({}),'EMPTY')
         self.assertEqual(self.run_fast(),'RETURNED')
@@ -118,159 +125,149 @@ class FastHandoff(unittest.TestCase):
         with self.assertRaises(ValueError):
             ego.operator_notice(notice)
 
-    def test_project_handoff_requires_original_notice_once(self):
-        ticket=self.task['ticket']
+    def test_stale_project_never_offers_a_retry(self):
         self.task.update(reason='parallel',lane=1)
         self.ready={'error':'project'}
         (self.folder/'page.json').write_text('{"space":"feimu-flow-A"}')
-        self.assertEqual(self.run_fast()['status'],'MANUAL')
-        with self.assertRaises(ValueError):
-            ego.resume_project(ticket,'original')
-        notice=ego.operator_notice('ASSIST:'+ticket+':MANUAL')
-        self.assertTrue(notice['resume_existing_project'])
-        with patch.object(ego,'browser',return_value={'error':'page-held'}) as browser, \
-                patch.object(ego,'request') as request:
-            self.assertEqual(ego.resume_project(ticket,'original')['status'],'STOP_ONLY')
-            self.assertEqual(browser.call_args.args[1],'resume-project')
-            with self.assertRaises(ValueError):
-                ego.resume_project(ticket,'original')
-            self.assertEqual(browser.call_count,1)
-            request.assert_not_called()
-
-    def test_armed_project_can_only_be_reviewed(self):
-        self.task.update(reason='parallel',lane=1)
-        (self.folder/'page.json').write_text('{"space":"feimu-flow-A"}')
-        self.result={'error':'project'}
-        self.run_fast()
-        ticket=self.claim['ticket']
-        notice=ego.operator_notice('ASSIST:'+ticket+':MANUAL')
-        self.assertEqual(notice['status'],'REVIEW_ONLY')
+        self.assertEqual(self.run_fast()['status'],'STOP_ONLY')
+        notice=ego.operator_notice('ASSIST:'+self.task['ticket']+':MANUAL')
+        self.assertEqual(notice['status'],'STOP_ONLY')
         self.assertNotIn('resume_existing_project',notice)
-        with self.assertRaises(ValueError):
-            ego.resume_project(ticket,'original')
+        self.assertEqual(self.steps,['prepare'])
+
+    def test_manual_action_requires_bound_project_and_new_source(self):
+        work=self.folder/'work'
+        self.task.update(reason='parallel',lane=1)
+        folder=work/self.task['ticket']
+        folder.mkdir(parents=True)
+        projects={'1':dict(project='project-A'),'2':dict(project='project-B')}
+        (self.folder/'profile.json').write_text(json.dumps(dict(account='example',projects=projects)))
+        page=dict(space='feimu-flow-A',project='project-A')
+        (folder/'page.json').write_text(json.dumps(page))
+        (folder/'ready.json').write_text(json.dumps(dict(page,known=['existing'])))
+        req=dict(action='finish',account='example',project='project-A',source='new-image')
+        with patch.object(ego,'BASE',work):
+            ego.verify_bound_action(folder,self.task,req)
+            for diff in (dict(source='existing'),dict(source='project-A'),dict(project='project-B'),
+                         dict(account='someone-else'),dict(project=None)):
+                with self.assertRaises(ValueError):
+                    ego.verify_bound_action(folder,self.task,dict(req,**diff))
+            (folder/'click.once').touch()
+            with self.assertRaises(ValueError):
+                ego.verify_bound_action(folder,self.task,dict(req,action='arm'))
 
     def test_resident_page_lifecycle(self):
         code = JS.read_text()+r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const work = process.argv[2], folder = work+'/ticket';
-const spaces = new Map(), events = [];
-let owner = 'agent', opener = 'agent', user = 'example', replace = false, blocked = false;
-const listTaskSpaces = async () => [...spaces.keys()].map(name => ({name,ownership:owner}));
-const useTaskSpace = async name => spaces.get(name);
-async function createTaskSpace(name) {
-    assert(!spaces.has(name));
-    events.push('create:'+name);
-    const page = {
-        url:async()=>page.href,
-        goto:async url=>{events.push('goto');page.href=url},
-        snapshot:async()=>{},waitForSelector:async()=>{},
-        waitForFunction:async(fn,origin)=>{
-            global.location=new URL(page.href);
-            global.document={querySelector:s=>s.includes('.agent-chat-page') || s.includes('.empty-project-message')};
-            assert(fn(origin));
-        },
-        evaluate:async(fn,arg)=>arg?.home ? !blocked : arg===ACCOUNT ?
-            {accounts:[`name (${user}@gmail.com)`],notices:'',blocked:false}:
-            fn.toString().includes('location.href')?page.href:101,
-        click:async selector=>{
-            if (selector==='a[aria-label="前往首页"]') { events.push('home');page.href=FLOW+'/';return; }
-            if (selector===CREATE_PROJECT) events.push('project');
-            else events.push(selector);
-            throw Error('fixture');
-        },
-        cdp:async(method,params)=>{
-            if(method==='Page.getNavigationHistory') return {currentIndex:2, entries:[
-                {id:10,url:replace ? 'https://foreign.invalid/' : FLOW+'/'},
-                {id:11,url:FLOW+'/project/original'}, {id:12,url:page.href}]};
-            assert.equal(method,'Page.navigateToHistoryEntry');
-            assert.equal(params.entryId,10);
-            events.push('back');page.href=FLOW+'/';
-        }
+const work=process.argv[2], folder=work+'/ticket';
+const events=[];
+const projects={1:{label:'p2',project:'project-A'},2:{label:'p1',project:'project-B'}};
+const profile={profileId:'sample',account:'example',projects};
+let owner='agent',opener='agent',user='example',active=true,missing=false,empty=true,busy=false;
+let duplicate=false,previous=FLOW+'/project/project-A',profileId='sample';
+const image=id=>({id,video:false,loaded:true});
+const video=id=>({id,video:true,loaded:true});
+const cards=[image('image111'),video('video111')];
+const spaces=['feimu-flow-A','feimu-flow-B'];
+const listTaskSpaces=async()=>missing?[]:spaces.map(name=>({name,ownership:owner,profileId}));
+const page={
+    href:previous,url:async()=>page.href,
+    snapshot:async()=>{},waitForSelector:async()=>{},
+    waitForFunction:async(fn,url)=>{global.location=new URL(page.href);assert(fn(url))},
+    evaluate:async(fn,arg)=>arg===ACCOUNT?{accounts:['('+user+'@gmail.com)'],notices:'',blocked:false}:
+        fn===galleryState?{cards,empty,busy,chip:'图片'}:arg==='图片'?true:101,
+    click:async selector=>{events.push(selector);throw Error('end preflight')},
+    cdp:async(method,params)=>{
+        if(method==='Page.getNavigationHistory')return {currentIndex:2,entries:[
+            {id:1,url:FLOW+'/'},{id:2,url:previous},{id:3,url:page.href}]};
+        assert.equal(method,'Page.navigateToHistoryEntry');assert.equal(params.entryId,2);
+        events.push('back');page.href=previous;
+    }
+};
+const useTaskSpace=async name=>{
+    const label=name===spaces[0]?'p2':'p1';
+    return {
+        tabs:async()=>[{label,openedBy:opener,active,url:page.href},
+            {label:'p9',active:!active,url:duplicate?page.href:FLOW+'/project/other-p9'}],
+        page:l=>{assert.equal(l,label);return page}
     };
-    const task = {tabs:async()=>[{label:'p1',openedBy:opener}],page:()=>page,
-                  finish:async()=>events.push('finish:'+name)};
-    spaces.set(name,task);
-    return task;
-}
-async function round(phase,lane,confirmed) {
-    const log = console.log;
-    let output;
-    console.log = line=>{output=JSON.parse(line)};
+};
+const createTaskSpace=async()=>{events.push('create');throw Error('unexpected create')};
+async function round(phase,lane=1,confirmed) {
+    const log=console.log;let output;
+    console.log=line=>{output=JSON.parse(line)};
     try {await runFlow(phase==='warm'?work:folder,phase,'',lane,confirmed)} finally {console.log=log}
     return output;
 }
 (async()=>{
     fs.mkdirSync(folder);
-    const save = (file,data)=>fs.writeFileSync(folder+'/'+file,JSON.stringify(data)+'\n');
-    save('../../profile.json',{profileId:'sample',account:'example'});
-    const t = {reason:'parallel',mode:'submit',account:'example',lane:1,ticket:'a'.repeat(32),
-               method:'i2i',model:'nano2',aspect:'1:1',inputs:[{}],prompt:'demo',expires:Date.now()/1000+600};
+    const save=(file,data)=>fs.writeFileSync(folder+'/'+file,JSON.stringify(data)+'\n');
+    save('../../profile.json',profile);
+    const t={reason:'parallel',mode:'submit',account:'example',lane:1,ticket:'a'.repeat(32),
+        method:'i2i',model:'nano3',aspect:'1:1',inputs:[{}],prompt:'demo',expires:Date.now()/1000+600};
     save('task.json',t);
-    for(const i of [1,2]) {
-        assert.equal((await round('warm',i)).created,true);
-        assert.equal((await round('warm',i)).created,false);
+    for (const i of [1,2]) {
+        page.href=FLOW+'/project/'+projects[i].project;
+        assert.deepEqual(await round('warm',i),{ready:true,created:false,media:2,timeOrigin:101});
     }
-    assert.deepEqual(events,['create:feimu-flow-A','goto','create:feimu-flow-B','goto']);
-    events.length=0;
-    const p=spaces.get('feimu-flow-A').page();
-    owner='agentDelegatedToUser';
-    assert.equal((await round('warm',1)).error,'page-held');
-    owner='agent';opener='unknown';
-    assert.equal((await round('warm',1)).error,'page-held');
-    opener='agent';user='wrong';
-    assert.equal((await round('warm',1)).error,'auth');
-    user='example';
-    p.href=FLOW+'/project/original/chat/new';
-    assert.deepEqual(await projectScreen(p),{project:'original',chat:true});
-    p.href=FLOW+'/project/original';
-    assert.deepEqual(await projectScreen(p),{project:'original',chat:false});
-    p.href=FLOW+'/project/original/edit/result01';
-    assert.equal((await round('warm',1)).error,'page-held');
-    const ready={space:'feimu-flow-A',account:'example',project:'original'};
-    save('ready.json',ready);
+    assert.equal((await round('warm')).error,'page-held');
+    page.href=previous;
+    for (const fault of [()=>owner='agentDelegatedToUser',()=>opener='unknown',()=>active=false,
+            ()=>duplicate=true,()=>empty=false,()=>busy=true,()=>profileId='wrong']) {
+        fault();assert.equal((await round('warm')).error,'page-held');
+        owner=opener='agent';active=empty=true;busy=duplicate=false;profileId='sample';
+    }
+    user='wrong';assert.equal((await round('warm')).error,'auth');user='example';
+    missing=true;assert.equal((await round('warm')).error,'page-missing');missing=false;
+    save('../../profile.json',{...profile,projects:{}});
+    assert.equal((await round('warm')).error,'page-missing');
+    save('../../profile.json',{...profile,projects:{1:projects[1],2:projects[1]}});
+    assert.equal((await round('warm')).error,'page-held');
+    save('../../profile.json',profile);
+    page.href=FLOW+'/';
+    assert.equal((await round('warm')).error,'page-held');
+    page.href=previous+'/chat/chat0001';
+    assert.equal((await round('warm')).ready,true);
+    page.href=previous;
+    assert.deepEqual(events,[]);
+    assert.equal((await round('prepare')).stage,'settings');
+    assert.deepEqual(events,[TRIGGER]);
+    save('ready.json',{project:'project-A',account:'example',space:spaces[0]});
+    assert.equal((await round('submit')).error,'page-held');
     save('fast.jsonl',{stage:'finish'});
     assert.equal((await round('close')).error,'receipt');
     save('fast.jsonl',{stage:'returned'});
-    save('ready.json',{...ready,project:'other000'});
-    assert.equal((await round('close')).error,'project');
-    assert.deepEqual(events,[]);
-    save('ready.json',ready);
+    save('result-source.json',{project:'project-A',source:'fresh001'});
+    page.href=previous+'/edit/existing';
+    assert.equal((await round('close')).error,'page-held');
+    page.href=previous+'/edit/fresh001';
+    previous=FLOW+'/';
+    assert.equal((await round('close')).error,'page-held');
+    previous=FLOW+'/project/project-A';
     assert.equal((await round('close')).parked,true);
-    assert.equal((await round('warm',1)).created,false);
-    assert.deepEqual(events,['back']);
-    replace=true;p.href=FLOW+'/project/original/edit/result01';
-    assert.equal((await round('close')).parked,true);
-    assert.deepEqual(events,['back','goto']);
-    assert.equal((await round('prepare')).stage,'project');
-    assert.deepEqual(events,['back','goto','project']);
-    p.href=FLOW+'/project/original/chat/new';
-    const resume={ticket:t.ticket,space:ready.space,project:'original'};
-    save('resume-project.json',{...resume,project:'different'});
-    assert.equal((await round('resume-project')).error,'project');
-    save('resume-project.json',resume);
-    assert.equal((await round('resume-project')).stage,'project-link');
-    assert.deepEqual(events,['back','goto','project','loc=href:/project/original']);
-    save('page.json',{space:'feimu-flow-A'});
-    save('../../worker-1.json',{lane:1,state:'working'});
-    p.href=FLOW+'/project/original/chat/abcdefghijkl';
-    assert.equal((await round('park-empty',1,'other000')).error,'project');
-    assert.equal((await round('park-empty',1,'original')).error,'page-held');
     save('../../worker-1.json',{lane:1,state:'ready'});
-    blocked=true;
-    assert.equal((await round('park-empty',1,'original')).error,'page-held');
-    blocked=false;
-    assert.equal((await round('park-empty',1,'original')).parked,true);
-    assert.deepEqual(events,['back','goto','project','loc=href:/project/original','home']);
-    spaces.delete('feimu-flow-A');
-    assert.equal((await round('submit')).error,'page-missing');
-    assert.equal((await round('close')).error,'page-missing');
-    assert.equal(spaces.size,1);
-    assert.equal((await round('warm',1)).created,true);
-    save('ready.json',{account:'example',project:'original'});
-    await createTaskSpace('feimu-'+'a'.repeat(12));
-    assert.equal((await round('close')).closed,true);
-    assert.equal(events.at(-1),'finish:feimu-'+'a'.repeat(12));
+    assert.equal((await round('park-empty',1,'project-A')).parked,true);
+    assert.equal((await round('park-empty',1,'project-B')).error,'page-held');
+    assert.deepEqual(events,[TRIGGER,'back']);
+    const old=ids(cards);
+    const fresh=image('fresh001');
+    assert.deepEqual(additions([fresh,...cards],old,1,false),[fresh]);
+    assert.deepEqual(additions([fresh,cards[0]],old,1,false),[fresh]);
+    assert.deepEqual(additions([video('fresh001'),...cards],old,1,true),[video('fresh001')]);
+    for(const actual of [cards,[fresh],[fresh,cards[1]],[fresh,fresh,...cards],[fresh,image('another1'),...cards],
+        [video('fresh001'),...cards],[{...fresh,id:null},...cards],[{...fresh,loaded:false},...cards]]) {
+        assert.throws(()=>additions(actual,old,1,false));
+    }
+    let shown=old;
+    global.document={querySelectorAll:s=>s==='flow-image-tile img[data-media-id]'||s===VIDEO_THUMB?
+        shown.map(id=>({getAttribute:()=>id,complete:true,naturalWidth:900})):[]};
+    for(const video of [false,true]) {
+        shown=old;
+        assert.equal(renderSignal({known:old,video,thumb:VIDEO_THUMB}),false);
+        shown=['fresh001',...old];
+        assert.equal(renderSignal({known:old,video,thumb:VIDEO_THUMB}),'ready');
+    }
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
         with tempfile.TemporaryDirectory() as td:
@@ -407,6 +404,9 @@ assert.equal(renderSignal({...pending,video:false}),false);
 const state = {chip:'图片',active:true,summary:'Nano Banana 2.1 crop_16_9 x1',prompt:'story',
                tiles:['a'],assets:['a']};
 verifyEditor(state,t);
+verifyEditor({...state,tiles:[FLOW+'/asb/ref=s300-rw'],assets:[FLOW+'/asb/ref=s64']},t);
+assert.throws(()=>verifyEditor({...state,tiles:[FLOW+'/asb/ref=s300'],assets:[FLOW+'/asb/other=s64']},t));
+verifyEditor({...state,summary:'Nano Banana 3 crop_landscape x1'},{...t,model:'nano3',aspect:'4:3'});
 for (const change of [{prompt:'Story'},{assets:['b']},{chip:'视频'},{active:false},
        {summary:'Nano Banana 2.1 crop_16_9 x2'}]) {
     assert.throws(()=>verifyEditor({...state,...change},t));

@@ -169,6 +169,8 @@ def receive(req, src):
         spec = json.loads(row['payload'])
         if spec.get('project'):
             require(spec['project']==req.get('project'), 'project mismatch')
+        if row['reason']=='parallel':
+            require(spec.get('project') and source!=spec['project'], 'expected an individual work')
     folder = server.DATA/'flow-inbox'
     folder.mkdir(exist_ok=True,mode=0o700)
     with tempfile.NamedTemporaryFile(dir=folder,delete=False) as f:
@@ -183,6 +185,9 @@ def receive(req, src):
         with server.db() as c:
             live(c,ticket,(row['state'],))
             require(not c.execute("SELECT 1 FROM flow_handoffs WHERE digest=?", (sha,)).fetchone(), 'file already used')
+            if row['reason']=='parallel':
+                require(not c.execute("SELECT 1 FROM flow_handoffs WHERE profile=? AND source=?",
+                                      (row['profile'],source)).fetchone(), 'work already used')
             os.replace(tmp, folder/ticket)
             c.execute("UPDATE flow_handoffs SET state='returned',result=NULL,digest=?,source=? WHERE id=?", (sha,source,ticket))
         return 'RETURNED'

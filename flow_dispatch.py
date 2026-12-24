@@ -52,13 +52,15 @@ def admit(c, job, wid, lane, pacer, now):
     hold = c.execute('SELECT until_ts,review FROM flow_holds WHERE profile=?', (profile,)).fetchone()
     if hold and (hold['until_ts'] > now or (hold['review'] and (live or lane == 2))):
         return None
-    # After an undelivered wake, subsequent work can use the ordinary driver
-    # exclusively. A claimed or armed ticket is never handed to another worker.
+    if not paired(profile) or not compatible(job):
+        return wid if lane == 1 and not live else None
+    # An offline resident pair must not fall back to a driver that creates
+    # unrelated projects. Leave the untouched job queued during the backoff.
     offline = c.execute("""SELECT 1 FROM flow_handoffs WHERE profile=? AND reason='parallel'
         AND state='expired' AND result='unclaimed' AND created>? LIMIT 1""",
         (profile, now-600)).fetchone()
-    if not paired(profile) or not compatible(job) or offline:
-        return wid if lane == 1 and not live else None
+    if offline:
+        return None
     # At startup the primary also launches the first balance refresh. Starting
     # a video here can block that refresh until the grant has already failed.
     if job['precision'] != 'image-bf16' and type(_balance(c, profile)) is not int:

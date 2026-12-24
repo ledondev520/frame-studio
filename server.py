@@ -82,7 +82,7 @@ VIDEO_ENGINES = ('auto', 'flow', 'api', 'h3')
 IMAGE_ENGINES = ('auto', 'flow', 'vertex', 'gemini', 'openai')
 FLOW_IMAGE_ASPECTS = ('1:1', '4:3', '3:4', '16:9', '9:16')
 FLOW_VIDEO_ASPECTS = ('16:9', '9:16')
-FLOW_IMAGE_MODELS = ('nano2', 'nano2.1', 'nano-pro', 'nano2-lite')
+FLOW_IMAGE_MODELS = ('nano3', 'nano2', 'nano2.1', 'nano-pro', 'nano2-lite')
 
 class Problem(Exception):
     def __init__(self, code, msg):

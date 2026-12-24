@@ -79,14 +79,14 @@ def cleanup():
         if time.time()-folder.stat().st_mtime<86400:
             continue
         for path in folder.iterdir():
-            if re.fullmatch(r'(task\.json|prompt\.txt|input-\d+\.(jpg|jpeg|png|webp)|ready\.json|page\.json|resume-project\.json)',path.name):
+            if re.fullmatch(r'(task\.json|prompt\.txt|input-\d+\.(jpg|jpeg|png|webp)|ready\.json|page\.json|result-source\.json|resume-project\.json)',path.name):
                 path.unlink(missing_ok=True)
 
 
 def browser(folder, phase, expires, *, warm_lane=None, confirmed_project=None):
     # Only a fixed program and private local paths cross the JS boundary. The
     # prompt, assets and operator profile are read as data inside the round.
-    budget = min({'prepare':180, 'resume-project':180, 'submit':600, 'close':35, 'warm':40, 'park-empty':25}[phase],
+    budget = min({'prepare':180, 'submit':600, 'close':35, 'warm':40, 'park-empty':25}[phase],
                  int(expires-time.time()))
     if budget < 1:
         raise ValueError('expired')
@@ -117,8 +117,34 @@ def page_space(task):
     return 'feimu-'+task['ticket'][:12]
 
 
+def verify_bound_action(folder, task, req):
+    """Manual actions must stay on the assigned project, even during assistance."""
+    if task.get('reason') != 'parallel' or req['action'] not in ('arm','finish','confirm-empty'):
+        return
+    profile = json.loads((BASE.parent/'profile.json').read_text())
+    projects = profile['projects']
+    lane = task['lane']
+    entry = projects[str(lane)]
+    if (type(lane) is not int or lane not in (1, 2) or task['ticket']!=folder.name
+            or profile['account']!=task['account'] or req.get('account')!=task['account']
+            or projects['1']['project']==projects['2']['project']
+            or req.get('project')!=entry['project'] or req.get('source')==entry['project']):
+        raise ValueError('Unverified resident project')
+    for name in ('page.json','ready.json'):
+        path=folder/name
+        if path.is_file():
+            record=json.loads(path.read_text())
+            if (record.get('space')!=page_space(task) or record.get('project')!=entry['project']
+                    or req.get('source') in record.get('known',[])):
+                raise ValueError('Unverified work in resident project')
+    if req['action']=='arm' and ((folder/'click.once').exists() or
+            any(json.loads(line)['stage']=='arm' for line in
+                ((folder/'fast.jsonl').read_text().splitlines() if (folder/'fast.jsonl').exists() else []))):
+        raise ValueError('Inspect the original receipt. Do not submit again.')
+
+
 def warm_page(lane):
-    """Open or check the idle home tab. No queue access, project or submit."""
+    """Read the bound project without taking a job, navigating or submitting."""
     state_file = BASE.parent/f'worker-{lane}.json'
     if state_file.exists() and json.loads(state_file.read_text())['state'] != 'ready':
         raise ValueError('Lane busy. Leave the current page untouched.')
@@ -153,7 +179,7 @@ def supported(t):
         return False
     roles = [i['role'] for i in t['inputs']]
     if t['kind']=='image':
-        return (t['method']=='i2i' and t['model'] in ('nano2.1','nano2','nano-pro')
+        return (t['method']=='i2i' and t['model'] in ('nano3','nano2.1','nano2','nano-pro')
                 and t['cap']==0 and roles==['ref']*len(roles) and 1<=len(roles)<=7)
     return (t['kind']=='video' and t['model']=='omni-1.2-flash' and t['resolution']=='720p'
             and t['cap']>0 and t['seconds']>0 and (
@@ -178,23 +204,6 @@ def fast(claim):
     return execute_claim(claim,t,'prepare')
 
 
-def resume_project(ticket, project):
-    """Continue one confirmed, unarmed operator handoff inside its existing empty project."""
-    folder = home(ticket)
-    task = json.loads((folder/'task.json').read_text())
-    events = [json.loads(line) for line in (folder/'fast.jsonl').read_text().splitlines()]
-    if (not re.fullmatch('[a-zA-Z0-9_-]{8,160}',project) or task['ticket']!=ticket
-            or task['reason']!='parallel' or not supported(task) or task['expires']<=time.time()+90
-            or not (folder/'page.json').is_file() or not (folder/'manual-project.once').is_file()
-            or (folder/'ready.json').exists() or (folder/'click.once').exists()
-            or [e['stage'] for e in events]!=['prepare','project'] or events[-1].get('status')!='MANUAL'):
-        raise ValueError('Not an unarmed project handoff. Do not submit.')
-    with (folder/'resume-project.json').open('x') as handle:
-        json.dump(dict(ticket=ticket,space=page_space(task),project=project),handle)
-    claim=dict(ticket=ticket,folder=str(folder),mode=task['mode'],reason=task['reason'],expires=task['expires'])
-    return execute_claim(claim,task,'resume-project')
-
-
 def execute_claim(claim,t,stage):
     folder = home(t['ticket'])
     journal = folder/'fast.jsonl'
@@ -213,7 +222,8 @@ def execute_claim(claim,t,stage):
                 request(dict(base, action='hold', reason=reason))
             except (OSError,ValueError,subprocess.SubprocessError):
                 record('hold-unconfirmed')
-        if status=='MANUAL' and reason in ('auth','restricted','quote','expired','page-held','page-missing'):
+        if status=='MANUAL' and (reason in ('auth','restricted','quote','expired','page-held','page-missing')
+                or (t['reason']=='parallel' and reason in ('no-match','project','gallery','project-link'))):
             status='STOP_ONLY'
         return handoff(status,reason)
 
@@ -301,11 +311,8 @@ def operator_notice(message):
         notice['space']=page_space(task)
         if status=='MANUAL' and notice['stage'] in ('page-held','page-missing'):
             notice['status']='STOP_ONLY'
-        if (status=='MANUAL' and task['reason']=='parallel' and (folder/'page.json').is_file()
-                and [e['stage'] for e in events]==['prepare','project'] and events[-1].get('status')=='MANUAL'
-                and not (folder/'ready.json').exists() and not (folder/'resume-project.json').exists()):
-            (folder/'manual-project.once').touch(mode=0o600,exist_ok=False)
-            notice['resume_existing_project']=True
+        if status=='MANUAL' and task['reason']=='parallel' and notice['stage'] in ('no-match','project','gallery','project-link'):
+            notice['status']='STOP_ONLY'
     return notice
 
 
@@ -419,9 +426,6 @@ def main():
     actions.add_parser('pending')
     actions.add_parser('claim')
     actions.add_parser('fast')
-    resume=actions.add_parser('resume-project')
-    resume.add_argument('ticket')
-    resume.add_argument('--project',required=True)
     for name in ('install-worker','serve','warm-page'):
         sub=actions.add_parser(name)
         sub.add_argument('lane',type=int,choices=(1,2))
@@ -457,10 +461,6 @@ def main():
     if req['action']=='warm-page':
         print(json.dumps(warm_page(req['lane'])))
         return
-    if req['action']=='resume-project':
-        answer=resume_project(req['ticket'],req['project'])
-        print(json.dumps(answer,ensure_ascii=False) if isinstance(answer,dict) else answer)
-        return
     if req['action'] in ('claim','fast'):
         cleanup()
     if req['action']=='fast':
@@ -472,8 +472,9 @@ def main():
         folder = home(req['ticket'])
         if not (folder/'task.json').is_file():
             raise ValueError('No local claim')
+        task = json.loads((folder/'task.json').read_text())
+        verify_bound_action(folder,task,req)
         if req['action']=='confirm-empty':
-            task = json.loads((folder/'task.json').read_text())
             if (task['ticket']!=req['ticket'] or task['account']!=req['account']
                     or task['expires']<=time.time() or task['mode'] not in ('recover','submit')):
                 raise ValueError('Stale or mismatched original')
@@ -491,9 +492,9 @@ def main():
         print(response,flush=True)
         try:
             if task.get('reason')=='parallel' and not park_confirmed(folder,task,req,response):
-                print('原单已确认未生成，首页待核对。请保留现场，勿重发。',file=sys.stderr)
+                print('原单已确认未生成，原项目待核对。请保留现场，勿重发。',file=sys.stderr)
         except (KeyError,TypeError,OSError,ValueError,subprocess.SubprocessError):
-            print('原单已确认未生成，首页未确认。请保留现场，勿重发。',file=sys.stderr)
+            print('原单已确认未生成，原项目未确认。请保留现场，勿重发。',file=sys.stderr)
         return
     if isinstance(response,dict):
         print(json.dumps(response,ensure_ascii=False) if response else 'EMPTY')

@@ -2,6 +2,7 @@
 // Never evaluate the prompt, interpolate it into selectors or press Enter.
 const FLOW = 'https://flow.google.com';
 const TILE = 'img[alt="显示用户图片的图块"]';
+const ASSET = 'img[alt="素材图片"],button[aria-label="素材"] img';
 const VIDEO_THUMB = 'flow-video-tile img.thumbnail[alt="生成的视频缩略图"]';
 const VIDEO_PLAYER = 'flow-video-tile video[aria-label="生成的视频"]:not([hidden])';
 const ACCOUNT = 'a[href*="SignOutOptions"]';
@@ -12,7 +13,7 @@ const PANEL = 'flow-prompt-box-settings.settings-content-overlay';
 const GENERATE = 'button[aria-label="开始生成"]';
 const COMMAND = { i2i:'image', t2v:'video', r2v:'video', i2v:'animate' };
 const CHIP = { image:'图片', video:'视频', animate:'生成动画' };
-const MODEL = { 'nano2.1':'Nano Banana 2.1', nano2:'Nano Banana 2.1',
+const MODEL = { nano3:'Nano Banana 3', 'nano2.1':'Nano Banana 2.1', nano2:'Nano Banana 2.1',
     'nano-pro':'Nano Banana Pro', 'omni-1.2-flash':'Omni 1.2 Flash' };
 
 function ensure(ok, code) {
@@ -22,7 +23,7 @@ function ensure(ok, code) {
 function projectPath(raw, detail = false) {
     const url = new URL(raw);
     ensure(url.origin === FLOW, 'auth');
-    const match = url.pathname.match(/^\/project\/([a-zA-Z0-9_-]{8,160})(?:\/edit\/([a-zA-Z0-9_-]{8,160})|\/chat\/new)?$/);
+    const match = url.pathname.match(/^\/project\/([a-zA-Z0-9_-]{8,160})(?:\/edit\/([a-zA-Z0-9_-]{8,160})|\/chat\/(?:new|[a-zA-Z0-9_-]{8,160}))?$/);
     ensure(match && Boolean(match[2]) === detail, 'project');
     return { project:match[1], source:match[2] };
 }
@@ -66,49 +67,131 @@ function imageSettingsReady(panel) {
         /^宽高比：\s*\d+:\d+\s*$/.test(aspect || '') && !!count?.textContent.trim();
 }
 
+// The same uploaded image is rendered at different sizes in the editor and
+// library. Normalise only Flow's size suffix, not arbitrary URL components.
+function assetKey(src) {
+    if (!src || !src.startsWith(FLOW+'/asb/')) return src;
+    return src.replace(/=s\d+(?:-rw)?$/, '');
+}
+
 function verifyEditor(state, t) {
     ensure(state.chip === CHIP[COMMAND[t.method]] && state.active, 'editor');
     ensure(state.prompt === t.prompt, 'prompt');
-    ensure(state.assets.length === t.inputs.length && state.tiles.length === t.inputs.length &&
-        state.assets.every(src => src && state.tiles.includes(src)) &&
-        new Set(state.assets).size === t.inputs.length, 'input');
+    const tiles=state.tiles.map(assetKey), assets=state.assets.map(assetKey);
+    ensure(assets.length === t.inputs.length && tiles.length === t.inputs.length &&
+        assets.every(src => src && tiles.includes(src)) &&
+        new Set(assets).size === t.inputs.length, 'input');
     const aspect = t.aspect === '1:1' ? 'square' : t.aspect.replace(':','_');
     const duration = t.kind === 'image' ? '' : t.seconds+'秒';
-    ensure(cleanModel(state.summary).replace(/\s/g,'') ===
-        (MODEL[t.model]+'crop_'+aspect+duration+'x1').replace(/\s/g,''), 'model');
+    const icons=[aspect];
+    if (t.aspect==='4:3') icons.push('landscape');
+    if (t.aspect==='3:4') icons.push('portrait');
+    ensure(icons.some(icon=>cleanModel(state.summary).replace(/\s/g,'') ===
+        (MODEL[t.model]+'crop_'+icon+duration+'x1').replace(/\s/g,'')), 'model');
 }
 
-// A lane owns one long-lived home tab. A project, its inputs and its click
-// authorization belong to just one ticket, even when the tab is reused.
-async function laneTab(name, profile, allowCreate) {
-    const matches = (await listTaskSpaces()).filter(s => s.name === name);
-    ensure(matches.length <= 1 && (!matches.length || matches[0].ownership === 'agent'), 'page-held');
-    const created = !matches.length;
-    ensure(!created || allowCreate, 'page-missing');
-    const task = created ? await createTaskSpace(name, {profileId:profile.profileId}) :
-        await useTaskSpace(name);
-    const tabs = await task.tabs();
-    ensure(tabs.length === 1 && tabs[0].label === 'p1' && tabs[0].openedBy === 'agent', 'page-held');
-    const page = task.page('p1');
-    if (created) await page.goto(FLOW+'/');
-    return {page,created};
-}
-
-async function returnToHome(page, project) {
-    // Prefer the Flow app's existing home history entry. If the app replaced
-    // it, navigate the same tab. Never follow arbitrary history destinations.
-    const here = await page.url();
-    ensure(projectPath(here,true).project === project, 'project');
-    const {entries,currentIndex} = await page.cdp('Page.getNavigationHistory');
-    const home = entries.slice(0,currentIndex).reverse().find(e => e.url === FLOW+'/');
-    ensure(await page.url() === here, 'page-held');
-    if (home) {
-        await page.cdp('Page.navigateToHistoryEntry', {entryId:home.id});
-        await page.waitForFunction(origin => location.origin === origin && location.pathname === '/',
-            FLOW, {timeout:10000});
-    } else {
-        await page.goto(FLOW+'/');
+// A resident lane is pinned to a pair of independently verified projects.
+// Labels are only a hint. Never create a missing space, visit home or pick
+// another tab just because it has become active.
+function binding(profile, lane) {
+    const pair = profile.projects;
+    for (const n of [1,2]) {
+        const item = pair?.[n];
+        ensure(item && /^p[1-9]\d*$/.test(item.label) &&
+            /^[a-zA-Z0-9_-]{8,160}$/.test(item.project), 'page-missing');
     }
+    ensure(pair[1].project !== pair[2].project, 'page-held');
+    return pair[lane];
+}
+
+async function laneTab(name, profile, lane, detail=false) {
+    const entry = binding(profile,lane);
+    const spaces = (await listTaskSpaces()).filter(s => s.name === name);
+    ensure(spaces.length, 'page-missing');
+    ensure(spaces.length === 1 && spaces[0].ownership === 'agent' &&
+        spaces[0].profileId === profile.profileId, 'page-held');
+    const task = await useTaskSpace(name);
+    const tabs = await task.tabs();
+    const active = tabs.filter(t => t.active);
+    ensure(active.length===1 && active[0].label===entry.label && active[0].openedBy==='agent','page-held');
+    const tab = active[0];
+    const same = tabs.filter(t => {
+        try {
+            const u = new URL(t.url);
+            return u.origin===FLOW && u.pathname.split('/')[1]==='project' &&
+                u.pathname.split('/')[2]===entry.project;
+        } catch { return false; }
+    });
+    ensure(same.length===1 && same[0]===tab,'page-held');
+    const page=task.page(entry.label);
+    const here=await page.url();
+    ensure(here===tab.url && projectPath(here,detail).project===entry.project, 'page-held');
+    return page;
+}
+
+// Run in the page. Use stable IDs, never the gallery order or a rotating URL.
+// Keep uploads separate from previous generations, even for a repeated prompt.
+function galleryState() {
+    const visible = s => [...document.querySelectorAll(s)].filter(el=>el.getClientRects().length);
+    const editors=visible('div.ProseMirror[role="textbox"]');
+    const busy = '[role=progressbar],mat-spinner,mat-progress-bar,[aria-busy=true],'+
+        '[role=dialog],[role=alertdialog],input[type=password],button[aria-label*="停止生成"],'+
+        'button[aria-label*="停止回答"],[aria-label="正在加载预览"],flow-stop-icon-button,'+
+        'button[aria-label="停止"],flow-question-card,flow-tile-error';
+    const cards = [...document.querySelectorAll('flow-image-tile,flow-video-tile')].map(el=>{
+        const video = el.matches('flow-video-tile');
+        const img = el.querySelector(video?'img.thumbnail':'img[data-media-id]');
+        const id = img?.getAttribute('data-media-id') || el.closest('[data-tile-id]')?.getAttribute('data-tile-id');
+        const generated=video || !!el.querySelector('button[aria-label="重复使用提示"]');
+        return {id,video,generated,src:img?.src || '',loaded:!!(img?.complete && img.naturalWidth)};
+    });
+    const empty = editors.length===1 && !editors[0].innerText.trim() &&
+        !visible('.frame-trigger img,img[alt="素材图片"],button[aria-label="素材"] img,.ProseMirror [contenteditable=false]').length;
+    const filters=visible('button.filter-segment[aria-pressed="true"]');
+    const top=visible('cdk-virtual-scroll-viewport,.cdk-virtual-scrollable.page-container')
+        .every(el=>el.scrollTop<=1);
+    const all=filters.length===1 && filters[0].innerText.includes('所有媒体');
+    const chat=location.pathname.includes('/chat/');
+    return {cards, empty, busy:!!visible(busy).length || (!chat && (!all || !top)),
+        chip:visible('.direct-command-chip-label')[0]?.textContent.trim() || ''};
+}
+
+function ids(cards) {
+    const values=cards.map(c => c.id);
+    ensure(values.every(id=>typeof id==='string' && /^[a-zA-Z0-9_-]{8,160}$/.test(id)) &&
+        values.length===new Set(values).size,'no-match');
+    return values;
+}
+
+function additions(cards, previous, count, video) {
+    const current=ids(cards);
+    const fresh=cards.filter(c=>!previous.includes(c.id));
+    ensure(fresh.length===count && fresh.every(c=>c.video===video && c.loaded), 'no-match');
+    // A virtual list can drop rows from its tail. Require a contiguous
+    // overlap with the old head, with exactly the new cards in front.
+    const retained=current.filter(id=>previous.includes(id));
+    ensure(!previous.length || (retained.length && retained.every((id,i)=>previous[i]===id)), 'no-match');
+    if (retained.length<previous.length) {
+        ensure(current.slice(0,count).every(id=>!previous.includes(id)),'no-match');
+    }
+    return fresh;
+}
+
+function checkIdle(state) {
+    ensure(state.empty && !state.busy,'page-held');
+    return ids(state.cards);
+}
+
+async function returnToProject(page, project, source) {
+    const here=await page.url();
+    const current=projectPath(here,true);
+    ensure(current.project===project && current.source===source, 'page-held');
+    const {entries,currentIndex}=await page.cdp('Page.getNavigationHistory');
+    const previous=entries[currentIndex-1];
+    const gallery=FLOW+'/project/'+project;
+    ensure(previous?.url===gallery && await page.url()===here, 'page-held');
+    await page.cdp('Page.navigateToHistoryEntry',{entryId:previous.id});
+    await page.waitForFunction(url=>location.href===url, gallery, {timeout:10000});
 }
 
 // Flow can switch to /chat/new without a document navigation. Wait for the
@@ -128,11 +211,17 @@ async function projectScreen(page) {
 
 // Runs in the page. A visible Flow error can request a review, never confirm
 // a failed generation, authorize a retry or act on text from the prompt.
-function renderSignal({tile,num,video,thumb,player}) {
+function renderSignal({tile,num,video,thumb,player,known}) {
     const alerts = [...document.querySelectorAll('[role=alert], [role=alertdialog], [role=dialog], [role=status], mat-snack-bar-container')];
     if (alerts.some(el => el.getClientRects().length &&
         /异常活动|无法生成|验证身份|操作频繁|点数不足|生成失败|出了点问题[，,]\s*请重试|unusual activity|try again later/i.test(el.innerText))) return 'notice';
-    if (video) {
+    if (known) {
+        const nodes = document.querySelectorAll(video ? thumb : 'flow-image-tile img[data-media-id]');
+        for (const img of nodes) {
+            const id = img.getAttribute('data-media-id') || img.closest('[data-tile-id]')?.getAttribute('data-tile-id');
+            if (id && !known.includes(id) && img.complete && img.naturalWidth) return 'ready';
+        }
+    } else if (video) {
         if ([...document.querySelectorAll(thumb)].some(i => i.complete && i.naturalWidth) ||
             [...document.querySelectorAll(player)].some(v => v.readyState>=2 && v.videoWidth>0)) return 'ready';
     } else {
@@ -158,14 +247,21 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     const warm = phase === 'warm';
     const profile = await read(warm ? '../profile.json' : '../../profile.json');
     const t = warm ? {account:profile.account,expires:Date.now()/1000+40} : await read('task.json');
-    // Rounds read this file independently. A ticket prepared before a hot
-    // upgrade must finish in its original temporary space, never in A or B.
+    // A stale ticket with no resident baseline cannot use the new submission path.
     const ready = phase === 'submit' || phase === 'close' ? await read('ready.json') : null;
-    const resident = warm || (t.reason === 'parallel' && (!ready || ready.space !== undefined));
+    const resident = warm || t.reason === 'parallel';
     const lane = resident ? (warm ? warmLane : t.lane) : null;
     ensure(!resident || lane === 1 || lane === 2, 'lane');
     const space = lane ? 'feimu-flow-'+(lane===1?'A':'B') : 'feimu-'+t.ticket.slice(0,12);
-    let stage = 'profile', page;
+    let stage = 'profile', page, bound;
+    let history = ready?.history || [], imageResolution=ready?.imageResolution;
+    const gallery = () => page.evaluate(galleryState);
+    const assertPage = async () => {
+        const u = new URL(await page.url());
+        ensure(u.origin === FLOW,'auth');
+        if (bound) ensure(u.pathname.split('/')[1]==='project' &&
+            u.pathname.split('/')[2]===bound.project,'page-held');
+    };
     const before = Date.now();
     const valid = (reserve = 0) => ensure(Date.now()/1000 + reserve < t.expires, 'expired');
     const wait = async (selector, timeout = 12000) => {
@@ -174,14 +270,14 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     };
     const click = async selector => {
         valid();
-        ensure(new URL(await page.url()).origin === FLOW, 'auth');
+        await assertPage();
         await page.click(selector);
     };
     const hidden = selector => page.waitForSelector(selector, {state:'hidden', timeout:5000});
     const guard = async (project, leavingDetail=false) => {
         valid();
+        await assertPage();
         const url = new URL(await page.url());
-        ensure(url.origin === FLOW, 'auth');
         if (project) ensure(url.pathname === '/project/'+project, 'project');
         const state = await page.evaluate(selector => ({
             accounts:[...document.querySelectorAll(selector)].map(a => a.getAttribute('aria-label') || ''),
@@ -209,59 +305,78 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         ensure(new URL(await page.url()).pathname === '/', 'page-held');
     }
 
-    async function openHome(profile) {
-        stage = 'home';
-        let created = true;
-        if (lane) {
-            ({page,created} = await laneTab(space,profile,true));
-        } else {
-            const task = await createTaskSpace(space, {profileId:profile.profileId});
-            page = task.page('p1');
-            await page.goto(FLOW+'/');
-        }
-        await checkHome();
-        return created;
+    async function residentPage() {
+        page=await laneTab(space,profile,lane);
+        await wait(ACCOUNT);
+        await guard();
+        await wait(EDITOR);
+        const state=await gallery();
+        checkIdle(state);
+        return state;
     }
 
     async function openProject(profile) {
-        const continuing = phase==='resume-project';
-        let original;
-        if (continuing) {
-            stage = 'resume-project';
-            original = await read('resume-project.json');
-            ensure(lane && original.space===space && original.ticket===t.ticket,'page-held');
-            page = (await laneTab(space,profile,false)).page;
-            await guard();
-            ensure(projectPath(await page.url()).project===original.project,'project');
+        let project, chat, chip;
+        if (lane) {
+            stage='page-held';
+            ensure(phase==='prepare','page-held');
+            project=bound.project;
+            await fs.writeFile(folder+'/page.json',JSON.stringify({space,project,label:bound.label}),
+                {flag:'wx',mode:0o600});
+            await residentPage();
+            chat=new URL(await page.url()).pathname.includes('/chat/');
         } else {
-            if (lane) {
-                await fs.writeFile(folder+'/page.json',JSON.stringify({space}),{flag:'wx',mode:0o600});
-            }
-            await openHome(profile);
-            stage = 'project';
+            // Only installations without resident bindings use a temporary space.
+            ensure(!profile.projects && phase==='prepare','page-held');
+            stage='home';
+            const task = await createTaskSpace(space, {profileId:profile.profileId});
+            page = task.page('p1');
+            await page.goto(FLOW+'/');
+            await checkHome();
+            stage='project';
             await click(CREATE_PROJECT);
+            ({project,chat}=await projectScreen(page));
         }
-        const {project,chat} = await projectScreen(page);
-        if (continuing) ensure(project===original.project,'project');
         if (chat) {
-            stage = 'project-link';
-            const link = 'loc=href:/project/'+project;
+            stage='project-link';
+            const link='a.library-nav-item[href="/project/'+project+'"]';
             await wait(link);
+            ensure(await page.evaluate(s=>{
+                const links=document.querySelectorAll(s);
+                return links.length===1 && links[0].href===location.origin+links[0].getAttribute('href');
+            },link),'page-held');
             await click(link);
-            await page.waitForFunction(id => location.pathname === '/project/'+id, project, {timeout:12000});
+            await page.waitForFunction(id=>location.pathname==='/project/'+id,project,{timeout:12000});
         }
-        stage = 'empty-project';
-        await wait('.empty-project-message .empty-project-text',20000);
-        await wait(ACCOUNT);
-        await guard(project);
-        stage = 'command';
+        stage='gallery';
         await wait(EDITOR);
-        await click(EDITOR);
-        await page.keyboard.type('/');
-        const command = 'loc=role:option[name*="/'+COMMAND[t.method]+'"]';
-        await wait(command);
-        await click(command);
-        await wait('.direct-command-chip-label');
+        await guard(project);
+        if (lane) {
+            const state=await gallery();
+            history=checkIdle(state);
+            chip=state.chip;
+        } else {
+            await wait('.empty-project-message .empty-project-text',20000);
+        }
+        if (chip!==CHIP[COMMAND[t.method]]) {
+            stage='command';
+            if (chip) {
+                const remove='button[aria-label="移除命令"]';
+                await wait(remove);
+                await click(remove);
+                await hidden('.direct-command-chip-label');
+                await page.snapshot();
+                checkIdle(await gallery());
+            }
+            await click(EDITOR);
+            await page.keyboard.type('/');
+            const command='loc=role:option[name*="/'+COMMAND[t.method]+'"]';
+            await wait(command);
+            await click(command);
+            await wait('.direct-command-chip-label');
+        }
+        ensure(await page.evaluate(label=>document.querySelector('.direct-command-chip-label')?.textContent.trim()===label,
+            CHIP[COMMAND[t.method]]),'editor');
         return project;
     }
 
@@ -278,7 +393,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
                 model:root.querySelector('button[aria-label="选择模型系列"]')?.textContent.trim() || '',
                 aspect:root.querySelector('button[aria-label^="宽高比："]')?.getAttribute('aria-label').slice(4).trim()
                     || selected('宽高比').match(/\d+:\d+/)?.[0],
-                count:selected('输出数量'), resolution:selected('视频分辨率'),
+                count:selected('输出数量'), resolution:selected('视频分辨率') || selected('图片分辨率'),
                 seconds:parseInt(root.querySelector('.duration-slider-value')?.textContent,10),
                 cost:cost.length === 1 && cost[0].getClientRects().length ? cost[0].innerText : ''
             };
@@ -333,7 +448,13 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         await wait(PANEL);
         if (first) await configure();
         await wait(PANEL+' flow-credit-cost-label.settings-credit-cost a.credit-cost-link');
-        const cost = checkSettings(await readSettings(), t);
+        const settings=await readSettings();
+        const cost=checkSettings(settings,t);
+        if (lane && t.kind==='image' && t.model==='nano3') {
+            ensure(['1K','2K'].includes(settings.resolution),'model');
+            if (first) imageResolution=settings.resolution;
+            ensure(settings.resolution===imageResolution,'model');
+        }
         await page.keyboard.press('Escape');
         await hidden(PANEL);
         await page.snapshot();
@@ -366,17 +487,19 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         await click(add);
         await hidden(add);
         stage = 'thumbnail';
-        await page.waitForFunction(({num,tile,frame}) => {
-            const ready = s => [...document.querySelectorAll(s)].filter(i => i.complete && i.naturalWidth).length;
-            return ready(tile)===num && ready(frame?'.frame-trigger img':'img[alt="素材图片"]')===num;
-        },{num:index+1,tile:TILE,frame},{timeout:25000});
+        await page.waitForFunction(({num,tile,frame,history,asset}) => {
+            const ready = s => [...document.querySelectorAll(s)].filter(i => i.complete && i.naturalWidth);
+            return ready(tile).filter(i=>!history.includes(i.getAttribute('data-media-id'))).length===num &&
+                ready(frame?'.frame-trigger img':asset).length===num;
+        },{num:index+1,tile:TILE,frame,history,asset:ASSET},{timeout:25000});
+        if (lane) additions((await gallery()).cards,history,index+1,false);
         await page.snapshot();
     }
 
     async function editor(project) {
         stage = 'verify';
         const account = await guard(project);
-        const state = await page.evaluate(({tile,editor,trigger,generate,frames}) => {
+        const state = await page.evaluate(({tile,editor,trigger,generate,frames,asset}) => {
             const srcs = s => [...document.querySelectorAll(s)].map(i => i.complete && i.naturalWidth ? i.src : null);
             const btn = document.querySelector(generate);
             const tb = document.querySelector(editor);
@@ -386,11 +509,20 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
                 active:document.querySelectorAll(generate).length===1 && !btn.disabled &&
                     btn.getAttribute('aria-disabled')!=='true' && !document.querySelector('.cdk-overlay-pane [role=dialog]'),
                 prompt:tb.innerText.replace(/\r\n/g,'\n'),
-                tiles:srcs(tile),assets:srcs(frames?'.frame-trigger img':'img[alt="素材图片"]')
+                tiles:srcs(tile),assets:srcs(frames?'.frame-trigger img':asset)
             };
-        },{tile:TILE,editor:EDITOR,trigger:TRIGGER,generate:GENERATE,frames:t.method==='i2v'});
+        },{tile:TILE,editor:EDITOR,trigger:TRIGGER,generate:GENERATE,frames:t.method==='i2v',asset:ASSET});
+        let known;
+        if (lane) {
+            const {cards,busy}=await gallery();
+            ensure(!busy,'page-held');
+            const fresh=additions(cards,history,t.inputs.length,false);
+            ensure(fresh.every(c=>!c.generated),'input');
+            state.tiles=fresh.map(c=>c.src);
+            known=ids(cards);
+        }
         verifyEditor(state,t);
-        return {account,tiles:state.tiles,assets:state.assets};
+        return {account,tiles:state.tiles,assets:state.assets,history,known};
     }
 
     async function prepare(profile) {
@@ -406,13 +538,13 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         const confirm = await price(project,false);
         ensure(quote === confirm,'quote');
         const state = await editor(project);
+        if (lane) await laneTab(space,profile,lane);
         valid(90);
-        await fs.writeFile(folder+'/ready.json',JSON.stringify({...state,space,project,quote,at:Date.now()}),{flag:'wx',mode:0o600});
+        await fs.writeFile(folder+'/ready.json',JSON.stringify({...state,space,project,quote,imageResolution,at:Date.now()}),{flag:'wx',mode:0o600});
         return {account:state.account,project,quote,confirm};
     }
 
-    async function openVideo(project) {
-        const card = 'flow-video-tile';
+    async function openVideo(project, card='flow-video-tile') {
         const panel = 'flow-info-panel';
         ensure(await page.evaluate(s => document.querySelectorAll(s).length===1,card),'no-match');
         await page.hover(card);
@@ -445,13 +577,26 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         const video = t.kind==='video';
         const limit = Math.min(video ? 420000 : 180000,t.expires*1000-Date.now()-45000);
         ensure(limit>0,'expired');
-        const expected = {tile:TILE,num:t.inputs.length,video,thumb:VIDEO_THUMB,player:VIDEO_PLAYER};
+        const expected = {tile:TILE,num:t.inputs.length,video,thumb:VIDEO_THUMB,player:VIDEO_PLAYER,known:ready.known};
         await page.waitForFunction(renderSignal, expected, {timeout:limit});
         await page.snapshot();
         await guard(ready.project);
         ensure(await page.evaluate(renderSignal, expected) === 'ready', 'render-error');
         stage = 'select';
-        if (video) {
+        let candidate;
+        if (lane) {
+            const {cards,busy}=await gallery();
+            ensure(!busy,'page-held');
+            [candidate]=additions(cards,ready.known,1,video);
+            ensure(candidate.generated,'no-match');
+            if (video) {
+                const attr='[data-media-id="'+candidate.id+'"]';
+                const selector='flow-video-tile:is(:has('+attr+'), [data-tile-id="'+candidate.id+'"] flow-video-tile)';
+                await openVideo(ready.project,selector);
+            } else {
+                await click('flow-image-tile img[data-media-id="'+candidate.id+'"]');
+            }
+        } else if (video) {
             // Flow creates a hidden video player on hover. The generated
             // thumbnail is the stable result marker, even in a background tab.
             await openVideo(ready.project);
@@ -464,7 +609,8 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         }
         if (!video) await verifyImage(ready.project);
         const {project,source} = projectPath(await page.url(),true);
-        ensure(project===ready.project,'no-match');
+        ensure(project===ready.project && (!candidate || source===candidate.id),'no-match');
+        if (lane) await fs.writeFile(folder+'/result-source.json',JSON.stringify({source,project}),{flag:'wx',mode:0o600});
         stage = 'download';
         const download = 'button[aria-label="下载媒体内容"]';
         await wait(download);
@@ -509,12 +655,19 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     async function submit() {
         stage = 'resume';
         ensure(ready.space===undefined || ready.space===space,'page-held');
-        page = lane ? (await laneTab(space,profile,false)).page : (await useTaskSpace(space)).page('p1');
+        if (lane) ensure(ready.project===bound.project && ready.space===space &&
+            Array.isArray(ready.known) && Array.isArray(ready.history),'page-held');
+        page = lane ? await laneTab(space,profile,lane) : (await useTaskSpace(space)).page('p1');
         await page.snapshot();
         ensure(await price(ready.project,false)===ready.quote,'quote');
         const current = await editor(ready.project);
+        ensure(!lane || JSON.stringify(current.known)===JSON.stringify(ready.known),'no-match');
         ensure(JSON.stringify(current.assets)===JSON.stringify(ready.assets) &&
             JSON.stringify(current.tiles)===JSON.stringify(ready.tiles),'input');
+        if (lane) {
+            await laneTab(space,profile,lane);
+            await guard(ready.project);
+        }
         valid(45);
         ensure(Date.now()-ready.at < 45000,'expired');
         // An exclusive local mark supplements the server's consumed arm.
@@ -526,39 +679,20 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     }
 
     try {
+        if (lane) bound=binding(profile,lane);
+        else ensure(!profile.projects || phase==='close','page-held');
         if (warm) {
             ensure(profile.profileId && profile.account, 'profile');
-            const created = await openHome(profile);
-            return send({ready:true,created,timeOrigin:await page.evaluate(()=>performance.timeOrigin)});
+            const state=await residentPage();
+            return send({ready:true,created:false,media:state.cards.length,timeOrigin:await page.evaluate(()=>performance.timeOrigin)});
         }
         if (phase==='park-empty') {
             stage = 'park-empty';
             ensure(lane && t.mode==='submit' && t.account===profile.account &&
-                /^[a-zA-Z0-9_-]{8,160}$/.test(confirmedProject || '') &&
-                (await read('page.json')).space===space,'page-held');
-            page = (await laneTab(space,profile,false)).page;
-            await page.snapshot();
-            const here = await page.url();
-            const path = new URL(here).pathname;
-            ensure(path === '/project/'+confirmedProject ||
-                path.match(/^\/project\/([a-zA-Z0-9_-]+)\/chat\/[a-zA-Z0-9_-]{8,160}$/)?.[1] === confirmedProject,'project');
-            await guard();
-            const home = 'a[aria-label="前往首页"]';
-            const clear = await page.evaluate(({home,tile,inputs}) => {
-                const links = document.querySelectorAll(home);
-                const busy = '[role=progressbar],mat-spinner,mat-progress-bar,[aria-busy=true],'+
-                    '[role=dialog],[role=alertdialog],input[type=password],flow-video-tile,button[aria-label="下载媒体内容"]';
-                return links.length===1 && links[0].href===location.origin+'/' &&
-                    !document.querySelector(busy) && document.querySelectorAll(tile).length<=inputs;
-            },{home,tile:TILE,inputs:t.inputs.length});
-            const worker = await read('../../worker-'+lane+'.json');
-            ensure(clear && worker.lane===lane && worker.state==='ready' &&
-                (await laneTab(space,profile,false)).created===false && await page.url()===here,'page-held');
-            valid(12);
-            await page.click(home);
-            await page.waitForFunction(origin => location.origin===origin && location.pathname==='/',
-                FLOW,{timeout:10000});
-            await checkHome();
+                confirmedProject===bound.project && (await read('page.json')).space===space,'page-held');
+            const worker=await read('../../worker-'+lane+'.json');
+            ensure(worker.lane===lane && worker.state==='ready','page-held');
+            await residentPage();
             return send({parked:true});
         }
         if (phase==='close') {
@@ -567,10 +701,12 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
                 ensure(ready.space===space && ready.account===t.account && t.account===profile.account,'profile');
                 const log = await fs.readFile(folder+'/fast.jsonl','utf8');
                 ensure(JSON.parse(log.trim().split('\n').at(-1)).stage==='returned','receipt');
-                page = (await laneTab(space,profile,false)).page;
+                const result=await read('result-source.json');
+                ensure(result.project===bound.project && ready.project===bound.project,'page-held');
+                page=await laneTab(space,profile,lane,true);
                 await guard(null,true);
-                await returnToHome(page,ready.project);
-                await checkHome();
+                await returnToProject(page,ready.project,result.source);
+                await residentPage();
                 return send({parked:true});
             }
             await (await useTaskSpace(space)).finish({keep:[]});
@@ -580,7 +716,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             typeof t.prompt==='string' && t.prompt.trim() && t.method in COMMAND && MODEL[t.model] &&
             /^\d+:\d+$/.test(t.aspect) && t.account===profile.account && profile.profileId,'profile');
         valid();
-        if (phase==='prepare' || phase==='resume-project') return send(await prepare(profile));
+        if (phase==='prepare') return send(await prepare(profile));
         ensure(phase==='submit','phase');
         return send(await submit());
     } catch (error) {

@@ -177,6 +177,8 @@ def exchange(fw, job, args, out, profile, home, started, mode, reason):
     ticket = None
     try:
         packet = manifest(args, mode, profile, home, started)
+        if mode == 'check' and 'ego_lane' in job.keys():
+            packet['lane'] = job['ego_lane']
         if reason == 'parallel':
             packet['dispatch'] = flow_dispatch.dispatch_policy(fw.PACER)
             packet['lane'] = job['ego_lane']

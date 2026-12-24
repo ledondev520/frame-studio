@@ -257,6 +257,20 @@ class TwoWorkers(unittest.TestCase):
         with self.assertRaises(flow_cli.ClipDeliveryError):
             self.ticket(self.take(2),'same')
 
+    def test_project_is_not_a_receipt_and_asset_cannot_be_used_twice(self):
+        job=self.take(1)
+        req=self.ticket(job,'first')
+        self.assertEqual(bridge.update(req),'CLICK_ONCE')
+        raw=b'fixture'
+        fields=dict(req,action='finish',matched=True,source=req['project'],
+                    digest=hashlib.sha256(raw).hexdigest(),size=len(raw))
+        with self.assertRaisesRegex(ValueError,'individual work'):
+            bridge.receive(fields,io.BytesIO(raw))
+        with server.db() as c:
+            c.execute("UPDATE flow_handoffs SET source='seen-asset' WHERE id=?", (req['ticket'],))
+        with patch.object(bridge,'validate'), self.assertRaisesRegex(ValueError,'work already used'):
+            bridge.receive(dict(fields,source='seen-asset'),io.BytesIO(raw))
+
     def test_same_project_cannot_arm_twice(self):
         a,b=self.pair(gap=0)
         self.assertEqual(bridge.update(a),'CLICK_ONCE')
@@ -340,7 +354,7 @@ class TwoWorkers(unittest.TestCase):
         self.assertIsNone(self.take(1))
         self.assertIsNone(self.take(2))
 
-    def test_unclaimed_only_returns_to_original_driver(self):
+    def test_unclaimed_pair_never_switches_to_a_new_project(self):
         job=self.take(1)
         clock=[100.0]
         def advance(_):
@@ -351,7 +365,11 @@ class TwoWorkers(unittest.TestCase):
             fw.work(job,profile=PROFILE,home=str(self.fixture.root))
         self.assertEqual(bridge.claim(),({},[]))
         self.assertIsNone(self.take(2))
-        self.assertEqual(self.take(1)['wid'],'flow:'+PROFILE)
+        self.assertIsNone(self.take(1))
+        with server.db() as c:
+            self.assertEqual(c.execute("SELECT state FROM jobs WHERE id=?", (self.initial,)).fetchone()[0], 'queued')
+            c.execute("UPDATE flow_handoffs SET created=created-601 WHERE result='unclaimed'")
+        self.assertEqual(self.take(1)['ego_lane'], 1)
 
 
 if __name__=='__main__':
