@@ -45,6 +45,40 @@ function verifyVideo(info,t) {
         labels.includes('分辨率：'+t.resolution), 'no-match');
 }
 
+// The two resident projects use Flow's ordinary editor. Never infer that the
+// agent is off just because a command chip disappeared, or toggle it on a job.
+function plainEditor() {
+    const visible=s=>[...document.querySelectorAll(s)].filter(b=>b.getClientRects().length);
+    const buttons=visible('flow-agent-mode-switch button.switch[aria-label="Flow 智能体"]');
+    return buttons.length===1 && buttons[0].getAttribute('aria-pressed')==='false' &&
+        !visible('.direct-command-chip-label').length;
+}
+
+function plainModes(t) {
+    return t.kind==='image' ? {'模式':'图片'} : {'模式':'视频','视频类型':t.method==='i2v'?'帧':'素材'};
+}
+
+async function selectPlainModes(page, click, t, first) {
+    ensure(await page.evaluate(plainEditor),'page-held');
+    for (const [group,value] of Object.entries(plainModes(t))) {
+        const selector=PANEL+' flow-toggles[aria-label="'+group+'"] button[role=radio]';
+        const selected=selector+'[aria-checked=true] .toggle-text';
+        await page.waitForSelector(selected,{timeout:5000});
+        const current=await page.evaluate(selected=>{
+            const nodes=document.querySelectorAll(selected);
+            return nodes.length===1 && nodes[0].textContent.trim();
+        },selected);
+        if (current===value) continue;
+        ensure((group==='模式'?['图片','视频']:['帧','素材']).includes(current),'model');
+        ensure(first,'model');
+        await page.snapshot();
+        await click('loc=css:'+selector+':has-text("'+value+'")');
+        await page.waitForFunction(({selected,value})=>
+            document.querySelector(selected)?.textContent.trim()===value,{selected,value},{timeout:5000});
+        await page.snapshot();
+    }
+}
+
 function checkSettings(settings, t) {
     ensure(cleanModel(settings.model) === MODEL[t.model] && settings.count === 'x1', 'model');
     ensure(settings.aspect === t.aspect, 'aspect');
@@ -161,7 +195,7 @@ function checkNewAttachment(state, history, uploaded, frame) {
 }
 
 function verifyEditor(state, t) {
-    ensure(state.chip === CHIP[COMMAND[t.method]] && state.active, 'editor');
+    ensure(state.active && (state.plain ? !state.chip : state.chip === CHIP[COMMAND[t.method]]), 'editor');
     ensure(state.prompt === t.prompt, 'prompt');
     const tiles=state.tiles.map(assetKey), assets=state.assets.map(assetKey);
     ensure(assets.length === t.inputs.length && tiles.length === t.inputs.length &&
@@ -172,6 +206,12 @@ function verifyEditor(state, t) {
     const icons=[aspect];
     if (t.aspect==='4:3') icons.push('landscape');
     if (t.aspect==='3:4') icons.push('portrait');
+    // The classic video trigger omits the model. The pricing panel still
+    // has to identify the exact model on each check, including before click.
+    if (state.plain && t.kind==='video') {
+        ensure(state.summary.replace(/\s/g,'')==='视频·'+t.resolution+'·'+duration+'crop_'+aspect+'x1','model');
+        return;
+    }
     ensure(icons.some(icon=>cleanModel(state.summary).replace(/\s/g,'') ===
         (MODEL[t.model]+'crop_'+icon+duration+'x1').replace(/\s/g,'')), 'model');
 }
@@ -461,7 +501,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     }
 
     async function openProject(profile) {
-        let project, chat, chip;
+        let project, chat;
         if (lane) {
             stage='page-held';
             ensure(phase==='prepare','page-held');
@@ -499,27 +539,18 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         if (lane) {
             const state=chat ? await idleView(true) : await gallery();
             history=checkIdle(state);
-            chip=state.chip;
+            ensure(await page.evaluate(plainEditor),'page-held');
+            return project;
         } else {
             await wait('.empty-project-message .empty-project-text',20000);
         }
-        if (chip!==CHIP[COMMAND[t.method]]) {
-            stage='command';
-            if (chip) {
-                const remove='button[aria-label="移除命令"]';
-                await wait(remove);
-                await click(remove);
-                await hidden('.direct-command-chip-label');
-                await page.snapshot();
-                checkIdle(await gallery());
-            }
-            await click(EDITOR);
-            await page.keyboard.type('/');
-            const command='loc=role:option[name*="/'+COMMAND[t.method]+'"]';
-            await wait(command);
-            await click(command);
-            await wait('.direct-command-chip-label');
-        }
+        stage='command';
+        await click(EDITOR);
+        await page.keyboard.type('/');
+        const command='loc=role:option[name*="/'+COMMAND[t.method]+'"]';
+        await wait(command);
+        await click(command);
+        await wait('.direct-command-chip-label');
         ensure(await page.evaluate(label=>document.querySelector('.direct-command-chip-label')?.textContent.trim()===label,
             CHIP[COMMAND[t.method]]),'editor');
         return project;
@@ -535,6 +566,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             };
             const cost = root.querySelectorAll('flow-credit-cost-label.settings-credit-cost');
             return {
+                '模式':selected('模式'),'视频类型':selected('视频类型'),
                 model:root.querySelector('button[aria-label="选择模型系列"]')?.textContent.trim() || '',
                 aspect:root.querySelector('button[aria-label^="宽高比："]')?.getAttribute('aria-label').slice(4).trim()
                     || selected('宽高比').match(/\d+:\d+/)?.[0],
@@ -593,11 +625,14 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     async function price(project, first) {
         stage = first ? 'settings' : 'confirm';
         await guard(project);
+        if (lane) ensure(await page.evaluate(plainEditor),'page-held');
         await click(TRIGGER);
         await wait(PANEL);
+        if (lane) await selectPlainModes(page,click,t,first);
         if (first) await configure();
         await wait(PANEL+' flow-credit-cost-label.settings-credit-cost a.credit-cost-link');
         const settings=await readSettings();
+        if (lane) ensure(Object.entries(plainModes(t)).every(([k,v])=>settings[k]===v),'model');
         const cost=checkSettings(settings,t);
         if (lane && t.kind==='image') {
             ensure(['1K','2K'].includes(settings.resolution),'model');
@@ -615,6 +650,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         ensure(item.name.match(/^input-\d+\.(png|jpe?g|webp)$/) &&
             (await fs.stat(folder+'/'+item.name)).size === item.size, 'input');
         const frame = item.role !== 'ref';
+        if (lane) ensure(await page.evaluate(plainEditor),'page-held');
         // A private, unique hard link prevents a prior upload with the same
         // basename from being selected. It contains no order or account ID.
         const name=lane ? 'input-'+Date.now()+String(index)+'.'+item.name.split('.').pop() : item.name;
@@ -692,6 +728,8 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         },{tile:TILE,editor:EDITOR,trigger:TRIGGER,generate:GENERATE,frames:t.method==='i2v',asset:ASSET});
         let known;
         if (view) {
+            state.plain=await page.evaluate(plainEditor);
+            ensure(state.plain,'page-held');
             ensure(view.added.length===uploaded.length,'input');
             state.tiles=uploaded.map(id=>view.added.find(c=>c.id===id)?.src);
             ensure(state.tiles.every((src,i)=>src && assetKey(src)===assetKey(state.assets[i])),'input');
@@ -707,6 +745,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         for (const [i,item] of t.inputs.entries()) await attach(item,i,project);
         stage = 'prompt';
         await guard(project);
+        if (lane) ensure(await page.evaluate(plainEditor),'page-held');
         await click(EDITOR);
         await page.keyboard.insertText(t.prompt);
         await page.waitForFunction(s => document.querySelector(s)?.disabled===false,GENERATE,{timeout:8000});
@@ -857,6 +896,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         if (lane) {
             await laneTab(space,profile,lane);
             await guard(ready.project);
+            ensure(await page.evaluate(plainEditor),'page-held');
         }
         valid(45);
         ensure(Date.now()-ready.at < 45000,'expired');

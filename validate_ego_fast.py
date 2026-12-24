@@ -280,6 +280,57 @@ assert.throws(()=>checkIdle(galleryState()));
 """
         subprocess.run(['node','--input-type=commonjs','-'],input=code,text=True,check=True)
 
+    def test_ordinary_flow_editor(self):
+        code = JS.read_text()+r"""
+const assert=require('node:assert/strict');
+const image={method:'i2i',model:'nano3',kind:'image',aspect:'3:4',prompt:'demo',inputs:[{}]};
+const video={...image,method:'i2v',model:'omni-1.2-flash',kind:'video',seconds:5,aspect:'16:9',resolution:'720p'};
+const state={plain:true,active:true,prompt:'demo',tiles:['ref'],assets:['ref'],summary:'Nano Banana 3 crop_portrait x1'};
+verifyEditor(state,image);
+assert.throws(()=>verifyEditor({...state,chip:'图片'},image));
+assert.throws(()=>verifyEditor({...state,plain:false},image));
+assert.throws(()=>verifyEditor({...state,summary:'Nano Banana Pro crop_portrait x1'},image));
+const summary=' 视频 · 720p · 5 秒 crop_16_9 x1 ';
+verifyEditor({...state,summary},video);
+for (const wrong of ['360p','x2','6 秒','crop_9_16']) {
+    const key={'360p':'720p','x2':'x1','6 秒':'5 秒','crop_9_16':'crop_16_9'}[wrong];
+    assert.throws(()=>verifyEditor({...state,summary:summary.replace(key,wrong)},video));
+}
+let pressed='false',buttons=1,chip=false,mode='图片',kind='素材',clicks=[];
+const button={getClientRects:()=>[{}],getAttribute:k=>k==='aria-pressed'?pressed:null};
+const find=s=>s.includes('视频类型')?kind:mode;
+global.document={
+    querySelectorAll:s=>s.includes('flow-agent-mode-switch')?Array(buttons).fill(button):
+        s==='.direct-command-chip-label'?(chip?[button]:[]):[{textContent:find(s)}],
+    querySelector:s=>({textContent:find(s)})
+};
+const page={snapshot:async()=>{},waitForSelector:async()=>{},evaluate:async(fn,data)=>fn(data),
+            waitForFunction:async(fn,data)=>assert(fn(data))};
+const click=async s=>{
+    const value=s.match(/:has-text\("(.+)"\)$/)[1];
+    clicks.push(value);
+    if (s.includes('视频类型')) kind=value; else mode=value;
+};
+(async()=>{
+    for (const change of [()=>pressed='true',()=>pressed=null,()=>buttons=0,()=>buttons=2,()=>chip=true]) {
+        change();
+        await assert.rejects(selectPlainModes(page,click,image,true),e=>e.flowReason==='page-held');
+        pressed='false';buttons=1;chip=false;
+    }
+    await selectPlainModes(page,click,image,true);
+    await assert.rejects(selectPlainModes(page,click,video,false));
+    assert.deepEqual(clicks,[]);
+    await selectPlainModes(page,click,video,true);
+    await selectPlainModes(page,click,video,false);
+    await assert.rejects(selectPlainModes(page,click,{...video,method:'r2v'},false));
+    await selectPlainModes(page,click,{...video,method:'r2v'},true);
+    await selectPlainModes(page,click,{...video,method:'t2v'},true);
+    await selectPlainModes(page,click,image,true);
+    assert.deepEqual(clicks,['视频','帧','素材','图片']);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+        subprocess.run(['node','--input-type=commonjs','-'],input=code,text=True,check=True)
+
     def test_resident_page_lifecycle(self):
         code = JS.read_text()+r"""
 const assert = require('node:assert/strict');
@@ -290,7 +341,7 @@ const projects={1:{label:'p2',project:'project-A'},2:{label:'p1',project:'projec
 const profile={profileId:'sample',account:'example',projects};
 let owner='agent',opener='agent',user='example',active=true,missing=false,empty=true,busy=false;
 let duplicate=false,previous=FLOW+'/project/project-A',profileId='sample';
-let adjust='',loading=0;
+let adjust='',loading=0,plain=false;
 const image=id=>({id,video:false,loaded:true});
 const video=id=>({id,video:true,loaded:true});
 const cards=[image('image111'),video('video111')];
@@ -302,10 +353,11 @@ const page={
     waitForFunction:async(fn,url)=>{global.location=new URL(page.href);assert(fn(url))},
     evaluate:async(fn,arg)=>{
         if(arg===ACCOUNT)return {accounts:['('+user+'@gmail.com)'],notices:'',blocked:false};
+        if(fn===plainEditor) return plain;
         if(fn===galleryState) {
             const pending=loading>0;
             if (pending) loading--;
-            return {cards,empty,busy:busy || !!adjust || pending,loading:pending,adjust,chip:'图片'};
+            return {cards,empty,busy:busy || !!adjust || pending,loading:pending,adjust,chip:''};
         }
         if(adjust==='scroll' && String(fn).includes('scrollTop')) {
             const el={scrollTop:53,getClientRects:()=>[{}]};
@@ -385,6 +437,9 @@ async function round(phase,lane=1,confirmed) {
     page.href=previous;
     loading=2;
     assert.equal((await round('warm')).ready,true);
+    assert.equal((await round('prepare')).error,'page-held');
+    fs.unlinkSync(folder+'/page.json');
+    plain=true;
     for (const fault of [()=>owner='agentDelegatedToUser',()=>opener='unknown',()=>active=false,
             ()=>duplicate=true,()=>empty=false,()=>busy=true,()=>profileId='wrong']) {
         fault();assert.equal((await round('warm')).error,'page-held');
