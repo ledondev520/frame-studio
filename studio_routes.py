@@ -22,6 +22,7 @@ import media
 import preparation
 import sampling
 import shot_tasks
+import strict_flow
 import usage_ledger
 
 
@@ -452,7 +453,7 @@ def handle_auth_admin(h, p, qs, d, cookie_attr, srv):
 
 
 def handle_refine(h, d, cookie_attr, srv):
-    """Create a universal GPU 2K/4K lossless refine (Route B) or Neon+Pro remaster (Route A) job off the SQLite lock."""
+    """Create a universal GPU lossless upscale or a director-guided remaster off the SQLite lock."""
     import uuid
     import media as media_mod
     import refine
@@ -489,6 +490,9 @@ def handle_refine(h, d, cookie_attr, srv):
             srv.fail(409, '源作品尚未就绪，请稍后再试')
         src = dict(src_row)
         fs = srv.flow_state(c)
+        if mode == 'remaster' and src['precision'] == 'image-bf16':
+            # Confirm the pinned route before doing any metered planning.
+            srv.pick_renderer(c, 'image', visitor, None, 'flow')
     if not media_mod.ready(srv.DATA, src, srv.KEYS):
         srv.fail(409, '源作品尚未就绪，请稍后再试')
 
@@ -531,9 +535,10 @@ def handle_refine(h, d, cookie_attr, srv):
         shots, summary, usage = refine.build_remaster_plan(src, note, srv.DATA, srv.KEYS, srv.fail)
         qual = 'refine_pro'
         if is_img:
-            eng = 'auto' if fs['online'] else 'gemini'
+            eng = 'flow'
+            shots[0]['model'] = strict_flow.IMAGE_MODEL
             ref_list = ([*keep_refs, src_ref_id] if src_ref_id else keep_refs)[:4]
-            msg = '等待 Flow Nano Banana Pro 4K 精修' if fs['online'] else '等待 Nano Banana Pro 2K 精修'
+            msg = f'等待 {strict_flow.IMAGE_NAME} 精修'
             sec, tot = 0, 0
         else:
             eng = 'auto'
@@ -559,11 +564,11 @@ def handle_refine(h, d, cookie_attr, srv):
         if src_ref_id:
             srv._bind_ref(c, src_ref_id, visitor)
         c.execute(
-            """INSERT INTO jobs(precision,visitor,client_ip,id,request,parent,brief,prompt,seconds,total_seconds,state,progress,shots,message,created,updated,quality,route,aspect,renderer,engine,note,frame,refs,slug)
-               VALUES(?,?,?,?,?,NULL,?,?,?,?,'queued',0,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            """INSERT INTO jobs(precision,visitor,client_ip,id,request,parent,brief,prompt,seconds,total_seconds,state,progress,shots,message,created,updated,quality,route,aspect,renderer,engine,note,frame,refs,slug,strict_flow)
+               VALUES(?,?,?,?,?,NULL,?,?,?,?,'queued',0,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (prec, visitor, req_ip, jid, req_id, brief, prompt_col, sec, tot,
              srv.pack(shots), msg, t, t, qual, 'image' if is_img else (src['route'] or 'story'), aspect, renderer, eng, j_note,
-             (keep_frame if (mode == 'remaster' and not is_img) else None), srv.pack(ref_list) if ref_list else None, slug),
+             (keep_frame if (mode == 'remaster' and not is_img) else None), srv.pack(ref_list) if ref_list else None, slug, int(eng == 'flow')),
         )
         if usage:
             try:

@@ -16,6 +16,7 @@ import db_runtime
 import flow_dispatch
 import flow_retry
 import server
+import strict_flow
 
 
 REASONS = ('restricted','auth','no-match','uncertain','model','quote','input','download','validation','unavailable')
@@ -108,6 +109,8 @@ def update(req):
         require(not c.execute("SELECT 1 FROM flow_holds WHERE profile=? AND (until_ts>? OR review=1)",
                               (row['profile'], server.now())).fetchone(), 'account cooling')
         packet = json.loads(row['payload'])
+        if packet['kind'] == 'image':
+            require(packet.get('model') == strict_flow.IMAGE_MODEL and packet['cap'] == 0, 'image model or cap mismatch')
         quote, second = req.get('quote'), req.get('confirm')
         require(type(quote) is int and type(second) is int and 0 <= quote == second <= packet['cap'], 'quote mismatch')
         require(packet['kind'] != 'video' or packet['cap'] > 0)

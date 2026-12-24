@@ -13,6 +13,7 @@ import director
 import imgapi
 import media
 import refs as refs_mod
+import strict_flow
 
 REFINE_MODEL = director.INSPIRE_MODEL  # gemini-4-neon (director-grade multimodal visual critique)
 
@@ -446,7 +447,7 @@ def run_image_upscale(job, source_job_id, scratch, run_fn, beat_fn, slots):
 
 def run_image_refine(job, qual, shot, prompt, aspect, files, out, scratch, eng, force_api, flow_signed_in,
                      render_fn, image_args_fn, run_fn, beat_fn, slots_fn, profile, home):
-    """Execute Flow 4K upscale / Flow Nano-Pro 4K / Pro-2K API image refinement without bloating flow_worker.py."""
+    """Execute Flow upscaling and redrawing, or a separately routed API refinement."""
     import time
     if qual == 'refine_upscale' and not force_api and flow_signed_in:
         try:
@@ -462,25 +463,25 @@ def run_image_refine(job, qual, shot, prompt, aspect, files, out, scratch, eng, 
 
     if qual == 'refine_pro' and not force_api and eng not in ('gemini', 'openai') and flow_signed_in:
         try:
-            beat_fn(job, 12, 'Flow Nano Banana Pro 正在精修重绘')
+            beat_fn(job, 12, f'{strict_flow.IMAGE_NAME} 正在精修重绘')
             req_fp = scratch / 'flow.png'
             t0 = time.monotonic()
-            source = render_fn(job, image_args_fn(aspect, req_fp, files, profile=profile, model='nano-pro') + ['--', prompt], req_fp, '图片精修', profile=profile, home=home)
-            lbl = 'Flow Nano Banana Pro 精修'
+            source = render_fn(job, image_args_fn(aspect, req_fp, files, profile=profile) + ['--', prompt], req_fp, '图片精修', profile=profile, home=home)
+            lbl = f'{strict_flow.IMAGE_NAME} 精修'
             try:
                 beat_fn(job, 65, 'Flow 4K 原生超分精修中')
                 up_res = upscale_single_image(job, job['id'], scratch, run_fn, profile, home)
                 if up_res and up_res[0] and up_res[0].is_file():
                     source, sc = up_res
-                    lbl = f'Flow Nano Banana Pro · {sc} 精修'
+                    lbl = f'{strict_flow.IMAGE_NAME} · {sc} 精修'
             except Exception as exc:
                 print('refine_pro image 4k skipped:', type(exc).__name__, imgapi.scrub(exc), flush=True)
             imgapi.save_png(source, out)
-            return lbl, lbl, '', {'provider': 'flow', 'model': 'nano-pro', 'key_label': profile, 'image_count': 1, 'elapsed_ms': int((time.monotonic() - t0) * 1000)}
+            return lbl, lbl, '', {'provider': 'flow', 'model': strict_flow.IMAGE_MODEL, 'key_label': profile, 'image_count': 1, 'elapsed_ms': int((time.monotonic() - t0) * 1000)}
         except Exception as exc:
             if exc.__class__.__name__ == 'LeaseLost' or eng == 'flow':
                 raise
-            print('flow nano-pro fallback to API Pro 2K:', type(exc).__name__, imgapi.scrub(exc), flush=True)
+            print('legacy auto image refinement fallback:', type(exc).__name__, imgapi.scrub(exc), flush=True)
             out.unlink(missing_ok=True)
 
     if eng == 'flow':

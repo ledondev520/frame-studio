@@ -123,7 +123,7 @@ def run():
         from validate_strict_flow import check_contract, validate_strict_upload
         check_contract(api, health, root, fw, server)
         st = json.loads(api('state'))['flow']
-        assert st == {'online': True, 'video_api': False, 'image_gemini': False, 'image_openai': False, 'credits': None, 'credits_seen': None, 'accounts': [], 'video': 'Flow Omni 1.2 Flash', 'image': 'Flow Nano Banana 2.1'}, st
+        assert st == {'online': True, 'video_api': False, 'image_gemini': False, 'image_openai': False, 'credits': None, 'credits_seen': None, 'accounts': [], 'video': 'Flow Omni 1.2 Flash', 'image': 'Flow Nano Banana 3'}, st
         assert json.loads(api('state', owner=False))['flow'] == st
         # Explicit engine picker works; unknown engine rejected with 400.
         api('create', req(39, engine='bogus'), status=400)
@@ -264,9 +264,9 @@ def run():
         mode('ok')
         for jid, ratio in (('img1', '1:1'), ('img2', '4:3'), ('img3', '3:4')):
             mode({'img1': 'ok', 'img2': 'jpg', 'img3': 'jpeg'}[jid])
-            job = fw.claim(); assert job['id'] == jid and row(jid)['gpu'] == 'Flow Nano Banana 2.1', (job['id'], jid)
+            job = fw.claim(); assert job['id'] == jid and row(jid)['gpu'] == 'Flow Nano Banana 3', (job['id'], jid)
             fw.work(job); x = calls()[-1]
-            assert x[:2] == ['image', 't2i'] and x[x.index('--model') + 1] == 'nano2.1' and x[x.index('--aspect') + 1] == ratio and x[-2:] == ['--', 'A detailed English visual prompt'], x
+            assert x[:2] == ['image', 't2i'] and x[x.index('--model') + 1] == 'nano3' and x[x.index('--aspect') + 1] == ratio and x[-2:] == ['--', 'A detailed English visual prompt'], x
             assert '--max-credits' not in x and x[x.index('-n') + 1] == '1' and x[x.index('--profile') + 1] == 'studio'
             r = row(jid); assert r['state'] == 'done' and media.ready(root, r) and media.local(r) and media.path(root, jid, True).suffix == '.png'
         png = urllib.request.urlopen(base + 'media/img1?token=' + server.watch_token('img1'), timeout=10)
@@ -403,7 +403,7 @@ def run():
         with server.db() as c: c.execute('UPDATE jobs SET refs=? WHERE id=?', (json.dumps([a_id, b_id]), 'i2i'))
         fw.work(fw.claim()); r = row('i2i'); assert r['state'] == 'done', dict(r)
         g = [x for x in calls() if x[0] == 'image']; assert len(g) == 1 and g[0][:2] == ['image', 'i2i'] and g[0].count('--ref') == 2 and g[0][-2:] == ['--', '把背景换成雨夜'], g
-        assert [g[0][i + 1] for i, x in enumerate(g[0]) if x == '--ref'] == [str(refs.path(root, a_id)), str(refs.path(root, b_id))] and g[0][g[0].index('--model') + 1] == 'nano2.1'
+        assert [g[0][i + 1] for i, x in enumerate(g[0]) if x == '--ref'] == [str(refs.path(root, a_id)), str(refs.path(root, b_id))] and g[0][g[0].index('--model') + 1] == 'nano3'
         vshots = lambda **k: [{'seconds': 10, 'prompt': 'one', **k}, {'seconds': 10, 'prompt': 'two'}]
         add('i2vjob', 'flow', vshots(frame=a_id)); colset('i2vjob', frame=a_id); mode('ok'); fw.work(fw.claim()); r = row('i2vjob'); assert r['state'] == 'done', dict(r)
         g = [x for x in calls() if x[0] == 'video']; assert [x[1] for x in g] == ['i2v', 'i2v'], g
@@ -570,7 +570,7 @@ def run():
         def go(jid, signed=True, **k):
             img(jid, **k); fw.set_auth(signed); seen_req.clear(); mode('ok'); job = fw.claim(owner_images_only=not signed); assert job and job['id'] == jid, jid; fw.work(job); return row(jid)
         with patch.object(imgapi.time, 'sleep'):
-            r = go('f-flow', refs_=[a_id]); assert r['state'] == 'done' and r['message'] == '已完成（Google Flow）' and r['gpu'] == 'Flow Nano Banana 2.1' and not (r['note'] or '') and not seen_req
+            r = go('f-flow', refs_=[a_id]); assert r['state'] == 'done' and r['message'] == '已完成（Google Flow）' and r['gpu'] == 'Flow Nano Banana 3' and not (r['note'] or '') and not seen_req
             # /api/refs/from-job turns a finished image job into a reusable ref id (respecting visitor isolation).
             colset('f-flow', visitor=server.digest('a' * 64))
             ref_from = json.loads(api('refs/from-job', {'job_id': 'f-flow'}, owner=False))
@@ -589,7 +589,7 @@ def run():
             img('f-only-signedout', engine='flow'); assert fw.claim(owner_images_only=True) is None and row('f-only-signedout')['state'] == 'queued'
             colset('f-only-signedout', state='failed')
             fw.set_auth(True); img('f-only-err', engine='flow'); mode('maybe'); seen_req.clear(); fw.work(fw.claim()); r = row('f-only-err')
-            assert r['state'] == 'failed' and not seen_req and r['gpu'] == 'Flow Nano Banana 2.1', dict(r)
+            assert r['state'] == 'failed' and not seen_req and r['gpu'] == 'Flow Nano Banana 3', dict(r)
             # Explicit engine='gemini' skips Flow completely.
             r = go('f-gem-only', signed=True, engine='gemini'); assert r['state'] == 'done' and r['gpu'] == 'Gemini API · Nano Banana 2.1' and not calls() and len(seen_req) == 1
             # Flow errors mid-job (auto): falls to Gemini and says why (also for visitors).
@@ -855,7 +855,7 @@ def run():
             imgapi.OPENAI_ENV = str(root / 'o.env')
             (root / 'g.env').write_text('GEMINI_MODEL=whatever\nexport GEMINI_API_KEY="from-file-key"\n'); imgapi.GEMINI_ENV = str(root / 'g.env'); assert imgapi.gemini_key() == 'from-file-key'
             # Shared admin Bearer Flow-only pool: no Origin/cookie required, archived=1 hidden from web gallery,
-            # yields priority to interactive (archived=0) jobs, never claimed by api_only, and preserves exact aspects + model.
+            # yields priority to interactive (archived=0) jobs, never claimed by api_only, preserves aspects and pins Flow images to Banana 3 despite the legacy model hint.
             (server.KEYS / 'admin-key').write_text('admin-shared-flow-token-0123456789\n')
             fw.set_auth(True); mode('ok')
             bad_req = urllib.request.Request(base + 'admin/me', headers={'Authorization': 'Bearer wrong-token-00000000'})
@@ -873,7 +873,7 @@ def run():
             validate_strict_upload(base, png, server)
             cli_img = admin_post('create', {'kind': 'image', 'engine': 'flow', 'direct': True, 'aspect': '16:9', 'model': 'nano-pro', 'archived': True, 'slug': 'flow-cli-img', 'prompt': 'cat banner', 'refs': [up_ref], 'request_id': 'cli-flow-img-00000001'})['job']
             cli_vid = admin_post('create', {'kind': 'video', 'engine': 'flow', 'aspect': '16:9', 'archived': True, 'slug': 'flow-cli-vid', 'prompt': 'cat wave', 'shots': [{'prompt': 'cat waves paw', 'seconds': 5, 'frame': up_ref}], 'request_id': 'cli-flow-vid-00000001'})['job']
-            assert cli_img['state'] == 'queued' and cli_img['aspect'] == '16:9' and cli_img['engine'] == 'flow'
+            assert cli_img['shots'][0]['model'] == 'nano3' and cli_img['state'] == 'queued' and cli_img['aspect'] == '16:9' and cli_img['engine'] == 'flow'
             assert cli_vid['state'] == 'queued' and cli_vid['aspect'] == '16:9' and cli_vid['seconds'] == 5 and cli_vid['engine'] == 'flow'
             st_chk = json.loads(api('state'))
             assert cli_img['id'] not in {j['id'] for j in st_chk['jobs']} and cli_vid['id'] not in {j['id'] for j in st_chk['jobs']}, 'archived CLI jobs must stay out of main gallery'
@@ -888,7 +888,7 @@ def run():
             c3 = fw.claim(flow_only=True); assert c3 and c3['id'] in (cli_img['id'], cli_vid['id']) and c3['id'] != c2['id']; fw.work(c3)
             assert row(cli_img['id'])['state'] == 'done' and row(cli_vid['id'])['state'] == 'done'
             cr_img = json.loads(urllib.request.urlopen(urllib.request.Request(base + 'creation/' + cli_img['id'], headers={'Authorization': 'Bearer admin-shared-flow-token-0123456789'}), timeout=5).read())['job']
-            assert cr_img['state'] == 'done' and cr_img['watch_token']
+            assert cr_img['state'] == 'done' and cr_img['watch_token'] and cr_img['generation_usage'][0]['model'] == 'nano3'
             for created in (cli_img, cli_vid, web_vid):
                 assert created['strict_flow'] and created['actual_provider'] == 'unknown'
                 completed = json.loads(api('creation/' + created['id']))['job']
@@ -897,7 +897,7 @@ def run():
             png_bytes = urllib.request.urlopen(urllib.request.Request(base + 'media/' + cli_img['id'] + '?download=1', headers={'Authorization': 'Bearer admin-shared-flow-token-0123456789'}), timeout=5).read()
             assert png_bytes.startswith(b'\x89PNG\r\n\x1a\n'), 'admin bearer can download archived CLI image directly'
             logged = calls()
-            assert any(a[:2] == ['image', 'i2i'] and '--aspect' in a and a[a.index('--aspect') + 1] == '16:9' and '--model' in a and a[a.index('--model') + 1] == 'nano-pro' for a in logged), logged[-4:]
+            assert any(a[:2] == ['image', 'i2i'] and '--aspect' in a and a[a.index('--aspect') + 1] == '16:9' and '--model' in a and a[a.index('--model') + 1] == 'nano3' for a in logged), logged[-4:]
             assert any(a[:2] == ['video', 'i2v'] and '--duration' in a and a[a.index('--duration') + 1] == '5' and '--aspect' in a and a[a.index('--aspect') + 1] == '16:9' for a in logged), logged[-4:]
             import flow_pacing, flow_parallel
             clk = [10000.0]

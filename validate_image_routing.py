@@ -103,8 +103,8 @@ def check_image_routing(api, health, fw, server, vdir, ref_id, modes, seen):
             assert not director_llm.primary_vertex_slot(vdir)
             api('create', dict(body, request_id='route-test-hold-003'), status=503)
             assert json.loads(api('create', body))['job']['id'] == jid
-            ref = json.loads(api('create', dict(body, request_id='route-test-ref-004', refs=[ref_id])))['job']
-            assert ref['engine'] == 'flow' and ref['strict_flow']
+            ref = json.loads(api('create', dict(body, request_id='route-test-ref-004', refs=[ref_id], model='nano-pro')))['job']
+            assert ref['engine'] == 'flow' and ref['strict_flow'] and ref['shots'][0]['model']=='nano3'
             assert not fw.claim(api_only=True, allow_overflow=True)
             assert fw.claim(flow_only=True)['id'] == ref['id']
             with server.db() as c:

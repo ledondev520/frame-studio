@@ -214,11 +214,14 @@ class TwoWorkers(unittest.TestCase):
     def test_real_queue_overlap_distinct_results(self):
         self.add('b')
         self.add('c')
+        with server.db() as c:
+            c.execute("UPDATE jobs SET shots=json_set(shots,'$[0].model','nano-pro') WHERE id=?", (self.initial,))
         barrier=threading.Barrier(2,timeout=12)
         def wake(ticket):
             barrier.wait()
             packet, files=bridge.claim()
             self.assertEqual(packet['reason'],'parallel')
+            self.assertEqual(packet['model'],'nano3')
             self.assertEqual(files,[self.fixture.ref])
             lane=packet['lane']
             req=dict(action='arm',ticket=packet['ticket'],project='project-'+str(lane),
@@ -248,7 +251,7 @@ class TwoWorkers(unittest.TestCase):
             self.assertEqual([(r[0],r[1],r[2],r[4]) for r in rows],[
                 (self.initial,'done',1,'fixture-blue'),('b'*32,'done',1,'fixture-red')])
             self.assertNotEqual(rows[0][3],rows[1][3])
-            self.assertEqual(c.execute("SELECT COUNT(*) FROM usage_events WHERE provider='flow'").fetchone()[0],2)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM usage_events WHERE provider='flow' AND model='nano3'").fetchone()[0],2)
         self.assertEqual(self.take(1)['id'],'c'*32)
 
     def test_same_input_cannot_start_twice(self):

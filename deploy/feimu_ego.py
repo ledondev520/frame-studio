@@ -17,6 +17,7 @@ import time
 BASE = Path.home()/'.local/share/feimu-ego/work'
 SCRIPT = BASE.parent/'feimu_flow.js'
 KEEPALIVE_SECONDS = 600
+IMAGE_MODEL = 'nano3'
 COMMAND = ['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','-o','ServerAliveInterval=15',
            '-o','ServerAliveCountMax=3',os.environ.get('FEIMU_EGO_HOST','lax-vps'),
            'runuser -u h3-studio -- /usr/bin/python3 -B /opt/h3-studio/current/flow_bridge.py']
@@ -122,6 +123,8 @@ def page_space(task):
 
 def verify_bound_action(folder, task, req):
     """Manual actions must stay on the assigned project, even during assistance."""
+    if req['action']=='arm' and task.get('kind')=='image' and task.get('model')!=IMAGE_MODEL:
+        raise ValueError('Unexpected Flow image model. Do not submit.')
     if task.get('reason') != 'parallel' or req['action'] not in ('arm','finish','confirm-empty'):
         return
     profile = json.loads((BASE.parent/'profile.json').read_text())
@@ -233,7 +236,7 @@ def supported(t):
         return False
     roles = [i['role'] for i in t['inputs']]
     if t['kind']=='image':
-        return (t['method']=='i2i' and t['model'] in ('nano3','nano2.1','nano2','nano-pro')
+        return (t['method']=='i2i' and t['model']==IMAGE_MODEL
                 and t['cap']==0 and roles==['ref']*len(roles) and 1<=len(roles)<=7)
     return (t['kind']=='video' and t['model']=='omni-1.2-flash' and t['resolution']=='720p'
             and t['cap']>0 and t['seconds']>0 and (
@@ -249,11 +252,13 @@ def fast(claim):
         return operator_notice(claim)
     folder = home(claim['ticket'])
     t = json.loads((folder/'task.json').read_text())
-    if not supported(t):
-        return dict(claim, status='MANUAL', stage=t['mode'])
     journal = folder/'fast.jsonl'
     if journal.exists():
         return dict(claim, status='REVIEW_ONLY', stage='already-started')
+    if t['mode']=='submit' and t.get('kind')=='image' and t.get('model')!=IMAGE_MODEL:
+        return dict(claim, status='STOP_ONLY', stage='model')
+    if not supported(t):
+        return dict(claim, status='MANUAL', stage=t['mode'])
     journal.touch(exist_ok=False,mode=0o600)
     return execute_claim(claim,t,'prepare')
 
@@ -359,6 +364,8 @@ def operator_notice(message):
     events = [json.loads(s) for s in journal.read_text().splitlines()] if journal.exists() else []
     if status=='MANUAL' and ((folder/'click.once').exists() or any(e['stage']=='arm' for e in events)):
         status='REVIEW_ONLY'
+    if status=='MANUAL' and task['mode']=='submit' and task.get('kind')=='image' and task.get('model')!=IMAGE_MODEL:
+        status='STOP_ONLY'
     notice = dict(status=status,ticket=ticket,mode=task['mode'],reason=task['reason'],
                   folder=str(folder),expires=task['expires'],stage=events[-1]['stage'] if events else task['mode'])
     if events:

@@ -106,10 +106,17 @@ def can_retry_image(job):
 
 
 def active_image(c, job, request=None):
+    # Old jobs may carry a different model. A new retry uses the same actual
+    # prompt, aspect and ordered references regardless of that stored label.
+    shots = json.loads(job['shots'] or '[]')
+    if not shots:
+        return False
+    prompt = shots[0].get('h3_prompt') or shots[0]['prompt']
     return c.execute("""SELECT 1 FROM jobs WHERE visitor IS NULL AND engine='flow'
         AND state IN ('queued','running','planning') AND precision='image-bf16'
-        AND shots=? AND refs=? AND aspect=? AND (? IS NULL OR request IS NOT ?) LIMIT 1""",
-        (job['shots'], job['refs'], job['aspect'], request, request)).fetchone() is not None
+        AND aspect=? AND (? IS NULL OR request IS NOT ?) AND json(refs)=json(?)
+        AND COALESCE(NULLIF(json_extract(shots,'$[0].h3_prompt'),''),json_extract(shots,'$[0].prompt'))=?
+        LIMIT 1""", (job['aspect'], request, request, job['refs'], prompt)).fetchone() is not None
 
 
 def image_request(c, data, visitor, now, fail):
@@ -132,4 +139,4 @@ def image_request(c, data, visitor, now, fail):
         fail(400, '参考图无效或已过期，请重新上传')
     return dict(request_id=data.get('request_id'), kind='image', engine='flow',
                 prompt=shot.get('h3_prompt') or shot['prompt'], refs=refs,
-                model=shot.get('model'), aspect=job['aspect'], seconds=0)
+                aspect=job['aspect'], seconds=0)

@@ -116,7 +116,7 @@ def run():
         vis_a = server.digest("a" * 64)
         vis_b = server.digest("b" * 64)
         with server.db() as c:
-            c.execute("INSERT INTO flow_status(id,seen,auth,model,image_model,cap,video_api,image_gemini,image_openai) VALUES(1,?,0,'Flow Omni 1.2 Flash','Flow Nano Banana 2.1',100,1,1,1)", (t,))
+            c.execute("INSERT INTO flow_status(id,seen,auth,model,image_model,cap,video_api,image_gemini,image_openai) VALUES(1,?,0,'Flow Omni 1.2 Flash','Flow Nano Banana 3',100,1,1,1)", (t,))
             c.execute("INSERT INTO jobs(id,visitor,brief,prompt,seconds,total_seconds,state,progress,shots,aspect,renderer,engine,gpu,quality,precision,media_sha,created,updated) VALUES('vflow1',?,'台岛之恋','台岛之恋',15,15,'done',100,?,'portrait','flow','auto','Flow Omni 1.2 Flash','hd_fast','quantized',?,?,?)",
                       (vis_a, json.dumps([{"prompt": "台北夜市重逢", "seconds": 15}]), mp4_sha, t, t))
             c.execute("INSERT INTO jobs(id,visitor,brief,prompt,seconds,total_seconds,state,progress,shots,aspect,renderer,engine,gpu,quality,precision,media_sha,created,updated) VALUES('vapi1',?,'海风','海风',15,15,'done',100,?,'portrait','flow','api','Vertex AI · Omni 1.2 Flash','hd_fast','quantized',?,?,?)",
@@ -197,6 +197,44 @@ def run():
             assert code == 200, (code, raw)
             j_re = json.loads(raw)["job"]
             assert j_re["refine_mode"] == "remaster" and j_re["renderer"] == "flow" and "胶片质感" in j_re["shots"][0]["prompt"], j_re
+
+            # Redraws stop before planning if Flow is unavailable, even with API credentials.
+            redraw = {"source_job_id": "img1", "mode": "remaster"}
+            with patch.object(refine, "build_remaster_plan") as plan:
+                assert req(port, "POST", "/api/refine", redraw, hdr_a)[0] == 503
+                plan.assert_not_called()
+                with server.db() as c:
+                    c.execute("UPDATE flow_status SET auth=1")
+                plan.return_value = ([dict(prompt="redraw", seconds=0, model="nano-pro")], "test", None)
+                with patch.object(server.strict_flow, "available", return_value=True):
+                    code, raw = req(port, "POST", "/api/refine", redraw, hdr_a)
+            assert code == 200, (code, raw)
+            image = json.loads(raw)["job"]
+            assert image["engine"] == "flow" and image["shots"][0]["model"] == "nano3"
+            assert "Nano Banana 3" in image["message"]
+            with server.ro_db() as c:
+                assert c.execute("SELECT strict_flow FROM jobs WHERE id=?", (image["id"],)).fetchone()[0] == 1
+            import flow_worker as fw
+            rendered = root / "flow.png"
+            rendered.write_bytes(make_valid_png(96, 128))
+            with patch.object(fw, "render", return_value=rendered) as render, \
+                    patch.object(fw, "beat"), patch.object(imgapi, "render_pro") as api_pro:
+                def run_redraw():
+                    return refine.run_image_refine(image, "refine_pro", image["shots"][0], "redraw",
+                        "3:4", [media.path(root, "img1", True)], root / "redrawn.png", root,
+                        image["engine"], False, True, fw.render, fw.image_args, fw.run,
+                        fw.beat, fw.discover_slots, "fixture", str(root))
+                label, _, _, usage = run_redraw()
+                args = render.call_args.args[1]
+                assert args[args.index("--model")+1] == usage["model"] == "nano3" and "Nano Banana 3" in label
+                render.side_effect = fw.ClipError("unavailable")
+                try:
+                    run_redraw()
+                except fw.ClipError:
+                    pass
+                else:
+                    raise AssertionError("a failed Flow image must not switch providers")
+                api_pro.assert_not_called()
 
             # 5. Real ffmpeg tests: Grab video last frame (/api/refs/from-job) + Lossless multi-clip stitch (/api/stitch)
             mp4_a = root / "clip_a.mp4"

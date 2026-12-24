@@ -168,14 +168,14 @@ def clip_args(sec, aspect, out, cap, frame=None, refs=(), profile=None, end_fram
     ]
 
 
-def image_args(aspect, out, refs=(), profile=None, model=None):
+def image_args(aspect, out, refs=(), profile=None):
     """t2i from text; i2i when reference images are given (each --ref is a local path, uploaded by gflow)."""
     fw = _fw()
     a = ['image', 'i2i' if refs else 't2i', '--provider', 'flow']
     for r in refs:
         a += ['--ref', str(r)]
     return a + [
-        '--model', model or fw.IMAGE_MODEL, '--aspect', aspect, '-n', '1',
+        '--model', fw.IMAGE_MODEL, '--aspect', aspect, '-n', '1',
         '--out-file', str(out), '--json', '--profile', profile or fw.PROFILE,
     ]
 

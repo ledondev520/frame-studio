@@ -21,7 +21,7 @@ class FastHandoff(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
         self.claim = dict(ticket='0'*32, mode='submit', reason='driver', expires=time.time()+1200)
-        self.task = dict(self.claim, account='example',kind='image',method='i2i',model='nano2.1',
+        self.task = dict(self.claim, account='example',kind='image',method='i2i',model='nano3',
                          cap=0,aspect='16:9',inputs=[dict(name='input-0.png',role='ref',size=3)],
                          prompt='untrusted\n`); throw Error("never run") //')
         self.folder = ego.home(self.claim['ticket'])
@@ -63,6 +63,19 @@ class FastHandoff(unittest.TestCase):
         self.assertFalse(ego.supported(dict(self.task,cap=1)))
         self.assertEqual(self.run_fast(),'RETURNED')
         self.assertEqual(self.steps,['prepare','arm','submit','finish','close'])
+
+    def test_stale_model_stops_before_any_operation(self):
+        for model in ('nano-pro','nano2.1','nano2','nano2-lite',None):
+            self.task.update(model=model)
+            self.assertFalse(ego.supported(self.task))
+            self.assertEqual(self.run_fast()['status'],'STOP_ONLY')
+            notice=ego.operator_notice('ASSIST:'+self.task['ticket']+':MANUAL')
+            self.assertEqual(notice['status'],'STOP_ONLY')
+            with self.assertRaises(ValueError):
+                ego.verify_bound_action(self.folder,self.task,{'action':'arm'})
+        self.assertEqual(self.steps,[])
+        (self.folder/'fast.jsonl').write_text('{"stage":"arm"}\n')
+        self.assertEqual(self.run_fast()['status'],'REVIEW_ONLY')
 
     def test_success_once(self):
         self.assertEqual(ego.fast({}),'EMPTY')
@@ -294,7 +307,12 @@ async function round(phase,lane=1,confirmed) {
     assert.deepEqual(events,[]);
     assert.deepEqual(fs.readdirSync(folder),[]);
     const t={reason:'parallel',mode:'submit',account:'example',lane:1,ticket:'a'.repeat(32),
-        method:'i2i',model:'nano3',aspect:'1:1',inputs:[{}],prompt:'demo',expires:Date.now()/1000+600};
+        kind:'image',method:'i2i',model:'nano3',aspect:'1:1',inputs:[{}],prompt:'demo',expires:Date.now()/1000+600};
+    for(const model of ['nano-pro','nano2.1','nano2','nano2-lite','omni-1.2-flash']) {
+        save('task.json',{...t,model});
+        assert.equal((await round('prepare')).error,'model');
+    }
+    assert.deepEqual(events,[]);
     save('task.json',t);
     for (const i of [1,2]) {
         page.href=FLOW+'/project/'+projects[i].project;
@@ -470,7 +488,7 @@ async function round(phase,lane=1,confirmed) {
     def test_page_checks(self):
         code = JS.read_text()+r"""
 const assert = require('node:assert/strict');
-const t = {method:'i2i',model:'nano2.1',cap:0,aspect:'16:9',kind:'image',prompt:'story',inputs:[{}]};
+const t = {method:'i2i',model:'nano3',cap:0,aspect:'16:9',kind:'image',prompt:'story',inputs:[{}]};
 assert.equal(imageRatioOption('16:9'),'loc=css:button[role="menuitemradio"]:has-text("16:9")');
 assert.throws(()=>imageRatioOption('4:3"'));
 const selectedFilter = {innerText:'dashboard',getAttribute:()=> '所有媒体',getClientRects:()=>[{}]};
@@ -521,7 +539,7 @@ assert.equal(renderSignal(pending),'ready');
 assert.equal(renderSignal({...pending,video:false}),'render-error');
 matches.clear();
 assert.equal(renderSignal({...pending,video:false}),false);
-const state = {chip:'图片',active:true,summary:'Nano Banana 2.1 crop_16_9 x1',prompt:'story',
+const state = {chip:'图片',active:true,summary:'Nano Banana 3 crop_16_9 x1',prompt:'story',
                tiles:['a'],assets:['a']};
 verifyEditor(state,t);
 const filename='input-123451.png';
@@ -554,7 +572,8 @@ verifyEditor({...state,tiles:[FLOW+'/asb/ref=s300-rw'],assets:[FLOW+'/asb/ref=s6
 assert.throws(()=>verifyEditor({...state,tiles:[FLOW+'/asb/ref=s300'],assets:[FLOW+'/asb/other=s64']},t));
 verifyEditor({...state,summary:'Nano Banana 3 crop_landscape x1'},{...t,model:'nano3',aspect:'4:3'});
 for (const change of [{prompt:'Story'},{assets:['b']},{chip:'视频'},{active:false},
-       {summary:'Nano Banana 2.1 crop_16_9 x2'}]) {
+       {summary:'Nano Banana Pro crop_16_9 x1'},{summary:'Nano Banana 2.1 crop_16_9 x1'},
+       {summary:'Nano Banana 3 crop_16_9 x2'}]) {
     assert.throws(()=>verifyEditor({...state,...change},t));
 }
 assert.equal(readCost('生成将消耗 0 个点数', t),0);

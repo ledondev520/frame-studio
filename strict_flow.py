@@ -4,6 +4,9 @@ import re
 from pathlib import Path
 
 PROVIDERS = frozenset(('flow', 'vertex', 'gemini', 'openai'))
+# One image model for the entire Flow route, including legacy clients and remasters.
+IMAGE_MODEL = 'nano3'
+IMAGE_NAME = 'Flow Nano Banana 3'
 
 
 def available(data, now, capability='strict_flow'):

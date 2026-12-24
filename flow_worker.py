@@ -17,7 +17,7 @@ from pathlib import Path
 if __name__ == '__main__':
     sys.modules.setdefault('flow_worker', sys.modules[__name__])
 import checkpoints, db_runtime, director, flow_api_runner, flow_cli, flow_pacing, flow_parallel, imgapi, media, refine, refs, server, usage_ledger, videoapi
-import flow_dispatch, flow_handoff
+import flow_dispatch, flow_handoff, strict_flow
 
 _venv = Path('/opt/h3-studio/flow-venv/bin/gflow')
 BIN = os.environ.get('H3_FLOW_BIN') or (str(_venv) if _venv.is_file() else 'gflow')   # deploy/install-flow.sh puts it in the venv
@@ -26,7 +26,7 @@ RESOLUTION = os.environ.get('H3_FLOW_RESOLUTION', '720p')             # the cred
 BROWSERS = os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '/opt/h3-studio/flow-browsers')   # bundled Chromium, installed by deploy/install-flow.sh
 HOME = os.environ.get('H3_FLOW_HOME', '/var/lib/h3-flow')          # GFLOW_CLI_HOME: the persistent Google session lives here
 PROFILE = os.environ.get('H3_FLOW_PROFILE', 'studio')
-IMAGE_MODEL = os.environ.get('H3_FLOW_IMAGE_MODEL') or ('nano3' if flow_dispatch.paired(PROFILE) else 'nano2.1')
+IMAGE_MODEL = strict_flow.IMAGE_MODEL
 PROFILES_ENV = os.environ.get('H3_FLOW_PROFILES', '').strip()
 API_WORKERS = max(1, int(os.environ.get('H3_FLOW_API_WORKERS', '12')))
 VIDEO_API_MAX = max(1, int(os.environ.get('H3_FLOW_VIDEO_API_MAX', '8')))
@@ -45,9 +45,8 @@ WID = 'flow:google'
 MAX_TRIES = 4                                  # claims per job; a crash loop must not keep re-billing
 MAX_RATE_RETRIES = 10                          # confirmed pre-charge 429/5xx tail-requeues before giving up
 LENGTHS = {'omni-1.2-flash': range(3, 16), 'omni-1.2': range(3, 16), 'omni-flash': (4, 6, 8, 10)}  # others (Veo): 4/6/8
-NAMES = {'omni-1.2-flash': 'Omni 1.2 Flash', 'omni-1.2': 'Omni 1.2', 'omni-flash': 'Omni Flash',
-         'nano3': 'Nano Banana 3', 'nano2.1': 'Nano Banana 2.1', 'nano2': 'Nano Banana 2.1', 'nano-pro': 'Nano Banana Pro'}
-VIDEO_NAME, IMAGE_NAME = (f'Flow {NAMES.get(m, m)}' for m in (MODEL, IMAGE_MODEL))   # what the site displays; never a choice
+NAMES = {'omni-1.2-flash': 'Omni 1.2 Flash', 'omni-1.2': 'Omni 1.2', 'omni-flash': 'Omni Flash'}
+VIDEO_NAME, IMAGE_NAME = f'Flow {NAMES.get(MODEL, MODEL)}', strict_flow.IMAGE_NAME
 RATIOS = {'square': '1:1', 'landscape': '4:3', 'portrait': '3:4', '1:1': '1:1', '4:3': '4:3', '3:4': '3:4', '16:9': '16:9', '9:16': '9:16'}
 AUTH_EVERY, SIGNED_OUT_EVERY = 600, 30        # seconds between session probes (a probe is a cookie check: no browser, no credits)
 CREDITS_EVERY, CREDITS_RETRY = 600, 300       # seconds between free Flow credit balance refreshes

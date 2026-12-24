@@ -65,6 +65,26 @@ class TestRelay(unittest.TestCase):
         payload = relay.manifest(self.args,mode,PROFILE,self.root,server.now())
         return relay.create(job, PROFILE, mode, reason, payload, 700)
 
+    def test_only_banana3_reaches_an_image_ticket(self):
+        handler = SimpleNamespace(headers={}, client_address=('127.0.0.1', 0))
+        with server.db() as c:
+            for i, model in enumerate(('nano-pro', 'nano2', 'nano2.1', 'nano2-lite', 'nano3', None)):
+                body = dict(kind='image', engine='flow', direct=True, archived=True, refs=[self.rid],
+                            request_id=f'cli-flow-img-pin-{i}', prompt='sample', model=model, aspect='1:1')
+                job = server.Handler._handle_create(handler, c, body, None)[0]['job']
+                self.assertEqual(job['shots'][0]['model'], 'nano3')
+                self.assertTrue(job['strict_flow'])
+        self.assertEqual(self.args[self.args.index('--model')+1], 'nano3')
+
+    def test_stale_image_ticket_cannot_arm(self):
+        job = self.take()
+        self.args[self.args.index('--model')+1] = 'nano-pro'
+        ticket = self.ticket(job)
+        bridge.claim()
+        with self.assertRaisesRegex(ValueError, 'model'):
+            bridge.update(dict(ticket=ticket,action='arm',account=PROFILE,quote=0,confirm=0))
+        self.assertEqual(bridge.update(dict(ticket=ticket,action='stop',reason='model')),'STOPPED')
+
     def test_expiry_and_claim_exclusion(self):
         job = self.take()
         self.assertFalse(relay.eligible(dict(job,visitor='guest'),PROFILE))
@@ -102,11 +122,14 @@ class TestRelay(unittest.TestCase):
 
     def test_worker_stays_on_original_job(self):
         # A real PNG passes ffprobe and the normal publish and accounting path.
+        with server.db() as c:
+            c.execute('UPDATE jobs SET shots=?', (json.dumps([dict(prompt='test prompt',seconds=0,model='nano-pro')]),))
         buf = subprocess.check_output(['ffmpeg','-v','error','-f','lavfi','-i','color=navy:s=512x512',
                   '-frames:v','1','-threads','1','-c:v','png','-f','image2pipe','-'])
         def wake(ticket):
             packet, files = bridge.claim()
             self.assertEqual(packet['mode'],'submit')
+            self.assertEqual(packet['model'],'nano3')
             self.assertEqual(files,[self.ref])
             self.assertEqual(bridge.claim(),({},[]))
             req = dict(ticket=ticket,account=PROFILE,action='arm',quote=0,confirm=0)
@@ -122,7 +145,7 @@ class TestRelay(unittest.TestCase):
         with server.ro_db() as c:
             r = c.execute("SELECT id,state,message FROM jobs").fetchone()
             self.assertEqual(tuple(r[:2]),(self.jid,'done'),r['message'])
-            self.assertEqual([tuple(x) for x in c.execute("SELECT provider,job_id FROM usage_events")],[('flow',self.jid)])
+            self.assertEqual([tuple(x) for x in c.execute("SELECT provider,job_id,model FROM usage_events")],[('flow',self.jid,'nano3')])
             self.assertEqual(tuple(c.execute("SELECT state,payload FROM flow_handoffs").fetchone()),('returned','{}'))
 
     def test_ambiguous_is_recovery_only(self):
@@ -294,9 +317,10 @@ class TestRelay(unittest.TestCase):
                 create(data, 'guest')
             new = create(data)
             self.assertEqual((new['prompt'],new['aspect'],new['refs'],new['engine'],new['shots'][0]['model']),
-                             ('original','1:1',1,'flow','nano-pro'))
+                             ('original','1:1',1,'flow','nano3'))
             self.assertEqual(create(data)['id'],new['id'])
             old = c.execute("SELECT * FROM jobs WHERE id=?", (self.jid,)).fetchone()
+            self.assertEqual(json.loads(old['shots'])[0]['model'],'nano-pro')
             self.assertTrue(server.jobrow(old,c=c)['retry_in_progress'])
             with self.assertRaisesRegex(server.Problem,'排队'):
                 create(dict(data,request_id='retry-image-0000002'))

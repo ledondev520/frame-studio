@@ -13,8 +13,7 @@ const PANEL = 'flow-prompt-box-settings.settings-content-overlay';
 const GENERATE = 'button[aria-label="开始生成"]';
 const COMMAND = { i2i:'image', t2v:'video', r2v:'video', i2v:'animate' };
 const CHIP = { image:'图片', video:'视频', animate:'生成动画' };
-const MODEL = { nano3:'Nano Banana 3', 'nano2.1':'Nano Banana 2.1', nano2:'Nano Banana 2.1',
-    'nano-pro':'Nano Banana Pro', 'omni-1.2-flash':'Omni 1.2 Flash' };
+const MODEL = { nano3:'Nano Banana 3', 'omni-1.2-flash':'Omni 1.2 Flash' };
 
 function ensure(ok, code) {
     if (!ok) throw Object.assign(new Error(code), {flowReason:code});
@@ -516,7 +515,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         await wait(PANEL+' flow-credit-cost-label.settings-credit-cost a.credit-cost-link');
         const settings=await readSettings();
         const cost=checkSettings(settings,t);
-        if (lane && t.kind==='image' && t.model==='nano3') {
+        if (lane && t.kind==='image') {
             ensure(['1K','2K'].includes(settings.resolution),'model');
             if (first) imageResolution=settings.resolution;
             ensure(settings.resolution===imageResolution,'model');
@@ -831,6 +830,8 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             await (await useTaskSpace(space)).finish({keep:[]});
             return send({closed:true});
         }
+        ensure(t.method==='i2i' ? t.kind==='image' && t.model==='nano3' :
+            t.kind==='video' && t.model==='omni-1.2-flash', 'model');
         ensure(t.mode==='submit' && ['driver','editor','pacing','parallel'].includes(t.reason) &&
             typeof t.prompt==='string' && t.prompt.trim() && t.method in COMMAND && MODEL[t.model] &&
             /^\d+:\d+$/.test(t.aspect) && t.account===profile.account && profile.profileId,'profile');

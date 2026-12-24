@@ -82,7 +82,6 @@ VIDEO_ENGINES = ('auto', 'flow', 'api', 'h3')
 IMAGE_ENGINES = ('auto', 'flow', 'vertex', 'gemini', 'openai')
 FLOW_IMAGE_ASPECTS = ('1:1', '4:3', '3:4', '16:9', '9:16')
 FLOW_VIDEO_ASPECTS = ('16:9', '9:16')
-FLOW_IMAGE_MODELS = ('nano3', 'nano2', 'nano2.1', 'nano-pro', 'nano2-lite')
 
 class Problem(Exception):
     def __init__(self, code, msg):
@@ -889,8 +888,9 @@ class Handler(BaseHTTPRequestHandler):
             if kind == 'image' and (rl or d.get('direct') is True or engine in ('flow', 'vertex')):
                 eff_asp = aspect if aspect in (*image_director.SIZES, *FLOW_IMAGE_ASPECTS) else ('portrait' if re.search(r'9:16|3:4|竖屏|竖图|竖版|抖音|小红书|portrait', brief, re.I) else ('square' if re.search(r'1:1|方图|方形|square', brief, re.I) else 'landscape'))
                 msg_v = '等待 ' + ({'vertex': 'Vertex AI', 'gemini': 'Gemini API', 'openai': 'OpenAI', 'flow': 'Flow'}.get(engine, 'OpenAI' if fs['image_openai'] else 'Gemini API' if fs['image_gemini'] else 'Flow')) + ' 生成'
-                img_mod = s(d.get('model'), 40) if engine == 'flow' else ''
-                img_shot = {'prompt': brief, 'h3_prompt': brief, 'seconds': 0, **({'model': img_mod} if img_mod in FLOW_IMAGE_MODELS else {})}
+                img_shot = {'prompt': brief, 'h3_prompt': brief, 'seconds': 0}
+                if engine == 'flow':
+                    img_shot['model'] = strict_flow.IMAGE_MODEL
                 state_v, route_v, shots_v = 'queued', 'image', pack([img_shot])
             elif custom_shots:
                 if frame and custom_shots[0].get('refs'): fail(400, '单镜首帧图与参考图不能同时使用')
