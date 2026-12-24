@@ -150,7 +150,7 @@ function galleryState() {
     const filters=visible('button.filter-segment[aria-pressed="true"]');
     const top=visible('cdk-virtual-scroll-viewport,.cdk-virtual-scrollable.page-container')
         .every(el=>el.scrollTop<=1);
-    const all=filters.length===1 && filters[0].innerText.includes('所有媒体');
+    const all=filters.length===1 && (filters[0].getAttribute('aria-label') || filters[0].innerText).trim()==='所有媒体';
     const chat=location.pathname.includes('/chat/');
     return {cards, empty, busy:!!visible(busy).length || (!chat && (!all || !top)),
         chip:visible('.direct-command-chip-label')[0]?.textContent.trim() || ''};

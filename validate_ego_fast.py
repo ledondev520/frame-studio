@@ -364,6 +364,17 @@ async function round(phase,lane=1,confirmed) {
         code = JS.read_text()+r"""
 const assert = require('node:assert/strict');
 const t = {method:'i2i',model:'nano2.1',cap:0,aspect:'16:9',kind:'image',prompt:'story',inputs:[{}]};
+const selectedFilter = {innerText:'dashboard',getAttribute:()=> '所有媒体',getClientRects:()=>[{}]};
+const textbox = {innerText:'\n',getClientRects:()=>[{}]};
+global.location={pathname:'/project/fixture0'};
+global.document={querySelectorAll:s=>s===EDITOR?[textbox]:
+    s==='button.filter-segment[aria-pressed="true"]'?[selectedFilter]:[]};
+assert.deepEqual(checkIdle(galleryState()),[]);
+selectedFilter.getAttribute=()=> '图片';
+assert.throws(()=>checkIdle(galleryState()));
+selectedFilter.getAttribute=()=> '所有媒体';
+textbox.innerText='unsent draft';
+assert.throws(()=>checkIdle(galleryState()));
 const errorNode = {innerText:'出了点问题，请重试。',getClientRects:()=>[{}]};
 const controls = new Map();
 global.document = {querySelector:()=>({querySelector:sel=>controls.get(sel)})};
