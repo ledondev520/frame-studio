@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Mac-side private bridge. Run from the dedicated Ego Lite operator account only."""
 import argparse
+import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -14,6 +16,7 @@ import time
 
 BASE = Path.home()/'.local/share/feimu-ego/work'
 SCRIPT = BASE.parent/'feimu_flow.js'
+KEEPALIVE_SECONDS = 600
 COMMAND = ['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','-o','ServerAliveInterval=15',
            '-o','ServerAliveCountMax=3',os.environ.get('FEIMU_EGO_HOST','lax-vps'),
            'runuser -u h3-studio -- /usr/bin/python3 -B /opt/h3-studio/current/flow_bridge.py']
@@ -86,7 +89,7 @@ def cleanup():
 def browser(folder, phase, expires, *, warm_lane=None, confirmed_project=None):
     # Only a fixed program and private local paths cross the JS boundary. The
     # prompt, assets and operator profile are read as data inside the round.
-    budget = min({'prepare':180, 'submit':600, 'close':35, 'warm':40, 'park-empty':25}[phase],
+    budget = min({'prepare':180, 'submit':600, 'close':35, 'warm':40, 'park-empty':25, 'keepalive':15}[phase],
                  int(expires-time.time()))
     if budget < 1:
         raise ValueError('expired')
@@ -152,6 +155,57 @@ def warm_page(lane):
     if result.get('ready') is not True:
         raise ValueError('Page not ready: '+result.get('error','unknown'))
     return result
+
+
+def keepalive_lane(lane):
+    """A short, read-only round. Never claim a ticket or repair a missing tab."""
+    try:
+        worker = json.loads((BASE.parent/f'worker-{lane}.json').read_text())
+        if worker['lane'] != lane or worker['state'] != 'ready':
+            return {'state':'busy'}
+        result = browser(BASE, 'keepalive', time.time()+18, warm_lane=lane)
+        if result.get('error') in ('busy','page-held','page-missing','auth','restricted','no-match'):
+            return {'state':result['error']}
+        origin = result.get('timeOrigin')
+        space = result.get('spaceId')
+        if (result.get('ready') is True and type(origin) in (int,float) and math.isfinite(origin)
+                and origin > 0 and type(space) is int and space >= 0):
+            return {'state':'ok','spaceId':space,'timeOrigin':origin}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.SubprocessError):
+        pass
+    return {'state':'unavailable'}
+
+
+def keepalive():
+    """Independent of the SSH listeners. Keep a small, private local history."""
+    with (BASE.parent/'keepalive.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        # Do not cause Ego Lite to open if the user quit it.
+        try:
+            running = subprocess.run(['/usr/bin/pgrep','-u',str(os.getuid()),'-x','ego lite'],
+                                     timeout=4, capture_output=True).returncode == 0
+            if running:
+                subprocess.run(['ego-browser','skill'],check=True,timeout=5,capture_output=True)
+            skip = None if running else 'browser-closed'
+        except (OSError, subprocess.SubprocessError):
+            skip = 'unavailable'
+        event = {'at':time.time()}
+        for lane, key in enumerate('AB', 1):
+            event[key] = {'state':skip} if skip else keepalive_lane(lane)
+        dest = BASE.parent/'keepalive.json'
+        try:
+            history = json.loads(dest.read_text())
+        except (OSError, ValueError):
+            history = []
+        history = history[-5:] if isinstance(history,list) else []
+        temp = dest.with_suffix(f'.{os.getpid()}.tmp')
+        with temp.open('x') as stream:
+            os.fchmod(stream.fileno(),0o600)
+            json.dump([*history,event],stream,allow_nan=False)
+        os.replace(temp,dest)
 
 
 def park_confirmed(folder, task, req, response):
@@ -394,17 +448,20 @@ def serve(lane):
         backoff=min(60,backoff*2)
 
 
-def install_worker(lane):
-    """User-session launchd job. Only the assigned Helium operator starts its lane."""
-    label=f'local.feimu.ego.{lane}'
+def install_worker(lane=None):
+    """The periodic page check runs separately so it cannot delay a work offer."""
+    periodic = lane is None
+    label='local.feimu.ego.keepalive' if periodic else f'local.feimu.ego.{lane}'
     domain=f'gui/{os.getuid()}'
     dest=Path.home()/'Library'/'LaunchAgents'/(label+'.plist')
     executable=Path.home()/'.local/bin/feimu-ego'
     if not executable.samefile(__file__) or not SCRIPT.is_file() or not (BASE.parent/'profile.json').is_file():
         raise ValueError('Private bridge installation incomplete')
     path=f'{executable.parent}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
-    data=plistlib.dumps(dict(Label=label,RunAtLoad=True,KeepAlive=True,ThrottleInterval=15,
-        ProgramArguments=[str(executable),'serve',str(lane)],
+    schedule = dict(StartInterval=KEEPALIVE_SECONDS) if periodic else dict(KeepAlive=True,ThrottleInterval=15)
+    args = ['keepalive'] if periodic else ['serve',str(lane)]
+    data=plistlib.dumps(dict(Label=label,RunAtLoad=True,**schedule,
+        ProgramArguments=[str(executable),*args],
         EnvironmentVariables={'PATH':path,'HOME':str(Path.home())},
         ProcessType='Background',LimitLoadToSessionType='Aqua',Umask=0o077))
     dest.parent.mkdir(exist_ok=True,parents=True)
@@ -416,7 +473,7 @@ def install_worker(lane):
     check=subprocess.run(['launchctl','print',domain+'/'+label],capture_output=True)
     if check.returncode:
         subprocess.run(['launchctl','bootstrap',domain,str(dest)],check=True,capture_output=True)
-    print('INSTALLED',lane)
+    print('INSTALLED','keepalive' if periodic else lane)
 
 
 def main():
@@ -426,6 +483,8 @@ def main():
     actions.add_parser('pending')
     actions.add_parser('claim')
     actions.add_parser('fast')
+    actions.add_parser('install-keepalive')
+    actions.add_parser('keepalive')
     for name in ('install-worker','serve','warm-page'):
         sub=actions.add_parser(name)
         sub.add_argument('lane',type=int,choices=(1,2))
@@ -454,6 +513,10 @@ def main():
             sub.add_argument('reason')
     req = vars(parser.parse_args())
     BASE.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if req['action']=='install-keepalive':
+        return install_worker()
+    if req['action']=='keepalive':
+        return keepalive()
     if req['action']=='install-worker':
         return install_worker(req['lane'])
     if req['action']=='serve':

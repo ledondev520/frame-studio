@@ -305,7 +305,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     const fs = await import('node:fs/promises');
     const read = async name => JSON.parse(await fs.readFile(folder+'/'+name, 'utf8'));
     const send = result => console.log(marker+JSON.stringify(result));
-    const warm = phase === 'warm';
+    const warm = phase === 'warm' || phase === 'keepalive';
     const profile = await read(warm ? '../profile.json' : '../../profile.json');
     const t = warm ? {account:profile.account,expires:Date.now()/1000+40} : await read('task.json');
     // A stale ticket with no resident baseline cannot use the new submission path.
@@ -779,6 +779,27 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     try {
         if (lane) bound=binding(profile,lane);
         else ensure(!profile.projects || phase==='close','page-held');
+        if (phase==='keepalive') {
+            // Only visit a verified existing page. Never open a space, move
+            // focus, refresh the document, call Flow or enter the job path.
+            stage='keepalive';
+            const idle=async()=>{
+                const worker=await read('../worker-'+lane+'.json');
+                ensure(worker.lane===lane && worker.state==='ready','busy');
+            };
+            ensure(profile.profileId && profile.account,'profile');
+            await idle();
+            page=await laneTab(space,profile,lane);
+            await guard();
+            const state=await gallery();
+            ensure(state.empty && !state.busy,'page-held');
+            await idle();
+            // A snapshot creates activity in Ego Lite's task space. Discard
+            // it locally; only document lifetime and space identity are kept.
+            await page.snapshot();
+            return send({ready:true,spaceId:Number(page.spaceId),
+                timeOrigin:await page.evaluate(()=>performance.timeOrigin)});
+        }
         if (warm) {
             ensure(profile.profileId && profile.account, 'profile');
             const state=await residentPage();
@@ -819,7 +840,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         return send(await submit());
     } catch (error) {
         let reason = error.flowReason || stage;
-        if (page && !error.flowReason) {
+        if (page && !error.flowReason && phase!=='keepalive') {
             try {
                 if (new URL(await page.url()).origin!==FLOW) reason = 'auth';
                 else if (await page.evaluate(() => /异常活动|unusual activity|操作频繁|try again later/i.test(document.body.innerText))) reason = 'restricted';

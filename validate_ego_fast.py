@@ -1,6 +1,7 @@
 """Offline fast-path tests. No browser, SSH, live credits or user files."""
 import json
 from pathlib import Path
+import plistlib
 import subprocess
 import tempfile
 import time
@@ -156,6 +157,72 @@ class FastHandoff(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ego.verify_bound_action(folder,self.task,dict(req,action='arm'))
 
+    def test_keepalive_isolated_bounded_and_private(self):
+        work=self.folder/'work'
+        work.mkdir()
+        for n in (1,2):
+            (self.folder/f'worker-{n}.json').write_text(json.dumps(dict(lane=n,state='ready')))
+        def read_page(folder,phase,expiry,*,warm_lane):
+            self.assertEqual((folder,phase),(work,'keepalive'))
+            if warm_lane==1:
+                raise subprocess.TimeoutExpired('browser',15)
+            return dict(ready=True,spaceId=22,timeOrigin=88.5,account='private',title='private')
+        with patch.object(ego,'BASE',work), patch.object(ego,'request') as ssh, \
+                patch.object(ego,'browser',side_effect=read_page) as browser, \
+                patch.object(ego.subprocess,'run',return_value=subprocess.CompletedProcess([],0)) as run:
+            status=self.folder/'keepalive.json'
+            for _ in range(8):
+                ego.keepalive()
+            history=json.loads(status.read_text())
+            self.assertEqual(len(history),6)
+            self.assertEqual(history[-1]['A'],dict(state='unavailable'))
+            self.assertEqual(history[-1]['B'],dict(state='ok',spaceId=22,timeOrigin=88.5))
+            self.assertNotIn('private',status.read_text())
+            self.assertEqual(status.stat().st_mode & 0o777,0o600)
+            self.assertEqual(browser.call_count,16)
+            browser.reset_mock()
+            (self.folder/'worker-1.json').write_text('{"lane":1,"state":"working"}')
+            (self.folder/'worker-2.json').unlink()
+            ego.keepalive()
+            self.assertEqual(json.loads(status.read_text())[-1]['A']['state'],'busy')
+            run.return_value=subprocess.CompletedProcess([],1)
+            ego.keepalive()
+            self.assertEqual(json.loads(status.read_text())[-1]['B']['state'],'browser-closed')
+            self.assertEqual(run.call_args.args[0][0],'/usr/bin/pgrep')
+            browser.assert_not_called()
+            ssh.assert_not_called()
+            self.assertFalse(list(work.iterdir()))
+
+    def test_keepalive_launcher_is_periodic_and_separate(self):
+        exe=self.folder/'.local/bin/feimu-ego'
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        (self.folder/'profile.json').write_text('{}')
+        with patch.object(ego,'BASE',self.folder/'work'),patch.object(Path,'home',return_value=self.folder), \
+                patch.object(ego,'__file__',str(exe)),patch.object(ego.subprocess,'run') as launch, \
+                patch('builtins.print'):
+            launch.return_value=subprocess.CompletedProcess([],1)
+            ego.install_worker()
+            self.assertEqual(launch.call_args.args[0][:2],['launchctl','bootstrap'])
+            launch.return_value=subprocess.CompletedProcess([],0)
+            ego.install_worker()
+            self.assertEqual(launch.call_args.args[0][:2],['launchctl','print'])
+            dest=self.folder/'Library/LaunchAgents/local.feimu.ego.keepalive.plist'
+            spec=plistlib.loads(dest.read_bytes())
+            self.assertEqual(spec['StartInterval'],600)
+            self.assertTrue(spec['RunAtLoad'])
+            self.assertNotIn('KeepAlive',spec)
+            self.assertEqual(spec['ProgramArguments'],[str(exe),'keepalive'])
+            ego.install_worker(1)
+            worker=plistlib.loads(dest.with_name('local.feimu.ego.1.plist').read_bytes())
+            self.assertTrue(worker['KeepAlive'])
+            self.assertNotIn('StartInterval',worker)
+            self.assertEqual(worker['ProgramArguments'],[str(exe),'serve','1'])
+            dest.write_bytes(b'existing')
+            with self.assertRaises(ValueError):
+                ego.install_worker()
+            self.assertEqual(dest.read_bytes(),b'existing')
+
     def test_resident_page_lifecycle(self):
         code = JS.read_text()+r"""
 const assert = require('node:assert/strict');
@@ -172,7 +239,7 @@ const cards=[image('image111'),video('video111')];
 const spaces=['feimu-flow-A','feimu-flow-B'];
 const listTaskSpaces=async()=>missing?[]:spaces.map(name=>({name,ownership:owner,profileId}));
 const page={
-    href:previous,url:async()=>page.href,
+    href:previous,url:async()=>page.href,spaceId:33,
     snapshot:async()=>{},waitForSelector:async()=>{},
     waitForFunction:async(fn,url)=>{global.location=new URL(page.href);assert(fn(url))},
     evaluate:async(fn,arg)=>arg===ACCOUNT?{accounts:['('+user+'@gmail.com)'],notices:'',blocked:false}:
@@ -197,13 +264,35 @@ const createTaskSpace=async()=>{events.push('create');throw Error('unexpected cr
 async function round(phase,lane=1,confirmed) {
     const log=console.log;let output;
     console.log=line=>{output=JSON.parse(line)};
-    try {await runFlow(phase==='warm'?work:folder,phase,'',lane,confirmed)} finally {console.log=log}
+    try {await runFlow(['warm','keepalive'].includes(phase)?work:folder,phase,'',lane,confirmed)} finally {console.log=log}
     return output;
 }
 (async()=>{
     fs.mkdirSync(folder);
     const save=(file,data)=>fs.writeFileSync(folder+'/'+file,JSON.stringify(data)+'\n');
     save('../../profile.json',profile);
+    save('../../worker-1.json',{lane:1,state:'working'});
+    assert.equal((await round('keepalive')).error,'busy');
+    save('../../worker-1.json',{lane:1,state:'ready'});
+    let snapshots=0;
+    page.snapshot=async()=>{snapshots++};
+    assert.deepEqual(await round('keepalive'),{ready:true,spaceId:33,timeOrigin:101});
+    owner='agentDelegatedToUser';
+    assert.equal((await round('keepalive')).error,'page-held');
+    owner='agent';user='wrong';
+    assert.equal((await round('keepalive')).error,'auth');
+    user='example';missing=true;
+    assert.equal((await round('keepalive')).error,'page-missing');
+    missing=false;empty=false;
+    assert.equal((await round('keepalive')).error,'page-held');
+    empty=true;busy=true;
+    assert.equal((await round('keepalive')).error,'page-held');
+    busy=false;page.href=FLOW+'/project/project-B';
+    assert.equal((await round('keepalive')).error,'page-held');
+    page.href=previous;
+    assert.equal(snapshots,1);
+    assert.deepEqual(events,[]);
+    assert.deepEqual(fs.readdirSync(folder),[]);
     const t={reason:'parallel',mode:'submit',account:'example',lane:1,ticket:'a'.repeat(32),
         method:'i2i',model:'nano3',aspect:'1:1',inputs:[{}],prompt:'demo',expires:Date.now()/1000+600};
     save('task.json',t);
