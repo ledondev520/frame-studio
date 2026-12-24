@@ -276,6 +276,16 @@ async function round(phase,lane=1,confirmed) {
     assert.throws(()=>ids([image('thumb:videokey')]));
     assert.equal(renderSignal({known:['thumb:videokey'],video:true,thumb:VIDEO_THUMB}),false);
     assert.equal(renderSignal({known:[],video:true,thumb:VIDEO_THUMB}),'ready');
+    let panelOpen=1,menu=0,toggles=0;
+    const toggle=async s=>{assert.equal(s,TRIGGER);panelOpen=0;toggles++};
+    const settingsPage={snapshot:async()=>{},evaluate:async()=>({count:panelOpen,menus:menu}),
+        waitForSelector:async(s,opts)=>{assert.equal(s,PANEL);assert.equal(opts.state,'hidden');assert.equal(panelOpen,0)}};
+    await closeSettings(settingsPage,toggle);
+    await closeSettings(settingsPage,toggle);
+    assert.equal(toggles,1);
+    menu=1;panelOpen=1;
+    await assert.rejects(closeSettings(settingsPage,toggle));
+    assert.equal(toggles,1);
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
         with tempfile.TemporaryDirectory() as td:
@@ -372,6 +382,8 @@ async function round(phase,lane=1,confirmed) {
         code = JS.read_text()+r"""
 const assert = require('node:assert/strict');
 const t = {method:'i2i',model:'nano2.1',cap:0,aspect:'16:9',kind:'image',prompt:'story',inputs:[{}]};
+assert.equal(imageRatioOption('16:9'),'loc=css:button[role="menuitemradio"]:has-text("16:9")');
+assert.throws(()=>imageRatioOption('4:3"'));
 const selectedFilter = {innerText:'dashboard',getAttribute:()=> '所有媒体',getClientRects:()=>[{}]};
 const textbox = {innerText:'\n',getClientRects:()=>[{}]};
 global.location={pathname:'/project/fixture0'};

@@ -67,6 +67,26 @@ function imageSettingsReady(panel) {
         /^宽高比：\s*\d+:\d+\s*$/.test(aspect || '') && !!count?.textContent.trim();
 }
 
+function imageRatioOption(aspect) {
+    ensure(/^\d+:\d+$/.test(aspect),'aspect');
+    // Match the ratio independently of the localised description below it.
+    return 'loc=css:button[role="menuitemradio"]:has-text("'+aspect+'")';
+}
+
+async function closeSettings(page,click) {
+    // Escape can be consumed by the previous aspect menu. The trigger is a
+    // toggle: never click it when the panel has already closed.
+    await page.snapshot();
+    const open=await page.evaluate(panel=>{
+        const visible=s=>[...document.querySelectorAll(s)].filter(el=>el.getClientRects().length);
+        return {count:visible(panel).length, menus:visible('button[role=menuitemradio],.flow-model-picker-panel').length};
+    },PANEL);
+    ensure(!open.menus && open.count<=1,'settings-close');
+    if (open.count) await click(TRIGGER);
+    await page.waitForSelector(PANEL,{state:'hidden',timeout:5000});
+    await page.snapshot();
+}
+
 // The same uploaded image is rendered at different sizes in the editor and
 // library. Normalise only Flow's size suffix, not arbitrary URL components.
 function assetKey(src) {
@@ -460,10 +480,14 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         if (model.count !== 'x1') await click('loc=role:radio[name="x1"]');
         if (t.kind === 'image') {
             if (model.aspect !== t.aspect) {
+                stage='aspect';
                 await click('button[aria-label^="宽高比："]');
                 await wait('button[role=menuitemradio]');
-                await click('loc=role:menuitemradio[name*="'+t.aspect+' "]');
+                await click(imageRatioOption(t.aspect));
+                await hidden('button[role=menuitemradio]');
                 await wait('button[aria-label="宽高比：'+t.aspect+'"]');
+                ensure((await readSettings()).aspect===t.aspect,'aspect');
+                stage='settings';
             }
         } else {
             if (model.aspect !== t.aspect) await click('loc=role:radio[name*="'+t.aspect+'"]');
@@ -497,9 +521,8 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             if (first) imageResolution=settings.resolution;
             ensure(settings.resolution===imageResolution,'model');
         }
-        await page.keyboard.press('Escape');
-        await hidden(PANEL);
-        await page.snapshot();
+        stage='settings-close';
+        await closeSettings(page,click);
         return cost;
     }
 
