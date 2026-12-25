@@ -119,7 +119,7 @@ echo "[h3-deploy] Running pre-deploy validation checks..."
   python3 validate_filesize.py >/dev/null
   if command -v node >/dev/null 2>&1; then
     python3 validate_ego_fast.py >/dev/null
-    for js_file in app.js admin.js voice.js theme.js sw.js js/*.js deploy/feimu_flow.js; do
+    for js_file in app.js admin.js voice.js theme.js sw.js js/*.js deploy/feimu_*.js; do
       [ -f "$js_file" ] && node --check "$js_file" >/dev/null
     done
   fi

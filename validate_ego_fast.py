@@ -12,6 +12,12 @@ from deploy import feimu_ego as ego
 
 JS = Path(__file__).parent/'deploy/feimu_flow.js'
 INPUTS = JS.with_name('feimu_inputs.js')
+GALLERY = JS.with_name('feimu_gallery.js')
+
+
+def browser_code():
+    library = json.dumps(str(GALLERY.resolve()))
+    return 'const {galleryState,renderSignal,pageCheck}=require('+library+');\n'+JS.read_text()
 
 
 class FastHandoff(unittest.TestCase):
@@ -238,7 +244,7 @@ class FastHandoff(unittest.TestCase):
             self.assertEqual(dest.read_bytes(),b'existing')
 
     def test_virtual_gallery_and_temporary_loading(self):
-        code = JS.read_text()+r"""
+        code = browser_code()+r"""
 const assert=require('node:assert/strict');
 const tile=(id,extra={})=>({id,src:FLOW+'/asb/'+id+'=s256-rw',loaded:true,video:false,generated:false,...extra});
 const old=Array.from({length:29},(_,i)=>tile('oldimage'+i));
@@ -287,6 +293,85 @@ assert.throws(()=>checkIdle(galleryState()));
     await assert.rejects(settleGallery(async()=>view(25),()=>ensure(false,'no-match'),3,1),
         e=>e.flowReason==='no-match');
 })().catch(e=>{console.error(e);process.exitCode=1});
+"""
+        subprocess.run(['node','--input-type=commonjs','-',str(INPUTS.resolve())],input=code,text=True,check=True)
+
+    def test_resident_gallery_with_old_video_player(self):
+        # B kept a playable video after replacing the thumbnail. Reproduce the
+        # exact mix of 15 images, one regular video and one persistent player.
+        code = browser_code()+r"""
+const assert=require('node:assert/strict');
+const io=require(process.argv[2]);
+global.location=new URL(FLOW+'/project/fixture01');
+const shown={getClientRects:()=>[{}],getAttribute:()=>null,closest:()=>null};
+const token='media_'+'a'.repeat(168);
+const url=FLOW+'/asb/'+token+'=mm,22,18,26';
+const player={...shown,currentSrc:url,src:url,readyState:4,videoWidth:1280,videoHeight:720,
+    paused:true,matches:s=>s.includes('video.fluid-media'),getAttribute:k=>k==='src'?url:null};
+const photo=(id,video=false)=>({...shown,src:FLOW+'/asb/'+id+'=s512-rw',
+    getAttribute:k=>!video && k==='data-media-id'?id:null,complete:true,naturalWidth:512});
+let players=[player],controls=true,blocked=false;
+const node=(img,video=false)=>({...shown,matches:s=>video && s==='flow-video-tile',
+    querySelectorAll:s=>s==='video'&&!img?players:[],
+    querySelector:s=>s==='img.thumbnail'||s==='img[data-media-id]'?img:
+        controls && ['button[aria-label="下载"]','button[aria-label="重复使用提示"]'].includes(s)?shown:null});
+const old=Array.from({length:15},(_,i)=>node(photo('image000'+i)));
+old.splice(3,0,node(null,true));
+old.splice(8,0,node(photo('thumbnailB',true),true));
+global.document={querySelectorAll:s=>{
+    if(s===EDITOR)return [{...shown,innerText:''}];
+    if(s==='button.filter-segment[aria-pressed="true"]')return [{...shown,innerText:'所有媒体'}];
+    if(s==='flow-image-tile,flow-video-tile')return old;
+    if(blocked && s.includes('flow-pending-tile'))return [shown];
+    return [];
+}};
+const view=galleryState();
+assert.equal(view.busy,false);
+const history=checkIdle(view);
+assert.equal(history.length,17);
+assert.equal(history[3],'thumb:'+token);
+assert.equal(view.cards[3].loaded,true);
+assert.equal(view.cards[3].playerOnly,true);
+const report=pageCheck(view,[],[]);
+assert.equal(report.pendingTiles,0);
+assert.equal(report.players,1);
+assert.equal(report.missingIds,0);
+assert.equal(report.unloaded,0);
+assert(!JSON.stringify(report).includes(token));
+const name='input-123456.png';
+const upload={upload:name,src:FLOW+'/asb/upload01=s64',id:'upload01',loaded:true,video:false};
+const input={...view,empty:false,assets:[upload.src],cards:[upload,...view.cards]};
+for(const frame of [false,true]){
+    const checked=io.checkedView({...input,frames:frame?[upload.src]:[]},history,[name],[],frame);
+    for(const video of [false,true]){
+        const fresh={id:'result001',loaded:true,generated:true,video};
+        assert.deepEqual(additions([fresh,...input.cards],checked.known,1,video),[fresh]);
+    }
+}
+// An unknown player alone is never proof of a new result.
+assert.throws(()=>additions(view.cards,history.filter(id=>id!==history[3]),1,true));
+assert.throws(()=>ids([view.cards[3],view.cards[3]]));
+blocked=true;
+assert.equal(pageCheck(galleryState(),[],[]).pendingTiles,1);
+assert.throws(()=>checkIdle(galleryState()),e=>e.flowReason==='page-held');
+blocked=false;
+function reject(){
+    const state=galleryState();
+    assert.equal(pageCheck(state,[],[]).pendingTiles,0);
+    assert.equal(pageCheck(state,[],[]).missingIds,1);
+    assert.throws(()=>checkIdle(state),e=>e.detail==='gallery-ids');
+}
+for(const bad of [[],[player,player],[{...player,readyState:1}],[{...player,videoWidth:0}],
+    [{...player,error:{}}],[{...player,currentSrc:url+'0'}],[{...player,matches:()=>false}]]) {
+    players=bad; reject();
+}
+for (const src of [url.replace(FLOW,'https://other.invalid'),url+'?extra',url+'#x',url+'/',url.split('=')[0],
+        url.replace('=mm,','=s'),url.replace(token,'bad/token'),url.replace(token,'tiny')]) {
+    players=[{...player,currentSrc:src,src,getAttribute:()=>src}];reject();
+}
+players=[player];controls=false;reject();controls=true;
+old[3]=node(photo(token,true),true);
+assert.deepEqual(checkIdle(galleryState()),history);
 """
         subprocess.run(['node','--input-type=commonjs','-',str(INPUTS.resolve())],input=code,text=True,check=True)
 
@@ -353,7 +438,7 @@ const clear=async extra=>io.clearDraft({...ctx,...extra}).catch(()=>false);
                            input=code,text=True,check=True)
 
     def test_ordinary_flow_editor(self):
-        code = JS.read_text()+r"""
+        code = browser_code()+r"""
 const assert=require('node:assert/strict');
 const image={method:'i2i',model:'nano3',kind:'image',aspect:'3:4',prompt:'demo',inputs:[{}]};
 const video={...image,method:'i2v',model:'omni-1.2-flash',kind:'video',seconds:5,aspect:'16:9',resolution:'720p'};
@@ -404,7 +489,7 @@ const click=async s=>{
         subprocess.run(['node','--input-type=commonjs','-'],input=code,text=True,check=True)
 
     def test_resident_page_lifecycle(self):
-        code = JS.read_text()+r"""
+        code = browser_code()+r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const work=process.argv[2], folder=work+'/ticket';
@@ -426,7 +511,7 @@ const page={
     evaluate:async(fn,arg)=>{
         if(arg===ACCOUNT)return {accounts:['('+user+'@gmail.com)'],notices:'',blocked:false};
         if(fn===plainEditor) return plain;
-        if(fn===galleryState) {
+        if(fn.name==='galleryState') {
             const pending=loading>0;
             if (pending) loading--;
             return {cards,empty,busy:busy || !!adjust || pending,loading:pending,adjust,chip:''};
@@ -503,7 +588,7 @@ async function round(phase,lane=1,confirmed) {
     save('task.json',t);
     for (const i of [1,2]) {
         page.href=FLOW+'/project/'+projects[i].project;
-        assert.deepEqual(await round('warm',i),{ready:true,created:false,media:2,timeOrigin:101});
+        assert.deepEqual(await round('warm',i),{ready:true,created:false,media:2,players:0,timeOrigin:101});
     }
     assert.equal((await round('warm')).error,'page-held');
     page.href=previous;
@@ -595,6 +680,7 @@ async function round(phase,lane=1,confirmed) {
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)/'work'
             (Path(td)/INPUTS.name).write_bytes(INPUTS.read_bytes())
+            (Path(td)/GALLERY.name).write_bytes(GALLERY.read_bytes())
             work.mkdir()
             subprocess.run(['node','--input-type=commonjs','-',str(work)],input=code,text=True,check=True)
 
@@ -684,7 +770,7 @@ async function round(phase,lane=1,confirmed) {
             self.assertEqual(ego.supported(self.task),ok)
 
     def test_page_checks(self):
-        code = JS.read_text()+r"""
+        code = browser_code()+r"""
 const assert = require('node:assert/strict');
 const t = {method:'i2i',model:'nano3',cap:0,aspect:'16:9',kind:'image',prompt:'story',inputs:[{}]};
 assert.equal(imageRatioOption('16:9'),'loc=css:button[role="menuitemradio"]:has-text("16:9")');

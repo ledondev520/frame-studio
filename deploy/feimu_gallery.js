@@ -1,0 +1,115 @@
+// Run in the page. Use stable IDs, never the gallery order or a rotating URL.
+// Keep uploads separate from previous generations, even for a repeated prompt.
+function galleryState() {
+    const visible = s => [...document.querySelectorAll(s)].filter(el=>el.getClientRects().length);
+    // A completed clip can stay mounted as a player with no thumbnail even
+    // after hover ends. Only trust the source the player has actually decoded.
+    function playbackKey(el) {
+        const players=el.querySelectorAll('video');
+        const v=players[0];
+        if (players.length!==1 || !v.matches('video.fluid-media[aria-label="生成的视频"]:not([hidden])') ||
+            !v.getClientRects().length || v.error || v.readyState<2 || !v.videoWidth || !v.videoHeight ||
+            !el.querySelector('button[aria-label="下载"]') || !el.querySelector('button[aria-label="重复使用提示"]')) return null;
+        const prefix=location.origin+'/asb/';
+        if (!v.src?.startsWith(prefix) || v.currentSrc!==v.src || v.getAttribute('src')!==v.src) return null;
+        const match=v.src.slice(prefix.length).match(/^([a-zA-Z0-9_-]{8,2048})=mm,\d+,\d+,\d+$/);
+        // Use the same exclusion key as an /asb/ thumbnail with that token.
+        return match ? 'thumb:'+match[1] : null;
+    }
+    const editors=visible('div.ProseMirror[role="textbox"]');
+    const busy = 'flow-pending-tile,'+
+        '[role=dialog],[role=alertdialog],input[type=password],button[aria-label*="停止生成"],'+
+        'button[aria-label*="停止回答"],flow-stop-icon-button,'+
+        'button[aria-label="停止"],flow-question-card,flow-tile-error';
+    const cards = [...document.querySelectorAll('flow-image-tile,flow-video-tile')].map(el=>{
+        const video = el.matches('flow-video-tile');
+        const img = el.querySelector(video?'img.thumbnail':'img[data-media-id]');
+        let id = img?.getAttribute('data-media-id') || el.getAttribute('data-media-id') ||
+            el.closest('[data-tile-id]')?.getAttribute('data-tile-id');
+        if (!id && video && img?.src.startsWith(location.origin+'/asb/')) {
+            id='thumb:'+new URL(img.src).pathname.slice(5).replace(/=s\d+(?:-rw)?$/, '');
+        }
+        const playerOnly=video && !img;
+        const playback=playerOnly ? playbackKey(el) : null;
+        if (!id && playback) id=playback;
+        const generated=video || !!el.querySelector('button[aria-label="重复使用提示"]');
+        const upload = generated ? '' : el.querySelector('button.footer-left[aria-label^="input-"]')?.getAttribute('aria-label') ||
+            el.querySelector('.footer-title')?.textContent.trim() || '';
+        const loaded=playerOnly ? !!playback : !!(img?.complete && img.naturalWidth);
+        return {id,video,generated,upload,src:img?.src || '',loaded,playerOnly};
+    });
+    const empty = editors.length===1 && !editors[0].innerText.trim() &&
+        !visible('.frame-trigger img,img[alt="素材图片"],button[aria-label="素材"] img,.ProseMirror [contenteditable=false]').length;
+    const filters=visible('button.filter-segment[aria-pressed="true"]');
+    const top=visible('cdk-virtual-scroll-viewport,.cdk-virtual-scrollable.page-container')
+        .every(el=>el.scrollTop<=1);
+    const all=filters.length===1 && (filters[0].getAttribute('aria-label') || filters[0].innerText).trim()==='所有媒体';
+    const chat=location.pathname.includes('/chat/');
+    const pendingTiles=visible('flow-pending-tile').length;
+    const blocked=!!visible(busy).length;
+    const loading=!blocked && ((!chat && !filters.length) ||
+        !!visible('[role=progressbar],mat-spinner,mat-progress-bar,[aria-busy=true],[aria-label="正在加载预览"]').length);
+    const adjust=chat || !empty || blocked || loading ? '' :
+        !all ? (filters.length===1 && visible('button.filter-segment[aria-label="所有媒体"]').length===1?'filter':'') :
+        !top ? 'scroll' : '';
+    const srcs=s=>visible(s).map(i=>i.complete && i.naturalWidth?i.src:null);
+    const text=editors.length===1 ? editors[0].innerText.replace(/\r\n/g,'\n') : null;
+    const clear=visible('flow-prompt-box button[aria-label="清除提示"]');
+    const clearable=editors.length===1 && clear.length===1 && !clear[0].disabled &&
+        !!editors[0].closest('flow-prompt-box')?.contains(clear[0]) &&
+        !visible('.ProseMirror [contenteditable=false]').length;
+    return {cards, empty, text:text?.trim() ? text : '', origin:performance.timeOrigin, clearable,
+        pendingTiles,blocked,all,top,assets:srcs('img[alt="素材图片"],button[aria-label="素材"] img'),
+        frames:srcs('.frame-trigger img'), busy:blocked || loading || (!chat && (!all || !top)), adjust, loading,
+        reason:blocked?'active':loading?'loading':(!chat && !all)?'filter':(!chat && !top)?'scroll':!empty?'editor':'',
+        chip:visible('.direct-command-chip-label')[0]?.textContent.trim() || ''};
+}
+
+// These are observations, not evidence of a generation or authorization.
+function pageCheck(view,history,names) {
+    const {cards}=view;
+    const present=cards.map(c=>c.id).filter(Boolean);
+    return {reason:view.reason || '', cards:cards.length, pendingTiles:view.pendingTiles,
+        missingIds:cards.length-present.length, duplicateIds:present.length-new Set(present).size,
+        unloaded:cards.filter(c=>!c.loaded).length, players:cards.filter(c=>c.playerOnly).length,
+        attachments:view.assets?.length,
+        frames:view.frames?.length, top:view.top, all:view.all, history:history.length,
+        uploads:cards.filter(c=>names.includes(c.upload)).length};
+}
+
+// Runs in the page. A visible Flow error can request a review, never confirm
+// a failed generation, authorize a retry or act on text from the prompt.
+function renderSignal({tile,num,video,thumb,player,known}) {
+    const alerts = [...document.querySelectorAll('[role=alert], [role=alertdialog], [role=dialog], [role=status], mat-snack-bar-container')];
+    if (alerts.some(el => el.getClientRects().length &&
+        /异常活动|无法生成|验证身份|操作频繁|点数不足|生成失败|出了点问题[，,]\s*请重试|unusual activity|try again later/i.test(el.innerText))) return 'notice';
+    if (known) {
+        const nodes = document.querySelectorAll(video ? thumb : 'flow-image-tile img[data-media-id]');
+        for (const img of nodes) {
+            let id = img.getAttribute('data-media-id') || img.closest('flow-video-tile')?.getAttribute('data-media-id') ||
+                img.closest('[data-tile-id]')?.getAttribute('data-tile-id');
+            if (!id && video && img.src?.startsWith(location.origin+'/asb/')) {
+                id='thumb:'+new URL(img.src).pathname.slice(5).replace(/=s\d+(?:-rw)?$/, '');
+            }
+            if (id && !known.includes(id) && img.complete && img.naturalWidth) return 'ready';
+        }
+    } else if (video) {
+        if ([...document.querySelectorAll(thumb)].some(i => i.complete && i.naturalWidth) ||
+            [...document.querySelectorAll(player)].some(v => v.readyState>=2 && v.videoWidth>0)) return 'ready';
+    } else {
+        const tiles = [...document.querySelectorAll(tile)];
+        if (tiles.length>num && tiles.every(i => i.complete && i.naturalWidth)) return 'ready';
+    }
+    // The media tab shows a summary, not the error card in the chat view.
+    // Inspect the icon and its reply in the same row without opening chat.
+    const failed = el => !!el && /^出了点问题[，,]\s*请重试[。.]?$/.test(el.innerText.trim());
+    for (const row of document.querySelectorAll('flow-agent-response-header .header-row')) {
+        const icon = row.querySelector('mat-icon.error-icon');
+        if (icon?.getClientRects().length && icon.textContent.trim() === 'report' &&
+            failed(row.querySelector('.reply[aria-live="polite"] flow-markdown-content'))) return 'render-error';
+    }
+    const errors = document.querySelectorAll('.error-header flow-markdown-content.error-text');
+    return [...errors].some(el => el.getClientRects().length && failed(el)) ? 'render-error' : false;
+}
+
+module.exports={galleryState,renderSignal,pageCheck};

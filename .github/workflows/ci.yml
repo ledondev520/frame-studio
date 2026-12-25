@@ -80,7 +80,7 @@ jobs:
           python3 validate_flow_handoff.py
           python3 validate_flow_dispatch.py
           python3 validate_returns.py
-          node --check deploy/feimu_flow.js
+          for file in deploy/feimu_*.js; do node --check "$file"; done
           python3 validate_ego_fast.py
           python3 validate_planning.py
           python3 validate_model_cache.py

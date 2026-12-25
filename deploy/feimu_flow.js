@@ -226,54 +226,6 @@ async function laneTab(name, profile, lane, detail=false) {
     return page;
 }
 
-// Run in the page. Use stable IDs, never the gallery order or a rotating URL.
-// Keep uploads separate from previous generations, even for a repeated prompt.
-function galleryState() {
-    const visible = s => [...document.querySelectorAll(s)].filter(el=>el.getClientRects().length);
-    const editors=visible('div.ProseMirror[role="textbox"]');
-    const busy = 'flow-pending-tile,'+
-        '[role=dialog],[role=alertdialog],input[type=password],button[aria-label*="停止生成"],'+
-        'button[aria-label*="停止回答"],flow-stop-icon-button,'+
-        'button[aria-label="停止"],flow-question-card,flow-tile-error';
-    const cards = [...document.querySelectorAll('flow-image-tile,flow-video-tile')].map(el=>{
-        const video = el.matches('flow-video-tile');
-        const img = el.querySelector(video?'img.thumbnail':'img[data-media-id]');
-        let id = img?.getAttribute('data-media-id') || el.getAttribute('data-media-id') ||
-            el.closest('[data-tile-id]')?.getAttribute('data-tile-id');
-        if (!id && video && img?.src.startsWith(location.origin+'/asb/')) {
-            id='thumb:'+new URL(img.src).pathname.slice(5).replace(/=s\d+(?:-rw)?$/, '');
-        }
-        const generated=video || !!el.querySelector('button[aria-label="重复使用提示"]');
-        const upload = generated ? '' : el.querySelector('button.footer-left[aria-label^="input-"]')?.getAttribute('aria-label') ||
-            el.querySelector('.footer-title')?.textContent.trim() || '';
-        return {id,video,generated,upload,src:img?.src || '',loaded:!!(img?.complete && img.naturalWidth)};
-    });
-    const empty = editors.length===1 && !editors[0].innerText.trim() &&
-        !visible('.frame-trigger img,img[alt="素材图片"],button[aria-label="素材"] img,.ProseMirror [contenteditable=false]').length;
-    const filters=visible('button.filter-segment[aria-pressed="true"]');
-    const top=visible('cdk-virtual-scroll-viewport,.cdk-virtual-scrollable.page-container')
-        .every(el=>el.scrollTop<=1);
-    const all=filters.length===1 && (filters[0].getAttribute('aria-label') || filters[0].innerText).trim()==='所有媒体';
-    const chat=location.pathname.includes('/chat/');
-    const blocked=!!visible(busy).length;
-    const loading=!blocked && ((!chat && !filters.length) ||
-        !!visible('[role=progressbar],mat-spinner,mat-progress-bar,[aria-busy=true],[aria-label="正在加载预览"]').length);
-    const adjust=chat || !empty || blocked || loading ? '' :
-        !all ? (filters.length===1 && visible('button.filter-segment[aria-label="所有媒体"]').length===1?'filter':'') :
-        !top ? 'scroll' : '';
-    const srcs=s=>visible(s).map(i=>i.complete && i.naturalWidth?i.src:null);
-    const text=editors.length===1 ? editors[0].innerText.replace(/\r\n/g,'\n') : null;
-    const clear=visible('flow-prompt-box button[aria-label="清除提示"]');
-    const clearable=editors.length===1 && clear.length===1 && !clear[0].disabled &&
-        !!editors[0].closest('flow-prompt-box')?.contains(clear[0]) &&
-        !visible('.ProseMirror [contenteditable=false]').length;
-    return {cards, empty, text:text?.trim() ? text : '', origin:performance.timeOrigin, clearable,
-        blocked,all,top,assets:srcs('img[alt="素材图片"],button[aria-label="素材"] img'),
-        frames:srcs('.frame-trigger img'), busy:blocked || loading || (!chat && (!all || !top)), adjust, loading,
-        reason:blocked?'active':loading?'loading':(!chat && !all)?'filter':(!chat && !top)?'scroll':!empty?'editor':'',
-        chip:visible('.direct-command-chip-label')[0]?.textContent.trim() || ''};
-}
-
 function ids(cards) {
     const values=cards.map(c => c.id);
     ensure(values.every((id,i)=>typeof id==='string' && (/^[a-zA-Z0-9_-]{8,160}$/.test(id) ||
@@ -285,7 +237,8 @@ function ids(cards) {
 function additions(cards, previous, count, video) {
     const current=ids(cards);
     const fresh=cards.filter(c=>!previous.includes(c.id));
-    ensure(fresh.length===count && fresh.every(c=>c.video===video && c.loaded), 'no-match');
+    // A playback-only key can exclude history but never identify a deliverable.
+    ensure(fresh.length===count && fresh.every(c=>c.video===video && c.loaded && !c.playerOnly), 'no-match');
     // A virtual list can drop rows from its tail. Require a contiguous
     // overlap with the old head, with exactly the new cards in front.
     const retained=current.filter(id=>previous.includes(id));
@@ -328,46 +281,13 @@ async function projectScreen(page) {
     return {project,chat:new URL(href).pathname.endsWith('/chat/new')};
 }
 
-// Runs in the page. A visible Flow error can request a review, never confirm
-// a failed generation, authorize a retry or act on text from the prompt.
-function renderSignal({tile,num,video,thumb,player,known}) {
-    const alerts = [...document.querySelectorAll('[role=alert], [role=alertdialog], [role=dialog], [role=status], mat-snack-bar-container')];
-    if (alerts.some(el => el.getClientRects().length &&
-        /异常活动|无法生成|验证身份|操作频繁|点数不足|生成失败|出了点问题[，,]\s*请重试|unusual activity|try again later/i.test(el.innerText))) return 'notice';
-    if (known) {
-        const nodes = document.querySelectorAll(video ? thumb : 'flow-image-tile img[data-media-id]');
-        for (const img of nodes) {
-            let id = img.getAttribute('data-media-id') || img.closest('flow-video-tile')?.getAttribute('data-media-id') ||
-                img.closest('[data-tile-id]')?.getAttribute('data-tile-id');
-            if (!id && video && img.src?.startsWith(location.origin+'/asb/')) {
-                id='thumb:'+new URL(img.src).pathname.slice(5).replace(/=s\d+(?:-rw)?$/, '');
-            }
-            if (id && !known.includes(id) && img.complete && img.naturalWidth) return 'ready';
-        }
-    } else if (video) {
-        if ([...document.querySelectorAll(thumb)].some(i => i.complete && i.naturalWidth) ||
-            [...document.querySelectorAll(player)].some(v => v.readyState>=2 && v.videoWidth>0)) return 'ready';
-    } else {
-        const tiles = [...document.querySelectorAll(tile)];
-        if (tiles.length>num && tiles.every(i => i.complete && i.naturalWidth)) return 'ready';
-    }
-    // The media tab shows a summary, not the error card in the chat view.
-    // Inspect the icon and its reply in the same row without opening chat.
-    const failed = el => !!el && /^出了点问题[，,]\s*请重试[。.]?$/.test(el.innerText.trim());
-    for (const row of document.querySelectorAll('flow-agent-response-header .header-row')) {
-        const icon = row.querySelector('mat-icon.error-icon');
-        if (icon?.getClientRects().length && icon.textContent.trim() === 'report' &&
-            failed(row.querySelector('.reply[aria-live="polite"] flow-markdown-content'))) return 'render-error';
-    }
-    const errors = document.querySelectorAll('.error-header flow-markdown-content.error-text');
-    return [...errors].some(el => el.getClientRects().length && failed(el)) ? 'render-error' : false;
-}
-
 async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     const fs = await import('node:fs/promises');
     const read = async name => JSON.parse(await fs.readFile(folder+'/'+name, 'utf8'));
     const send = result => console.log(marker+JSON.stringify(result));
     const warm = phase === 'warm' || phase === 'keepalive';
+    const base=folder+(warm?'/../':'/../../');
+    const {galleryState,renderSignal,pageCheck}=(await import(base+'feimu_gallery.js')).default;
     const profile = await read(warm ? '../profile.json' : '../../profile.json');
     const t = warm ? {account:profile.account,expires:Date.now()/1000+40} : await read('task.json');
     // A stale ticket with no resident baseline cannot use the new submission path.
@@ -381,14 +301,11 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     let uploaded = ready?.uploaded || [];
     const names=ready?.names || [];
     const inputs=lane && (phase==='prepare' || phase==='submit') ?
-        (await import(folder+'/../../feimu_inputs.js')).default : null;
+        (await import(base+'feimu_inputs.js')).default : null;
     let pageStatus;
     const gallery = async () => {
         const view=await page.evaluate(galleryState);
-        pageStatus={reason:view.reason || '',cards:view.cards.length,
-            pending:view.cards.filter(c=>!c.id || !c.loaded).length,attachments:view.assets?.length,
-            frames:view.frames?.length,top:view.top,all:view.all,history:history.length,
-            uploads:view.cards.filter(c=>names.includes(c.upload)).length};
+        pageStatus=pageCheck(view,history,names);
         return view;
     };
     const assertPage = async () => {
@@ -944,7 +861,9 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         if (warm) {
             ensure(profile.profileId && profile.account, 'profile');
             const state=await residentPage();
-            return send({ready:true,created:false,media:state.cards.length,timeOrigin:await page.evaluate(()=>performance.timeOrigin)});
+            return send({ready:true,created:false,media:state.cards.length,
+                players:state.cards.filter(c=>c.playerOnly && c.loaded).length,
+                timeOrigin:await page.evaluate(()=>performance.timeOrigin)});
         }
         if (phase==='park-empty') {
             stage = 'park-empty';
