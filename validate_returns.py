@@ -1,5 +1,6 @@
 """Real isolated HTTP + SQLite. No T3 messages or live generations."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from http.server import ThreadingHTTPServer
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import urllib.error
 import urllib.request
 
@@ -256,6 +257,96 @@ class Returns(unittest.TestCase):
         self.assertEqual(source.count('feimu_return.bind('),1)
         with self.assertRaises(RuntimeError):
             installer.patched(stub.replace('return size','return False'))
+
+    def relay_fixture(self):
+        row=self.sample()
+        ret.update(row['job'],'restore')
+        hook=ret.ROOT/'relay'
+        hook.write_text('https://relay.t3.codes/test/private-endpoint')
+        hook.chmod(0o600)
+        return row,SimpleNamespace(base_url=lambda:ret.HOST)
+
+    def test_archive_wake_is_identified_and_keeps_files_private(self):
+        row,cli=self.relay_fixture()
+        def accept(request,timeout):
+            self.assertEqual(request.get_method(),'POST')
+            self.assertEqual(request.get_header('User-agent'),'Feimu-Studio/1.0 (Media Return)')
+            self.assertEqual(request.get_header('Content-type'),'application/json')
+            data=json.loads(request.data)
+            self.assertEqual(set(data),{'event','wake'})
+            self.assertEqual(data['event'],'feimu.media.return.v1')
+            self.assertRegex(data['wake'],'^[a-f0-9]{32}$')
+            reply=io.BytesIO(b'{"deliveryId":"delivery:relay:example"}')
+            reply.status=202
+            return reply
+        opener=Mock()
+        opener.open.side_effect=accept
+        with patch.object(ret.urllib.request,'build_opener',return_value=opener) as build:
+            self.assertEqual(ret.sweep(cli),[])
+            self.assertEqual(ret.sweep(cli),[])
+            opener.open.assert_called_once()
+            self.assertIsInstance(build.call_args.args[0],ret.NoRedirect)
+        self.assertEqual(ret.due_files()[0]['state'],'restore')
+        self.assertIsNone(ret.due_files()[0]['sent'])
+        self.assertEqual(ret.due_files()[0]['job'],row['job'])
+
+    def test_relay_denied_then_recovers_without_replaying_delivery(self):
+        row,cli=self.relay_fixture()
+        opener=Mock()
+        denied=urllib.error.HTTPError('https://relay.t3.codes/test/private-endpoint',403,
+            'private-error',{},io.BytesIO(b'error code: 1010\n'))
+        ok=io.BytesIO(b'{"deliveryId":"delivery:relay:private-id"}')
+        ok.status=202
+        opener.open.side_effect=[denied,ok]
+        now=int(time.time())
+        with patch.object(ret.urllib.request,'build_opener',return_value=opener),patch.object(ret.time,'time',return_value=now) as clock:
+            self.assertEqual(ret.sweep(cli),['relay-http-403-1010'])
+            self.assertEqual(ret.sweep(cli),['relay-http-403-1010'])
+            self.assertEqual(opener.open.call_count,1)
+            self.assertEqual(ret.due_files()[0]['state'],'restore')
+            clock.return_value=now+61
+            self.assertEqual(ret.sweep(cli),[])
+            self.assertEqual(opener.open.call_count,2)
+            ret.update(row['job'],'delivered',receipt='original-run')
+            clock.return_value=now+601
+            self.assertEqual(ret.sweep(cli),[])
+            self.assertEqual(opener.open.call_count,2)
+        saved=(ret.ROOT/'relay-status.json').read_text()
+        self.assertNotIn('private',saved)
+        self.assertEqual(json.loads(saved)['result'],'accepted')
+
+    def test_relay_requires_a_receipt_and_never_follows_redirects(self):
+        row,cli=self.relay_fixture()
+        opener=Mock()
+        reply=io.BytesIO(b'{"error":"private endpoint details"}')
+        reply.status=202
+        opener.open.return_value=reply
+        with patch.object(ret.urllib.request,'build_opener',return_value=opener):
+            self.assertEqual(ret.sweep(cli),['relay-unconfirmed'])
+        self.assertEqual(ret.due_files()[0]['state'],'restore')
+        self.assertIsNone(ret.NoRedirect().redirect_request(None,None,302,None,None,'https://other.invalid'))
+        self.assertNotIn('private',(ret.ROOT/'relay-status.json').read_text())
+        ret.update(row['job'],'restore',wait=600)
+        with patch.object(ret.urllib.request,'build_opener') as build:
+            self.assertEqual(ret.sweep(cli),[])
+            build.assert_not_called()
+
+    def test_archive_network_outage_backs_off_without_losing_original(self):
+        row,cli=self.relay_fixture()
+        stamp=ret.ROOT/'relay-status.json'
+        stamp.write_text('{"next":"broken"}')
+        now=int(time.time())
+        with patch.object(ret,'post_wake',side_effect=TimeoutError('private')) as post, \
+                patch.object(ret.time,'time',return_value=now) as clock:
+            for count,delay in enumerate([60,120,240,300,300],1):
+                self.assertEqual(ret.sweep(cli),['relay-TimeoutError'])
+                self.assertEqual(post.call_count,count)
+                self.assertEqual(json.loads(stamp.read_text()),dict(
+                    at=now,result='relay-TimeoutError',failures=count,next=now+delay))
+                now+=delay
+                clock.return_value=now
+        pending,=ret.due_files()
+        self.assertEqual((pending['state'],pending['job'],pending['sent']),('restore',row['job'],None))
 
 
 if __name__=='__main__':

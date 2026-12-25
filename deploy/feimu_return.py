@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import urllib.parse
 import uuid
@@ -362,23 +363,60 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def wake_relay():
-    """Only for T3 operations the ordinary local CLI cannot perform, such as restoring an archive."""
+def post_wake():
+    """Send a content-free signal. Never expose the endpoint or the relay's response body."""
     hook=ROOT/'relay'
-    if not hook.is_file():
-        raise ValueError('missing archive relay')
+    if not hook.is_file() or hook.is_symlink() or hook.stat().st_mode & 0o077:
+        return 'relay-config'
     url=hook.read_text().strip()
-    if hook.is_symlink() or hook.stat().st_mode & 0o077 or not url.startswith('https://relay.t3.codes/'):
-        raise ValueError('invalid relay host')
-    with database() as db:
-        row=db.execute("SELECT job FROM files WHERE state='restore' AND due<=? LIMIT 1",(int(time.time()),)).fetchone()
-    if not row:
-        return
+    if not url.startswith('https://relay.t3.codes/'):
+        return 'relay-config'
+    # Identify this client explicitly, as the separate Flow handoff sender does.
     request=urllib.request.Request(url,json.dumps({'event':'feimu.media.return.v1',
-        'wake':uuid.uuid4().hex}).encode(),{'Content-Type':'application/json'})
-    with urllib.request.build_opener(NoRedirect()).open(request,timeout=10) as response:
-        if not 200<=response.status<300:
-            raise ValueError('unconfirmed wake')
+        'wake':uuid.uuid4().hex}).encode(),{'Content-Type':'application/json',
+        'User-Agent':'Feimu-Studio/1.0 (Media Return)'})
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request,timeout=10) as response:
+            if response.status!=202:
+                return 'relay-unconfirmed'
+            receipt=json.loads(response.read(4096))
+    except urllib.error.HTTPError as exc:
+        with exc:
+            code=re.fullmatch(rb'error code: (\d{4})',exc.read(96).strip())
+        return 'relay-http-'+str(exc.code)+('-'+code[1].decode('ascii') if code else '')
+    except ValueError:
+        return 'relay-unconfirmed'
+    if not isinstance(receipt,dict) or not isinstance(receipt.get('deliveryId'),str) or not receipt['deliveryId'].strip():
+        return 'relay-unconfirmed'
+    return 'accepted'
+
+
+def wake_relay():
+    """Back off only the notification. The original files stay queued for the receiver."""
+    if not due_files("f.state='restore'",1):
+        return None
+    stamp=ROOT/'relay-status.json'
+    now=int(time.time())
+    try:
+        previous=json.loads(stamp.read_text())
+        if (not isinstance(previous,dict) or not isinstance(previous.get('result'),str) or
+                not all(type(previous.get(k)) is int for k in ('at','next','failures')) or
+                not 0 < previous['next']-previous['at'] <= 300 or previous['failures']<0):
+            previous={}
+    except (FileNotFoundError,ValueError):
+        previous={}
+    if previous.get('at',0)<=now<previous.get('next',0):
+        return None if previous['result']=='accepted' else previous['result']
+    try:
+        result=post_wake()
+    except Exception as exc:
+        result='relay-'+type(exc).__name__
+    failures=0 if result=='accepted' else previous.get('failures',0)+1
+    delay=(300,60,120,240,300)[min(failures,4)]
+    record=dict(at=now,result=result,failures=failures,next=now+delay)
+    stamp.with_suffix('.tmp').write_text(json.dumps(record))
+    stamp.with_suffix('.tmp').replace(stamp)
+    return None if not failures else result
 
 
 def sweep(cli):
@@ -405,14 +443,9 @@ def sweep(cli):
                     db.execute("""UPDATE files SET due=?,error=? WHERE job=? AND state!='delivered'""",
                                (int(time.time())+90,type(e).__name__,r['job']))
             errors.append(type(e).__name__)
-    stamp=ROOT/'last-wake'
-    if not stamp.exists() or time.time()-stamp.stat().st_mtime>300:
-        if due_files("f.state='restore'",1):
-            try:
-                wake_relay()
-                stamp.touch()
-            except Exception as e:
-                errors.append(type(e).__name__)
+    error=wake_relay()
+    if error:
+        errors.append(error)
     return errors
 
 
