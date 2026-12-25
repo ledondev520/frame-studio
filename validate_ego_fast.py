@@ -11,6 +11,7 @@ from unittest.mock import patch
 from deploy import feimu_ego as ego
 
 JS = Path(__file__).parent/'deploy/feimu_flow.js'
+INPUTS = JS.with_name('feimu_inputs.js')
 
 
 class FastHandoff(unittest.TestCase):
@@ -241,8 +242,10 @@ class FastHandoff(unittest.TestCase):
 const assert=require('node:assert/strict');
 const tile=(id,extra={})=>({id,src:FLOW+'/asb/'+id+'=s256-rw',loaded:true,video:false,generated:false,...extra});
 const old=Array.from({length:29},(_,i)=>tile('oldimage'+i));
-const ref=tile('newimage01'), other=tile('newimage02'), generated=tile('newimage03',{generated:true});
-const view=(n)=>({cards:[ref,...old.slice(0,n)], assets:[ref.src.replace('256','64')], busy:false});
+const io=require(process.argv[2]), name='input-123450.png';
+const ref=tile('newimage01',{upload:name}), other=tile('newimage02'), generated=tile('newimage03',{generated:true,upload:name});
+const check=(state,history)=>io.checkedView(state,history,[name],[],false);
+const view=(n)=>({cards:[ref,...old.slice(0,n)], assets:[ref.src.replace('256','64')],frames:[],busy:false});
 const visible={getClientRects:()=>[{}],innerText:'',getAttribute:()=> '所有媒体'};
 global.location=new URL(FLOW+'/project/fixture01');
 global.document={querySelectorAll:s=>s===EDITOR || s==='button.filter-segment[aria-pressed="true"]' ||
@@ -251,24 +254,31 @@ assert.equal(galleryState().busy,true);
 assert.throws(()=>checkIdle(galleryState()));
 (async()=>{
     const history=ids(old);
-    assert.deepEqual(checkNewAttachment(view(25),history,[],false),[ref.id]);
-    assert.deepEqual(checkNewAttachment(view(29),history.slice(0,25),[],false),[ref.id]);
-    const previous=ids(view(25).cards);
-    assert.deepEqual(mergeGallery(previous,ids(view(29).cards)),ids(view(29).cards));
-    assert.deepEqual(mergeGallery(ids(view(29).cards),previous),ids(view(29).cards));
-    for(const cards of [[ref,...old.slice(1)],[other,ref,...old],[ref,ref,...old],
-                        [ref,old[0],old[2],old[1]],[ref],[generated,...old]]) {
-        assert.throws(()=>checkNewAttachment({...view(25),cards},history,[],false));
+    assert.deepEqual(check(view(25),history).added,[ref]);
+    assert.deepEqual(check(view(29),history.slice(0,25)).known,[ref.id,...history]);
+    const reordered={...view(25),cards:[ref,old[0],old[2],old[1]]};
+    assert.deepEqual(check(reordered,history).added,[ref]);
+    assert.deepEqual(new Set(check(reordered,history).known),new Set([ref.id,...history]));
+    for(const cards of [[other,ref,...old],[ref,ref,...old],[ref],[generated,...old],
+        [{...ref,upload:'input-123451.png'},...old],[ref,{...other,src:ref.src},...old],
+        [ref,{...other,upload:name},...old],[{...ref,id:history[0]},...old]]) {
+        assert.throws(()=>check({...view(25),cards},history));
     }
-    assert.throws(()=>mergeGallery(previous,ids([other,...old])));
-    assert.throws(()=>mergeGallery(previous,ids([ref,old[0],old[2]])));
-    assert.throws(()=>mergeGallery([],previous));
-    assert.throws(()=>checkNewAttachment({...view(25),assets:[old[0].src]},history,[],false));
+    assert.throws(()=>check({...view(25),assets:[old[0].src]},history));
+    assert.throws(()=>io.checkedView(view(25),history,[name],['wrong-id'],false));
+    const pair={cards:[{...other,upload:'input-123451.png'},ref,...old],
+        frames:[ref.src,other.src],assets:[ref.src,other.src]};
+    const frames=s=>io.checkedView(s,history,[name,'input-123451.png'],[ref.id],true);
+    assert.deepEqual(frames(pair).added.map(c=>c.id),[ref.id,other.id]);
+    assert.throws(()=>frames({...pair,frames:[other.src,ref.src]}));
+    assert.throws(()=>frames({...pair,frames:[]}));
+    assert.throws(()=>check({...view(25),frames:[ref.src]},history));
+    assert.throws(()=>check({...view(25),busy:true},history));
     let reads=0;
     const stages=[{...view(25),cards:[tile(null),...old]},{...view(25),cards:[{...ref,loaded:false},...old]},view(25)];
     const got=await settleGallery(async()=>stages[Math.min(reads++,2)],
-        s=>checkNewAttachment(s,history,[],false),4,1);
-    assert.deepEqual(got,[ref.id]);
+        s=>check(s,history),4,1);
+    assert.deepEqual(got.added,[ref]);
     assert.equal(reads,4);
     reads=0;
     await assert.rejects(settleGallery(async()=>{reads++;return view(25)},
@@ -278,7 +288,69 @@ assert.throws(()=>checkIdle(galleryState()));
         e=>e.flowReason==='no-match');
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
-        subprocess.run(['node','--input-type=commonjs','-'],input=code,text=True,check=True)
+        subprocess.run(['node','--input-type=commonjs','-',str(INPUTS.resolve())],input=code,text=True,check=True)
+
+    def test_clear_only_owned_unsubmitted_editor(self):
+        code = r"""
+const assert=require('node:assert/strict');
+const fs=require('node:fs'), io=require(process.argv[2]);
+const root=process.argv[3], ticket='3'.repeat(32), folder=root+'/work/'+ticket;
+const task={ticket,account:'example',lane:2,reason:'parallel',mode:'submit',method:'i2i',inputs:[{}],prompt:'our prompt'};
+const bound={label:'p1',project:'project-b'},space='feimu-flow-B';
+const name='input-123456.png', src='https://flow.google.com/asb/unique=s512-rw';
+const card={upload:name,id:'validupload',loaded:true,src,video:false,generated:false};
+const view={origin:123,empty:false,busy:false,clearable:true,assets:[src],frames:[],cards:[card],text:''};
+const ready={...view,empty:true,assets:[],clearable:false};
+let state=view,clicks=0,verify=0;
+const page={snapshot:async()=>{},click:async s=>{
+    assert.equal(s,'flow-prompt-box button[aria-label="清除提示"]');
+    clicks++;state=ready;
+},waitForSelector:async()=>{}};
+const ctx={folder,lane:2,space,bound,account:task.account,page,
+    guard:async()=>{verify++},readView:async()=>state};
+const save=(file,obj)=>fs.writeFileSync(folder+'/'+file,JSON.stringify(obj)+'\n');
+const clear=async extra=>io.clearDraft({...ctx,...extra}).catch(()=>false);
+(async()=>{
+    fs.mkdirSync(folder,{recursive:true});
+    save('task.json',task);
+    save('page.json',{space,...bound});
+    save('fast.jsonl',{stage:'prepare'});
+    assert.equal(await clear(),false);
+    await io.remember(folder,task,[name],123);
+    assert.equal(await clear(),false);
+    save('fast.jsonl',{stage:'no-match',status:'STOP_ONLY'});
+    for (const change of [{origin:888},{busy:true},{text:'personal draft'},{clearable:false},
+        {assets:[src,src]},{assets:['unrelated']},{frames:[src]},{chip:'图片'},
+        {cards:[{...card,upload:'input-987.png'}]},{cards:[{...card,generated:true}]}]) {
+        state={...view,...change};assert.equal(await clear(),false);
+    }
+    state=view;
+    for(const extra of [{account:'different'}, {bound:{...bound,project:'other'}},
+        {bound:{...bound,label:'p2'}},{space:'feimu-flow-A'},{lane:1},
+        {guard:async()=>{throw Error('takeover')}}])assert.equal(await clear(extra),false);
+    for(const file of ['click.once','ready.json','result-source.json']) {
+        save(file,{});assert.equal(await clear(),false);fs.unlinkSync(folder+'/'+file);
+    }
+    save('fast.jsonl',{stage:'arm',status:'STOP_ONLY'});
+    assert.equal(await clear(),false);
+    save('fast.jsonl',{stage:'no-match',status:'STOP_ONLY'});
+    assert.equal(await clear({page:{...page,snapshot:async()=>{state={...view,text:'changed'}}}}),false);
+    assert.equal(clicks,0);
+    state=view;verify=0;
+    assert.equal(await clear({folder:root+'/work/next'}),true);
+    assert.equal(clicks,1);assert.equal(verify,2);
+    assert.equal(await clear(),false);
+    save('fast.jsonl',{stage:'prepare'});
+    save('task.json',{...task,method:'i2v'});
+    await io.remember(folder,task,[name],123);
+    state={...view,text:task.prompt,frames:[src]};
+    assert.equal(await clear({current:ticket}),true);
+    assert.equal(clicks,2);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run(['node','--input-type=commonjs','-',str(INPUTS.resolve()),td],
+                           input=code,text=True,check=True)
 
     def test_ordinary_flow_editor(self):
         code = JS.read_text()+r"""
@@ -522,6 +594,7 @@ async function round(phase,lane=1,confirmed) {
 """
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)/'work'
+            (Path(td)/INPUTS.name).write_bytes(INPUTS.read_bytes())
             work.mkdir()
             subprocess.run(['node','--input-type=commonjs','-',str(work)],input=code,text=True,check=True)
 
@@ -691,13 +764,6 @@ options[1]=option(filename,true);
 assert.deepEqual(uploadOption(filename),{selected:true});
 options.push(option(filename,true));
 assert.equal(uploadOption(filename),null);
-const uploaded=(id,src)=>({id,src,loaded:true,generated:false,video:false});
-const attachments={cards:[uploaded('newimage','blue'),uploaded('oldimage','red')],assets:['blue']};
-assert.deepEqual(checkNewAttachment(attachments,['oldimage'],[],false),['newimage']);
-assert.throws(()=>checkNewAttachment({...attachments,assets:['red']},['oldimage'],[],false));
-const pair={cards:[uploaded('newframe','yellow'),...attachments.cards],frames:['blue','yellow']};
-assert.deepEqual(checkNewAttachment(pair,['oldimage'],['newimage'],true),['newimage','newframe']);
-assert.throws(()=>checkNewAttachment({...pair,frames:['yellow','blue']},['oldimage'],['newimage'],true));
 const candidate={id:'gallery123',src:FLOW+'/asb/same=s128-rw'};
 const selected={id:'gallery123',src:FLOW+'/asb/same=s1024-rw'};
 verifySelection([selected],candidate);

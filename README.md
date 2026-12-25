@@ -72,6 +72,8 @@ flowchart LR
 
 ### Mac 常驻领单
 
+将 [附件核对脚本](deploy/feimu_inputs.js) 与 [网页脚本](deploy/feimu_flow.js) 一起放到本机私有目录 `~/.local/share/feimu-ego/`。先更新附件脚本，再更新网页脚本。每个工位只保留一份自己的临时输入标记。上传后按唯一文件名、媒体编号和输入槽缩略图核对。确认原单尚未授权且内容未被改动时，准备失败或下次接单前可自动清理该单的编辑器残留。其他草稿、画本原件与有在途生成的页面均保留。
+
 服务端与客户端更新后，两名固定浏览器专岗分别执行 `feimu-ego install-worker 1` 与 `feimu-ego install-worker 2`。每个工位由用户会话的 launchd 托管，登录后自动启动。保持两条独立的私有 SSH 连接，空闲时等待本机套接字消息。登录会话退出、Mac 睡眠或网络断开期间不能保证实时领单。断线后自动重连。检查本机客户端数据目录的 `worker-1.json`、`worker-2.json` 和服务端的对应监听状态，确认两个进程均已就绪。
 
 双工位只使用已由本人选定的两个项目。在本机私有的 `~/.local/share/feimu-ego/profile.json` 中，保留原账号和浏览器配置，增加 `projects` 对象，键 `1`、`2` 各含经核实的标签名 `label` 和对应项目编号 `project`，两项必须不同。配置仅本人可读写，不提交仓库。分别运行 `feimu-ego warm-page 1`、`feimu-ego warm-page 2` 只读核对原页。缺少绑定、标签错位、用户接管或有草稿时保留现场，不另开页面。

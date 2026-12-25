@@ -145,23 +145,6 @@ function uploadOption(name) {
     return {selected:matches[0].classList.contains('asset-item-active')};
 }
 
-// The virtual grid can mount and unmount old rows while the prompt box
-// changes height. Its shared prefix, including the head, must stay identical.
-function mergeGallery(a,b) {
-    const [short,long]=a.length<=b.length?[a,b]:[b,a];
-    ensure((short.length || !long.length) && short.every((id,i)=>long[i]===id),'no-match');
-    return long;
-}
-
-function uploadCards(cards, history, count) {
-    const current=ids(cards);
-    const added=cards.slice(0,count);
-    ensure(added.length===count && added.every(c=>!history.includes(c.id) && !c.video && c.loaded),'no-match');
-    const old=mergeGallery(history,current.slice(count));
-    ensure(added.every(c=>!c.generated),'input');
-    return {added,known:[...current.slice(0,count),...old]};
-}
-
 // Retry observations only. Never repeat a click, an upload or a grant.
 async function settleGallery(read, inspect, limit=14, interval=180) {
     let previous;
@@ -169,7 +152,8 @@ async function settleGallery(read, inspect, limit=14, interval=180) {
         const state=await read();
         try {
             const result=inspect(state);
-            const key=JSON.stringify(ids(state.cards));
+            const current=ids(state.cards);
+            const key=JSON.stringify(result?.added?.length ? result.added.map(c=>[c.id,assetKey(c.src)]) : current);
             if (previous===key) return result;
             previous=key;
         } catch (error) {
@@ -179,19 +163,6 @@ async function settleGallery(read, inspect, limit=14, interval=180) {
         if (i+1<limit) await new Promise(resolve=>setTimeout(resolve,interval));
     }
     ensure(false,'no-match');
-}
-
-function checkNewAttachment(state, history, uploaded, frame) {
-    ensure(!state.busy,'no-match');
-    const {added}=uploadCards(state.cards,history,uploaded.length+1);
-    const fresh=added.filter(c=>!uploaded.includes(c.id));
-    ensure(fresh.length===1,'input');
-    const refs=frame?state.frames:state.assets;
-    const byId=new Map(added.map(c=>[c.id,assetKey(c.src)]));
-    const order=[...uploaded,fresh[0].id];
-    ensure(refs.length===order.length && order.every((id,i)=>byId.get(id) &&
-        byId.get(id)===assetKey(refs[i])),'input');
-    return order;
 }
 
 function verifyEditor(state, t) {
@@ -273,7 +244,9 @@ function galleryState() {
             id='thumb:'+new URL(img.src).pathname.slice(5).replace(/=s\d+(?:-rw)?$/, '');
         }
         const generated=video || !!el.querySelector('button[aria-label="重复使用提示"]');
-        return {id,video,generated,src:img?.src || '',loaded:!!(img?.complete && img.naturalWidth)};
+        const upload = generated ? '' : el.querySelector('button.footer-left[aria-label^="input-"]')?.getAttribute('aria-label') ||
+            el.querySelector('.footer-title')?.textContent.trim() || '';
+        return {id,video,generated,upload,src:img?.src || '',loaded:!!(img?.complete && img.naturalWidth)};
     });
     const empty = editors.length===1 && !editors[0].innerText.trim() &&
         !visible('.frame-trigger img,img[alt="素材图片"],button[aria-label="素材"] img,.ProseMirror [contenteditable=false]').length;
@@ -283,15 +256,21 @@ function galleryState() {
     const all=filters.length===1 && (filters[0].getAttribute('aria-label') || filters[0].innerText).trim()==='所有媒体';
     const chat=location.pathname.includes('/chat/');
     const blocked=!!visible(busy).length;
-    const loading=!blocked && empty && ((!chat && !filters.length) ||
+    const loading=!blocked && ((!chat && !filters.length) ||
         !!visible('[role=progressbar],mat-spinner,mat-progress-bar,[aria-busy=true],[aria-label="正在加载预览"]').length);
     const adjust=chat || !empty || blocked || loading ? '' :
         !all ? (filters.length===1 && visible('button.filter-segment[aria-label="所有媒体"]').length===1?'filter':'') :
         !top ? 'scroll' : '';
     const srcs=s=>visible(s).map(i=>i.complete && i.naturalWidth?i.src:null);
-    return {cards, empty, assets:srcs('img[alt="素材图片"],button[aria-label="素材"] img'),
+    const text=editors.length===1 ? editors[0].innerText.replace(/\r\n/g,'\n') : null;
+    const clear=visible('flow-prompt-box button[aria-label="清除提示"]');
+    const clearable=editors.length===1 && clear.length===1 && !clear[0].disabled &&
+        !!editors[0].closest('flow-prompt-box')?.contains(clear[0]) &&
+        !visible('.ProseMirror [contenteditable=false]').length;
+    return {cards, empty, text:text?.trim() ? text : '', origin:performance.timeOrigin, clearable,
+        blocked,all,top,assets:srcs('img[alt="素材图片"],button[aria-label="素材"] img'),
         frames:srcs('.frame-trigger img'), busy:blocked || loading || (!chat && (!all || !top)), adjust, loading,
-        reason:blocked?'active':!empty?'editor':loading?'loading':(!chat && !all)?'filter':(!chat && !top)?'scroll':'',
+        reason:blocked?'active':loading?'loading':(!chat && !all)?'filter':(!chat && !top)?'scroll':!empty?'editor':'',
         chip:visible('.direct-command-chip-label')[0]?.textContent.trim() || ''};
 }
 
@@ -299,7 +278,7 @@ function ids(cards) {
     const values=cards.map(c => c.id);
     ensure(values.every((id,i)=>typeof id==='string' && (/^[a-zA-Z0-9_-]{8,160}$/.test(id) ||
         (cards[i].video && /^thumb:[a-zA-Z0-9_-]{8,2048}$/.test(id)))) &&
-        values.length===new Set(values).size,'no-match');
+        values.length===new Set(values).size,'no-match','gallery-ids');
     return values;
 }
 
@@ -400,11 +379,16 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     let stage = 'profile', page, bound;
     let history = ready?.history || [], imageResolution=ready?.imageResolution;
     let uploaded = ready?.uploaded || [];
+    const names=ready?.names || [];
+    const inputs=lane && (phase==='prepare' || phase==='submit') ?
+        (await import(folder+'/../../feimu_inputs.js')).default : null;
     let pageStatus;
     const gallery = async () => {
         const view=await page.evaluate(galleryState);
         pageStatus={reason:view.reason || '',cards:view.cards.length,
-            pending:view.cards.filter(c=>!c.id || !c.loaded).length,attachments:view.assets?.length};
+            pending:view.cards.filter(c=>!c.id || !c.loaded).length,attachments:view.assets?.length,
+            frames:view.frames?.length,top:view.top,all:view.all,history:history.length,
+            uploads:view.cards.filter(c=>names.includes(c.upload)).length};
         return view;
     };
     const assertPage = async () => {
@@ -456,6 +440,11 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         ensure(new URL(await page.url()).pathname === '/', 'page-held');
     }
 
+    const scrollTop=()=>page.evaluate(()=>{
+        for (const el of document.querySelectorAll('cdk-virtual-scroll-viewport,.cdk-virtual-scrollable.page-container')) {
+            if (el.getClientRects().length && el.scrollTop>1) el.scrollTop=0;
+        }
+    });
     async function idleView(adjust=false) {
         const moved=new Set();
         // Only preparation may normalise the bound gallery. Keepalives,
@@ -475,11 +464,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
                 await click('button.filter-segment[aria-label="所有媒体"]');
                 await wait('button.filter-segment[aria-label="所有媒体"][aria-pressed="true"]');
             } else {
-                await page.evaluate(()=>{
-                    for (const el of document.querySelectorAll('cdk-virtual-scroll-viewport,.cdk-virtual-scrollable.page-container')) {
-                        if (el.getClientRects().length && el.scrollTop>1) el.scrollTop=0;
-                    }
-                });
+                await scrollTop();
             }
         }
         const state=await settleGallery(gallery,s=>{
@@ -492,11 +477,22 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         return state;
     }
 
+    async function clearOwned(current) {
+        const verify=async()=>{
+            await laneTab(space,profile,lane);
+            await guard(bound.project);
+            ensure(await page.evaluate(plainEditor),'page-held');
+        };
+        return inputs.clearDraft({folder,lane,space,bound,account:t.account,current,page,
+            guard:verify,readView:gallery}).catch(()=>false);
+    }
+
     async function residentPage() {
         page=await laneTab(space,profile,lane);
         await wait(ACCOUNT);
         await guard();
         await wait(EDITOR);
+        if (phase==='prepare' && !(await gallery()).empty) await clearOwned();
         return idleView(phase==='prepare');
     }
 
@@ -688,6 +684,10 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         }
         const add = 'loc=role:button[name="添加到提示"]';
         await wait(add);
+        if (lane) {
+            names.push(name);
+            await inputs.remember(folder,t,names,await page.evaluate(()=>performance.timeOrigin));
+        }
         await click(add);
         await hidden(add);
         stage = 'thumbnail';
@@ -697,7 +697,14 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
                 ready(frame?'.frame-trigger img':asset).length===num;
         },{num:index+1,tile:TILE,frame,history,asset:ASSET,resident:!!lane},{timeout:25000});
         if (lane) {
-            uploaded=await settleGallery(gallery,s=>checkNewAttachment(s,history,uploaded,frame),30);
+            const state=await gallery();
+            if (state.reason==='scroll' && !state.text && !state.chip && state.assets.length===names.length) {
+                await laneTab(space,profile,lane);
+                await guard(project);
+                await scrollTop();
+            }
+            const view=await settleGallery(gallery,s=>inputs.checkedView(s,history,names,uploaded,frame),60);
+            uploaded=view.added.map(c=>c.id);
             await laneTab(space,profile,lane);
             await guard(project);
             await fs.unlink(upload);
@@ -711,7 +718,8 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         const view=lane ? await settleGallery(gallery,s=>{
             ensure(!s.loading,'no-match');
             ensure(!s.busy,'page-held');
-            return uploadCards(s.cards,history,t.inputs.length);
+            ensure(names.length===t.inputs.length && uploaded.length===names.length,'input');
+            return inputs.checkedView(s,history,names,uploaded,t.method==='i2v');
         }) : null;
         const state = await page.evaluate(({tile,editor,trigger,generate,frames,asset}) => {
             const srcs = s => [...document.querySelectorAll(s)].map(i => i.complete && i.naturalWidth ? i.src : null);
@@ -736,7 +744,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             known=view.known;
         }
         verifyEditor(state,t);
-        return {account,tiles:state.tiles,assets:state.assets,history,known,uploaded};
+        return {account,tiles:state.tiles,assets:state.assets,history,known,uploaded,names};
     }
 
     async function prepare(profile) {
@@ -746,6 +754,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         stage = 'prompt';
         await guard(project);
         if (lane) ensure(await page.evaluate(plainEditor),'page-held');
+        if (lane && !names.length) await inputs.remember(folder,t,names,await page.evaluate(()=>performance.timeOrigin));
         await click(EDITOR);
         await page.keyboard.insertText(t.prompt);
         await page.waitForFunction(s => document.querySelector(s)?.disabled===false,GENERATE,{timeout:8000});
@@ -890,7 +899,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         await page.snapshot();
         ensure(await price(ready.project,false)===ready.quote,'quote');
         const current = await editor(ready.project);
-        if (lane) ready.known=mergeGallery(ready.known,current.known);
+        if (lane) ready.known=[...new Set([...current.known,...ready.known])];
         const sameAssets=(a,b)=>a.length===b.length && a.every((s,i)=>s && assetKey(s)===assetKey(b[i]));
         ensure(sameAssets(current.assets,ready.assets) && sameAssets(current.tiles,ready.tiles),'input');
         if (lane) {
@@ -983,6 +992,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         if (lane && ['prepare','submit'].includes(phase) && ['no-match','page-held','input','thumbnail'].includes(reason)) {
             const check={at:Date.now()/1000,stage:'page-check',step:stage,reason,view:pageStatus,
                 detail:error.flowReason ? error.detail : undefined};
+            if (phase==='prepare' && reason==='no-match' && names.length) check.cleared=await clearOwned(t.ticket);
             await fs.appendFile(folder+'/fast.jsonl',JSON.stringify(check)+'\n',{mode:0o600}).catch(()=>{});
         }
         send({error:reason,stage});
