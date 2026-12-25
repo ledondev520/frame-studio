@@ -302,6 +302,9 @@ def setup_schema(c):
         ticket TEXT PRIMARY KEY REFERENCES flow_handoffs(id), checked INTEGER NOT NULL,
         evidence TEXT NOT NULL CHECK(evidence IN ('failed','inputs-only')));
     CREATE TABLE IF NOT EXISTS flow_holds(profile TEXT PRIMARY KEY, until_ts INTEGER NOT NULL, review INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS media_returns(
+        job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, root TEXT NOT NULL, token TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS media_returns_token ON media_returns(token);
     CREATE TABLE IF NOT EXISTS pairs(verifier TEXT PRIMARY KEY, device TEXT, gpu TEXT, code TEXT UNIQUE, expiry INTEGER, approved INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY,gpu TEXT,seen INTEGER);
     CREATE TABLE IF NOT EXISTS drafts(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT,updated INTEGER);

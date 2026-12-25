@@ -10,7 +10,7 @@ if __name__ == '__main__':
 import bg_workers, checkpoints, db_runtime, db_schema, decision_qa, director, fleet, gcs_store
 import http_transport, image_director, media, model_cache, openai_tools, packager, preparation
 import refine, refs, sampling, shot_relay, shot_tasks, sse_hub, static_assets, storyboard, stream_opt
-import flow_retry, strict_flow, studio_query, studio_routes, usage_ledger
+import flow_retry, media_returns, strict_flow, studio_query, studio_routes, usage_ledger
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get('STUDIO_DATA', '/var/lib/h3-studio'))
@@ -586,6 +586,8 @@ class Handler(BaseHTTPRequestHandler):
         if p.startswith('/api/worker/'):
             return studio_routes.handle_worker(self, p, d, sys.modules[__name__])
         if self.command == 'POST' and not valid_origin(self.headers.get('Origin')) and not self.admin_bearer(): fail(403, '来源不匹配')
+        if p == '/api/return-status' and self.command == 'POST':
+            return media_returns.status(self, d, sys.modules[__name__])
         if p in ('/api/create/flow', '/api/jobs/flow') and self.command == 'POST':
             if d.get('engine') != 'flow' or d.get('strict_flow') is not True:
                 fail(400, '此入口仅接受明确指定的专用 Flow 请求')
@@ -781,6 +783,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, out, hdr=extra_hdr)
 
     def _handle_create(self, c, d, visitor):
+        retry = d.get('retry_image')
         if 'retry_image' in d:
             d = flow_retry.image_request(c, d, visitor, now(), fail)
         kind = d.get('kind', 'video')
@@ -909,6 +912,7 @@ class Handler(BaseHTTPRequestHandler):
                    VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (mode, visitor, req_ip, jid, req, parent, brief, prompt, sec, total, state_v, shots_v, msg_v, t_now, t_now, eff_am, eff_q, route_v, eff_asp, rd, engine, note, frame, pack(rl) if rl else None, job_slug, silent_arch, int(engine == 'flow')),
             )
+            media_returns.bind(self, c, d, jid, visitor, retry)
             db_runtime.mark_write_hint('job_created', jid, visitor or '__owner__')
             r = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
         plan_wake.set()
@@ -955,6 +959,7 @@ class Handler(BaseHTTPRequestHandler):
                    VALUES(?,?,?,?,?,?,?,'queued',0,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (jid, visitor, req_ip, req, prompt, pack(shots), sec, '已保存，等待 ' + ('Gemini API' if engine == 'api' else 'Flow' if rd == 'flow' else 'GPU'), t_now, t_now, parent, brief, quality, audio_mode, mode, rd, engine, job_slug, int(engine == 'flow')),
             )
+            media_returns.bind(self, c, d, jid, visitor)
             db_runtime.mark_write_hint('job_created', jid, visitor or '__owner__')
             r = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
         slug_wake.set()
