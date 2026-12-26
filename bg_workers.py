@@ -15,6 +15,7 @@ import checkpoints
 import db_runtime
 import director
 import fleet
+import flow_pages
 import image_director
 import media
 import media_thumbs
@@ -108,14 +109,15 @@ def flow_state(c, srv, public=False):
                 accts = parsed
         except Exception:
             pass
+    pages = flow_pages.status(srv.DATA, srv.now())
     return {
-        'online': bool(alive and r['auth']),
+        'online': bool(alive and r['auth'] and pages != {}),
         'video_api': bool(alive and r['video_api']),
         'image_gemini': bool(alive and ('image_gemini' in cols and r['image_gemini'])),
         'image_openai': bool(alive and ('image_openai' in cols and r['image_openai'])),
         'credits': None if public else (r['credits'] if (r and 'credits' in cols and r['credits'] is not None) else None),
         'credits_seen': None if public else (r['credits_seen'] if (r and 'credits_seen' in cols and r['credits_seen'] is not None) else None),
-        'accounts': accts if alive else [],
+        'accounts': accts if alive and pages != {} else [],
         'video': r['model'] if r else None,
         'image': r['image_model'] if r else None,
     }
@@ -130,7 +132,9 @@ def flow_health(srv):
         if not r:
             return 'off'
         eff_seen = effective_flow_seen(r[0], srv.DATA)
-        return 'offline' if srv.now() - eff_seen >= 120 else ('ok' if r[1] else 'signed-out')
+        if srv.now() - eff_seen >= 120 or flow_pages.status(srv.DATA, srv.now()) == {}:
+            return 'offline'
+        return 'ok' if r[1] else 'signed-out'
     except Exception:
         return 'unknown'
 

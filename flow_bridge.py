@@ -14,6 +14,7 @@ import time
 
 import db_runtime
 import flow_dispatch
+import flow_pages
 import flow_retry
 import server
 import strict_flow
@@ -47,6 +48,10 @@ def pending(c, lane=None):
         match = """ AND h.mode='submit' AND h.reason='parallel'
                     AND json_extract(h.payload,'$.lane')=?"""
         values.append(lane)
+    elif flow_pages.directory(server.DATA).exists():
+        # Monitored tickets must pass the assigned editor's live check.
+        # An already-claimed assist is handled separately by claim().
+        match = " AND h.reason!='parallel'"
     return c.execute(LIVE+" AND h.state='pending'"+match+" ORDER BY h.created LIMIT 1", values).fetchone()
 
 
@@ -217,7 +222,18 @@ def pass_to_operator(ticket, status):
                   (status,status,ticket))
 
 
-def listen(lane):
+def page_report(lane):
+    print('PAGE?',flush=True)
+    if not select.select([sys.stdin.buffer],[],[],30)[0]:
+        return False
+    answer=sys.stdin.buffer.readline(16)
+    if answer not in (b'OK\n',b'OFF\n'):
+        return False
+    flow_pages.publish(server.DATA,lane,'ready' if answer==b'OK\n' else 'offline')
+    return True
+
+
+def listen(lane, monitored=False):
     """One private SSH stream per lane. A local datagram is only a hint to re-check SQLite."""
     require(type(lane) is int and lane in (1,2))
     name = 'flow-ego-'+str(lane)
@@ -225,43 +241,68 @@ def listen(lane):
     release = Path(__file__).resolve()
     with (server.DATA/('.'+name+'.lock')).open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with db_runtime.WakeChannel(path) as channel:
-            while Path(__file__).resolve()==release:
+        try:
+            listen_locked(lane,monitored,path,release)
+        finally:
+            if monitored:
+                flow_pages.publish(server.DATA,lane,'offline')
+
+
+def listen_locked(lane, monitored, path, release):
+    with db_runtime.WakeChannel(path) as channel:
+        while Path(__file__).resolve()==release:
+            if monitored:
+                if not page_report(lane):
+                    return
+            else:
                 print('READY',flush=True)
-                if not channel.wait(15):
-                    if select.select([sys.stdin.buffer],[],[],0)[0]:
-                        return
-                    continue
-                with server.ro_db() as c:
-                    if not pending(c,lane):
-                        continue
-                print('OFFER',flush=True)
-                # Do not change the job state on a dead connection, or if
-                # the browser operator is unable to run on this Mac.
-                if not select.select([sys.stdin.buffer],[],[],5)[0] or sys.stdin.buffer.readline(32)!=b'TAKE\n':
+            if not channel.wait(15):
+                if select.select([sys.stdin.buffer],[],[],0)[0]:
                     return
-                packet, files = claim(lane=lane)
-                if not packet:
-                    send_packet({},[])
+                if not monitored:
                     continue
-                outcome = ''
-                try:
-                    send_packet(packet,files)
-                    if select.select([sys.stdin.buffer],[],[],max(1,packet['expires']-server.now()))[0]:
-                        outcome = sys.stdin.buffer.readline(40).decode('ascii').strip()
-                finally:
-                    # No-op after a committed finish/stop, even when that
-                    # acknowledgment never arrived at the client.
-                    pass_to_operator(packet['ticket'],outcome)
-                if not outcome:
-                    return
+            with server.ro_db() as c:
+                row=pending(c,lane)
+                if not row:
+                    continue
+            print('OFFER',flush=True)
+            # Do not change the job state on a dead connection, or if
+            # the browser operator is unable to run on this Mac.
+            if not select.select([sys.stdin.buffer],[],[],30 if monitored else 5)[0]:
+                return
+            decision=sys.stdin.buffer.readline(32)
+            if monitored and decision==b'SKIP\n':
+                flow_pages.publish(server.DATA,lane,'offline')
+                with server.db() as c:
+                    c.execute("""UPDATE flow_handoffs SET state='expired',result='page-offline'
+                        WHERE id=? AND state='pending' AND armed_at IS NULL""",(row['id'],))
+                continue
+            if decision!=b'TAKE\n':
+                return
+            packet, files = claim(lane=lane)
+            if not packet:
+                send_packet({},[])
+                continue
+            outcome = ''
+            try:
+                if monitored:
+                    flow_pages.publish(server.DATA,lane,'busy')
+                send_packet(packet,files)
+                if select.select([sys.stdin.buffer],[],[],max(1,packet['expires']-server.now()))[0]:
+                    outcome = sys.stdin.buffer.readline(40).decode('ascii').strip()
+            finally:
+                # No-op after a committed finish/stop, even when that
+                # acknowledgment never arrived at the client.
+                pass_to_operator(packet['ticket'],outcome)
+            if not outcome:
+                return
 
 
 def main():
     req = json.loads(sys.stdin.buffer.readline(4096))
     action, inputs = req['action'], []
     if action=='listen':
-        return listen(req.get('lane'))
+        return listen(req.get('lane'),req.get('page_check')==1)
     if action=='claim':
         answer, inputs = claim(operator=req.get('operator') is True)
     elif action=='pending':

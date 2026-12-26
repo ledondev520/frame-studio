@@ -17,6 +17,7 @@ import time
 BASE = Path.home()/'.local/share/feimu-ego/work'
 SCRIPT = BASE.parent/'feimu_flow.js'
 KEEPALIVE_SECONDS = 600
+IDLE_STATES = ('ready','reconnecting','page-offline')
 IMAGE_MODEL = 'nano3'
 COMMAND = ['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','-o','ServerAliveInterval=15',
            '-o','ServerAliveCountMax=3',os.environ.get('FEIMU_EGO_HOST','lax-vps'),
@@ -152,7 +153,7 @@ def verify_bound_action(folder, task, req):
 def warm_page(lane):
     """Read the bound project without taking a job, navigating or submitting."""
     state_file = BASE.parent/f'worker-{lane}.json'
-    if state_file.exists() and json.loads(state_file.read_text())['state'] != 'ready':
+    if state_file.exists() and json.loads(state_file.read_text())['state'] not in IDLE_STATES:
         raise ValueError('Lane busy. Leave the current page untouched.')
     result = browser(BASE,'warm',time.time()+45,warm_lane=lane)
     if result.get('ready') is not True:
@@ -164,7 +165,7 @@ def keepalive_lane(lane):
     """A short, read-only round. Never claim a ticket or repair a missing tab."""
     try:
         worker = json.loads((BASE.parent/f'worker-{lane}.json').read_text())
-        if worker['lane'] != lane or worker['state'] != 'ready':
+        if worker['lane'] != lane or worker['state'] not in IDLE_STATES:
             return {'state':'busy'}
         result = browser(BASE, 'keepalive', time.time()+18, warm_lane=lane)
         if result.get('error') in ('busy','page-held','page-missing','auth','restricted','no-match'):
@@ -179,6 +180,34 @@ def keepalive_lane(lane):
     return {'state':'unavailable'}
 
 
+def browser_available():
+    # Do not cause Ego Lite to open if the user quit it.
+    try:
+        if subprocess.run(['/usr/bin/pgrep','-u',str(os.getuid()),'-x','ego lite'],
+                          timeout=4,capture_output=True).returncode:
+            return 'browser-closed'
+        subprocess.run(['ego-browser','skill'],check=True,timeout=5,capture_output=True)
+    except (OSError,subprocess.SubprocessError):
+        return 'unavailable'
+
+
+def page_check(lane):
+    skip=browser_available()
+    return skip or keepalive_lane(lane)['state']
+
+
+def notify_gap(lane, page):
+    # Local system notification only. No network, no order or account details.
+    label='AB'[lane-1]
+    notice='接单连接中断，正在重连' if page=='reconnecting' else '常驻页未就绪，暂缓接单'
+    try:
+        subprocess.run(['/usr/bin/osascript','-e',
+            f'display notification "{notice}" with title "飞幕 Flow 工位 {label}"'],
+            timeout=3,capture_output=True)
+    except (OSError,subprocess.SubprocessError):
+        pass
+
+
 def keepalive():
     """Independent of the SSH listeners. Keep a small, private local history."""
     with (BASE.parent/'keepalive.lock').open('a') as lock:
@@ -186,15 +215,7 @@ def keepalive():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        # Do not cause Ego Lite to open if the user quit it.
-        try:
-            running = subprocess.run(['/usr/bin/pgrep','-u',str(os.getuid()),'-x','ego lite'],
-                                     timeout=4, capture_output=True).returncode == 0
-            if running:
-                subprocess.run(['ego-browser','skill'],check=True,timeout=5,capture_output=True)
-            skip = None if running else 'browser-closed'
-        except (OSError, subprocess.SubprocessError):
-            skip = 'unavailable'
+        skip = browser_available()
         event = {'at':time.time()}
         for lane, key in enumerate('AB', 1):
             event[key] = {'state':skip} if skip else keepalive_lane(lane)
@@ -203,7 +224,8 @@ def keepalive():
             history = json.loads(dest.read_text())
         except (OSError, ValueError):
             history = []
-        history = history[-5:] if isinstance(history,list) else []
+        # Keep two days, including both sides of overnight reconnects.
+        history = history[-287:] if isinstance(history,list) else []
         temp = dest.with_suffix(f'.{os.getpid()}.tmp')
         with temp.open('x') as stream:
             os.fchmod(stream.fileno(),0o600)
@@ -385,10 +407,19 @@ def worker_state(lane, state, **extra):
     os.replace(tmp,dest)
 
 
-def offer(lane, reader, writer):
+def offer(lane, reader, writer, *, monitored=False):
     """The resident operator accepts one server-assigned job, never an arbitrary webhook payload."""
     wake = time.time()
-    subprocess.run(['ego-browser','skill'],check=True,timeout=4,capture_output=True)
+    if monitored:
+        # A cached heartbeat is never permission to claim a real job.
+        state=page_check(lane)
+        if state!='ok':
+            worker_state(lane,'page-offline',page=state)
+            writer.write(b'SKIP\n')
+            writer.flush()
+            return state
+    else:
+        subprocess.run(['ego-browser','skill'],check=True,timeout=4,capture_output=True)
     if not SCRIPT.is_file() or not (BASE.parent/'profile.json').is_file():
         raise ValueError('Missing browser configuration')
     worker_state(lane,'offered')
@@ -420,18 +451,44 @@ def offer(lane, reader, writer):
 def listen(lane):
     with subprocess.Popen(COMMAND,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as p:
         try:
-            p.stdin.write(json.dumps(dict(action='listen',lane=lane)).encode()+b'\n')
+            p.stdin.write(json.dumps(dict(action='listen',lane=lane,page_check=1)).encode()+b'\n')
             p.stdin.flush()
             ready=False
+            monitored=False
+            previous=None
+            next_probe=0
             while True:
                 line=p.stdout.readline(80)
-                if line==b'READY\n':
+                if line==b'PAGE?\n':
+                    monitored=True
+                    if previous is None or time.monotonic()>=next_probe:
+                        if not ready:
+                            worker_state(lane,'page-offline',page='checking')
+                        state=page_check(lane)
+                        if state!=previous:
+                            worker_state(lane,'ready' if state=='ok' else 'page-offline',page=state)
+                            if state!='ok' and previous in (None,'ok'):
+                                notify_gap(lane,state)
+                        previous=state
+                        next_probe=time.monotonic()+(300 if state=='ok' else 60)
+                    p.stdin.write(b'OK\n' if previous=='ok' else b'OFF\n')
+                    p.stdin.flush()
+                    ready=True
+                elif line==b'READY\n' and not monitored:
                     if not ready:
                         worker_state(lane,'ready')
                     ready=True
                 elif ready and line==b'OFFER\n':
                     ready=False
-                    offer(lane,p.stdout,p.stdin)
+                    rejected=offer(lane,p.stdout,p.stdin,monitored=monitored)
+                    if rejected:
+                        notify_gap(lane,rejected)
+                        previous=rejected
+                        next_probe=time.monotonic()+60
+                        ready=True
+                    else:
+                        next_probe=0
+                        previous=None
                 else:
                     raise ConnectionError('Standby disconnected')
         finally:
@@ -441,6 +498,7 @@ def listen(lane):
 
 def serve(lane):
     backoff = 3
+    lost = None
     while True:
         begin = time.monotonic()
         try:
@@ -451,6 +509,12 @@ def serve(lane):
         # A dropped SSH session is disposable. Never replay a prior task.
         if time.monotonic()-begin>=60:
             backoff=3
+            lost=None
+        if lost is None:
+            lost=time.monotonic()
+        elif time.monotonic()-lost>90:
+            notify_gap(lane,'reconnecting')
+            lost=float('inf')
         time.sleep(backoff)
         backoff=min(60,backoff*2)
 

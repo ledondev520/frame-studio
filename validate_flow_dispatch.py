@@ -16,6 +16,7 @@ import db_runtime
 import flow_bridge as bridge
 import flow_cli
 import flow_dispatch as dispatch
+import flow_pages
 import flow_handoff as relay
 import flow_worker as fw
 import server
@@ -61,7 +62,7 @@ class TwoWorkers(unittest.TestCase):
         self.add('b')
         return self.ticket(self.take(1),'first',**kw), self.ticket(self.take(2),'second',**kw)
 
-    def start_listener(self, lane):
+    def start_listener(self, lane, monitored=False):
         # Real private bridge and IPC stream, with a temporary database and no SSH.
         p=subprocess.Popen([sys.executable,'-B',bridge.__file__],stdin=subprocess.PIPE,
                            stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0,
@@ -71,8 +72,8 @@ class TwoWorkers(unittest.TestCase):
                 p.kill()
             p.communicate(timeout=5)
         self.addCleanup(close)
-        p.stdin.write(json.dumps(dict(action='listen',lane=lane)).encode()+b'\n')
-        self.expect(p,b'READY')
+        p.stdin.write(json.dumps(dict(action='listen',lane=lane,page_check=int(monitored))).encode()+b'\n')
+        self.expect(p,b'PAGE?' if monitored else b'READY')
         return p
 
     def expect(self, p, value):
@@ -121,6 +122,91 @@ class TwoWorkers(unittest.TestCase):
         self.assertEqual(p.wait(timeout=6),0)
         self.assertEqual(bridge.claim(operator=True)[0]['ticket'],ticket)
         self.assertFalse(bridge.claim()[0])
+
+    def test_renderer_cannot_mask_missing_or_stale_editors(self):
+        self.assertEqual(server.flow_health(),'ok')
+        flow_pages.publish(server.DATA,1,'offline')
+        self.assertEqual(server.flow_health(),'offline')
+        with server.ro_db() as c:
+            self.assertFalse(server.flow_state(c)['online'])
+        self.assertIsNone(self.take(1))
+        self.assertIsNone(self.take(2))
+        flow_pages.publish(server.DATA,2,'ready')
+        self.assertEqual(server.flow_health(),'ok')
+        self.assertIsNone(self.take(1))
+        stamp=server.now()-51
+        os.utime(flow_pages.directory(server.DATA)/'2',(stamp,stamp))
+        self.assertIsNone(self.take(2))
+        self.assertEqual(server.flow_health(),'offline')
+        flow_pages.publish(server.DATA,2,'busy')
+        self.assertIsNone(self.take(2))
+        flow_pages.publish(server.DATA,2,'ready')
+        self.assertEqual(self.take(2)['ego_lane'],2)
+
+    def test_live_page_rejection_has_no_claim_or_authorization(self):
+        p=self.start_listener(1,monitored=True)
+        p.stdin.write(b'OK\n')
+        # A reply always follows a reported state, even on a wake without work.
+        self.assertTrue(db_runtime.notify_wake(server.DATA,'flow-ego-1'))
+        self.expect(p,b'PAGE?')
+        p.stdin.write(b'OK\n')
+        ticket=self.post(1)
+        self.assertEqual(bridge.claim(operator=True),({},[]))
+        self.assertTrue(db_runtime.notify_wake(server.DATA,'flow-ego-1'))
+        self.expect(p,b'OFFER')
+        work=self.fixture.root/'work'
+        work.mkdir()
+        with patch.object(client,'BASE',work),patch.object(client,'page_check',return_value='page-missing'), \
+             patch.object(client,'fast') as fast:
+            self.assertEqual(client.offer(1,p.stdout,p.stdin,monitored=True),'page-missing')
+            fast.assert_not_called()
+        self.expect(p,b'PAGE?')
+        self.assertEqual(server.flow_health(),'offline')
+        with server.ro_db() as c:
+            row=c.execute('select state,result,armed_at from flow_handoffs where id=?',(ticket,)).fetchone()
+            self.assertEqual(tuple(row),('expired','page-offline',None))
+        self.assertFalse(list(work.iterdir()))
+        p.stdin.write(b'OFF\n')
+
+    def test_mac_checks_on_connect_and_again_before_take(self):
+        class Stream:
+            def __enter__(self):
+                self.stdin=io.BytesIO()
+                self.stdout=io.BytesIO(b'PAGE?\nPAGE?\nOFFER\nPAGE?\nPAGE?\n')
+                return self
+            def __exit__(self,*args):
+                pass
+            def poll(self):
+                return 0
+        stream=Stream()
+        with patch.object(client.subprocess,'Popen',return_value=stream), \
+             patch.object(client,'page_check',side_effect=['ok','auth','ok']) as check, \
+             patch.object(client,'notify_gap') as warn,patch.object(client,'worker_state') as state, \
+             patch.object(client.time,'monotonic',side_effect=[1,2,3,4,70,70]):
+            with self.assertRaises(ConnectionError):
+                client.listen(2)
+            self.assertEqual(check.call_count,3)
+            warn.assert_called_once_with(2,'auth')
+            state.assert_called_with(2,'ready',page='ok')
+            request,*responses=stream.stdin.getvalue().splitlines()
+            self.assertEqual(json.loads(request),dict(action='listen',lane=2,page_check=1))
+            self.assertEqual(responses,[b'OK',b'OK',b'SKIP',b'OFF',b'OK'])
+
+    def test_decline_releases_same_order_to_healthy_lane(self):
+        flow_pages.publish(server.DATA,1,'ready')
+        job=self.take(1)
+        def decline(_):
+            with server.db() as c:
+                c.execute("UPDATE flow_handoffs SET state='expired',result='page-offline' WHERE state='pending'")
+            flow_pages.publish(server.DATA,1,'offline')
+            return False
+        with patch.object(fw._stopping,'wait',side_effect=decline), patch.object(relay,'signal') as signal:
+            fw.work(job,profile=PROFILE,home=str(self.fixture.root))
+        signal.assert_not_called()
+        self.assertIsNone(self.take(1))
+        flow_pages.publish(server.DATA,2,'ready')
+        replacement=self.take(2)
+        self.assertEqual((replacement['id'],replacement['tries']),(job['id'],1))
 
     def test_disconnect_after_transfer_forbids_generation(self):
         p=self.start_listener(1)

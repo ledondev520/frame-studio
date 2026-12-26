@@ -10,7 +10,7 @@ if __name__ == '__main__':
 import bg_workers, checkpoints, db_runtime, db_schema, decision_qa, director, fleet, gcs_store
 import http_transport, image_director, media, model_cache, openai_tools, packager, preparation
 import refine, refs, sampling, shot_relay, shot_tasks, sse_hub, static_assets, storyboard, stream_opt
-import flow_retry, media_returns, strict_flow, studio_query, studio_routes, usage_ledger
+import flow_pages, flow_retry, media_returns, strict_flow, studio_query, studio_routes, usage_ledger
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get('STUDIO_DATA', '/var/lib/h3-studio'))
@@ -508,7 +508,9 @@ class Handler(BaseHTTPRequestHandler):
             return sse_hub.handle_events(self, cookie_attr, sys.modules[__name__])
         if p == '/api/health' and self.command in ('GET', 'HEAD'):
             health = flow_health()
+            pages = flow_pages.status(DATA, now())
             return self.send(200, {'ok': True, 'service': 'feimu-studio', 'flow': health,
+                                   'flow_pages': None if pages is None else len(pages),
                                    'strict_flow': health == 'ok' and strict_flow.available(DATA, now()),
                                    'vertex_images': strict_flow.available(DATA, now(), 'vertex_images'),
                                    'text_image_vertex_only': os.environ.get('H3_TEXT_IMAGE_VERTEX_ONLY') == '1',

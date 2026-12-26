@@ -194,7 +194,7 @@ class FastHandoff(unittest.TestCase):
             for _ in range(8):
                 ego.keepalive()
             history=json.loads(status.read_text())
-            self.assertEqual(len(history),6)
+            self.assertEqual(len(history),8)
             self.assertEqual(history[-1]['A'],dict(state='unavailable'))
             self.assertEqual(history[-1]['B'],dict(state='ok',spaceId=22,timeOrigin=88.5))
             self.assertNotIn('private',status.read_text())
@@ -212,6 +212,29 @@ class FastHandoff(unittest.TestCase):
             browser.assert_not_called()
             ssh.assert_not_called()
             self.assertFalse(list(work.iterdir()))
+
+    def test_both_pages_stay_active_across_transport_outage(self):
+        work=self.folder/'work'
+        work.mkdir()
+        last={1:0,2:0}
+        def touch(folder,phase,expiry,*,warm_lane):
+            self.assertEqual(phase,'keepalive')
+            self.assertLess(now-last[warm_lane],1800)
+            last[warm_lane]=now
+            return dict(ready=True,spaceId=warm_lane,timeOrigin=100)
+        with patch.object(ego,'BASE',work),patch.object(ego,'browser_available',return_value=None), \
+                patch.object(ego,'browser',side_effect=touch),patch.object(ego,'request') as network:
+            for now in range(0,2401,600):
+                for n in (1,2):
+                    ego.worker_state(n,'reconnecting' if 0<now<2400 else 'ready')
+                with patch.object(ego.time,'time',return_value=now):
+                    ego.keepalive()
+            self.assertEqual(last,{1:2400,2:2400})
+            network.assert_not_called()
+            for n in (1,2):
+                for value in ('offered','working','MANUAL','REVIEW_ONLY','STOP_ONLY','RECEIPT_ONLY'):
+                    ego.worker_state(n,value)
+                    self.assertEqual(ego.keepalive_lane(n),{'state':'busy'})
 
     def test_keepalive_launcher_is_periodic_and_separate(self):
         exe=self.folder/'.local/bin/feimu-ego'
@@ -558,10 +581,16 @@ async function round(phase,lane=1,confirmed) {
     save('../../profile.json',profile);
     save('../../worker-1.json',{lane:1,state:'working'});
     assert.equal((await round('keepalive')).error,'busy');
-    save('../../worker-1.json',{lane:1,state:'ready'});
+    save('../../worker-1.json',{lane:1,state:'reconnecting'});
     let snapshots=0;
     page.snapshot=async()=>{snapshots++};
+    plain=true;
     assert.deepEqual(await round('keepalive'),{ready:true,spaceId:33,timeOrigin:101});
+    save('../../worker-1.json',{lane:1,state:'ready'});
+    assert.deepEqual(await round('keepalive'),{ready:true,spaceId:33,timeOrigin:101});
+    plain=false;
+    assert.equal((await round('keepalive')).error,'page-held');
+    plain=true;
     owner='agentDelegatedToUser';
     assert.equal((await round('keepalive')).error,'page-held');
     owner='agent';user='wrong';
@@ -575,7 +604,8 @@ async function round(phase,lane=1,confirmed) {
     busy=false;page.href=FLOW+'/project/project-B';
     assert.equal((await round('keepalive')).error,'page-held');
     page.href=previous;
-    assert.equal(snapshots,1);
+    assert.equal(snapshots,2);
+    plain=false;
     assert.deepEqual(events,[]);
     assert.deepEqual(fs.readdirSync(folder),[]);
     const t={reason:'parallel',mode:'submit',account:'example',lane:1,ticket:'a'.repeat(32),
@@ -617,7 +647,7 @@ async function round(phase,lane=1,confirmed) {
     assert.deepEqual(events,[]);
     adjust='filter';
     assert.equal((await round('warm')).error,'page-held');
-    assert.equal((await round('keepalive')).error,'page-held');
+    assert.equal((await round('keepalive')).ready,true);
     assert.deepEqual(events,[]);
     assert.equal((await round('prepare')).stage,'settings');
     assert.deepEqual(events.splice(0,2),['button.filter-segment[aria-label="所有媒体"]','top']);

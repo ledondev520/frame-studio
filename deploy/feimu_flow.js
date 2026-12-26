@@ -843,14 +843,23 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             stage='keepalive';
             const idle=async()=>{
                 const worker=await read('../worker-'+lane+'.json');
-                ensure(worker.lane===lane && worker.state==='ready','busy');
+                ensure(worker.lane===lane && ['ready','reconnecting','page-offline'].includes(worker.state),'busy');
             };
             ensure(profile.profileId && profile.account,'profile');
             await idle();
             page=await laneTab(space,profile,lane);
-            await guard();
+            await guard(bound.project);
             const state=await gallery();
-            ensure(state.empty && !state.busy,'page-held');
+            ensure(await page.evaluate(plainEditor),'page-held');
+            ensure(!state.busy || (state.adjust && !state.loading && !state.blocked),'page-held');
+            if (!state.empty) {
+                // Only preparation may actually clear an exact, unsubmitted draft.
+                const helper=(await import(base+'feimu_inputs.js')).default;
+                const owned=await helper.clearDraft({folder:folder+'/.probe',lane,space,bound,
+                    account:t.account,page,guard:()=>guard(bound.project),readView:gallery,checkOnly:true})
+                    .catch(()=>false);
+                ensure(owned,'page-held');
+            }
             await idle();
             // A snapshot creates activity in Ego Lite's task space. Discard
             // it locally; only document lifetime and space identity are kept.

@@ -11,6 +11,7 @@ import urllib.request
 
 import db_runtime
 import flow_dispatch
+import flow_pages
 import flow_retry
 import server
 
@@ -190,6 +191,7 @@ def exchange(fw, job, args, out, profile, home, started, mode, reason):
         next_beat = next_signal = 0
         signals = 0
         helping = False
+        monitored = reason=='parallel' and flow_pages.directory(server.DATA).exists()
         if reason=='parallel' and db_runtime.notify_wake(server.DATA,'flow-ego-'+str(packet['lane'])):
             # An idle SSH listener can claim immediately. Keep the ordinary
             # webhook if the connection was stale or the operator is absent.
@@ -220,12 +222,15 @@ def exchange(fw, job, args, out, profile, home, started, mode, reason):
                     delay = fw.PACER.note_waf(profile)
                     hold(profile, delay)
                 raise ClipDeliveryError('网页接管未完成，请核对原任务，勿重复创建（' + r['result'] + '）')
-            if reason=='parallel' and r['state']=='pending' and now-start >= 240:
+            if monitored and r['state']=='expired' and r['result']=='page-offline' and r['armed_at'] is None:
+                raise Unclaimed()
+            if reason=='parallel' and r['state']=='pending' and now-start >= (65 if monitored else 240):
                 with server.db() as c:
                     # An operator can win this race. Only an untouched ticket
                     # can be withdrawn and sent back to the original queue.
-                    withdrawn = c.execute("""UPDATE flow_handoffs SET state='expired',result='unclaimed'
-                                 WHERE id=? AND state='pending' AND armed_at IS NULL""", (ticket,)).rowcount
+                    withdrawn = c.execute("""UPDATE flow_handoffs SET state='expired',result=?
+                                 WHERE id=? AND state='pending' AND armed_at IS NULL""",
+                                 ('page-offline' if monitored else 'unclaimed',ticket)).rowcount
                 if withdrawn:
                     raise Unclaimed()
                 continue
@@ -234,7 +239,7 @@ def exchange(fw, job, args, out, profile, home, started, mode, reason):
             wants_help = r['state'] in ('claimed','armed') and (r['result'] or '').startswith('assist:')
             if wants_help and not helping:
                 helping, signals, next_signal = True, 0, 0
-            if (r['state']=='pending' or wants_help) and signals < 3 and now >= next_signal:
+            if ((r['state']=='pending' and not monitored) or wants_help) and signals < 3 and now >= next_signal:
                 signals += 1
                 try:
                     if signal(ticket+'-help' if wants_help else ticket):

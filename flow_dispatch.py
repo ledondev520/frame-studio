@@ -9,6 +9,7 @@ import os
 import random
 
 import flow_retry
+import flow_pages
 import server
 
 
@@ -54,6 +55,9 @@ def admit(c, job, wid, lane, pacer, now):
         return None
     if not paired(profile) or not compatible(job):
         return wid if lane == 1 and not live else None
+    pages = flow_pages.status(server.DATA, now)
+    if pages is not None and pages.get(lane) != 'ready':
+        return None
     # An offline resident pair must not fall back to a driver that creates
     # unrelated projects. Leave the untouched job queued during the backoff.
     offline = c.execute("""SELECT 1 FROM flow_handoffs WHERE profile=? AND reason='parallel'

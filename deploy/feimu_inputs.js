@@ -90,6 +90,7 @@ async function clearDraft(ctx) {
         return true;
     };
     if (!await verify()) return false;
+    if (ctx.checkOnly) return true;
     await page.snapshot();
     if (!await verify()) return false;
     // This clears the composer only. Never use a library or project delete action.
