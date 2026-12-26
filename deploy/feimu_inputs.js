@@ -57,7 +57,7 @@ async function remember(folder, task, names, origin) {
     await fs.rename(tmp,dest);
 }
 
-async function ownedDraft(folder, lane, space, bound, account, current) {
+async function ownedDraft({folder,lane,space,bound,account,current,closedTicket}) {
     const info=await read(file(folder,lane));
     if (!/^[a-f0-9]{32}$/.test(info.ticket)) return;
     const dir=path.resolve(folder,'..',info.ticket);
@@ -69,23 +69,49 @@ async function ownedDraft(folder, lane, space, bound, account, current) {
     const files=await fs.readdir(dir);
     if (['click.once','ready.json','result-source.json'].some(name=>files.includes(name))) return;
     const events=(await fs.readFile(path.join(dir,'fast.jsonl'),'utf8')).trim().split('\n').map(s=>JSON.parse(s));
+    if (closedTicket) {
+        // The separate maintenance round has a terminal, never-armed receipt.
+        // Check mutable local state again after taking the editor snapshot.
+        const root=path.dirname(file(folder,lane));
+        const worker=await read(path.join(root,'worker-'+lane+'.json'));
+        const profile=await read(path.join(root,'profile.json'));
+        const entry=profile.projects[lane];
+        if (info.ticket!==closedTicket || path.basename(folder)!==closedTicket || files.includes('clear-text.once') ||
+            worker.lane!==lane || worker.state!=='page-offline' || worker.page!=='page-held' ||
+            profile.account!==account || entry.project!==bound.project || entry.label!==bound.label ||
+            task.kind!=='video' || task.method!=='t2v' || info.names.length || task.inputs.length ||
+            !task.prompt.trim() || events[0]?.stage!=='prepare' ||
+            !['STOP_ONLY','MANUAL'].includes(events.at(-1)?.status) ||
+            events.some(e=>!['prepare','page-check','prompt','verify','confirm','settings-close','editor',
+                'no-match','input','page-held','model','aspect','video-settings','quote','expired'].includes(e.stage))) return;
+        const filesHere=await fs.readdir(root);
+        if (['pending','review'].some(ext=>filesHere.includes('project-'+lane+'.'+ext))) return;
+        return {...info,task};
+    }
+    // A text-only handoff may still belong to an operator. Do not let a
+    // keepalive or an incoming job decide that it has expired.
+    if (!info.names.length) return;
     if (events.some(e=>!['prepare','page-check','no-match','input','thumbnail','page-held'].includes(e.stage))) return;
     if (current!==info.ticket && events.at(-1).status!=='STOP_ONLY') return;
     return {...info,task};
 }
 
 async function clearDraft(ctx) {
-    const {folder,lane,space,bound,account,current,page,guard,readView}=ctx;
-    const draft=await ownedDraft(folder,lane,space,bound,account,current);
+    const {folder,lane,page,guard,readView,closedTicket}=ctx;
+    const draft=await ownedDraft(ctx);
     if (!draft) return false;
     const {task,names,origin}=draft;
     const selector='flow-prompt-box button[aria-label="清除提示"]';
     const verify=async()=>{
         await guard();
+        if (closedTicket) {
+            const same=await ownedDraft(ctx);
+            if (!same || same.origin!==origin || same.task.prompt!==task.prompt) return false;
+        }
         const state=await readView();
+        const text=closedTicket ? (state.paragraphText ?? state.text) : state.text;
         if (state.busy || state.empty || !state.clearable || !origin || state.origin!==origin || state.chip ||
-            (state.text!=='' && state.text!==task.prompt) ||
-            (!names.length && !state.text)) return false;
+            (text!=='' && text!==task.prompt) || (!names.length && !text)) return false;
         matchInputs(state,[],names,[],task.method==='i2v');
         return true;
     };
@@ -94,11 +120,13 @@ async function clearDraft(ctx) {
     await page.snapshot();
     if (!await verify()) return false;
     // This clears the composer only. Never use a library or project delete action.
+    if (closedTicket) await fs.writeFile(path.join(folder,'clear-text.once'),String(Date.now()),{flag:'wx',mode:0o600});
     await page.click(selector);
     await page.waitForSelector(selector,{state:'hidden',timeout:4000});
+    if (closedTicket) await guard();
     const result=await readView();
-    if (!result.empty || result.busy) return false;
-    await fs.unlink(file(folder,lane));
+    if (!result.empty || result.busy || (closedTicket && result.origin!==origin)) return false;
+    if ((await read(file(folder,lane))).ticket===task.ticket) await fs.unlink(file(folder,lane));
     return true;
 }
 

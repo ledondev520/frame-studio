@@ -88,15 +88,16 @@ def cleanup():
                 path.unlink(missing_ok=True)
 
 
-def browser(folder, phase, expires, *, warm_lane=None, confirmed_project=None):
+def browser(folder, phase, expires, *, warm_lane=None, confirmed_project=None, closed_ticket=None):
     # Only a fixed program and private local paths cross the JS boundary. The
     # prompt, assets and operator profile are read as data inside the round.
-    budget = min({'prepare':180, 'submit':600, 'close':35, 'warm':40, 'review':35, 'park-empty':25, 'keepalive':15, 'project':105}[phase],
+    budget = min({'prepare':180, 'submit':600, 'close':35, 'warm':40, 'review':35,
+                  'park-empty':25, 'keepalive':15, 'project':105, 'clear-text':20}[phase],
                  int(expires-time.time()))
     if budget < 1:
         raise ValueError('expired')
     marker = 'FEIMU_'+os.urandom(12).hex()+' '
-    args = json.dumps([str(folder), phase, marker, warm_lane, confirmed_project])
+    args = json.dumps([str(folder), phase, marker, warm_lane, confirmed_project, closed_ticket])
     if phase=='project':
         code=SCRIPT.read_text()+'\n'+SCRIPT.with_name('feimu_project.js').read_text()
         code+='\nawait changeProject(...'+json.dumps([str(folder),marker,warm_lane])+');\n'
@@ -650,6 +651,39 @@ def project_check(lane, pending):
     return 'switched'
 
 
+def clear_stale_text(lane):
+    """Use only this lane's last draft. Never scan jobs or claim work to unblock a page."""
+    root=BASE.parent
+    worker=private_json(root/f'worker-{lane}.json')
+    if (worker.get('lane')!=lane or worker.get('state')!='page-offline' or worker.get('page')!='page-held'):
+        return
+    marker=root/f'draft-{lane}.json'
+    if not marker.is_file():
+        return
+    draft=private_json(marker)
+    if draft['names']!=[] or not draft.get('origin'):
+        return
+    folder=home(draft['ticket'])
+    if any((folder/name).exists() for name in ('ready.json','click.once','result-source.json','clear-text.once')):
+        return
+    task=private_json(folder/'task.json')
+    profile=private_json(root/'profile.json')
+    bound=profile['projects'][str(lane)]
+    page=private_json(folder/'page.json')
+    if (task['ticket']!=folder.name or task['lane']!=lane or task['account']!=profile['account']
+            or task['mode']!='submit' or task['reason']!='parallel' or task['kind']!='video'
+            or task['method']!='t2v' or task['inputs']!=[] or not task['prompt'].strip()
+            or page['space']!=page_space(task) or page['label']!=bound['label'] or page['project']!=bound['project']):
+        return
+    answer=request(dict(action='draft-state',ticket=folder.name,lane=lane,
+                        account=task['account'],input_hash=task['input_hash']))
+    if answer!='IDLE' or browser_available():
+        return
+    result=browser(BASE,'clear-text',time.time()+25,warm_lane=lane,closed_ticket=folder.name)
+    if result.get('cleared') is True:
+        print('AB'[lane-1],'text-cleared')
+
+
 def maintain_projects():
     root=BASE.parent
     # The listeners see the pending flag even across an installation update.
@@ -662,7 +696,15 @@ def maintain_projects():
         for lane in (1,2):
             pending=root/f'project-{lane}.pending'
             review=root/f'project-{lane}.review'
-            if not pending.exists() or review.exists():
+            if review.exists():
+                continue
+            if not pending.exists():
+                try:
+                    clear_stale_text(lane)
+                except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
+                    # A lost reply cannot repeat the click. Normal page checks
+                    # determine readiness, including after a transport error.
+                    pass
                 continue
             try:
                 state=project_check(lane,pending)

@@ -269,15 +269,38 @@ def project_state(req):
         if not c.execute('SELECT 1 FROM flow_project_checks WHERE ticket=? AND binding=?',
                          (req['ticket'],tag)).fetchone():
             return 'REVIEW'
-        if c.execute("""SELECT 1 FROM flow_holds WHERE profile=? AND (until_ts>? OR review=1)
-                UNION ALL SELECT 1 FROM flow_handoffs WHERE profile=? AND state IN ('pending','claimed','armed')
-                  AND (reason!='parallel' OR json_extract(payload,'$.lane') IS NOT ?) LIMIT 1""",
-                (row['profile'],now,row['profile'],3-lane)).fetchone():
+        return maintenance_state(c,row['profile'],lane,now)
+
+
+def draft_state(req):
+    """An expired client timer or a missing local click file is not proof of non-submission."""
+    lane=req['lane']
+    require(type(lane) is int and lane in (1,2))
+    with server.ro_db() as c:
+        row=c.execute("""SELECT h.profile FROM flow_handoffs h JOIN jobs j ON j.id=h.job
+            WHERE h.id=? AND h.profile=? AND h.input_hash=? AND h.reason='parallel' AND h.mode='submit'
+              AND h.state IN ('expired','stopped') AND h.armed_at IS NULL AND h.quote IS NULL
+              AND h.source IS NULL AND h.digest IS NULL
+              AND ((h.state='expired' AND h.result IN ('resident','assist:MANUAL','operator:MANUAL',
+                                                       'assist:STOP_ONLY','operator:STOP_ONLY'))
+                OR (h.state='stopped' AND h.result IN ('no-match','input','model','quote','unavailable')))
+              AND j.state IN ('failed','cancelled') AND j.result IS NULL AND j.media_sha IS NULL""",
+            (req['ticket'],req['account'],req['input_hash'])).fetchone()
+        if not row:
             return 'WAIT'
-        status=c.execute('SELECT accounts FROM flow_status WHERE id=1 AND auth=1 AND seen>=?',(now-330,)).fetchone()
-        account=next((a for a in json.loads(status[0] or '[]') if a.get('name')==row['profile']),{}) if status else {}
-        if not account.get('online') or account.get('ego_workers')!=2 or (account.get('cooling_until') or 0)>now:
-            return 'WAIT'
+        return maintenance_state(c,row['profile'],lane,server.now())
+
+
+def maintenance_state(c,profile,lane,now):
+    if c.execute("""SELECT 1 FROM flow_holds WHERE profile=? AND (until_ts>? OR review=1)
+            UNION ALL SELECT 1 FROM flow_handoffs WHERE profile=? AND state IN ('pending','claimed','armed')
+              AND (reason!='parallel' OR json_extract(payload,'$.lane') IS NOT ?) LIMIT 1""",
+            (profile,now,profile,3-lane)).fetchone():
+        return 'WAIT'
+    status=c.execute('SELECT accounts FROM flow_status WHERE id=1 AND auth=1 AND seen>=?',(now-330,)).fetchone()
+    account=next((a for a in json.loads(status[0] or '[]') if a.get('name')==profile),{}) if status else {}
+    if not account.get('online') or account.get('ego_workers')!=2 or (account.get('cooling_until') or 0)>now:
+        return 'WAIT'
     page=flow_pages.directory(server.DATA)/str(lane)
     if page.is_file() and page.read_text()=='offline' and 0<=now-int(page.stat().st_mtime)<50:
         return 'IDLE'
@@ -369,6 +392,8 @@ def main():
         answer, inputs = claim(operator=req.get('operator') is True)
     elif action=='project-state':
         answer = project_state(req)
+    elif action=='draft-state':
+        answer = draft_state(req)
     elif action=='pending':
         with server.ro_db() as c:
             answer = bool(pending(c))

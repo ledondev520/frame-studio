@@ -161,7 +161,7 @@ const profile={account:'example',profileId:'sample',projects:{
     1:{label:'p1',project:'project-A'},2:{label:'p2',project}
 }};
 const task={kind:'video',method:'t2v',seconds:10,model:'omni-1.2-flash',cap:60,resolution:'720p',
-    aspect:'16:9',inputs:[],prompt:'orange paper boat',mode:'submit',reason:'parallel',lane:2,
+    aspect:'16:9',inputs:[],prompt:'orange paper boat\non a lake',mode:'submit',reason:'parallel',lane:2,
     account:profile.account,expires:Date.now()/1000+1200};
 const info={prompt:task.prompt,labels:['Omni 1.2 Flash','16:9','10 秒','分辨率：720p']};
 const write=(f,v)=>fs.writeFileSync(f,JSON.stringify(v));
@@ -173,6 +173,8 @@ const useTaskSpace=async()=>({
 });
 async function round(name, {rival='an old clip',target=info,cards=current,failure}={}) {
     const folder=root+'/work/'+name;
+    const paragraphs=name==='paragraphs' || name==='changed';
+    const displayed=paragraphs?task.prompt.replace('\n','\n\n'):task.prompt;
     fs.mkdirSync(folder,{recursive:true});
     write(folder+'/task.json',{...task,ticket:name});
     write(folder+'/ready.json',{account:task.account,space:'feimu-flow-B',project,known,history:old,
@@ -191,6 +193,7 @@ async function round(name, {rival='an old clip',target=info,cards=current,failur
             if(fn===plainEditor)return true;
             if(fn.name==='galleryState'){
                 if (clicks) viewCount++;
+                if (!clicks && paragraphs) return {...view(baseline),text:displayed,paragraphText:task.prompt};
                 return view(clicks?cards:baseline);
             }
             if(fn.name==='renderSignal')return 'ready';
@@ -199,7 +202,7 @@ async function round(name, {rival='an old clip',target=info,cards=current,failur
                 return {'模式':'视频','视频类型':'素材',model:'Omni 1.2 Flash',count:'x1',aspect:task.aspect,
                     seconds:10,resolution:'720p',cost:'生成将消耗 30 个点数'};
             }
-            if(arg?.editor===EDITOR)return {active:true,prompt:task.prompt,chip:'',assets:[],tiles:[],
+            if(arg?.editor===EDITOR)return {active:true,prompt:name==='changed'?displayed+'!':displayed,chip:'',assets:[],tiles:[],
                 summary:'视频 · 720p · 10秒 crop_16_9 x1'};
             if(arg==='flow-info-panel')return selected===head?target:{...info,prompt:rival};
             if(arg===head || arg===neighbour)return true;
@@ -224,6 +227,11 @@ async function round(name, {rival='an old clip',target=info,cards=current,failur
         console.log=line=>{result=JSON.parse(line)};
         await runFlow(folder,'submit','');
     } finally {console.log=log}
+    if (name==='changed') {
+        assert.equal(result.error,'prompt');
+        assert.equal(clicks,0);
+        return;
+    }
     assert.equal(clicks,1);
     if (failure) {
         assert.equal(downloads,0);
@@ -259,6 +267,8 @@ async function round(name, {rival='an old clip',target=info,cards=current,failur
 }
 (async()=>{
     await round('rotated');
+    await round('paragraphs');
+    await round('changed');
     await round('normal',{cards:[current[0],...baseline]});
     await round('duplicate',{rival:task.prompt});
     await round('unknown',{rival:''});

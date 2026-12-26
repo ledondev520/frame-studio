@@ -1,4 +1,4 @@
-"""Replay a single terminal card through the real bridge and Mac client, without network or Flow."""
+"""Exercise idle editor maintenance through the real bridge and Mac client, without network or Flow."""
 from contextlib import redirect_stdout
 import io
 import json
@@ -22,7 +22,9 @@ HERE=Path(__file__).resolve().parent
 PROFILE=fixtures.PROFILE
 
 
-class Project(unittest.TestCase):
+class Desk(unittest.TestCase):
+    simulator='validate_ego_project.js'
+
     def setUp(self):
         self.f=fixtures.TestRelay()
         self.addCleanup(self.f.doCleanups)
@@ -45,8 +47,10 @@ class Project(unittest.TestCase):
         def simulator(cmd,**kw):
             self.assertEqual(cmd,['ego-browser','nodejs'])
             self.script_calls+=1
-            prelude=(HERE/'validate_ego_project.js').read_text()
+            prelude=(HERE/self.simulator).read_text()
             kw['input']=prelude+'\n'+kw['input']
+            if self.simulator=='validate_ego_draft.js' and self.mode in ('ok','single'):
+                kw['input']+="\nawait runFlow(local+'/work','keepalive','PROBE ',testLane);"
             return run(['node','--input-type=module','-',str(self.local),self.mode],**kw)
         self.enterContext(patch.object(subprocess,'run',side_effect=simulator))
         shutil.copy(HERE/'deploy/feimu_gallery.js',self.local)
@@ -67,6 +71,143 @@ class Project(unittest.TestCase):
     def write(self,name,obj):
         client.exclusive(self.local/name,json.dumps(obj).encode())
 
+
+class TextDraft(Desk):
+    simulator='validate_ego_draft.js'
+
+    def draft(self,lane=1,stage='prompt',status='MANUAL'):
+        shutil.copy(HERE/'deploy/feimu_inputs.js',self.local)
+        self.request.side_effect=lambda req:bridge.draft_state(req)
+        job=flow_worker.claim(wid='flow:'+PROFILE,flow_only=True,lane=lane)
+        project=self.profile['projects'][str(lane)]['project']
+        spec=flow_handoff.manifest(['video','t2v','--profile',PROFILE,'--max-credits','20','--','a boat\nat dusk'],
+                                   'submit',PROFILE,self.f.root,server.now())
+        spec.update(lane=lane,dispatch=dict(gap=0,hourly=0,cooldown=0))
+        ticket=flow_handoff.create(job,PROFILE,'submit','parallel',spec,1200)
+        task,_=bridge.claim(lane)
+        self.folder=client.home(ticket)
+        self.folder.mkdir()
+        self.write(self.folder/'task.json',task)
+        self.write(self.folder/'page.json',dict(space='feimu-flow-'+'AB'[lane-1],project=project,label=f'p{lane}'))
+        self.marker=self.local/f'draft-{lane}.json'
+        self.write(self.marker,dict(ticket=ticket,origin=145,names=[]))
+        client.exclusive(self.folder/'fast.jsonl',b'{"stage":"prepare"}\n'+json.dumps(dict(stage=stage,status=status)).encode())
+        bridge.pass_to_operator(ticket,status)
+        flow_pages.publish(server.DATA,lane,'offline')
+        self.job=job
+        self.ticket=ticket
+
+    def expire(self):
+        with server.db() as c:
+            c.execute("UPDATE flow_handoffs SET state='expired',payload='{}',expires=?",(server.now()-5,))
+        flow_worker.release(self.job,'failed','fixture')
+
+    def test_expired_manual_text_not_dependent_on_next_claim(self):
+        self.draft()
+        client.maintain_projects()
+        self.assertEqual(self.script_calls,0)
+        self.expire()
+        client.maintain_projects()
+        client.maintain_projects()
+        self.assertEqual(self.script_calls,1)
+        self.assertEqual((self.folder/'ui-actions').read_text(),'clear')
+        self.assertTrue((self.folder/'ready-after-clear').is_file())
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(client.private_json(self.local/'profile.json'),self.profile)
+        with server.ro_db() as c:
+            self.assertEqual(tuple(c.execute('SELECT state,armed_at,COUNT(*) FROM flow_handoffs').fetchone()),
+                             ('expired',None,1))
+
+    def test_b_stopped_after_offline(self):
+        self.draft(2,'no-match','STOP_ONLY')
+        self.mode='single'
+        bridge.update(dict(action='stop',ticket=self.ticket,reason='no-match'))
+        flow_pages.publish(server.DATA,2,'ready')
+        flow_worker.release(self.job,'failed','fixture')
+        client.maintain_projects()
+        self.assertEqual(self.script_calls,0)
+        flow_pages.publish(server.DATA,2,'offline')
+        client.maintain_projects()
+        self.assertEqual((self.folder/'ui-actions').read_text(),'clear')
+        self.assertFalse(self.marker.exists())
+
+    def test_grant_on_server_blocks_local_cleanup(self):
+        self.draft()
+        self.expire()
+        with server.db() as c:
+            c.execute('UPDATE flow_handoffs SET armed_at=?',(server.now()-40,))
+        client.maintain_projects()
+        self.assertEqual(self.script_calls,0)
+        self.assertTrue(self.marker.exists())
+
+    def test_hold_or_uncertain_outcome_preserves_draft(self):
+        self.draft()
+        self.expire()
+        flow_handoff.hold(PROFILE,600)
+        client.maintain_projects()
+        with server.db() as c:
+            c.execute('DELETE FROM flow_holds')
+            c.execute("UPDATE flow_handoffs SET state='stopped',result='uncertain'")
+        client.maintain_projects()
+        self.assertEqual(self.script_calls,0)
+        self.assertTrue(self.marker.exists())
+
+    def test_missing_receipt_and_local_grant(self):
+        self.draft()
+        self.expire()
+        self.request.side_effect=OSError()
+        client.maintain_projects()
+        self.request.assert_called_once()
+        self.request.reset_mock()
+        for flag in ('click.once','ready.json','result-source.json'):
+            path=self.folder/flag
+            path.touch()
+            client.maintain_projects()
+            path.unlink()
+        self.request.assert_not_called()
+        self.assertEqual(self.script_calls,0)
+
+    def test_guard_while_other_maintenance_or_operator_active(self):
+        self.draft()
+        self.expire()
+        for suffix in ('pending','review'):
+            path=self.local/('project-1.'+suffix)
+            path.touch()
+            client.maintain_projects()
+            path.unlink()
+        client.worker_state(1,'working')
+        client.maintain_projects()
+        self.assertEqual(self.script_calls,0)
+
+    def test_lost_clear_reply_no_second_click(self):
+        self.draft()
+        self.expire()
+        self.mode='lost'
+        client.maintain_projects()
+        client.maintain_projects()
+        self.assertEqual((self.folder/'ui-actions').read_text(),'clear')
+        self.assertEqual(self.script_calls,1)
+
+    def test_nonmatching_or_busy_preserved(self):
+        self.draft()
+        self.expire()
+        for mode in ('edited','other-project','wrong-account','blank-line','changed-at-click','takeover',
+                     'origin','busy','attachment','frame','auth','banner','old-marker','new-owner','other-task'):
+            with self.subTest(mode=mode):
+                self.mode=mode
+                before=self.script_calls
+                client.maintain_projects()
+                self.assertEqual(self.script_calls,before+1)
+                self.assertTrue(self.marker.exists())
+                self.assertFalse((self.folder/'ui-actions').exists())
+                self.write_marker_reset()
+
+    def write_marker_reset(self):
+        client.worker_state(1,'page-offline',page='page-held')
+        self.marker.write_text(json.dumps(dict(ticket=self.ticket,origin=145,names=[])))
+
+
+class Project(Desk):
     def incident(self,lane=2,operator=True,reason='restricted'):
         job=flow_worker.claim(wid='flow:'+PROFILE,flow_only=True,lane=lane)
         project=self.profile['projects'][str(lane)]['project']

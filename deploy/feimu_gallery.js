@@ -60,11 +60,19 @@ function galleryState() {
         !top ? 'scroll' : '';
     const srcs=s=>visible(s).map(i=>i.complete && i.naturalWidth?i.src:null);
     const text=editors.length===1 ? editors[0].innerText.replace(/\r\n/g,'\n') : null;
+    // Chromium serializes adjacent ProseMirror paragraphs with two newlines.
+    // Only reconstruct actual plain paragraphs. Never collapse typed blank lines.
+    const blocks=text && editors[0].childNodes;
+    let paragraphText;
+    if (blocks?.length>1 && [...blocks].every(p=>p.tagName==='P' && !p.children.length)) {
+        const parts=[...blocks].map(p=>p.textContent);
+        if (parts.join('\n\n')===text) paragraphText=parts.join('\n');
+    }
     const clear=visible('flow-prompt-box button[aria-label="清除提示"]');
     const clearable=editors.length===1 && clear.length===1 && !clear[0].disabled &&
         !!editors[0].closest('flow-prompt-box')?.contains(clear[0]) &&
         !visible('.ProseMirror [contenteditable=false]').length;
-    return {cards, empty, text:text?.trim() ? text : '', origin:performance.timeOrigin, clearable,
+    return {cards, empty, text:text?.trim() ? text : '', paragraphText, origin:performance.timeOrigin, clearable,
         pendingTiles,blocked,all,top,assets:srcs('img[alt="素材图片"],button[aria-label="素材"] img'),
         frames:srcs('.frame-trigger img'), busy:blocked || loading || (!chat && (!all || !top)), adjust, loading,
         reason:blocked?'active':loading?'loading':(!chat && !all)?'filter':(!chat && !top)?'scroll':!empty?'editor':'',

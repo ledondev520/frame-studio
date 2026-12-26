@@ -290,11 +290,12 @@ async function projectScreen(page) {
     return {project,chat:new URL(href).pathname.endsWith('/chat/new')};
 }
 
-async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
+async function runFlow(folder, phase, marker, warmLane, confirmedProject, closedTicket) {
     const fs = await import('node:fs/promises');
     const read = async name => JSON.parse(await fs.readFile(folder+'/'+name, 'utf8'));
     const send = result => console.log(marker+JSON.stringify(result));
-    const warm = phase === 'warm' || phase === 'keepalive';
+    const sweep=phase==='clear-text';
+    const warm = phase === 'warm' || phase === 'keepalive' || sweep;
     const base=folder+(warm?'/../':'/../../');
     const {galleryState,renderSignal,pageCheck,videoChange}=(await import(base+'feimu_gallery.js')).default;
     const profile = await read(warm ? '../profile.json' : '../../profile.json');
@@ -309,7 +310,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     let history = ready?.history || [], imageResolution=ready?.imageResolution;
     let uploaded = ready?.uploaded || [];
     const names=ready?.names || [];
-    const inputs=lane && (phase==='prepare' || phase==='submit') ?
+    const inputs=lane && (phase==='prepare' || phase==='submit' || sweep || phase==='keepalive') ?
         (await import(base+'feimu_inputs.js')).default : null;
     let pageStatus, previousFailures, submitted=false, priorMatch, origin;
     const pendingProject=base+'project-'+lane+'.pending';
@@ -416,13 +417,15 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     }
 
     async function clearOwned(current) {
+        const checkOnly=phase==='keepalive';
+        const path=warm ? folder+'/'+(sweep ? closedTicket : '.probe') : folder;
         const verify=async()=>{
             await laneTab(space,profile,lane);
             await guard(bound.project);
             ensure(await page.evaluate(plainEditor),'page-held');
         };
-        return inputs.clearDraft({folder,lane,space,bound,account:t.account,current,page,
-            guard:verify,readView:gallery}).catch(()=>false);
+        return inputs.clearDraft({folder:path,lane,space,bound,account:t.account,current,page,checkOnly,
+            closedTicket:sweep?closedTicket:null,guard:verify,readView:gallery}).catch(()=>false);
     }
 
     async function residentPage() {
@@ -657,7 +660,8 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             ensure(!s.loading,'no-match');
             ensure(!s.busy,'page-held');
             ensure(names.length===t.inputs.length && uploaded.length===names.length,'input');
-            return {...inputs.checkedView(s,history,names,uploaded,t.method==='i2v'),baseline:ids(s.cards)};
+            return {...inputs.checkedView(s,history,names,uploaded,t.method==='i2v'),
+                baseline:ids(s.cards),text:s.text,paragraphText:s.paragraphText};
         }) : null;
         const state = await page.evaluate(({tile,editor,trigger,generate,frames,asset}) => {
             const srcs = s => [...document.querySelectorAll(s)].map(i => i.complete && i.naturalWidth ? i.src : null);
@@ -675,6 +679,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         let known;
         if (view) {
             state.plain=await page.evaluate(plainEditor);
+            if (t.method==='t2v' && view.text===state.prompt) state.prompt=view.paragraphText ?? state.prompt;
             ensure(state.plain,'page-held');
             ensure(view.added.length===uploaded.length,'input');
             state.tiles=uploaded.map(id=>view.added.find(c=>c.id===id)?.src);
@@ -886,6 +891,11 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         if (lane && (warm || phase==='prepare' || phase==='submit')) {
             ensure(await fs.lstat(pendingProject).then(()=>false,e=>e.code==='ENOENT'),'page-held');
         }
+        if (sweep) {
+            ensure(profile.account && profile.profileId && /^[a-f0-9]{32}$/.test(closedTicket),'profile');
+            page=await laneTab(space,profile,lane);
+            return send({cleared:await clearOwned()});
+        }
         if (phase==='review') {
             stage='review';
             ensure(t.mode==='check' && t.reason==='recheck' && t.account===profile.account &&
@@ -917,14 +927,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             ensure(await page.evaluate(plainEditor),'page-held');
             ensure(!state.busy || (state.adjust && !state.loading && !state.blocked),'page-held');
             if (!state.adjust) ids(state.cards);
-            if (!state.empty) {
-                // Only preparation may actually clear an exact, unsubmitted draft.
-                const helper=(await import(base+'feimu_inputs.js')).default;
-                const owned=await helper.clearDraft({folder:folder+'/.probe',lane,space,bound,
-                    account:t.account,page,guard:()=>guard(bound.project),readView:gallery,checkOnly:true})
-                    .catch(()=>false);
-                ensure(owned,'page-held');
-            }
+            if (!state.empty) ensure(await clearOwned(),'page-held');
             await idle();
             // A snapshot creates activity in Ego Lite's task space. Discard
             // it locally; only document lifetime and space identity are kept.
