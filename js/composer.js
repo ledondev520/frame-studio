@@ -218,6 +218,7 @@ function setStudioMode(nextMode, persist = true) {
   }
   if (persist) localWrite('studio-mode', studioMode);
   if ($('desk')) $('desk').dataset.mode = studioMode;
+  if ($('studioModeSwitch')) $('studioModeSwitch').dataset.mode = studioMode;
   if ($('modePitchTab')) $('modePitchTab').setAttribute('aria-selected', String(studioMode === 'pitch'));
   if ($('modeDirectTab')) $('modeDirectTab').setAttribute('aria-selected', String(studioMode === 'direct'));
   paintMode();
@@ -247,6 +248,67 @@ function paintVoToggle() {
   if (ic) ic.replaceChildren(svgIcon(on ? 'mic' : 'micOff', 13));
   const lbl = $('voToggleLabel');
   if (lbl) lbl.textContent = on ? L('带台词', 'With VO') : L('无台词', 'No VO');
+}
+
+// ---------- Quick-Start Scenario Chips (Pitch First-Screen Guidance) ----------
+const STARTER_PRESETS = [
+  {
+    tag: '30s TVC',
+    zh: '产品发布短片',
+    en: 'Product Launch TVC',
+    aspect: 'landscape',
+    seconds: 30,
+    briefZh: '极简磨砂陶瓷桌面加湿灯 30 秒新品发布短片，面向注重书房质感的设计人群：跳出参数说教，用午后侧逆光穿过细密微雾的光影呼吸感，呈现静谧工业美学。',
+    briefEn: '30s launch film for a matte ceramic desk humidifier lamp targeting design-conscious creatives: skip spec talk, turn backlit micro-mist into tactile volumetric light across a warm oak desk.'
+  },
+  {
+    tag: '15s 微距',
+    zh: '材质与工艺演示',
+    en: 'Macro Craft Study',
+    aspect: 'landscape',
+    seconds: 15,
+    briefZh: '高端冷萃咖啡瓶 15 秒微距质感演示：冰块入杯、琥珀色浓缩液缓流与水珠凝结慢动作，纯物理拟音无台词，突出清冽高级感。',
+    briefEn: '15s macro craft study for cold-brew glass bottle: slow-motion amber pour over crystal ice with condensation beads, crisp Foley soundscape, zero dialogue.'
+  },
+  {
+    tag: '9:16 竖屏',
+    zh: '社媒开箱钩子',
+    en: 'Vertical Social Hook',
+    aspect: 'portrait',
+    seconds: 15,
+    briefZh: '极简无线降噪耳机 15 秒竖屏社媒短片：前 3 秒街头喧嚣一秒静音切入真空微距旋转特写，强调通勤瞬间隔绝噪音的松弛反差。',
+    briefEn: '15s vertical social reel for minimalist ANC headphones: 3-second city-noise freeze cut into serene macro orbital reveal, highlighting instant acoustic calm.'
+  }
+];
+
+function paintStarterChips() {
+  const box = $('starterChips');
+  if (!box) return;
+  const hasText = Boolean(($('prompt')?.value || '').trim());
+  const show = studioMode === 'pitch' && !hasText;
+  box.hidden = !show;
+  if (!show) return;
+  const sig = `${lang}|1`;
+  if (box.dataset.chipSig === sig && box.childElementCount) return;
+  box.dataset.chipSig = sig;
+  box.setAttribute('aria-label', L('快速起步示例', 'Quick-start scenarios'));
+  box.replaceChildren(tx('span', L('快速试写', 'Try:'), 'starterLabel'));
+  for (const preset of STARTER_PRESETS) {
+    const btn = tx('button', '', 'starterChip');
+    btn.type = 'button';
+    btn.append(tx('b', preset.tag), document.createTextNode(L(preset.zh, preset.en)));
+    btn.onclick = () => {
+      $('prompt').value = L(preset.briefZh, preset.briefEn);
+      imageAspect = preset.aspect;
+      duration = snapDuration(preset.seconds);
+      savePrefs({ aspect: imageAspect, seconds: duration });
+      paintMode();
+      durations();
+      changed();
+      $('prompt').focus();
+    };
+    box.append(btn);
+  }
 }
 
 function paintMode() {
@@ -285,6 +347,7 @@ function paintMode() {
   if (submitBtn && !submitBtn.dataset.busy) {
     submitBtn.textContent = image ? L('生成图片', 'Generate Image') : L('生成视频', 'Generate Video');
   }
+  paintStarterChips();
 }
 
 function paintRefs() {
@@ -546,6 +609,7 @@ function syncComposerMeta() {
   $('count').textContent = len + ' / 8000';
   $('count').hidden = len < 500;
   $('clearPrompt').hidden = !len && !parentId;
+  paintStarterChips();
   autoSizePrompt();
 }
 

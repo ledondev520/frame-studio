@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
-TARGET_VER = "clean88"
+TARGET_VER = "clean89"
 
 
 def _run_node(script: str) -> dict:
@@ -141,6 +141,7 @@ def test_bundler_minifier_and_sw_manifest():
         for lazy_u in (
             f"css/refine.css?v={TARGET_VER}",
             f"js/modals-lazy.js?v={TARGET_VER}",
+            f"js/packager-lazy.js?v={TARGET_VER}",
             f"css/sheet.css?v={TARGET_VER}",
             f"js/explore-sheet.js?v={TARGET_VER}",
             f"css/storyboard.css?v={TARGET_VER}",

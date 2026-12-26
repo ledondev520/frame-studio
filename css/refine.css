@@ -1,10 +1,239 @@
-/* ---------- True Refinement Modal & Action Buttons ---------- */
+/* ---------- True Refinement & Cloud Packager Modal ---------- */
 .refineCard {
-  width: min(440px, 100%);
-  max-height: min(88dvh, 620px);
+  width: min(460px, 100%);
+  max-height: min(90dvh, 720px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  transition: width .18s var(--ease-craft);
+}
+.refineCard.isWide {
+  width: min(880px, 95vw);
+}
+.refineModeTabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.refineModeTab {
+  min-height: 32px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.refineModeTab:hover { color: var(--ink); }
+.refineModeTab.isActive {
+  background: var(--panel);
+  color: var(--ink);
+  font-weight: 650;
+  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.08);
+}
+html[data-theme="light"] .refineModeTab.isActive {
+  background: #ffffff;
+  border: 1px solid var(--line);
+}
+
+.pkgSplit {
+  display: grid;
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+  gap: 18px;
+  align-items: start;
+}
+.pkgLeft,
+.pkgRight {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.pkgSourceCard {
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.pkgSourceCard img {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  display: block;
+}
+.pkgSourceCap {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.pkgSourceCap strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pkgSourceCap span { font-size: 11.5px; color: var(--muted); }
+.pkgTrackerWrap { display: flex; flex-direction: column; gap: 10px; }
+.pkgEmptyHint {
+  margin: 0;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--line-strong);
+  background: var(--surface);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+.pkgTracker {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pkgTrackerHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pkgTrackerHead strong {
+  font-size: 13px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pkgSteps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+.pkgStep {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.pkgStep em { font-style: normal; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pkgStep.isDone { color: var(--dim); }
+.pkgStep.isDone .jobStepDot { background: var(--accent); opacity: .7; }
+.pkgStep.isCurrent { color: var(--ink); font-weight: 600; }
+.pkgStep.isCurrent .jobStepDot { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.pkgTracker progress {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--line);
+}
+.pkgTracker progress::-webkit-progress-bar { background: var(--line); border-radius: 999px; }
+.pkgTracker progress::-webkit-progress-value { background: var(--accent); border-radius: 999px; }
+.pkgVideoPlayer {
+  width: 100%;
+  border-radius: 8px;
+  background: #09090b;
+  max-height: 200px;
+}
+.pkgDoneActs { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pkgHistory {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.pkgHistLabel { font-size: 11px; font-weight: 600; color: var(--muted); }
+.pkgHistRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.pkgHistTitle { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.pkgFieldLabel { font-size: 12px; font-weight: 600; color: var(--dim); margin-bottom: -6px; }
+.pkgStyleGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.pkgStyleCard {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1.5px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  text-align: left;
+}
+.pkgStyleCard:hover { border-color: var(--line-strong); }
+.pkgStyleCard.isSelected { border-color: var(--accent); background: var(--accent-soft); }
+.pkgSwatchRow { display: inline-flex; gap: 4px; }
+.pkgSwatch {
+  width: 14px;
+  height: 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(24, 24, 27, 0.14);
+}
+.pkgStyleName { font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.pkgSelect,
+.pkgInput {
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+}
+html[data-theme="light"] .pkgSelect,
+html[data-theme="light"] .pkgInput { background: #ffffff; }
+.pkgSelect:focus,
+.pkgInput:focus { outline: none; border-color: var(--accent); }
+.pkgToggleRow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pkgToggleChip {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--dim);
+  font-size: 12px;
+  font-weight: 500;
+}
+.pkgToggleChip:hover { border-color: var(--line-strong); color: var(--ink); }
+.pkgToggleChip.isOn {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 650;
+}
+@media (max-width: 760px) {
+  .refineCard.isWide { width: 100%; }
+  .pkgSplit { grid-template-columns: 1fr; gap: 14px; }
+  .refineModeTab { font-size: 11.5px; padding: 5px 4px; }
+  .pkgSelect, .pkgInput { font-size: 16px; height: 40px; }
 }
 .archiveList { display: flex; flex-direction: column; gap: 8px; }
 .archiveRow {

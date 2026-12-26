@@ -163,6 +163,19 @@ html[data-theme="light"] .tabs.hasSlideThumb::before {
   font-weight: 600;
 }
 .tabs.hasSlideThumb button[aria-pressed="true"] { background: transparent !important; box-shadow: none !important; }
+.tabs > .tabFailBtn {
+  color: #fca5a5;
+  font-weight: 600;
+}
+html[data-theme="light"] .tabs > .tabFailBtn {
+  color: #b42318;
+}
+.tabs > .tabFailBtn[aria-pressed="true"] {
+  color: #f87171;
+}
+html[data-theme="light"] .tabs > .tabFailBtn[aria-pressed="true"] {
+  color: #991b1b;
+}
 
 /* ---------- Job Grid & Cards ---------- */
 #jobs,
@@ -422,16 +435,137 @@ html[data-theme="light"] .actPrimary { background: var(--accent); color: var(--a
 }
 .actSubtle:hover:not(:disabled) { background: var(--panel2); color: var(--ink); border-color: transparent; }
 
-/* Desktop: gently de-emphasize secondary actions until card hover/focus */
-@media (hover: hover) {
-  .job .jobSecAct {
-    opacity: .62;
-    transition: opacity .16s ease, background-color .14s ease, color .14s ease;
-  }
-  .job:hover .jobSecAct,
-  .job:focus-within .jobSecAct { opacity: 1; }
+/* ---------- 4-Stage Micro-Stepper & Structured Failure Card ---------- */
+.jobStepper {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
 }
-.jobMoreBtn { display: none; }
+.jobStep {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  min-width: 0;
+}
+.jobStep em {
+  font-style: normal;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jobStepDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--line-strong);
+  flex-shrink: 0;
+}
+.jobStep.isDone { color: var(--dim); }
+.jobStep.isDone .jobStepDot { background: var(--accent); opacity: .72; }
+.jobStep.isCurrent { color: var(--ink); font-weight: 600; }
+.jobStep.isCurrent .jobStepDot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.jobFailCard {
+  gap: 6px;
+  border: 1px solid rgba(248, 113, 113, 0.28);
+}
+.jobFailCard.isTone-warn {
+  border-color: rgba(245, 158, 11, 0.32);
+}
+html[data-theme="light"] .jobFailCard {
+  background: #fef6f5;
+  border-color: #f6cdc7;
+}
+html[data-theme="light"] .jobFailCard.isTone-warn {
+  background: #fefaf0;
+  border-color: #f3dca4;
+}
+.failHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.failBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 650;
+}
+.failBadge.is-danger { background: rgba(248, 113, 113, 0.16); color: #fca5a5; }
+.failBadge.is-warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
+html[data-theme="light"] .failBadge.is-danger { background: #fee2e2; color: #991b1b; }
+html[data-theme="light"] .failBadge.is-warn { background: #fef3c7; color: #92400e; }
+.failRewritePreview {
+  display: grid;
+  gap: 2px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--panel);
+  border-left: 2px solid var(--accent);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dim);
+}
+.failRewritePreview b { color: var(--ink); font-weight: 600; }
+.failHint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* ---------- Overflow Menu (Always Available on Desktop & Mobile) ---------- */
+.jobMoreBtn {
+  display: inline-flex;
+  margin-left: auto;
+}
+.fmPopoverMenu {
+  position: fixed;
+  z-index: 80;
+  min-width: 192px;
+  max-width: 248px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+html[data-theme="light"] .fmPopoverMenu {
+  background: #ffffff;
+  border-color: var(--line);
+  box-shadow: 0 12px 28px rgba(24, 38, 20, 0.14);
+}
+.fmPopoverItem {
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+  text-align: left;
+  white-space: nowrap;
+}
+.fmPopoverItem:hover:not(:disabled) { background: var(--surface); }
+.fmPopoverItem .uiIcon { color: var(--dim); }
+.fmPopoverItem.isDanger { color: #f87171; }
+html[data-theme="light"] .fmPopoverItem.isDanger { color: #c8231c; }
 
 /* ---------- Failed Drawer & Pagination ---------- */
 .failedFold {
@@ -520,7 +654,7 @@ html[data-theme="light"] .pageBtn.isCurrent {
 .preparation .samplerTop b { white-space: normal; overflow: visible; text-overflow: clip; }
 
 @media (max-width: 760px) {
-  .workLibrary { margin-top: 16px; }
+  .workLibrary { margin-top: 16px; scroll-margin-top: 106px; }
   .topPager { display: none; }
   .jobbar { padding: 10px 12px; gap: 8px; border-radius: 12px; }
   .tabs button { padding: 4px 8px; font-size: 12px; }

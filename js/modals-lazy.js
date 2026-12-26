@@ -33,25 +33,74 @@ function ensureRefineModal() {
   return modal;
 }
 
-function _openRefineModalImpl(sourceJob, dirCtx = null) {
+let refineActiveTab = 'upscale';
+
+function _openRefineModalImpl(sourceJob, dirCtx = null, initialTab = '') {
   if (!sourceJob || sourceJob.state !== 'done' || !sourceJob.media_ready) return;
   const modal = ensureRefineModal();
   refineSourceId = sourceJob.id;
   refineDirCtx = dirCtx || findDirForRefineJob(sourceJob.id);
+  const isImg = jobKind(sourceJob) === 'image';
+  refineActiveTab = (!isImg && initialTab === 'packager') ? 'packager' : 'upscale';
   modal.hidden = false;
   renderRefineModal(sourceJob);
   modal.focus();
   triggerRefinePrewarm();
+  if (!isImg && typeof fetchPackagerStatus === 'function') {
+    fetchPackagerStatus().then(() => {
+      if (isRefineOpen() && refineSourceId === sourceJob.id) renderRefineModal(sourceJob);
+    }).catch(() => {});
+  }
 }
 
 function renderRefineModal(j) {
   if (!j || !isRefineOpen()) return;
   const isImg = jobKind(j) === 'image';
-  $('refineModalHeading').textContent = isImg ? L('图片精修', 'Refine Image') : L('视频精修', 'Refine Video');
+  const pkgStatus = window.FeimuStore?.get('packagerStatus') || null;
+  const hasPackager = !isImg && Boolean(pkgStatus?.enabled) && typeof renderPackagerPanel === 'function';
+  if (refineActiveTab === 'packager' && !hasPackager) refineActiveTab = 'upscale';
+
+  const card = $('refineModal')?.querySelector('.refineCard');
+  if (card) card.classList.toggle('isWide', refineActiveTab === 'packager');
+
+  $('refineModalHeading').textContent = isImg
+    ? L('图片精修', 'Refine Image')
+    : (hasPackager ? L('成片精修与云端精包装', 'Refine & Cloud Packaging') : L('视频精修', 'Refine Video'));
   $('closeRefine').setAttribute('aria-label', L('关闭', 'Close'));
 
   const body = $('refineBody');
   body.replaceChildren();
+
+  if (hasPackager) {
+    const tabBar = tx('div', '', 'refineModeTabs');
+    tabBar.setAttribute('role', 'tablist');
+    const tabDefs = [
+      ['upscale', L('无损画质精修 (2K/4K)', 'Lossless Upscale')],
+      ['remaster', L('高阶模型重拍', 'Pro Remaster')],
+      ['packager', L('云端精包装成片', 'Cloud Packager')]
+    ];
+    for (const [key, label] of tabDefs) {
+      const tb = tx('button', label, 'refineModeTab' + (refineActiveTab === key ? ' isActive' : ''));
+      tb.type = 'button';
+      tb.setAttribute('role', 'tab');
+      tb.setAttribute('aria-selected', String(refineActiveTab === key));
+      tb.onclick = () => {
+        if (refineActiveTab === key) return;
+        if (typeof stopPackagerPoll === 'function') stopPackagerPoll();
+        refineActiveTab = key;
+        renderRefineModal(j);
+      };
+      tabBar.append(tb);
+    }
+    body.append(tabBar);
+  }
+
+  if (refineActiveTab === 'packager' && hasPackager) {
+    const pkgHost = tx('div', '', 'pkgHost');
+    body.append(pkgHost);
+    renderPackagerPanel(pkgHost, j, pkgStatus);
+    return;
+  }
 
   const srcBar = tx('div', '', 'refineSrcBar');
   if (j.media_ready) {
@@ -72,7 +121,7 @@ function renderRefineModal(j) {
 
   const form = document.createElement('form');
   form.className = 'refineForm';
-  let chosenMode = 'upscale';
+  let chosenMode = refineActiveTab === 'remaster' ? 'remaster' : 'upscale';
   let chosenRes = '2k';
 
   const optGrid = tx('div', '', 'refineOptGrid');
@@ -83,6 +132,7 @@ function renderRefineModal(j) {
     btn.append(tx('span', title, 'refineOptTitle'), tx('span', sub, 'refineOptSub'));
     btn.onclick = () => {
       chosenMode = val;
+      refineActiveTab = val;
       for (const el of optGrid.querySelectorAll('.refineOpt')) {
         el.classList.toggle('isSelected', el.dataset.mode === chosenMode);
       }
@@ -103,9 +153,10 @@ function renderRefineModal(j) {
     makeOpt('upscale', L('无损画质精修', 'Lossless Upscale'), upSub),
     makeOpt('remaster', L('高阶模型重拍', 'Pro Remaster'), reSub)
   );
-  form.append(optGrid);
+  if (!hasPackager) form.append(optGrid);
 
   const resRow = tx('div', '', 'refineResRow');
+  resRow.hidden = chosenMode !== 'upscale';
   resRow.setAttribute('role', 'radiogroup');
   resRow.setAttribute('aria-label', L('清晰度档位', 'Output Resolution'));
   const makeResBtn = (val, label, tag) => {
@@ -131,7 +182,7 @@ function renderRefineModal(j) {
   form.append(resRow);
 
   const noteWrap = tx('div', '', 'refineNoteWrap');
-  noteWrap.hidden = true;
+  noteWrap.hidden = chosenMode !== 'remaster';
   const noteInput = document.createElement('textarea');
   noteInput.rows = 2;
   noteInput.maxLength = 600;

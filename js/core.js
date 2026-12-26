@@ -410,6 +410,7 @@ function applyStaticI18n() {
   setText('footerBrand', '飞幕', 'Frame');
 
   if (draftStatusKey) setDraftStatus(draftStatusKey);
+  if (typeof paintStarterChips === 'function') paintStarterChips();
   updateThemeButton();
   updateLangButton();
 }

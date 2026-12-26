@@ -612,8 +612,9 @@ html[data-theme="light"] .streamStopBtn:hover {
   .branchChildren { margin-left: 8px; padding-left: 12px; }
 }
 @media (max-width: 760px) {
-  .diagnosisBar { padding: 16px; }
-  .diagActions { width: 100%; gap: 6px; justify-content: space-between; }
+  .diagnosisBar { padding: 14px; gap: 12px; }
+  .styleAnchorRow input { flex: 1 1 120px; }
+  .diagActions { width: 100%; gap: 6px; justify-content: flex-start; }
   .diagActions > #batchImagesBtn { padding: 0 9px; font-size: 12px; }
   .diagActions > .iconOnlyBtn { min-width: 30px; height: 30px; }
   .diagActions > .iconBadgeBtn { min-width: 42px; padding: 0 9px; min-height: 30px; }

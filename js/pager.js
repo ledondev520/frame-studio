@@ -745,5 +745,6 @@ function renderPager(totalItems, page, totalPages, startIdx, shownCount) {
 function emptyLibraryText(isImage, curFilter) {
   if (curFilter === 'active') return L('暂无进行中任务', 'No active jobs');
   if (curFilter === 'done') return isImage ? L('暂无已完成图片', 'No completed images') : L('暂无已完成视频', 'No completed videos');
+  if (curFilter === 'failed') return L('暂无待处理或失败记录', 'No failed or attention-needed jobs');
   return isImage ? L('暂无图片', 'No images yet') : L('暂无视频', 'No videos yet');
 }

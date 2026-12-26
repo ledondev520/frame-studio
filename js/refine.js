@@ -14,7 +14,7 @@ function ensureRefineCss() {
     const lk = document.createElement('link');
     lk.id = 'refineLazyCss';
     lk.rel = 'stylesheet';
-    lk.href = 'css/refine.css?v=clean88';
+    lk.href = 'css/refine.css?v=clean89';
     lk.onload = () => resolve();
     lk.onerror = () => { _refineCssPromise = null; resolve(); };
     document.head.append(lk);
@@ -25,18 +25,28 @@ function ensureRefineCss() {
 let _modalsLazyPromise = null;
 function loadModalsLazy() {
   const cssP = ensureRefineCss();
-  if (typeof _openRefineModalImpl === 'function') return cssP;
+  if (typeof _openRefineModalImpl === 'function' && typeof renderPackagerPanel === 'function') return cssP;
   if (_modalsLazyPromise) return Promise.all([cssP, _modalsLazyPromise]).then(() => {});
-  _modalsLazyPromise = new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = 'js/modals-lazy.js?v=clean88';
-    s.async = true;
-    s.onload = () => resolve();
-    s.onerror = () => {
-      _modalsLazyPromise = null;
-      reject(new Error('Failed to load modals chunk'));
-    };
-    document.head.append(s);
+  _modalsLazyPromise = Promise.all([
+    typeof _openRefineModalImpl === 'function' ? Promise.resolve() : new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'js/modals-lazy.js?v=clean89';
+      s.async = true;
+      s.onload = () => resolve();
+      s.onerror = () => reject(new Error('Failed to load modals chunk'));
+      document.head.append(s);
+    }),
+    typeof renderPackagerPanel === 'function' ? Promise.resolve() : new Promise((resolve, reject) => {
+      const sp = document.createElement('script');
+      sp.src = 'js/packager-lazy.js?v=clean89';
+      sp.async = true;
+      sp.onload = () => resolve();
+      sp.onerror = () => reject(new Error('Failed to load packager chunk'));
+      document.head.append(sp);
+    })
+  ]).catch(err => {
+    _modalsLazyPromise = null;
+    throw err;
   });
   return Promise.all([cssP, _modalsLazyPromise]).then(() => {});
 }
@@ -66,9 +76,13 @@ function findDirForRefineJob(jobId) {
 
 function refineBtnForJob(j) {
   if (!j || j.state !== 'done' || !j.media_ready) return null;
-  const btn = iconBtn('sparkles', L('精修', 'Refine'), 'actBtn refineActBtn', 13);
+  const isVid = jobKind(j) === 'video';
+  const lbl = isVid ? L('精修 / 包装', 'Refine / Pack') : L('精修', 'Refine');
+  const btn = iconBtn('sparkles', lbl, 'actBtn refineActBtn', 13);
   btn.type = 'button';
-  btn.title = L('无损画质精修 / 高阶模型重拍', 'Lossless upscale or Pro-model remaster');
+  btn.title = isVid
+    ? L('无损画质精修、高阶重拍或云端精包装成片', 'Lossless upscale, Pro remaster, or cloud packaging')
+    : L('无损画质精修 / 高阶模型重拍', 'Lossless upscale or Pro-model remaster');
   btn.onclick = () => openRefineModal(j);
   return btn;
 }
@@ -91,8 +105,11 @@ function syncPreviewRefineBtn(j) {
     const show = Boolean(j && j.state === 'done' && j.media_ready);
     btn.hidden = !show;
     if (show) {
-      btn.replaceChildren(svgIcon('sparkles', 14), document.createTextNode(L('精修', 'Refine')));
-      btn.title = L('无损画质精修 / 高阶模型重拍', 'Lossless upscale or Pro-model remaster');
+      const isVid = jobKind(j) === 'video';
+      btn.replaceChildren(svgIcon('sparkles', 14), document.createTextNode(isVid ? L('精修 / 包装', 'Refine / Pack') : L('精修', 'Refine')));
+      btn.title = isVid
+        ? L('无损画质精修、高阶重拍或云端精包装成片', 'Lossless upscale, Pro remaster, or cloud packaging')
+        : L('无损画质精修 / 高阶模型重拍', 'Lossless upscale or Pro-model remaster');
       btn.onclick = () => {
         closePreview();
         openRefineModal(j);
@@ -120,6 +137,7 @@ function isRefineOpen() {
 }
 
 function closeRefineModal() {
+  if (typeof stopPackagerPoll === 'function') stopPackagerPoll();
   const m = $('refineModal');
   if (!m) return;
   m.hidden = true;
@@ -127,11 +145,11 @@ function closeRefineModal() {
   refineDirCtx = null;
 }
 
-async function openRefineModal(sourceJob, dirCtx = null) {
+async function openRefineModal(sourceJob, dirCtx = null, initialTab = '') {
   if (!sourceJob || sourceJob.state !== 'done' || !sourceJob.media_ready) return;
   try {
     await loadModalsLazy();
-    if (typeof _openRefineModalImpl === 'function') _openRefineModalImpl(sourceJob, dirCtx);
+    if (typeof _openRefineModalImpl === 'function') _openRefineModalImpl(sourceJob, dirCtx, initialTab);
   } catch {
     showJobsMsg(L('精修模块加载失败，请重试', 'Could not load refine module. Please retry.'));
   }

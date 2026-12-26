@@ -571,6 +571,7 @@ def bundle(root: Path) -> None:
         "admin.js",
         "voice.js",
         "js/modals-lazy.js",
+        "js/packager-lazy.js",
         "js/explore-sheet.js",
         "js/storyboard-animatic.js",
         "js/storyboard-lazy.js",

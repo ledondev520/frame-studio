@@ -605,7 +605,8 @@ def start_all(srv):
     for i in range(2):
         threading.Thread(target=run_previews_worker, args=(srv.DATA, srv.db), name=f'preview-{i + 1}', daemon=True).start()
     threading.Thread(target=media.run_gcs_sync, args=(srv.DATA, srv.db, srv.KEYS), daemon=True).start()
-    threading.Thread(target=packager.run_sync_loop, args=(srv.db, srv.KEYS), daemon=True).start()
+    if packager.enabled(srv.KEYS):
+        threading.Thread(target=packager.run_sync_loop, args=(srv.db, srv.KEYS), daemon=True).start()
     threading.Thread(target=run_slugger, args=(srv,), daemon=True).start()
     threading.Thread(target=run_sweeper, args=(srv,), daemon=True).start()
     threading.Thread(target=run_maintenance, args=(srv,), daemon=True).start()

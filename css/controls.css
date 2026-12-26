@@ -205,18 +205,22 @@ html[data-theme="light"] .pill[data-state="queued"] { background: #fef3c7; color
 html[data-theme="light"] .pill[data-state="done"] { background: #dcfce7; color: #166534; }
 html[data-theme="light"] .pill[data-state="failed"] { background: #fee2e2; color: #991b1b; }
 
-/* ---------- Top Studio Mode Switch ---------- */
+/* ---------- Top Studio Mode Switch (Embedded in Sticky Header) ---------- */
 .modeSwitch {
   position: relative;
   isolation: isolate;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  padding: 4px;
-  gap: 4px;
-  border-radius: 12px;
-  margin-bottom: 16px;
-  background: var(--panel);
+  padding: 3px;
+  gap: 3px;
+  border-radius: 10px;
+  margin-bottom: 0;
+  background: var(--surface);
   border: 1px solid var(--line);
+}
+.headerModeSwitch {
+  flex: 0 1 268px;
+  min-width: 224px;
 }
 html[data-theme="light"] .modeSwitch {
   background: var(--surface);
@@ -225,15 +229,15 @@ html[data-theme="light"] .modeSwitch {
 .modeSwitch::before {
   content: "";
   position: absolute;
-  top: 4px;
-  bottom: 4px;
+  top: 3px;
+  bottom: 3px;
   left: 0;
-  width: var(--thumb-w, calc(50% - 6px));
+  width: var(--thumb-w, calc(50% - 4.5px));
   opacity: var(--thumb-o, 1);
-  border-radius: 8px;
+  border-radius: 7px;
   background: var(--panel2);
   border: 1px solid var(--line-strong);
-  transform: translate3d(var(--thumb-x, 4px), 0, 0);
+  transform: translate3d(var(--thumb-x, 3px), 0, 0);
   transition: transform .22s var(--ease-spring), width .18s var(--ease-craft), opacity .12s ease;
   pointer-events: none;
   z-index: 0;
@@ -243,8 +247,9 @@ html[data-theme="light"] .modeSwitch::before {
   border-color: var(--line);
   box-shadow: 0 1px 2px rgba(24, 24, 27, 0.06);
 }
-#desk[data-mode="direct"] .modeSwitch:not(.hasSlideThumb)::before {
-  transform: translate3d(calc(100% + 8px), 0, 0);
+#desk[data-mode="direct"] .modeSwitch:not(.hasSlideThumb)::before,
+.modeSwitch[data-mode="direct"]:not(.hasSlideThumb)::before {
+  transform: translate3d(calc(100% + 6px), 0, 0);
 }
 .modeSwitch > button {
   position: relative;
@@ -252,9 +257,9 @@ html[data-theme="light"] .modeSwitch::before {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 8px 12px;
-  border-radius: 8px;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 7px;
   color: var(--dim);
   background: transparent;
 }
@@ -264,10 +269,11 @@ html[data-theme="light"] .modeSwitch::before {
 #directTabText {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 14px;
+  gap: 5px;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: -0.01em;
+  white-space: nowrap;
 }
 .modeSwitch > button[aria-selected="true"] .modeTabTitle { color: var(--accent); }
 html[data-theme="light"] .modeSwitch > button[aria-selected="true"] .modeTabTitle { color: var(--ink); }
@@ -479,9 +485,9 @@ html[data-theme="light"] .durPills.hasSlideThumb::before {
 
 @media (max-width: 760px) {
   .pill { font-size: 11px; padding: 2px 6px; }
-  .modeSwitch { margin-bottom: 12px; }
-  .modeSwitch > button { padding: 8px; }
-  .modeTabTitle { font-size: 13.5px; }
+  .headerModeSwitch { order: 3; flex: 1 0 100%; min-width: 0; }
+  .modeSwitch > button { padding: 6px 8px; }
+  .modeTabTitle { font-size: 13px; }
   .segGroup.miniSeg label { min-height: 34px; min-width: 34px; padding: 4px 10px; }
   .durDock { width: 100%; flex-direction: column; align-items: stretch; gap: 8px; }
   .durPills { flex: 1 1 auto; justify-content: space-between; }
