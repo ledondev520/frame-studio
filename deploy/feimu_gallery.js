@@ -77,9 +77,43 @@ function pageCheck(view,history,names) {
         uploads:cards.filter(c=>names.includes(c.upload)).length};
 }
 
+// Flow can renew several /asb/ preview URLs while inserting a single clip.
+// Compare against the actual pre-click window, never the union of past windows.
+// Only a one-place shift anchored by unchanged IDs can explain a renewal.
+// This nominates a card for metadata inspection, not permission to deliver it.
+function videoChange(view, baseline, known) {
+    const {cards}=view;
+    function check(ok,detail) {
+        if (!ok) throw Object.assign(new Error('no-match'),{flowReason:'no-match',detail});
+    }
+    check(view.top && view.all && view.empty && !view.busy && !view.pendingTiles,'video-view');
+    check(baseline?.length && cards.length<=baseline.length+1 &&
+        new Set(baseline).size===baseline.length && baseline.every(id=>known.includes(id)) &&
+        new Set(cards.map(c=>c.id)).size===cards.length,'video-window');
+    const fresh=c=>c?.video && c.generated && c.loaded && !c.playerOnly && !known.includes(c.id);
+    const head=cards[0], rivals=[];
+    check(fresh(head),'video-head');
+    let anchors=0, renewed=0, lastChange=0;
+    for (let i=1;i<cards.length;i++) {
+        const card=cards[i], old=baseline[i-1];
+        if (card.id===old) {
+            anchors++;
+            continue;
+        }
+        // No missing, moved or replaced durable IDs. An uploaded reference
+        // or an unseen row at the bottom cannot establish an insertion.
+        check(old.startsWith('thumb:') && card.id.startsWith('thumb:') && fresh(card),'video-order');
+        if (!anchors) rivals.push(card);
+        lastChange=i;
+        renewed++;
+    }
+    check(renewed && anchors>=2 && lastChange<cards.length-1,'video-anchors');
+    return {item:head,rivals,renewed,anchors};
+}
+
 // A finished gallery entry describes one work, not the account. Compare
 // the set (including repeated labels) only after clicking this request.
-function renderSignal({tile,num,video,thumb,player,known,accountSelector,previousFailures}) {
+function renderSignal({tile,num,video,thumb,player,known,baseline,accountSelector,previousFailures}) {
     const visible=s=>[...document.querySelectorAll(s)].filter(el=>el.getClientRects().length);
     const grid='flow-grid-tile-container[role="group"]';
     const failures=[], historical=new Set(), remaining=previousFailures?.slice();
@@ -138,7 +172,19 @@ function renderSignal({tile,num,video,thumb,player,known,accountSelector,previou
             if (!id && video && img.src?.startsWith(location.origin+'/asb/')) {
                 id='thumb:'+new URL(img.src).pathname.slice(5).replace(/=s\d+(?:-rw)?$/, '');
             }
-            if (id && !known.includes(id) && img.complete && img.naturalWidth) return 'ready';
+            if (!id || known.includes(id) || !img.complete || !img.naturalWidth) continue;
+            if (video && baseline?.length && id.startsWith('thumb:')) {
+                // A changed URL between unchanged neighbours can happen before
+                // the progress tile even mounts. Don't consume the wait on it.
+                const tiles=[...document.querySelectorAll('flow-image-tile,flow-video-tile')];
+                const index=tiles.indexOf(img.closest('flow-video-tile'));
+                if (tiles.length<=baseline.length && baseline[index]?.startsWith('thumb:') &&
+                    tiles.some((node,i)=>{
+                        const stable=node.querySelector('img[data-media-id]')?.getAttribute('data-media-id');
+                        return i>index && stable && stable===baseline[i];
+                    })) continue;
+            }
+            return 'ready';
         }
     } else if (video) {
         if ([...document.querySelectorAll(thumb)].some(i => i.complete && i.naturalWidth) ||
@@ -159,4 +205,4 @@ function renderSignal({tile,num,video,thumb,player,known,accountSelector,previou
     return [...errors].some(el => el.getClientRects().length && failed(el)) ? 'render-error' : false;
 }
 
-module.exports={galleryState,renderSignal,pageCheck};
+module.exports={galleryState,renderSignal,pageCheck,videoChange};

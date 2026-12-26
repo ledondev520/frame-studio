@@ -511,11 +511,20 @@ const click=async s=>{
 """
         subprocess.run(['node','--input-type=commonjs','-'],input=code,text=True,check=True)
 
+    def run_resident(self, code):
+        with tempfile.TemporaryDirectory() as td:
+            for path in (INPUTS, GALLERY):
+                (Path(td)/path.name).write_bytes(path.read_bytes())
+            subprocess.run(['node','--input-type=commonjs','-',td],input=code,text=True,check=True)
+
+    def test_video_thumbnail_rotation(self):
+        self.run_resident(browser_code() + Path(__file__).with_name('validate_ego_video.js').read_text())
+
     def test_resident_page_lifecycle(self):
         code = browser_code()+r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const work=process.argv[2], folder=work+'/ticket';
+const work=process.argv[2]+'/work', folder=work+'/ticket';
 const events=[];
 const projects={1:{label:'p2',project:'project-A'},2:{label:'p1',project:'project-B'}};
 const profile={profileId:'sample',account:'example',projects};
@@ -576,7 +585,7 @@ async function round(phase,lane=1,confirmed) {
     return output;
 }
 (async()=>{
-    fs.mkdirSync(folder);
+    fs.mkdirSync(folder,{recursive:true});
     const save=(file,data)=>fs.writeFileSync(folder+'/'+file,JSON.stringify(data)+'\n');
     save('../../profile.json',profile);
     save('../../worker-1.json',{lane:1,state:'working'});
@@ -717,12 +726,7 @@ async function round(phase,lane=1,confirmed) {
     assert.equal(toggles,1);
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
-        with tempfile.TemporaryDirectory() as td:
-            work = Path(td)/'work'
-            (Path(td)/INPUTS.name).write_bytes(INPUTS.read_bytes())
-            (Path(td)/GALLERY.name).write_bytes(GALLERY.read_bytes())
-            work.mkdir()
-            subprocess.run(['node','--input-type=commonjs','-',str(work)],input=code,text=True,check=True)
+        self.run_resident(code)
 
     def test_auth_error_marks_current_ticket(self):
         self.task.update(reason='parallel',lane=1)

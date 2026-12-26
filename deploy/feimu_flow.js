@@ -42,7 +42,16 @@ function verifyVideo(info,t) {
     const labels = info.labels.map(s => s.trim());
     ensure(info.prompt.trim()===t.prompt.trim() && labels.includes(MODEL[t.model]) &&
         labels.includes(t.aspect) && labels.includes(t.seconds+' 秒') &&
-        labels.includes('分辨率：'+t.resolution), 'no-match');
+        labels.includes('分辨率：'+t.resolution), 'no-match','video-metadata');
+}
+
+function videoSelector(id) {
+    if (!id.startsWith('thumb:')) {
+        const attr='[data-media-id="'+id+'"]';
+        return 'flow-video-tile:is('+attr+', :has('+attr+'), [data-tile-id="'+id+'"] flow-video-tile)';
+    }
+    const path='/asb/'+id.slice(6);
+    return 'flow-video-tile:has(img.thumbnail:is([src$="'+path+'"],[src*="'+path+'="],[src*="'+path+'?"]))';
 }
 
 // The two resident projects use Flow's ordinary editor. Never infer that the
@@ -287,7 +296,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     const send = result => console.log(marker+JSON.stringify(result));
     const warm = phase === 'warm' || phase === 'keepalive';
     const base=folder+(warm?'/../':'/../../');
-    const {galleryState,renderSignal,pageCheck}=(await import(base+'feimu_gallery.js')).default;
+    const {galleryState,renderSignal,pageCheck,videoChange}=(await import(base+'feimu_gallery.js')).default;
     const profile = await read(warm ? '../profile.json' : '../../profile.json');
     const t = warm ? {account:profile.account,expires:Date.now()/1000+40} : await read('task.json');
     // A stale ticket with no resident baseline cannot use the new submission path.
@@ -635,7 +644,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             ensure(!s.loading,'no-match');
             ensure(!s.busy,'page-held');
             ensure(names.length===t.inputs.length && uploaded.length===names.length,'input');
-            return inputs.checkedView(s,history,names,uploaded,t.method==='i2v');
+            return {...inputs.checkedView(s,history,names,uploaded,t.method==='i2v'),baseline:ids(s.cards)};
         }) : null;
         const state = await page.evaluate(({tile,editor,trigger,generate,frames,asset}) => {
             const srcs = s => [...document.querySelectorAll(s)].map(i => i.complete && i.naturalWidth ? i.src : null);
@@ -660,7 +669,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             known=view.known;
         }
         verifyEditor(state,t);
-        return {account,tiles:state.tiles,assets:state.assets,history,known,uploaded,names};
+        return {account,tiles:state.tiles,assets:state.assets,history,known,uploaded,names,baseline:view?.baseline};
     }
 
     async function prepare(profile) {
@@ -684,9 +693,11 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         return {account:state.account,project,quote,confirm};
     }
 
-    async function openVideo(project, card='flow-video-tile') {
+    async function videoInfo(project, card) {
         const panel = 'flow-info-panel';
-        ensure(await page.evaluate(s => document.querySelectorAll(s).length===1,card),'no-match');
+        if (lane) await laneTab(space,profile,lane);
+        await guard(project);
+        ensure(await page.evaluate(s => document.querySelectorAll(s).length===1,card),'no-match','video-selector');
         await page.hover(card);
         const details = card+' button.footer-left[aria-haspopup="true"]';
         await wait(details);
@@ -703,11 +714,23 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
                 labels:[...p.querySelectorAll('.metadata-row, .metadata-row span')].map(el=>el.textContent)
             };
         },panel);
-        verifyVideo(info,t);
         await page.keyboard.press('Escape');
         await hidden(panel);
         await page.snapshot();
         await guard(project);
+        return info;
+    }
+
+    async function openVideo(project, card='flow-video-tile', rivals=[]) {
+        // Before the first stable anchor a renewed preview can also look new.
+        // Never choose by position when more than one prompt could match.
+        for (const rival of rivals) {
+            const info=await videoInfo(project,videoSelector(rival.id));
+            ensure(info.prompt.trim() && info.prompt.trim()!==t.prompt.trim(),'no-match','video-ambiguous');
+        }
+        verifyVideo(await videoInfo(project,card),t);
+        if (lane) await laneTab(space,profile,lane);
+        ensure(await page.evaluate(s=>document.querySelectorAll(s).length===1,card),'no-match','video-changed');
         await click(card);
         await wait('button[aria-label="下载媒体内容"]');
     }
@@ -718,7 +741,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         const limit = Math.min(video ? 420000 : 180000,t.expires*1000-Date.now()-45000);
         ensure(limit>0,'expired');
         const expected = {tile:TILE,num:t.inputs.length,video,thumb:VIDEO_THUMB,player:VIDEO_PLAYER,
-            known:ready.known,previousFailures};
+            known:ready.known,baseline:ready.baseline,previousFailures};
         await page.waitForFunction(renderSignal, expected, {timeout:limit});
         await page.snapshot();
         await guard(ready.project);
@@ -726,20 +749,26 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         stage = 'select';
         let candidate;
         if (lane) {
-            candidate=await settleGallery(gallery,s=>{
+            const match=await settleGallery(gallery,s=>{
                 ensure(!s.busy,'no-match');
+                const current=ids(s.cards);
+                const unseen=current.filter(id=>!ready.known.includes(id)).length;
+                pageStatus.unseen=unseen;
+                if (video && unseen>1) {
+                    const change=videoChange(s,ready.baseline,ready.known);
+                    pageStatus.renewed=change.renewed;
+                    pageStatus.anchors=change.anchors;
+                    return change;
+                }
                 const [item]=additions(s.cards,ready.known,1,video);
                 ensure(item.generated,'no-match');
-                return item;
+                return {item,rivals:[]};
             },24);
+            candidate=match.item;
             await laneTab(space,profile,lane);
             await guard(ready.project);
             if (video) {
-                const attr='[data-media-id="'+candidate.id+'"]';
-                const selector=candidate.id.startsWith('thumb:') ?
-                    'flow-video-tile:has(img.thumbnail[src*="/asb/'+candidate.id.slice(6)+'"])' :
-                    'flow-video-tile:is('+attr+', :has('+attr+'), [data-tile-id="'+candidate.id+'"] flow-video-tile)';
-                await openVideo(ready.project,selector);
+                await openVideo(ready.project,videoSelector(candidate.id),match.rivals);
             } else {
                 await click('flow-image-tile img[data-media-id="'+candidate.id+'"]');
             }
@@ -816,7 +845,10 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         await page.snapshot();
         ensure(await price(ready.project,false)===ready.quote,'quote');
         const current = await editor(ready.project);
-        if (lane) ready.known=[...new Set([...current.known,...ready.known])];
+        if (lane) {
+            ready.known=[...new Set([...current.known,...ready.known])];
+            ready.baseline=current.baseline;
+        }
         const sameAssets=(a,b)=>a.length===b.length && a.every((s,i)=>s && assetKey(s)===assetKey(b[i]));
         ensure(sameAssets(current.assets,ready.assets) && sameAssets(current.tiles,ready.tiles),'input');
         if (lane) {
