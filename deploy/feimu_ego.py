@@ -91,13 +91,17 @@ def cleanup():
 def browser(folder, phase, expires, *, warm_lane=None, confirmed_project=None):
     # Only a fixed program and private local paths cross the JS boundary. The
     # prompt, assets and operator profile are read as data inside the round.
-    budget = min({'prepare':180, 'submit':600, 'close':35, 'warm':40, 'review':35, 'park-empty':25, 'keepalive':15}[phase],
+    budget = min({'prepare':180, 'submit':600, 'close':35, 'warm':40, 'review':35, 'park-empty':25, 'keepalive':15, 'project':105}[phase],
                  int(expires-time.time()))
     if budget < 1:
         raise ValueError('expired')
     marker = 'FEIMU_'+os.urandom(12).hex()+' '
     args = json.dumps([str(folder), phase, marker, warm_lane, confirmed_project])
-    code = SCRIPT.read_text()+'\nawait runFlow(...'+args+');\n'
+    if phase=='project':
+        code=SCRIPT.read_text()+'\n'+SCRIPT.with_name('feimu_project.js').read_text()
+        code+='\nawait changeProject(...'+json.dumps([str(folder),marker,warm_lane])+');\n'
+    else:
+        code = SCRIPT.read_text()+'\nawait runFlow(...'+args+');\n'
     proc = subprocess.run(['ego-browser','nodejs'], input=code, capture_output=True,
                           text=True, timeout=budget, check=True)
     # Some Ego Lite builds route console.log to stderr along with notices.
@@ -205,6 +209,8 @@ def notify_gap(lane, page):
     # Local system notification only. No network, no order or account details.
     label='AB'[lane-1]
     notice='接单连接中断，正在重连' if page=='reconnecting' else '常驻页未就绪，暂缓接单'
+    if page=='project':
+        notice='画本切换待核对，已暂停该工位。请检查原单与当前页面，勿重试。'
     try:
         subprocess.run(['/usr/bin/osascript','-e',
             f'display notification "{notice}" with title "飞幕 Flow 工位 {label}"'],
@@ -559,10 +565,122 @@ def serve(lane):
         backoff=min(60,backoff*2)
 
 
-def install_worker(lane=None):
+def private_json(path):
+    stat=path.lstat()
+    if path.is_symlink() or not path.is_file() or stat.st_uid!=os.getuid() or stat.st_mode & 0o077:
+        raise ValueError('unverified local file')
+    return json.loads(path.read_text())
+
+
+def exclusive(path, data):
+    with path.open('xb') as stream:
+        os.fchmod(stream.fileno(),0o600)
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def project_check(lane, pending):
+    """Only a new witnessed failure can request maintenance. No scan of old tickets."""
+    root=BASE.parent
+    event=private_json(pending)
+    folder=home(event['ticket'])
+    task=private_json(folder/'task.json')
+    ready=private_json(folder/'ready.json')
+    src=root/'profile.json'
+    original=src.read_bytes()
+    profile=private_json(src)
+    entry=profile['projects'][str(lane)]
+    worker=root/f'worker-{lane}.json'
+    proof=root/f'project-{lane}.unproven'
+    before=folder/'project.before'
+    signal=folder/'create.once'
+    def offline():
+        w=private_json(worker)
+        return w['lane']==lane and w['state']=='page-offline' and w.get('page')=='page-held'
+    def unchanged():
+        return offline() and src.read_bytes()==original and private_json(pending)==event
+    def terminal():
+        return request(dict(action='project-state',ticket=task['ticket'],account=task['account'],
+                            input_hash=task['input_hash'],lane=lane,project=event['project']))
+    if (task['ticket']!=folder.name or task['lane']!=lane or task['kind']!='video'
+            or task['reason']!='parallel' or task['mode']!='submit' or task['account']!=profile['account']
+            or ready['space']!=page_space(task) or ready['project']!=event['project']
+            or entry['project']!=event['project'] or ready['account']!=task['account']
+            or not ready['at']<=int((folder/'click.once').read_text())<=event['at']
+            or not 0<=time.time()-event['at']/1000<=1200 or task['expires']<=time.time()
+            or before.exists() or signal.exists()):
+        return 'review'
+    if not offline():
+        return 'wait'
+    try:
+        status=terminal()
+    except (OSError,ValueError,subprocess.SubprocessError):
+        return 'wait'
+    if status=='DELIVERED':
+        pending.unlink()
+        return 'delivered'
+    if status=='WAIT':
+        return 'wait'
+    if status!='IDLE' or (proof.exists() and private_json(proof)['project']==entry['project']):
+        return 'review'
+    if browser_available() or not unchanged() or not (root/'projects.enabled').is_file():
+        return 'wait'
+    # An exclusive backup fences a crash or missing response before any navigation.
+    exclusive(before,original)
+    result=browser(folder,'project',time.time()+110,warm_lane=lane)
+    project=result.get('project','')
+    if (result.get('verified') is not True or result.get('label')!=entry['label']
+            or not re.fullmatch('[a-zA-Z0-9_-]{8,160}',project)
+            or project in {v['project'] for v in profile['projects'].values()}
+            or not signal.is_file() or not unchanged() or terminal()!='IDLE'):
+        return 'review'
+    entry['project']=project
+    tmp=folder/'project.next'
+    exclusive(tmp,(json.dumps(profile,ensure_ascii=False)+'\n').encode())
+    candidate=folder/'project.verified'
+    exclusive(candidate,json.dumps(dict(project=project)).encode())
+    if not unchanged():
+        return 'review'
+    os.replace(candidate,proof)
+    os.replace(tmp,src)
+    if private_json(src)!=profile:
+        return 'review'
+    os.replace(pending,folder/'project.switched')
+    return 'switched'
+
+
+def maintain_projects():
+    root=BASE.parent
+    # The listeners see the pending flag even across an installation update.
+    # Only this separate process can change a binding, one lane at a time.
+    with (root/'project.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        for lane in (1,2):
+            pending=root/f'project-{lane}.pending'
+            review=root/f'project-{lane}.review'
+            if not pending.exists() or review.exists():
+                continue
+            try:
+                state=project_check(lane,pending)
+            except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
+                # Once navigation may have begun, the backup fences any further attempt.
+                state='review'
+            if state=='review':
+                exclusive(review,str(time.time()).encode())
+                notify_gap(lane,'project')
+            print('AB'[lane-1],state)
+
+
+def install_worker(lane=None, *, projects=False):
     """The periodic page check runs separately so it cannot delay a work offer."""
     periodic = lane is None
     label='local.feimu.ego.keepalive' if periodic else f'local.feimu.ego.{lane}'
+    if projects:
+        label='local.feimu.ego.projects'
     domain=f'gui/{os.getuid()}'
     dest=Path.home()/'Library'/'LaunchAgents'/(label+'.plist')
     executable=Path.home()/'.local/bin/feimu-ego'
@@ -571,6 +689,11 @@ def install_worker(lane=None):
     path=f'{executable.parent}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
     schedule = dict(StartInterval=KEEPALIVE_SECONDS) if periodic else dict(KeepAlive=True,ThrottleInterval=15)
     args = ['keepalive'] if periodic else ['serve',str(lane)]
+    if projects:
+        if not SCRIPT.with_name('feimu_project.js').is_file():
+            raise ValueError('Missing project maintenance script')
+        schedule=dict(StartInterval=30)
+        args=['maintain-projects']
     data=plistlib.dumps(dict(Label=label,RunAtLoad=True,**schedule,
         ProgramArguments=[str(executable),*args],
         EnvironmentVariables={'PATH':path,'HOME':str(Path.home())},
@@ -584,7 +707,9 @@ def install_worker(lane=None):
     check=subprocess.run(['launchctl','print',domain+'/'+label],capture_output=True)
     if check.returncode:
         subprocess.run(['launchctl','bootstrap',domain,str(dest)],check=True,capture_output=True)
-    print('INSTALLED','keepalive' if periodic else lane)
+    if projects:
+        (BASE.parent/'projects.enabled').touch(mode=0o600,exist_ok=True)
+    print('INSTALLED','projects' if projects else 'keepalive' if periodic else lane)
 
 
 def main():
@@ -595,6 +720,8 @@ def main():
     actions.add_parser('claim')
     actions.add_parser('fast')
     actions.add_parser('install-keepalive')
+    actions.add_parser('install-projects')
+    actions.add_parser('maintain-projects')
     actions.add_parser('keepalive')
     for name in ('install-worker','serve','warm-page'):
         sub=actions.add_parser(name)
@@ -624,6 +751,10 @@ def main():
             sub.add_argument('reason')
     req = vars(parser.parse_args())
     BASE.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if req['action']=='install-projects':
+        return install_worker(projects=True)
+    if req['action']=='maintain-projects':
+        return maintain_projects()
     if req['action']=='install-keepalive':
         return install_worker()
     if req['action']=='keepalive':
@@ -662,6 +793,13 @@ def main():
                 req['digest']=hashlib.file_digest(f,'sha256').hexdigest()
             req['size']=source.stat().st_size
     response = request(req,source)
+    if req['action']=='finish' and response=='RETURNED' and task.get('reason')=='parallel':
+        proof=BASE.parent/f"project-{task['lane']}.unproven"
+        try:
+            if proof.exists() and private_json(proof)['project']==req['project']:
+                proof.unlink()
+        except (OSError,ValueError,KeyError,TypeError):
+            pass  # Never lose a confirmed receipt because of local housekeeping.
     if req['action']=='confirm-empty' and response=='CONFIRMED_EMPTY':
         print(response,flush=True)
         try:

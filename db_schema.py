@@ -301,6 +301,8 @@ def setup_schema(c):
     CREATE TABLE IF NOT EXISTS flow_no_output(
         ticket TEXT PRIMARY KEY REFERENCES flow_handoffs(id), checked INTEGER NOT NULL,
         evidence TEXT NOT NULL CHECK(evidence IN ('failed','inputs-only')));
+    CREATE TABLE IF NOT EXISTS flow_project_checks(
+        ticket TEXT PRIMARY KEY REFERENCES flow_handoffs(id) ON DELETE CASCADE, binding TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS flow_holds(profile TEXT PRIMARY KEY, until_ts INTEGER NOT NULL, review INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS media_returns(
         job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, root TEXT NOT NULL, token TEXT NOT NULL);

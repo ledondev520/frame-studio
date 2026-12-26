@@ -92,6 +92,10 @@ def claim(lane=None, operator=False):
     return packet, inputs
 
 
+def project_tag(ticket, lane, project):
+    return hashlib.sha256(f'{ticket}/{lane}/{project}'.encode()).hexdigest()
+
+
 def update(req):
     action, ticket = req['action'], req['ticket']
     with server.db() as c:
@@ -106,6 +110,15 @@ def update(req):
             require(req['reason'] in REASONS)
             if req['reason'] in ('restricted','auth'):
                 flow_dispatch.mark_restriction(c,row,server.now())
+            # The handoff payload is erased at lease end. Only retain a scoped
+            # receipt for a reviewed, sealed video, never a prompt or project ID.
+            if (req['reason']=='restricted' and row['reason']=='parallel' and row['mode']=='submit'
+                    and row['state']=='armed' and row['result']=='operator:REVIEW_ONLY'):
+                packet=json.loads(row['payload'])
+                if (packet.get('kind')=='video' and packet.get('page_blocked') and
+                        packet.get('lane') in (1,2) and packet.get('project')):
+                    c.execute("INSERT INTO flow_project_checks(ticket,binding) VALUES(?,?)",
+                              (ticket,project_tag(ticket,packet['lane'],packet['project'])))
             c.execute("UPDATE flow_handoffs SET state='stopped',result=? WHERE id=?", (req['reason'], ticket))
             return 'STOPPED'
         require(req.get('account') == row['profile'], 'wrong account')
@@ -233,6 +246,44 @@ def pass_to_operator(ticket, status):
                   (status,status,ticket))
 
 
+def project_state(req):
+    """Read-only maintenance check. Never grant a click, change a hold or clear a failed input."""
+    now, lane = server.now(), req['lane']
+    require(type(lane) is int and lane in (1,2))
+    with server.ro_db() as c:
+        row = c.execute("""SELECT h.*, j.state AS job_state,j.result AS output,j.media_sha
+            FROM flow_handoffs h JOIN jobs j ON j.id=h.job
+            WHERE h.id=? AND h.profile=? AND h.input_hash=? AND h.reason='parallel'
+            AND h.mode='submit' AND h.armed_at IS NOT NULL""",
+            (req['ticket'], req['account'], req['input_hash'])).fetchone()
+        if not row:
+            return 'REVIEW'
+        if row['state']=='returned' and row['source'] and row['digest']:
+            return 'DELIVERED'
+        if row['state']=='armed' or row['job_state']=='running':
+            return 'WAIT'
+        if (row['state']!='stopped' or row['result']!='restricted' or row['job_state']!='failed'
+                or row['source'] or row['digest'] or row['output'] or row['media_sha'] or row['expires']<=now):
+            return 'REVIEW'
+        tag=project_tag(req['ticket'],lane,req['project'])
+        if not c.execute('SELECT 1 FROM flow_project_checks WHERE ticket=? AND binding=?',
+                         (req['ticket'],tag)).fetchone():
+            return 'REVIEW'
+        if c.execute("""SELECT 1 FROM flow_holds WHERE profile=? AND (until_ts>? OR review=1)
+                UNION ALL SELECT 1 FROM flow_handoffs WHERE profile=? AND state IN ('pending','claimed','armed')
+                  AND (reason!='parallel' OR json_extract(payload,'$.lane') IS NOT ?) LIMIT 1""",
+                (row['profile'],now,row['profile'],3-lane)).fetchone():
+            return 'WAIT'
+        status=c.execute('SELECT accounts FROM flow_status WHERE id=1 AND auth=1 AND seen>=?',(now-330,)).fetchone()
+        account=next((a for a in json.loads(status[0] or '[]') if a.get('name')==row['profile']),{}) if status else {}
+        if not account.get('online') or account.get('ego_workers')!=2 or (account.get('cooling_until') or 0)>now:
+            return 'WAIT'
+    page=flow_pages.directory(server.DATA)/str(lane)
+    if page.is_file() and page.read_text()=='offline' and 0<=now-int(page.stat().st_mtime)<50:
+        return 'IDLE'
+    return 'WAIT'
+
+
 def page_report(lane):
     print('PAGE?',flush=True)
     if not select.select([sys.stdin.buffer],[],[],30)[0]:
@@ -316,6 +367,8 @@ def main():
         return listen(req.get('lane'),req.get('page_check')==1)
     if action=='claim':
         answer, inputs = claim(operator=req.get('operator') is True)
+    elif action=='project-state':
+        answer = project_state(req)
     elif action=='pending':
         with server.ro_db() as c:
             answer = bool(pending(c))

@@ -128,6 +128,33 @@ assert.equal(signal(current),'ready');
     assert.equal(additions(galleryState().cards,base,1,true)[0].id,'thumb:newclip01');
 }
 
+// The actual matching rule must distinguish a refund on this video from a
+// stale row, ambiguous simultaneous failure, different prompt or generic rate limit.
+{
+    const grid='flow-grid-tile-container[role="group"]';
+    const refund='warning\n失败\n我们发现了一些异常活动。\n我们将退还本次生成的费用。';
+    const error=(prompt,text=refund)=>({innerText:text,getClientRects:()=>[{}],
+        getAttribute:k=>k==='aria-label'?prompt:null,
+        querySelector:s=>s.includes('flow-error-tile')?{innerText:text,getClientRects:()=>[{}]}:null});
+    let groups=[error('old')];
+    global.document={querySelectorAll:s=>s===grid?groups:[]};
+    const options={accountSelector:ACCOUNT,activityPrompt:'a boat'};
+    const before=renderSignal(options);
+    const inspect=()=>renderSignal({...options,previousFailures:before.failures}).activity;
+    assert.equal(inspect(),false);
+    groups.push(error('a boat'));
+    assert.equal(inspect(),true);
+    assert.equal(renderSignal({...options,previousFailures:renderSignal(options).failures}).activity,false);
+    groups.push(error('elsewhere'));
+    assert.equal(inspect(),false);
+    groups.pop();
+    for(const entry of [error('a boat','warning 失败 操作频繁'),error('different'),
+        error('a boat','warning 失败 我们发现了一些异常活动。'),error('a boat',refund+' 请验证身份')]) {
+        groups[1]=entry;
+        assert.equal(inspect(),false);
+    }
+}
+
 // Drive the real submit/collect/download control flow against a local page double.
 const project='project-B', url=FLOW+'/project/'+project;
 const profile={account:'example',profileId:'sample',projects:{
@@ -144,21 +171,23 @@ let page;
 const useTaskSpace=async()=>({
     tabs:async()=>[{label:'p2',active:true,openedBy:'agent',url:page.href}],page:()=>page
 });
-async function round(name, {rival='an old clip',target=info,cards=current}={}) {
+async function round(name, {rival='an old clip',target=info,cards=current,failure}={}) {
     const folder=root+'/work/'+name;
     fs.mkdirSync(folder,{recursive:true});
-    write(folder+'/task.json',task);
+    write(folder+'/task.json',{...task,ticket:name});
     write(folder+'/ready.json',{account:task.account,space:'feimu-flow-B',project,known,history:old,
         uploaded:[],assets:[],tiles:[],names:[],quote:30,at:Date.now()});
     let clicks=0, downloads=0, selected='',result,viewCount=0;
     const panels=[];
     const head=videoSelector(current[0].id), neighbour=videoSelector(current[1].id);
     page={
-        href:url,url:async()=>page.href,snapshot:async()=>{},waitForSelector:async()=>{},
+        href:url,spaceId:23,url:async()=>page.href,snapshot:async()=>{},waitForSelector:async()=>{},
         waitForFunction:async()=>{},keyboard:{press:async k=>assert.equal(k,'Escape')},
         hover:async s=>{assert([head,neighbour].includes(s));selected=s},
         evaluate:async(fn,arg)=>{
-            if(arg?.accountSelector===ACCOUNT)return {accounts:['(example@gmail.com)'],failures:[]};
+            if(arg?.accountSelector===ACCOUNT)return {accounts:['(example@gmail.com)'],failures:[],
+                origin:failure==='reload' && clicks?101:100,matching:failure==='old'?1:0,
+                issue:failure && clicks?'restricted':null,activity:!!clicks && failure!=='banner'};
             if(fn===plainEditor)return true;
             if(fn.name==='galleryState'){
                 if (clicks) viewCount++;
@@ -196,6 +225,25 @@ async function round(name, {rival='an old clip',target=info,cards=current}={}) {
         await runFlow(folder,'submit','');
     } finally {console.log=log}
     assert.equal(clicks,1);
+    if (failure) {
+        assert.equal(downloads,0);
+        assert.equal(result.error,'restricted');
+        const pending=root+'/project-2.pending';
+        assert.equal(fs.existsSync(pending),failure==='confirmed');
+        if (fs.existsSync(pending)) {
+            const event=JSON.parse(fs.readFileSync(pending));
+            assert.deepEqual([event.ticket,event.project,event.origin,event.spaceId],[name,project,100,23]);
+            assert(!fs.readFileSync(pending,'utf8').includes(task.prompt));
+            let probe;
+            try {
+                console.log=line=>{probe=JSON.parse(line)};
+                await runFlow(root+'/work','keepalive','',2);
+            } finally {console.log=log}
+            assert.equal(probe.error,'page-held');
+            assert.equal(probe.stage,'profile');
+        }
+        return;
+    }
     assert(viewCount>=2);
     assert.deepEqual(panels,cards===current ? (rival && rival!==task.prompt?[neighbour,head]:[neighbour]):[head]);
     if (target!==info || !rival || rival===task.prompt) {
@@ -216,4 +264,7 @@ async function round(name, {rival='an old clip',target=info,cards=current}={}) {
     await round('unknown',{rival:''});
     await round('different',{target:{...info,prompt:'different'}});
     await round('wrong-spec',{target:{...info,labels:info.labels.slice(0,3)}});
+    await round('disabled',{failure:'off'});
+    fs.writeFileSync(root+'/projects.enabled','');
+    for (const failure of ['old','banner','reload','confirmed']) await round(failure,{failure});
 })().catch(e=>{console.error(e);process.exitCode=1});

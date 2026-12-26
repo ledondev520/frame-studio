@@ -83,6 +83,7 @@ jobs:
           python3 validate_returns.py
           for file in deploy/feimu_*.js; do node --check "$file"; done
           python3 validate_ego_fast.py
+          python3 validate_ego_project.py
           python3 validate_planning.py
           python3 validate_model_cache.py
           python3 validate_gcs.py

@@ -311,8 +311,10 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     const names=ready?.names || [];
     const inputs=lane && (phase==='prepare' || phase==='submit') ?
         (await import(base+'feimu_inputs.js')).default : null;
-    let pageStatus, previousFailures, submitted=false;
+    let pageStatus, previousFailures, submitted=false, priorMatch, origin;
+    const pendingProject=base+'project-'+lane+'.pending';
     const signals=()=>page.evaluate(renderSignal,{accountSelector:ACCOUNT,
+        activityPrompt:lane && t.kind==='video' ? t.prompt : undefined,
         previousFailures:submitted ? previousFailures : undefined});
     const gallery = async () => {
         const view=await page.evaluate(galleryState);
@@ -343,10 +345,21 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         const url = new URL(await page.url());
         if (project) ensure(url.pathname === '/project/'+project, 'project');
         const state=await signals();
+        if (stage==='render' && lane && submitted && priorMatch===0 && state.issue==='restricted' &&
+            state.activity && project===bound.project && origin>0 && state.origin===origin && state.accounts.length===1 &&
+            state.accounts[0].includes('('+profile.account+'@gmail.com)')) {
+            // Freeze intake only. The independent maintenance process must see
+            // a terminal server receipt and recheck this exact document first.
+            if (await fs.stat(base+'projects.enabled').then(s=>s.isFile(),()=>false)) {
+                const event=JSON.stringify({ticket:t.ticket,project,origin,spaceId:page.spaceId,at:Date.now()});
+                await fs.writeFile(folder+'/project.event',event,{flag:'wx',mode:0o600})
+                    .then(()=>fs.link(folder+'/project.event',pendingProject)).catch(()=>{});
+            }
+        }
         ensure(!state.issue,state.issue);
         // Old rows can enter the viewport as the editor changes height.
         // Freeze the baseline at the final pre-click check, not at page entry.
-        if (!submitted) previousFailures=state.failures;
+        if (!submitted) {previousFailures=state.failures; priorMatch=state.matching; origin=state.origin;}
         // The full-screen result viewer can hide the account menu. Only the
         // return trip after a confirmed delivery may leave this view.
         if (leavingDetail && !state.accounts.length) return;
@@ -870,6 +883,9 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     try {
         if (lane) bound=binding(profile,lane);
         else ensure(!profile.projects || phase==='close','page-held');
+        if (lane && (warm || phase==='prepare' || phase==='submit')) {
+            ensure(await fs.lstat(pendingProject).then(()=>false,e=>e.code==='ENOENT'),'page-held');
+        }
         if (phase==='review') {
             stage='review';
             ensure(t.mode==='check' && t.reason==='recheck' && t.account===profile.account &&
@@ -940,6 +956,9 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
                 ensure(JSON.parse(log.trim().split('\n').at(-1)).stage==='returned','receipt');
                 const result=await read('result-source.json');
                 ensure(result.project===bound.project && ready.project===bound.project,'page-held');
+                // A confirmed return on the new project ends the repeat-failure guard.
+                const proof='../../project-'+lane+'.unproven';
+                if ((await read(proof).catch(()=>null))?.project===bound.project) await fs.unlink(folder+'/'+proof);
                 page=await laneTab(space,profile,lane,true);
                 await guard(null,true);
                 await returnToProject(page,ready.project,result.source);

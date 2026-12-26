@@ -119,11 +119,12 @@ function videoChange(view, baseline, known) {
 
 // A finished gallery entry describes one work, not the account. Compare
 // the set (including repeated labels) only after clicking this request.
-function renderSignal({tile,num,video,thumb,player,known,baseline,accountSelector,previousFailures}) {
+function renderSignal({tile,num,video,thumb,player,known,baseline,accountSelector,previousFailures,activityPrompt}) {
     const visible=s=>[...document.querySelectorAll(s)].filter(el=>el.getClientRects().length);
     const grid='flow-grid-tile-container[role="group"]';
     const failures=[], historical=new Set(), remaining=previousFailures?.slice();
-    let issue=null;
+    let issue=null, added=0, matching=0, refunded=false;
+    const normal=s=>(s || '').trim().replace(/\s+/g,' ');
     for (const el of visible(grid)) {
         const text=(el.innerText || '').trim();
         const failed=/^warning\s+失败\s+/.test(text);
@@ -136,9 +137,22 @@ function renderSignal({tile,num,video,thumb,player,known,baseline,accountSelecto
         const restricted=/异常活动|操作频繁|限制使用|unusual activity|rate limit/i.test(text);
         const key=JSON.stringify([id,restricted]);
         failures.push(key);
+        // Only the error component can attest to a refund. A prompt, a banner
+        // or an unrelated restriction must never request a project change.
+        const match=activityPrompt && normal(el.getAttribute('aria-label'))===normal(activityPrompt);
+        if (match) {
+            matching++;
+            const error=el.querySelector('flow-video-tile flow-error-tile,flow-video-tile flow-tile-error');
+            const notice=normal(error?.innerText);
+            refunded=!!error?.getClientRects().length && !el.querySelector('img,video') &&
+                (/^warning 失败 我们发现了一些异常活动/.test(notice) && notice.includes('我们将退还本次生成的费用') ||
+                 /^warning failed .*unusual activity/i.test(notice) && /credits? will be refunded|we.ll refund/i.test(notice)) &&
+                !/限制使用|验证身份|操作频繁|稍后重试|rate limit|suspended|verify|try again later/i.test(notice);
+        }
         if (remaining) {
             const i=remaining.indexOf(key);
             if (i<0) {
+                added++;
                 if (restricted) issue='restricted';
                 else issue ??= 'render-error';
                 continue;
@@ -164,7 +178,8 @@ function renderSignal({tile,num,video,thumb,player,known,baseline,accountSelecto
         messages.some(el=>/验证身份|重新登录|人机验证|verify you are human|sign in again/i.test(el.innerText))) issue='auth';
     if (accountSelector) {
         const accounts=[...document.querySelectorAll(accountSelector)].map(a=>a.getAttribute('aria-label') || '');
-        return {accounts,issue,failures};
+        const activity=matching===1 && refunded && (!remaining || (added===1 && !remaining.length));
+        return {accounts,issue,failures,matching,activity,origin:performance.timeOrigin};
     }
     if (issue || /无法生成|生成失败|出了点问题[，,]\s*请重试/.test(text)) return 'notice';
     if (known) {
