@@ -11,7 +11,6 @@ import urllib.request
 
 import db_runtime
 import flow_dispatch
-import flow_pages
 import flow_retry
 import server
 
@@ -87,6 +86,9 @@ def guard(fw, job, args, out, profile, home, started):
         prior = flow_retry.blocked_until(c, key, profile, started, requested_at=job['created'])
     if prior:
         raise ClipDeliveryError(flow_retry.PENDING)
+    # Live editors never borrow a fresh order to review a past one.
+    if 'ego_lane' in job.keys() and flow_dispatch.live_checks():
+        return
     if needs_check(profile):
         if fw.PACER.waf_remaining(profile) > 0:
             raise ClipDeliveryError('Flow 风控冷却尚未结束，未提交')
@@ -198,7 +200,7 @@ def exchange(fw, job, args, out, profile, home, started, mode, reason):
         next_beat = next_signal = 0
         signals = 0
         helping = False
-        monitored = reason=='parallel' and flow_pages.directory(server.DATA).exists()
+        monitored = reason=='parallel' and flow_dispatch.live_checks()
         if reason=='parallel' and db_runtime.notify_wake(server.DATA,'flow-ego-'+str(packet['lane'])):
             # An idle SSH listener can claim immediately. Keep the ordinary
             # webhook if the connection was stale or the operator is absent.
@@ -225,7 +227,7 @@ def exchange(fw, job, args, out, profile, home, started, mode, reason):
                     raise ClipDeliveryError(flow_retry.CONFIRMED)
                 if r['result'] in ('no-match', 'uncertain') and (mode == 'recover' or r['armed_at'] is not None):
                     raise ClipDeliveryError(flow_retry.PENDING)
-                if r['result'] in ('restricted', 'auth') and mode != 'check':
+                if r['result'] in ('restricted', 'auth') and mode != 'check' and not monitored:
                     delay = fw.PACER.note_waf(profile)
                     hold(profile, delay)
                 raise ClipDeliveryError('网页接管未完成，请核对原任务，勿重复创建（' + r['result'] + '）')

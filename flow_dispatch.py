@@ -32,6 +32,11 @@ def compatible(job):
             and (job['precision'] != 'image-bf16' or bool(json.loads(job['refs'] or '[]'))))
 
 
+def live_checks():
+    """Monitored lanes verify the bound editor before every claim and again before clicking."""
+    return flow_pages.directory(server.DATA).exists()
+
+
 def _balance(c, profile):
     row = c.execute('SELECT accounts FROM flow_status WHERE id=1').fetchone()
     return next((a.get('credits') for a in json.loads(row[0] or '[]')
@@ -50,12 +55,13 @@ def admit(c, job, wid, lane, pacer, now):
                         AND wid IN (?, 'flow:ego')""", (wid,)).fetchall()
     if len(live) >= 2 or any(r['wid'] != 'flow:ego' for r in live):
         return None
+    resident = paired(profile) and compatible(job)
+    pages = flow_pages.status(server.DATA, now) if resident else None
     hold = c.execute('SELECT until_ts,review FROM flow_holds WHERE profile=?', (profile,)).fetchone()
-    if hold and (hold['until_ts'] > now or (hold['review'] and (live or lane == 2))):
+    if hold and (hold['until_ts'] > now or (pages is None and hold['review'] and (live or lane == 2))):
         return None
-    if not paired(profile) or not compatible(job):
+    if not resident:
         return wid if lane == 1 and not live else None
-    pages = flow_pages.status(server.DATA, now)
     if pages is not None and pages.get(lane) != 'ready':
         return None
     # An offline resident pair must not fall back to a driver that creates
@@ -130,7 +136,13 @@ def reserve(c, row, packet, req, now):
 
 
 def mark_restriction(c, row, now):
-    """Block the sibling immediately, before the worker's next two-second poll."""
+    """Keep page signals on the exact ticket. Legacy drivers still need the account review."""
+    if row['reason']=='parallel' and live_checks():
+        # Persist even through operator handoff. A held ticket can report an
+        # existing delivery, but it can never request a click.
+        c.execute("UPDATE flow_handoffs SET payload=json_set(payload,'$.page_blocked',1) WHERE id=?",
+                  (row['id'],))
+        return
     policy = json.loads(row['payload']).get('dispatch', {})
     delay = policy.get('cooldown',0)
     if row['mode']=='check' and row['reason']=='recheck':

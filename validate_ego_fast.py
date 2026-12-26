@@ -724,7 +724,7 @@ async function round(phase,lane=1,confirmed) {
             work.mkdir()
             subprocess.run(['node','--input-type=commonjs','-',str(work)],input=code,text=True,check=True)
 
-    def test_auth_error_immediately_holds_sibling(self):
+    def test_auth_error_marks_current_ticket(self):
         self.task.update(reason='parallel',lane=1)
         self.ready={'error':'auth'}
         self.assertEqual(self.run_fast()['status'],'STOP_ONLY')
@@ -867,9 +867,16 @@ challenge=[{getClientRects:()=>[]}];assert.equal(scan().issue,null);
 tiles=[old,{...old,getAttribute:()=> 'new request'}];
 assert.equal(renderSignal(render),'notice');
 assert.equal(renderSignal({...render,accountSelector:ACCOUNT}).issue,'restricted');
-tiles=[old,old];assert(scan().issue);
-tiles=[{...old,getAttribute:()=>null}];assert(scan().issue);
-tiles=[{...old,innerText:'warning\n失败\n异常活动'}];assert(scan().issue);
+tiles=[old,old];assert.equal(scan().issue,null);assert.equal(renderSignal(render),'notice');
+tiles=[{...old,getAttribute:()=>null}];assert.equal(scan().issue,null);
+const prior=scan().failures;
+tiles.push({...old,getAttribute:()=>null});assert.equal(renderSignal({...render,previousFailures:prior}),'notice');
+tiles=[{...old,innerText:'warning\n失败\n异常活动'}];assert.equal(scan().issue,null);
+alerts=[{...visible,innerText:'异常活动',closest:s=>s===grid?tiles[0]:null}];
+assert.equal(scan().issue,null);
+alerts=[];tiles=[{...old,innerText:'warning\n失败\n无法生成'}];assert.equal(scan().issue,null);
+assert.equal(renderSignal({...render,accountSelector:ACCOUNT}).issue,'render-error');
+tiles=[{...old,querySelector:s=>s==='flow-pending-tile'?visible:null}];assert(scan().issue);
 const t = {method:'i2i',model:'nano3',cap:0,aspect:'16:9',kind:'image',prompt:'story',inputs:[{}]};
 assert.equal(imageRatioOption('16:9'),'loc=css:button[role="menuitemradio"]:has-text("16:9")');
 assert.throws(()=>imageRatioOption('4:3"'));

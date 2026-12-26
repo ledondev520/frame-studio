@@ -192,6 +192,96 @@ class TwoWorkers(unittest.TestCase):
             self.assertEqual(json.loads(request),dict(action='listen',lane=2,page_check=1))
             self.assertEqual(responses,[b'OK',b'OK',b'SKIP',b'OFF',b'OK'])
 
+    def test_live_editors_skip_historical_review_for_all_thirteen(self):
+        for lane in (1,2):
+            flow_pages.publish(server.DATA,lane,'ready')
+        relay.hold(PROFILE,-2)
+        for letter in 'bcdefghijklm':
+            self.add(letter)
+        with patch.object(relay,'signal') as wake,patch.object(fw,'run') as driver:
+            for index in range(13):
+                lane=2-index%2
+                job=self.take(lane)
+                self.assertIsNotNone(job)
+                def consume(_):
+                    packet,_=bridge.claim(lane=lane)
+                    self.assertEqual((packet['mode'],packet['lane']),('submit',lane))
+                    req=dict(action='arm',ticket=packet['ticket'],account=PROFILE,quote=0,confirm=0,
+                             project='project-'+str(lane))
+                    self.assertEqual(bridge.update(req),'CLICK_ONCE')
+                    with self.assertRaises(ValueError):
+                        bridge.update(req)
+                    # Local, distinct stand-ins for the resident's receipts. No external service.
+                    buf=subprocess.check_output(['ffmpeg','-v','error','-f','lavfi','-i',
+                        f'color=0x{index*16:02x}80fa:s=512x512','-frames:v','1','-threads','1',
+                        '-c:v','png','-f','image2pipe','-'])
+                    self.assertEqual(bridge.receive(dict(req,action='finish',matched=True,source=f'fixture-{index}',
+                        digest=hashlib.sha256(buf).hexdigest(),size=len(buf)),io.BytesIO(buf)),'RETURNED')
+                with patch.object(fw._stopping,'wait',side_effect=consume):
+                    fw.work(job,profile=PROFILE,home=str(self.fixture.root))
+        wake.assert_not_called()
+        driver.assert_not_called()
+        with server.ro_db() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM flow_handoffs WHERE mode='check'").fetchone()[0],0)
+            self.assertEqual(c.execute("SELECT COUNT(DISTINCT job) FROM flow_handoffs WHERE armed_at IS NOT NULL").fetchone()[0],13)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM jobs WHERE state='done' AND tries=1").fetchone()[0],13)
+
+    def test_live_page_issue_only_stops_that_ticket(self):
+        for lane in (1,2):
+            flow_pages.publish(server.DATA,lane,'ready')
+        fw.PACER.waf_cooldown_sec=1200
+        self.add('b')
+        self.add('c')
+        job=self.take(1)
+        self.fixture.args[-1]='independent second request'
+        other=self.post(2)
+        def consume(_):
+            packet,_=bridge.claim(lane=1)
+            req=dict(action='arm',ticket=packet['ticket'],account=PROFILE,quote=0,confirm=0,project='project-A')
+            self.assertEqual(bridge.update(dict(req,action='hold',reason='auth')),'HELD')
+            with self.assertRaises(ValueError):
+                bridge.update(req)
+            self.assertEqual(bridge.update(dict(req,action='stop',reason='auth')),'STOPPED')
+        with patch.object(fw._stopping,'wait',side_effect=consume) as wait:
+            fw.work(job,profile=PROFILE,home=str(self.fixture.root))
+        wait.assert_called_once()
+        with server.ro_db() as c:
+            self.assertEqual(tuple(c.execute("SELECT result,armed_at FROM flow_handoffs WHERE job=?",(job['id'],)).fetchone()),('auth',None))
+        self.assertEqual(fw.PACER.waf_remaining(PROFILE),0)
+        self.assertEqual(bridge.claim(lane=2)[0]['ticket'],other)
+        req=dict(action='arm',ticket=other,account=PROFILE,quote=0,confirm=0,project='project-B')
+        self.assertEqual(bridge.update(req),'CLICK_ONCE')
+        self.assertEqual(bridge.update(dict(req,action='hold',reason='restricted')),'HELD')
+        self.assertEqual(bridge.update(dict(req,action='stop',reason='restricted')),'STOPPED')
+        self.assertFalse(relay.needs_check(PROFILE))
+        with self.assertRaises(ValueError):
+            bridge.update(req)
+        self.assertIsNotNone(self.take(1))
+
+    def test_live_editor_respects_current_account_cooldown(self):
+        for lane in (1,2):
+            flow_pages.publish(server.DATA,lane,'ready')
+        relay.hold(PROFILE,1200)
+        for lane in (1,2):
+            self.assertIsNone(self.take(lane))
+
+    def test_restart_never_converts_historical_text_to_new_timer(self):
+        fw.PACER.waf_cooldown_sec=1200
+        flow_pages.publish(server.DATA,2,'ready')
+        with server.db() as c:
+            c.execute("UPDATE jobs SET state='failed',message='UNUSUAL_ACTIVITY' WHERE id=?",(self.initial,))
+            c.execute("""INSERT INTO usage_events(ts,day,job_id,provider,action,model)
+                         VALUES(?, 'today', ?, 'flow','render_image','nano3')""",(server.now()-30,self.initial))
+        self.add('b')
+        fw.restore_pacing()
+        self.assertEqual(fw.PACER.waf_remaining(PROFILE),0)
+        self.assertEqual(fw.PACER.slot_status(PROFILE)['hourly_used'],1)
+        self.assertEqual(self.take(2)['id'],'b'*32)
+        relay.hold(PROFILE,1200)
+        fw.PACER.reset()
+        fw.restore_pacing()
+        self.assertGreater(fw.PACER.waf_remaining(PROFILE),1100)
+
     def check_once(self, result):
         relay.hold(PROFILE,-2)
         fw.PACER.waf_cooldown_sec=1200

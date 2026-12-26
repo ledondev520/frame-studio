@@ -337,8 +337,8 @@ def execute_claim(claim,t,stage):
 
     def page_error(status, reason):
         if reason in ('auth','restricted'):
-            # Tell the other worker immediately. Leave the ticket and page
-            # available for the operator to reconcile an already issued click.
+            # Seal this ticket before handoff. Keep the original page available
+            # for reconciling an already issued click.
             try:
                 request(dict(base, action='hold', reason=reason))
             except (OSError,ValueError,subprocess.SubprocessError):

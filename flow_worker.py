@@ -600,6 +600,14 @@ def _compute_api_wake(slots):
     return min(cands)
 
 
+def restore_pacing():
+    # The two live editors have explicit account timers and fresh page
+    # checks. An old error string (possibly from another job) is not a timer.
+    monitored = flow_dispatch.paired(PROFILE) and flow_dispatch.live_checks()
+    PACER.seed_from_db(server.ro_db, PROFILE, infer_refusal=not monitored)
+    flow_handoff.restore(PACER)
+
+
 def main():
     if 'DISPLAY' not in os.environ and not os.environ.get('H3_FLOW_BIN'):
         sys.exit('需要显示环境：xvfb-run -a python3 flow_worker.py')
@@ -608,8 +616,7 @@ def main():
     imgapi.hold_keys()
     lock_home()
     server.setup()
-    PACER.seed_from_db(server.ro_db, PROFILE)
-    flow_handoff.restore(PACER)
+    restore_pacing()
     wake_path = db_runtime.wake_socket_path(server.DATA, 'flow')
     wake = db_runtime.WakeHub(wake_path, stop_event=stopping).start()
     _sig_once = [False]

@@ -302,8 +302,9 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     const names=ready?.names || [];
     const inputs=lane && (phase==='prepare' || phase==='submit') ?
         (await import(base+'feimu_inputs.js')).default : null;
-    let pageStatus, previousFailures;
-    const signals=()=>page.evaluate(renderSignal,{accountSelector:ACCOUNT,previousFailures});
+    let pageStatus, previousFailures, submitted=false;
+    const signals=()=>page.evaluate(renderSignal,{accountSelector:ACCOUNT,
+        previousFailures:submitted ? previousFailures : undefined});
     const gallery = async () => {
         const view=await page.evaluate(galleryState);
         pageStatus=pageCheck(view,history,names);
@@ -334,8 +335,9 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         if (project) ensure(url.pathname === '/project/'+project, 'project');
         const state=await signals();
         ensure(!state.issue,state.issue);
-        // Keep labels in this round only. Do not log, persist or return old prompts.
-        previousFailures ??= state.failures;
+        // Old rows can enter the viewport as the editor changes height.
+        // Freeze the baseline at the final pre-click check, not at page entry.
+        if (!submitted) previousFailures=state.failures;
         // The full-screen result viewer can hide the account menu. Only the
         // return trip after a confirmed delivery may leave this view.
         if (leavingDetail && !state.accounts.length) return;
@@ -828,6 +830,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         // No catch block re-enters this branch, including a timeout in click.
         stage = 'click';
         await fs.writeFile(folder+'/click.once',String(Date.now()),{flag:'wx',mode:0o600});
+        submitted=true;
         await click(GENERATE);
         return collect(ready);
     }

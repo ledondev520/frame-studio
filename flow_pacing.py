@@ -87,8 +87,8 @@ class FlowPacer:
         with self._lock:
             self._slots.clear()
 
-    def seed_from_db(self, ro_db_fn, default_profile):
-        """Restore recent 60m Flow usage and active WAF cooldown from SQLite so restarts preserve gentle pacing."""
+    def seed_from_db(self, ro_db_fn, default_profile, *, infer_refusal=True):
+        """Restore usage. Only legacy workers infer cooldown from free-text job history."""
         now = float(self._now())
         try:
             with ro_db_fn() as c:
@@ -101,7 +101,7 @@ class FlowPacer:
                     "SELECT MAX(updated) AS ts FROM jobs "
                     "WHERE state='failed' AND message LIKE '%UNUSUAL_ACTIVITY%' AND updated >= ?",
                     (int(now - max(self.waf_cooldown_sec, 1)),),
-                ).fetchone()
+                ).fetchone() if infer_refusal else None
         except Exception:
             return
         with self._lock:

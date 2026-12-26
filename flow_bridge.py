@@ -111,9 +111,11 @@ def update(req):
         require(action=='arm' and row['mode']=='submit' and row['expires'] > server.now()+90)
         require(row['result'] in (None,'resident','operator:MANUAL'), 'check the existing submission')
         require(row['reason'] in ('driver','editor','pacing','parallel'))
-        require(not c.execute("SELECT 1 FROM flow_holds WHERE profile=? AND (until_ts>? OR review=1)",
-                              (row['profile'], server.now())).fetchone(), 'account cooling')
         packet = json.loads(row['payload'])
+        require(not packet.get('page_blocked'), 'current ticket held')
+        monitored = row['reason']=='parallel' and flow_dispatch.live_checks()
+        require(not c.execute("SELECT 1 FROM flow_holds WHERE profile=? AND (until_ts>? OR (review=1 AND NOT ?))",
+                              (row['profile'],server.now(),monitored)).fetchone(), 'account cooling')
         if packet['kind'] == 'image':
             require(packet.get('model') == strict_flow.IMAGE_MODEL and packet['cap'] == 0, 'image model or cap mismatch')
         quote, second = req.get('quote'), req.get('confirm')

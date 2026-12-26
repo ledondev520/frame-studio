@@ -77,42 +77,51 @@ function pageCheck(view,history,names) {
         uploads:cards.filter(c=>names.includes(c.upload)).length};
 }
 
-// One self-contained page function for both preflight and render waits. A
-// completed refund tile can coexist with a live banner. Only exclude the
-// exact tiles present before the click, never a new failure or a challenge.
+// A finished gallery entry describes one work, not the account. Compare
+// the set (including repeated labels) only after clicking this request.
 function renderSignal({tile,num,video,thumb,player,known,accountSelector,previousFailures}) {
     const visible=s=>[...document.querySelectorAll(s)].filter(el=>el.getClientRects().length);
     const grid='flow-grid-tile-container[role="group"]';
-    const failures=[], historical=new Set();
+    const failures=[], historical=new Set(), remaining=previousFailures?.slice();
     let issue=null;
     for (const el of visible(grid)) {
         const text=(el.innerText || '').trim();
         const failed=/^warning\s+失败\s+/.test(text);
         if (!failed && !el.querySelector('flow-tile-error')) continue;
-        const key=el.getAttribute('data-tile-id') || el.getAttribute('aria-label')?.trim();
-        if (!failed || !key || failures.includes(key) || !/我们发现了一些异常活动/.test(text) ||
-            !/我们将退还本次生成的费用/.test(text) || el.querySelector('flow-pending-tile')) {
-            issue='page-held';
+        if (el.querySelector('flow-pending-tile')) {
+            issue ??= 'page-held';
             continue;
         }
+        const id=el.getAttribute('data-tile-id') || el.getAttribute('aria-label')?.trim() || '';
+        const restricted=/异常活动|操作频繁|限制使用|unusual activity|rate limit/i.test(text);
+        const key=JSON.stringify([id,restricted]);
         failures.push(key);
+        if (remaining) {
+            const i=remaining.indexOf(key);
+            if (i<0) {
+                if (restricted) issue='restricted';
+                else issue ??= 'render-error';
+                continue;
+            }
+            remaining.splice(i,1);
+        }
         historical.add(el);
     }
     const alerts=visible('[role=alert], [role=alertdialog], [role=dialog], [role=status], mat-snack-bar-container, flow-banner, [role=banner]');
     const messages=alerts.filter(el=>!el.closest('[contenteditable=true],flow-expandable-prompt,.prompt-text'));
     const text=messages.map(el=>{
         const card=el.closest(grid);
-        if (historical.has(card) && !el.closest('[role=dialog],[role=alertdialog],mat-snack-bar-container,flow-banner')) {
-            // Suppress only the past refusal. A second, active warning still counts.
-            return el.innerText.replace('我们发现了一些异常活动','');
+        if (historical.has(card) && !el.closest('[role=dialog],[role=alertdialog],mat-snack-bar-container,flow-banner,[role=banner]')) {
+            const failure=card.innerText.trim();
+            if (failure.includes(el.innerText.trim())) return '';
+            return el.innerText.replace(failure,'');
         }
         return el.innerText;
     }).join(' ');
-    if ((previousFailures && failures.some(k=>!previousFailures.includes(k))) ||
-        /异常活动|暂时无法|操作频繁|限制使用|点数不足|unusual activity|rate limit|try again later/i.test(text))
+    if (/异常活动|暂时无法|操作频繁|限制使用|点数不足|unusual activity|rate limit|try again later/i.test(text))
         issue='restricted';
     if (visible('iframe[src*="recaptcha"][title*="challenge"],input[type=password]').length ||
-        /验证身份|重新登录|人机验证|verify you are human|sign in again/i.test(text)) issue='auth';
+        messages.some(el=>/验证身份|重新登录|人机验证|verify you are human|sign in again/i.test(el.innerText))) issue='auth';
     if (accountSelector) {
         const accounts=[...document.querySelectorAll(accountSelector)].map(a=>a.getAttribute('aria-label') || '');
         return {accounts,issue,failures};
