@@ -14,6 +14,7 @@ import flow_handoff
 import flow_pacing
 import flow_retry
 import flow_runtime
+import guest_video
 import imgapi
 import media
 import server
@@ -210,7 +211,7 @@ def render(job, args, out, what, profile=None, home=None):
     def handoff(mode, reason):
         return flow_handoff.exchange(fw, job, args, out, account, home or fw.HOME, started, mode, reason)
 
-    if job is not None and 'ego_lane' in job.keys() and not relay:
+    if job is not None and ('ego_lane' in job.keys() or guest_video.pinned(job)) and not relay:
         raise ClipDeliveryError('网页工位的账号或任务状态已变化，未提交')
     if relay:
         flow_handoff.guard(fw, job, args, out, account, home or fw.HOME, started)

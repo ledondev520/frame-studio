@@ -1,4 +1,4 @@
-"""One owner job, one server lease. T3 gets a wake signal only, never the job or its files."""
+"""One job, one server lease. T3 gets a wake signal only, never the job or its files."""
 import hashlib
 import json
 import os
@@ -12,6 +12,7 @@ import urllib.request
 import db_runtime
 import flow_dispatch
 import flow_retry
+import guest_video
 import server
 
 
@@ -22,6 +23,8 @@ def enabled(profile):
 def eligible(job, profile):
     return (enabled(profile) and job is not None and 'visitor' in job.keys()
             and job['renderer'] == 'flow' and flow_dispatch.compatible(job)
+            and (not guest_video.pinned(job) or (flow_dispatch.paired(profile)
+                 and job['wid'] == 'flow:ego' and 'ego_lane' in job.keys() and job['ego_lane'] in (1,2)))
             and job['state'] == 'running' and bool(job['lease']))
 
 
@@ -167,11 +170,20 @@ def create(job, profile, mode, reason, payload, ttl):
     if mode not in ('submit','recover','check') or not eligible(job, profile):
         raise ValueError('Ineligible handoff')
     with server.db() as c:
+        if guest_video.pinned(job):
+            if (mode != 'submit' or reason != 'parallel' or payload.get('kind') != 'video'
+                    or payload.get('account') != profile or payload.get('lane') != job['ego_lane']
+                    or not payload.get('dispatch') or not flow_dispatch.live_checks()):
+                raise ValueError('Invalid guest video handoff')
+            # Keep the binding on the private server. Never forward a guest identifier.
+            payload = dict(payload, _visitor=job['visitor'])
         if mode == 'submit':
             flow_dispatch.check_new(c, job, profile, payload, now)
         changed = c.execute("""UPDATE jobs SET wid='flow:ego',updated=?,deadline=? WHERE id=?
-            AND state='running' AND renderer='flow' AND lease=? AND deadline>? AND visitor IS NULL""",
-            (now, now + 900, job['id'], job['lease'], now)).rowcount
+            AND state='running' AND renderer='flow' AND lease=? AND deadline>? AND visitor IS ?
+            AND (visitor IS NULL AND guest_flow=0 OR (guest_flow=1 AND wid='flow:ego'
+                 AND strict_flow=1 AND engine='flow' AND precision='quantized'))""",
+            (now, now + 900, job['id'], job['lease'], now, job['visitor'])).rowcount
         if not changed:
             raise LeaseLost()
         c.execute("""INSERT INTO flow_handoffs(id,job,lease,profile,mode,state,reason,created,expires,payload,input_hash)

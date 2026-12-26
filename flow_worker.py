@@ -17,7 +17,7 @@ from pathlib import Path
 if __name__ == '__main__':
     sys.modules.setdefault('flow_worker', sys.modules[__name__])
 import checkpoints, db_runtime, director, flow_api_runner, flow_cli, flow_pacing, flow_parallel, imgapi, media, refine, refs, server, usage_ledger, videoapi
-import flow_dispatch, flow_handoff, image_routing, strict_flow
+import flow_dispatch, flow_handoff, guest_video, image_routing, strict_flow
 
 _venv = Path('/opt/h3-studio/flow-venv/bin/gflow')
 BIN = os.environ.get('H3_FLOW_BIN') or (str(_venv) if _venv.is_file() else 'gflow')   # deploy/install-flow.sh puts it in the venv
@@ -119,6 +119,7 @@ def _write_heartbeat_file(data_dir, t):
         hb = Path(data_dir) / HEARTBEAT_FILE
         tmp = Path(data_dir) / f'{HEARTBEAT_FILE}.{os.getpid()}.{threading.get_ident()}.tmp'
         payload = json.dumps({'seen': int(t), 'pid': os.getpid(), 'strict_flow': True,
+                              'guest_video': flow_dispatch.paired(PROFILE) and flow_dispatch.live_checks(),
                               'image_api': bool(imgapi.openai_keys() or imgapi.gemini_keys()),
                               'banana3': bool(imgapi.gemini_keys()), 'vertex_images': imgapi.has_vertex_image()}, separators=(',', ':')).encode('utf-8')
         try:
@@ -229,7 +230,7 @@ def process_video(job, scratch, profile=None, home=None, force_api=False, overfl
     chains = flow_parallel.partition_shot_chains(job, shots, continues)
     extra_slots, extra_api, slot_bindings, workers = [], 0, None, 1
     cap = flow_parallel.shot_concurrency_limit()
-    if len(chains) >= 2 and cap > 1:
+    if len(chains) >= 2 and cap > 1 and not guest_video.pinned(job):
         if is_api:
             with _api_state_lock:
                 avail = max(1, VIDEO_API_MAX - max(0, _video_api_inflight - 1))
@@ -253,6 +254,9 @@ def process_video(job, scratch, profile=None, home=None, force_api=False, overfl
         label = ('Vertex AI' if imgapi.has_vertex_video() else 'Gemini API') if is_api else 'Flow'
         tracker.report(f'{label} 正在生成第 {ix + 1}/{len(shots)} 镜')
         frame = ref_files([shot['frame']])[0] if shot.get('frame') else None
+        if ix == 0 and guest_video.pinned(job) and job['parent'] and job['total_seconds'] > job['seconds']:
+            frame = scratch / 'previous.png'
+            last_frame(flow_api_runner.guest_parent(job), frame)
         if frame is None and continues(job, shots, ix):
             frame = scratch / f'{ix}.png'
             last_frame(checkpoints.path(server.DATA, jid, ix - 1, fp), frame)
@@ -264,7 +268,8 @@ def process_video(job, scratch, profile=None, home=None, force_api=False, overfl
             if exc.profile is None and exc.home is None and (ep is not None or eh is not None):
                 exc.profile, exc.home = ep, eh
             raise _prefix_shot_err(exc, ix, len(shots)) from exc
-        up = bool(qual == 'refine_pro' and not is_api and refine.maybe_upscale_pro_clip(job, jid, ix, len(shots), out, scratch, run, beat, ep or PROFILE, eh or HOME))
+        up = bool(qual == 'refine_pro' and not guest_video.pinned(job) and not is_api
+                  and refine.maybe_upscale_pro_clip(job, jid, ix, len(shots), out, scratch, run, beat, ep or PROFILE, eh or HOME))
         keep(job, ix, out)
         tracker.report(f'已完成第 {ix + 1}/{len(shots)} 镜', advance=True)
         return up
@@ -403,6 +408,8 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             only += (" AND visitor IS NULL AND engine='flow' AND COALESCE(quality,'') NOT IN ('refine_upscale','refine_pro')"
                      " AND (precision!='image-bf16' OR COALESCE(refs,'[]')!='[]')")
             worker_id = 'flow:ego'
+    if not (flow_only and lane in (1, 2) and flow_dispatch.paired(worker_id.removeprefix('flow:'))):
+        only += " AND guest_flow=0"
     ready = " WHERE state='queued' AND renderer='flow' AND (queue_at IS NULL OR queue_at<=?)" + only
     with server.ro_db() as rc:
         if not rc.execute("SELECT 1 FROM jobs" + ready + " LIMIT 1", (t,)).fetchone():
@@ -460,6 +467,8 @@ def work(job, profile=None, home=None, force_api=False, overflow_reason='', slot
     t_job = time.monotonic()
     kind = 'image' if job['precision'] == 'image-bf16' else 'video'
     try:
+        if guest_video.pinned(job) and (not guest_video.valid(job) or not flow_handoff.eligible(job, profile or PROFILE)):
+            raise ClipDeliveryError('访客视频工位未确认，未切换通道')
         if force_api and eng == 'flow':
             raise ClipError('指定 Flow 的任务不可转入其他通道', pre_charge=True)
         process(job, profile=profile, home=home, force_api=force_api, overflow_reason=overflow_reason, async_join_report=async_join_report)

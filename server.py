@@ -10,7 +10,7 @@ if __name__ == '__main__':
 import bg_workers, checkpoints, db_runtime, db_schema, decision_qa, director, fleet, gcs_store
 import http_transport, image_director, image_routing, media, model_cache, openai_tools, packager, preparation
 import refine, refs, sampling, shot_relay, shot_tasks, sse_hub, static_assets, storyboard, stream_opt
-import flow_pages, flow_retry, media_returns, strict_flow, studio_query, studio_routes, usage_ledger
+import flow_pages, flow_retry, guest_video, media_returns, strict_flow, studio_query, studio_routes, usage_ledger
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get('STUDIO_DATA', '/var/lib/h3-studio'))
@@ -514,6 +514,7 @@ class Handler(BaseHTTPRequestHandler):
             pages = flow_pages.status(DATA, now())
             return self.send(200, {'ok': True, 'service': 'feimu-studio', 'flow': health,
                                    'flow_pages': None if pages is None else len(pages),
+                                   'guest_flow_only': guest_video.enabled(DATA),
                                    'strict_flow': health == 'ok' and strict_flow.available(DATA, now()),
                                    'vertex_images': strict_flow.available(DATA, now(), 'vertex_images'),
                                    **image_routing.health(DATA, now()),
@@ -573,7 +574,7 @@ class Handler(BaseHTTPRequestHandler):
             out = refs.save(self, DATA, fail, keep=keep_refs)
             with db() as c:
                 _bind_ref(c, out.get('id'), visitor)
-            if not flow_upload:  # A Flow-only reference must not be prewarmed into Gemini's file cache.
+            if not flow_upload and not (visitor and guest_video.enabled(DATA)):
                 bg_workers.prewarm_ref_async(DATA, out.get('id'))
             return self.send(200, out, hdr=extra_hdr)
 
@@ -700,8 +701,7 @@ class Handler(BaseHTTPRequestHandler):
         wake_flow = False
         with db() as c:
             watch_cancel = bool(p == '/api/cancel' and self.command == 'POST' and valid_watch(s(d.get('id'), 100), s(d.get('watch_token'), 64) or qtoken))
-            watch_ref = bool(p == '/api/refs/from-job' and self.command == 'POST' and valid_watch(s(d.get('job_id'), 100), s(d.get('watch_token'), 64) or qtoken))
-            if watch_cancel or watch_ref:
+            if watch_cancel:
                 visitor = None
             else:
                 try: visitor = self.visitor(c)
@@ -843,8 +843,9 @@ class Handler(BaseHTTPRequestHandler):
         r = c.execute('SELECT * FROM jobs WHERE request=?', (req,)).fetchone()
         if r and visitor and r['visitor'] != visitor: fail(409, '请求编号不可用。')
         rl = [v for x in d['refs'][:9] if (v := s(x, 32))] if isinstance(d.get('refs'), list) else []
-        if kind == 'image':
-            engine = image_routing.resolve(DATA, engine, rl, r, fail)
+        resident = False
+        if kind == 'image': engine = image_routing.resolve(DATA, engine, rl, r, fail)
+        else: engine, resident = guest_video.select(DATA, visitor, r, engine, mode, fail)
         if r and ((r['precision'] or 'quantized') != mode or (r['engine'] or 'auto') != engine or r['brief'] != brief or r['seconds'] != sec or r['parent'] != parent or (aspect != 'auto' and r['aspect'] != aspect) or (raw_am is not None and (r['audio_mode'] or 'auto') != raw_am) or (explicit_q is not None and r['state'] == 'planning' and r['quality'] != explicit_q)):
             fail(409, '同一请求编号的内容不同')
         if not r:
@@ -862,10 +863,11 @@ class Handler(BaseHTTPRequestHandler):
             has_end_frame = bool(custom_shots and any(sh.get('end_frame') for sh in custom_shots))
             if kind == 'video' and engine == 'api' and has_end_frame: fail(400, '首尾帧桥接需要 Google Flow 服务，请改选「自动」或 Flow。')
             if kind == 'video' and engine == 'h3' and (frame or rl or has_shot_refs): fail(400, '参考图不支持 H3 GPU，请改选「自动」、Flow 或 Gemini API。')
-            rd = pick_renderer(c, kind, visitor, parent, engine)
+            if resident: guest_video.check_refs(c, visitor, rl, frame, custom_shots, fail)
+            rd = 'flow' if resident else pick_renderer(c, kind, visitor, parent, engine)
             fs = flow_state(c)
             max_shot_refs = max((len(sh.get('refs') or []) for sh in (custom_shots or [])), default=0)
-            if kind == 'video' and max(len(rl), max_shot_refs) > 6 and rd == 'flow' and (engine == 'api' or not fs['online']): fail(400, 'Gemini 视频 API 最多支持 6 张参考图')
+            if kind == 'video' and max(len(rl), max_shot_refs) > 6 and rd == 'flow' and not resident and (engine == 'api' or not fs['online']): fail(400, 'Gemini 视频 API 最多支持 6 张参考图')
             if (frame or rl or has_shot_refs) and rd != 'flow': fail(503, '参考图需要 Flow 或 Gemini API 服务，当前不可用，请稍后重试。')
             note = (flow_reason(c) + '，已自动改用 H3 GPU 生成') if kind == 'video' and engine == 'auto' and rd == 'h3' and not parent and flow_reason(c) else None
             prompt = brief
@@ -906,9 +908,9 @@ class Handler(BaseHTTPRequestHandler):
             t_now = now()
             c.execute(
                 """INSERT INTO jobs(precision,visitor,client_ip,id,request,parent,brief,prompt,seconds,total_seconds,
-                   state,progress,shots,message,created,updated,audio_mode,quality,route,aspect,renderer,engine,note,frame,refs,slug,archived,strict_flow)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (mode, visitor, req_ip, jid, req, parent, brief, prompt, sec, total, state_v, shots_v, msg_v, t_now, t_now, eff_am, eff_q, route_v, eff_asp, rd, engine, note, frame, pack(rl) if rl else None, job_slug, silent_arch, int(engine == 'flow')),
+                   state,progress,shots,message,created,updated,audio_mode,quality,route,aspect,renderer,engine,note,frame,refs,slug,archived,strict_flow,guest_flow)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (mode, visitor, req_ip, jid, req, parent, brief, prompt, sec, total, state_v, shots_v, msg_v, t_now, t_now, eff_am, eff_q, route_v, eff_asp, rd, engine, note, frame, pack(rl) if rl else None, job_slug, silent_arch, int(engine == 'flow'), int(resident)),
             )
             media_returns.bind(self, c, d, jid, visitor, retry)
             db_runtime.mark_write_hint('job_created', jid, visitor or '__owner__')
@@ -938,6 +940,8 @@ class Handler(BaseHTTPRequestHandler):
             prompt = '上一版创意：' + source['prompt'][-3600:] + '。本次修改，以本轮要求为准：' + brief
         r = c.execute('SELECT * FROM jobs WHERE request=?', (req,)).fetchone()
         if r and visitor and r['visitor'] != visitor: fail(409, '请求编号不可用。')
+        engine, resident = guest_video.select(DATA, visitor, r, engine, mode, fail)
+        if resident and not r and any(sh['seconds'] < 3 for sh in shots): fail(400, 'Flow 每镜至少需要 3 秒，请调整分镜时长。')
         if r and ((r['precision'] or 'quantized') != mode or (r['engine'] or 'auto') != engine or (r['audio_mode'] or 'original') != audio_mode or (r['quality'] or 'standard') != quality or r['parent'] != parent or r['prompt'] != prompt or json.loads(r['shots']) != shots or r['seconds'] != sec):
             fail(409, '同一请求编号的内容不同')
         if not r:
@@ -947,15 +951,15 @@ class Handler(BaseHTTPRequestHandler):
                 if c.execute("SELECT COUNT(*) FROM jobs WHERE visitor=? AND state IN ('planning','queued','running')", (visitor,)).fetchone()[0] >= MAX_VISITOR_PENDING:
                     fail(429, f'已有 {MAX_VISITOR_PENDING} 个任务等待或生成，请等任务完成后再提交。')
             jid = uuid.uuid4().hex
-            rd = pick_renderer(c, 'video', visitor, parent, engine) if mode == 'quantized' else 'h3'
+            rd = 'flow' if resident else pick_renderer(c, 'video', visitor, parent, engine) if mode == 'quantized' else 'h3'
             req_ip = self.headers.get('X-Real-IP') or self.client_address[0]
             job_slug = media.sanitize_slug(s(d.get('slug'), 80)) or None
             t_now = now()
             c.execute(
                 """INSERT INTO jobs(id,visitor,client_ip,request,prompt,shots,seconds,state,progress,message,created,updated,
-                   parent,brief,quality,audio_mode,precision,renderer,engine,slug,strict_flow)
-                   VALUES(?,?,?,?,?,?,?,'queued',0,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (jid, visitor, req_ip, req, prompt, pack(shots), sec, '已保存，等待 ' + ('Gemini API' if engine == 'api' else 'Flow' if rd == 'flow' else 'GPU'), t_now, t_now, parent, brief, quality, audio_mode, mode, rd, engine, job_slug, int(engine == 'flow')),
+                   parent,brief,quality,audio_mode,precision,renderer,engine,slug,strict_flow,guest_flow)
+                   VALUES(?,?,?,?,?,?,?,'queued',0,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (jid, visitor, req_ip, req, prompt, pack(shots), sec, '已保存，等待 ' + ('Gemini API' if engine == 'api' else 'Flow' if rd == 'flow' else 'GPU'), t_now, t_now, parent, brief, quality, audio_mode, mode, rd, engine, job_slug, int(engine == 'flow'), int(resident)),
             )
             media_returns.bind(self, c, d, jid, visitor)
             db_runtime.mark_write_hint('job_created', jid, visitor or '__owner__')

@@ -79,6 +79,7 @@ jobs:
           python3 validate_flow_ui.py
           python3 validate_flow_handoff.py
           python3 validate_flow_dispatch.py
+          python3 validate_guest_video.py
           python3 validate_returns.py
           for file in deploy/feimu_*.js; do node --check "$file"; done
           python3 validate_ego_fast.py

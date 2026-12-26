@@ -18,6 +18,7 @@ import db_runtime
 import db_schema
 import director
 import fleet
+import guest_video
 import image_routing
 import media
 import preparation
@@ -317,6 +318,9 @@ def handle_inspire(h, p, d, srv):
                 srv._throttle(c, 'inspire', req_ip, srv.MAX_IP_DIRECTOR * 3, '本小时操作较多，请稍后再试。')
         import inspire_fast, storyboard
         if p == '/api/inspire/safe-rewrite':
+            # The video retry button would otherwise buy an automatic text rewrite.
+            if visitor is not None and d.get('kind') == 'video' and guest_video.enabled(srv.DATA):
+                srv.fail(409, '请修改视频描述或素材后再提交。访客视频不调用付费改写服务。')
             out, u = inspire_fast.safe_rewrite(d, srv.KEYS, srv.fail)
             act = 'inspire_safe_rewrite'
         else:
@@ -509,6 +513,7 @@ def handle_refine(h, d, cookie_attr, srv):
     src_ref_id = ''
 
     usage = None
+    resident = not is_img and mode == 'remaster' and visitor is not None and guest_video.enabled(srv.DATA)
     if mode == 'upscale':
         # Universal lossless 2K/4K GPU refinement for ALL platform sources (Flow / Vertex / Gemini / OpenAI / H3).
         # Never restricts to Flow and never silently falls back to remaster.
@@ -536,7 +541,12 @@ def handle_refine(h, d, cookie_attr, srv):
                     src_ref_id = ''
             if image_engine == image_routing.AUTO and not src_ref_id:
                 srv.fail(409, '精修原图未就绪，未提交生成。')
-        shots, summary, usage = refine.build_remaster_plan(src, note, srv.DATA, srv.KEYS, srv.fail)
+        if resident:
+            if src['visitor'] != visitor:
+                srv.fail(403, '请用自己作品库里的视频重拍。')
+            shots, summary, usage = guest_video.remaster(src, note, srv.fail)
+        else:
+            shots, summary, usage = refine.build_remaster_plan(src, note, srv.DATA, srv.KEYS, srv.fail)
         qual = 'refine_pro'
         if is_img:
             eng = image_engine
@@ -549,18 +559,19 @@ def handle_refine(h, d, cookie_attr, srv):
             ref_list = [*keep_refs[:3], src_ref_id] if src_ref_id else keep_refs[:4]
             sec, tot = 0, 0
         else:
-            eng = 'auto'
-            ref_list = keep_refs[:6]
+            eng = 'flow' if resident else 'auto'
+            ref_limit = 7 if resident else 6
+            ref_list = keep_refs[:ref_limit]
             for sh in shots:
                 if sh.get('frame') and not refs_mod.path(srv.DATA, sh['frame']):
                     sh.pop('frame', None)
                 if isinstance(sh.get('refs'), list):
-                    sh['refs'] = [x for x in sh['refs'] if refs_mod.path(srv.DATA, x)][:6]
+                    sh['refs'] = [x for x in sh['refs'] if refs_mod.path(srv.DATA, x)][:ref_limit]
                 if not sh.get('frame') and not sh.get('refs') and ref_list:
                     sh['refs'] = list(ref_list)
             if keep_frame and shots and not shots[0].get('frame') and not shots[0].get('refs'):
                 shots[0]['frame'] = keep_frame
-            msg = '等待 Flow 1080p 高阶精修重拍' if fs['online'] else '等待高阶模型精修重拍'
+            msg = '等待 Flow 视频工位重拍' if resident else ('等待 Flow 1080p 高阶精修重拍' if fs['online'] else '等待高阶模型精修重拍')
             sec = sum(int(sh.get('seconds') or 0) for sh in shots) or int(src['seconds'] or 15)
             tot = sec
         brief = f'【高阶精修】{src_brief}'[:8000]
@@ -569,14 +580,16 @@ def handle_refine(h, d, cookie_attr, srv):
 
     t = srv.now()
     with srv.db() as c:
+        if resident:
+            guest_video.check_refs(c, visitor, ref_list, keep_frame, shots, srv.fail)
         if src_ref_id:
             srv._bind_ref(c, src_ref_id, visitor)
         c.execute(
-            """INSERT INTO jobs(precision,visitor,client_ip,id,request,parent,brief,prompt,seconds,total_seconds,state,progress,shots,message,created,updated,quality,route,aspect,renderer,engine,note,frame,refs,slug,strict_flow)
-               VALUES(?,?,?,?,?,NULL,?,?,?,?,'queued',0,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            """INSERT INTO jobs(precision,visitor,client_ip,id,request,parent,brief,prompt,seconds,total_seconds,state,progress,shots,message,created,updated,quality,route,aspect,renderer,engine,note,frame,refs,slug,strict_flow,guest_flow)
+               VALUES(?,?,?,?,?,NULL,?,?,?,?,'queued',0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (prec, visitor, req_ip, jid, req_id, brief, prompt_col, sec, tot,
              srv.pack(shots), msg, t, t, qual, 'image' if is_img else (src['route'] or 'story'), aspect, renderer, eng, j_note,
-             (keep_frame if (mode == 'remaster' and not is_img) else None), srv.pack(ref_list) if ref_list else None, slug, int(eng == 'flow')),
+             (keep_frame if (mode == 'remaster' and not is_img) else None), srv.pack(ref_list) if ref_list else None, slug, int(eng == 'flow'), int(resident)),
         )
         if usage:
             try:
@@ -599,6 +612,8 @@ def handle_refine_prewarm(h, d, srv):
     with srv.ro_db() as c:
         visitor = h.visitor(c)
     if visitor is not None:
+        if guest_video.enabled(srv.DATA):
+            return h.send(200, {'ok': True, 'until': 0})
         with srv.db() as c:
             srv._throttle(c, 'refine_prewarm', req_ip, 30, '预热请求过于频繁，请稍后再试。')
     t = srv.now()
@@ -737,15 +752,13 @@ def handle_ref_from_job(h, d, cookie_attr, srv):
     watch_ok = srv.valid_watch(jid, wtok)
     extra_hdr = None
     with srv.ro_db() as c:
-        if watch_ok:
-            visitor = None
-        else:
-            try:
-                visitor = h.visitor(c)
-            except srv.Problem:
-                new_tok = secrets.token_hex(32)
-                visitor = srv.digest(new_tok)
-                extra_hdr = {'Set-Cookie': f'h3_vid={new_tok}; Max-Age=15552000' + cookie_attr}
+        # A watch link grants access to this result, not ownership of the receiving browser.
+        try:
+            visitor = h.visitor(c)
+        except srv.Problem:
+            new_tok = secrets.token_hex(32)
+            visitor = srv.digest(new_tok)
+            extra_hdr = {'Set-Cookie': f'h3_vid={new_tok}; Max-Age=15552000' + cookie_attr}
         r = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
         if not r or (not watch_ok and visitor and r['visitor'] != visitor):
             srv.fail(404, '没有此作品任务')
@@ -771,7 +784,8 @@ def handle_ref_from_job(h, d, cookie_attr, srv):
             out['thumb_data'] = thumb_data
     with srv.db() as c:
         srv._bind_ref(c, out.get('id'), visitor)
-    srv.bg_workers.prewarm_ref_async(srv.DATA, out.get('id'))
+    if not (visitor and guest_video.enabled(srv.DATA)):
+        srv.bg_workers.prewarm_ref_async(srv.DATA, out.get('id'))
     return h.send(200, out, hdr=extra_hdr)
 
 

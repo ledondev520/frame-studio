@@ -10,6 +10,7 @@ import random
 
 import flow_retry
 import flow_pages
+import guest_video
 import server
 
 
@@ -27,6 +28,8 @@ def paired(profile):
 
 
 def compatible(job):
+    if guest_video.pinned(job):
+        return guest_video.valid(job)
     return (job['engine'] in ('flow', 'auto', None) and job['visitor'] is None
             and job['quality'] not in ('refine_pro', 'refine_upscale')
             and (job['precision'] != 'image-bf16' or bool(json.loads(job['refs'] or '[]'))))
@@ -57,6 +60,8 @@ def admit(c, job, wid, lane, pacer, now):
         return None
     resident = paired(profile) and compatible(job)
     pages = flow_pages.status(server.DATA, now) if resident else None
+    if guest_video.pinned(job) and (not resident or pages is None):
+        return None
     hold = c.execute('SELECT until_ts,review FROM flow_holds WHERE profile=?', (profile,)).fetchone()
     if hold and (hold['until_ts'] > now or (pages is None and hold['review'] and (live or lane == 2))):
         return None

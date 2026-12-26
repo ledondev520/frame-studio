@@ -344,6 +344,8 @@ def setup_schema(c):
         c.execute('ALTER TABLE jobs ADD COLUMN gcs_synced_at REAL')
     if 'archived' not in cols:
         c.execute('ALTER TABLE jobs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
+    if 'guest_flow' not in cols:
+        c.execute('ALTER TABLE jobs ADD COLUMN guest_flow INTEGER NOT NULL DEFAULT 0')
     if 'strict_flow' not in cols:
         c.execute('ALTER TABLE jobs ADD COLUMN strict_flow INTEGER')  # NULL for historical requests.
     for k in ('visitor', 'parent', 'brief', 'media_sha', 'quality', 'route', 'director_model', 'audio_mode', 'precision', 'aspect', 'renderer', 'engine', 'note', 'frame', 'refs', 'slug'):

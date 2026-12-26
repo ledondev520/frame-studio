@@ -22,7 +22,13 @@ import strict_flow
 
 REASONS = ('restricted','auth','no-match','uncertain','model','quote','input','download','validation','unavailable')
 LIVE = """SELECT h.* FROM flow_handoffs h JOIN jobs j ON j.id=h.job AND j.lease=h.lease
-          WHERE j.state='running' AND j.wid='flow:ego' AND j.visitor IS NULL
+          WHERE j.state='running' AND j.wid='flow:ego'
+          AND ((j.visitor IS NULL AND j.guest_flow=0)
+            OR (j.guest_flow=1 AND j.visitor=json_extract(h.payload,'$._visitor')
+                AND j.precision='quantized' AND j.renderer='flow' AND j.engine='flow' AND j.strict_flow=1
+                AND h.mode='submit' AND h.reason='parallel' AND json_extract(h.payload,'$.kind')='video'
+                AND json_extract(h.payload,'$.lane') IN (1,2)
+                AND json_extract(h.payload,'$.account')=h.profile))
           AND j.deadline>? AND h.expires>?"""
 LIMIT = 256 * 1024**2
 
@@ -52,6 +58,8 @@ def pending(c, lane=None):
         # Monitored tickets must pass the assigned editor's live check.
         # An already-claimed assist is handled separately by claim().
         match = " AND h.reason!='parallel'"
+    if lane is None:
+        match += " AND j.guest_flow=0"
     return c.execute(LIVE+" AND h.state='pending'"+match+" ORDER BY h.created LIMIT 1", values).fetchone()
 
 
@@ -70,6 +78,7 @@ def claim(lane=None, operator=False):
             return {}, []
         ticket = row['id']
         packet = json.loads(row['payload'])
+        packet.pop('_visitor', None)
         packet.update(ticket=ticket, mode=row['mode'], reason=row['reason'], expires=row['expires'])
         inputs = []
         for i, item in enumerate(packet.get('inputs', [])):

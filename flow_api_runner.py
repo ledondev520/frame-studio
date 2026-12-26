@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 import checkpoints
 import director
 import flow_cli
+import guest_video
 import imgapi
 import image_routing
 import media
@@ -111,6 +112,8 @@ def _record_usage(job, **kw):
                 **kw,
             )
     except Exception:
+        if guest_video.pinned(job):
+            raise flow_cli.ClipDeliveryError('视频回执未能保存，请核原单，勿重复创建') from None
         if 'engine' in cols and job['engine'] in image_routing.PINNED:
             raise flow_cli.ClipDeliveryError('生图回执未能保存，请核原单，勿重复创建') from None
 
@@ -189,6 +192,8 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
         except Exception as exc:
             raise flow_cli.ClipDeliveryError('Gemini 视频 API 提交后中断，请核对结果') from exc
 
+    if guest_video.pinned(job) and (not guest_video.valid(job) or force_api):
+        raise flow_cli.ClipDeliveryError('访客视频只能由指定的 Flow 工位生成')
     if eng == 'api' or force_api:
         call_api(parallel_note=overflow_reason if force_api else '')
         return
@@ -201,6 +206,8 @@ def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home
         if fw.CAP < 1:
             raise flow_cli.ClipError('未配置 H3_FLOW_MAX_CREDITS_PER_CLIP，拒绝生成', pre_charge=True)
         if not fw.signed_in():
+            if guest_video.pinned(job):
+                raise flow_cli.Unclaimed()
             if eng == 'auto' and videoapi.available():
                 raise flow_cli.FlowUnavailable('Flow 未登录')
             if eng == 'flow':
@@ -311,13 +318,28 @@ def _apply_join_report(jid, media_path, times):
         pass
 
 
+def guest_parent(job):
+    """Recheck guest ownership before accessing the last frame or appending the source."""
+    with server.ro_db() as c:
+        row = c.execute("""SELECT * FROM jobs WHERE id=? AND visitor=? AND state='done'
+            AND precision!='image-bf16'""", (job['parent'], job['visitor'])).fetchone()
+    src = media.ensure_local(server.DATA, row, server.KEYS) if row else None
+    if not src or not src.is_file():
+        raise flow_cli.ClipDeliveryError('续拍原片未就绪，请核对原单')
+    return src
+
+
 def stitch(job, fp, shots, *, async_join_report=False):
     fw = _fw()
     jid = job['id']
     clips = [checkpoints.path(server.DATA, jid, i, fp) for i in range(len(shots))]
     tmp = server.DATA / 'media' / ('put-flow-' + jid + '.part')
     try:
-        times = media.stitch(clips, tmp, [fw.continues(job, shots, i) for i in range(len(shots))])
+        continued = [fw.continues(job, shots, i) for i in range(len(shots))]
+        if guest_video.pinned(job) and job['parent'] and job['total_seconds'] > job['seconds']:
+            clips.insert(0, guest_parent(job))
+            continued = [False, True, *continued[1:]]
+        times = media.stitch(clips, tmp, continued)
         with tmp.open('rb') as f:
             if not media.video_file(f, tmp.stat().st_size):
                 raise flow_cli.ClipError('拼接结果不是有效 MP4')

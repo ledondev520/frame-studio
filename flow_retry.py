@@ -73,8 +73,10 @@ def confirm(c, row, req, now, *, retrospective=False):
             or req.get('no_output') is not True or req.get('no_pending') is not True
             or row['source'] or row['digest'] or row['created'] <= now - WINDOW):
         raise ValueError('Unverified original')
-    job = c.execute("""SELECT * FROM jobs WHERE id=? AND visitor IS NULL AND renderer='flow'
-        AND media_sha IS NULL AND result IS NULL""", (row['job'],)).fetchone()
+    job = c.execute("""SELECT * FROM jobs WHERE id=? AND renderer='flow'
+        AND (visitor IS NULL OR (guest_flow=1 AND visitor=? AND engine='flow' AND strict_flow=1
+            AND precision='quantized' AND lease=? AND wid='flow:ego'))
+        AND media_sha IS NULL AND result IS NULL""", (row['job'],packet.get('_visitor'),row['lease'])).fetchone()
     if not job or (job['precision'] == 'image-bf16' and c.execute(
             "SELECT 1 FROM usage_events WHERE job_id=? AND action='render_image'", (row['job'],)).fetchone()):
         raise ValueError('Inconsistent job or delivery')
