@@ -75,6 +75,15 @@ class Desk(unittest.TestCase):
 class TextDraft(Desk):
     simulator='validate_ego_draft.js'
 
+    def test_worker_status_private_even_without_launcher_umask(self):
+        previous=os.umask(0o022)
+        try:
+            client.worker_state(1,'page-offline',page='page-held')
+        finally:
+            os.umask(previous)
+        state=client.private_json(self.local/'worker-1.json')
+        self.assertEqual(state['page'],'page-held')
+
     def draft(self,lane=1,stage='prompt',status='MANUAL'):
         shutil.copy(HERE/'deploy/feimu_inputs.js',self.local)
         self.request.side_effect=lambda req:bridge.draft_state(req)

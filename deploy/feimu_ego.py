@@ -450,7 +450,9 @@ def worker_state(lane, state, **extra):
     # Only write on transitions. Idle keepalives do not touch the SSD.
     dest=BASE.parent/f'worker-{lane}.json'
     tmp=dest.with_suffix(f'.{os.getpid()}.tmp')
-    tmp.write_text(json.dumps(dict(lane=lane,pid=os.getpid(),at=time.time(),state=state,**extra)))
+    with tmp.open('w') as f:
+        os.fchmod(f.fileno(),0o600)
+        json.dump(dict(lane=lane,pid=os.getpid(),at=time.time(),state=state,**extra),f)
     os.replace(tmp,dest)
 
 
