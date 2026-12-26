@@ -412,10 +412,15 @@ function _renderFrameSlot(shot, role, label) {
     slot.append(tx('span', L('生成中…', 'Rendering…'), 'sbSlotEmpty'));
   } else {
     const failed = job && (job.state === 'failed' || job.state === 'cancelled');
+    const isSafety = failed && typeof classifySafetyBlock === 'function' && Boolean(classifySafetyBlock(job.message));
     const empty = tx('span', '', 'sbSlotEmpty' + (failed ? ' isFail' : ''));
-    empty.append(svgIcon(failed ? 'alert' : 'image', 14), tx('span', failed ? L('失败 · 点重绘', 'Failed · Retry') : L('点击生成', 'Generate')));
+    empty.append(svgIcon(failed ? 'alert' : 'image', 14), tx('span', isSafety ? L('安全拦截 · 点改写预览', 'Safety · Rewrite') : (failed ? L('失败 · 点重绘', 'Failed · Retry') : L('点击生成', 'Generate'))));
     slot.append(empty);
     slot.onclick = async () => {
+      if (isSafety && typeof _openSbSafetyPreview === 'function') {
+        _openSbSafetyPreview(shot, role === 'last' ? 'last' : 'first', job);
+        return;
+      }
       try { await _generateShotFrame(shot, role); _renderStoryboardDrawer(); }
       catch (e) { showFormMsg(formatUserError(e, '关键帧提交失败', 'Keyframe failed'), 4000); }
     };
@@ -444,20 +449,27 @@ function _renderVideoSlot(shot) {
     if (typeof bindHoverWarm === 'function') bindHoverWarm(vSlot, vj);
     vSlot.onclick = () => { if (typeof openPreview === 'function') openPreview(vj); };
   } else if (vj && (vj.state === 'failed' || vj.state === 'cancelled')) {
+    const isSafety = typeof classifySafetyBlock === 'function' && Boolean(classifySafetyBlock(vj.message));
     const failEl = tx('span', '', 'sbSlotEmpty isFail');
-    failEl.append(svgIcon('alert', 14), tx('span', L('渲染失败 · 点补拍', 'Failed · Retry')));
+    failEl.append(svgIcon('alert', 14), tx('span', isSafety ? L('安全拦截 · 改写预览', 'Safety · Rewrite') : L('渲染失败 · 点补拍', 'Failed · Retry')));
     vSlot.append(failEl);
     vSlot.onclick = async () => {
+      if (isSafety && typeof _openSbSafetyPreview === 'function') {
+        _openSbSafetyPreview(shot, 'video', vj);
+        return;
+      }
       try { await _generateShotVideo(shot); _renderStoryboardDrawer(); }
       catch (e) { showFormMsg(formatUserError(e, '视频补拍失败', 'Retry failed'), 4000); }
     };
   } else {
-    vSlot.append(tx('span', vj ? cleanUserStatus(vj.message || vj.state) : L('排队中…', 'Queued…'), 'sbSlotEmpty'));
+    const liveMsg = vj ? (typeof formatActiveStage === 'function' && formatActiveStage(vj)) || cleanUserStatus(vj.message || vj.state, { active: true }) : '';
+    vSlot.append(tx('span', liveMsg || L('排队中…', 'Queued…'), 'sbSlotEmpty'));
   }
   return vSlot;
 }
 
 function _renderShotCard(shot, idx) {
+  const shots = sbState.sb?.shots || [];
   const card = tx('article', '', 'sbShotCard' + (shot.stale ? ' isStale' : ''));
   card.dataset.shotId = shot.id;
   const top = tx('div', '', 'sbShotTop');
@@ -471,6 +483,35 @@ function _renderShotCard(shot, idx) {
   left.append(tx('span', shot.title || '', 'sbShotTitle'));
 
   const acts = tx('div', '', 'sbShotQuickActs');
+  if (shots.length > 1) {
+    if (idx > 0) {
+      const upBtn = tx('button', '', 'sbIconMini');
+      upBtn.type = 'button';
+      upBtn.title = L('上移一镜', 'Move shot earlier');
+      upBtn.append(svgIcon('chevronLeft', 12));
+      upBtn.onclick = () => { if (typeof _reorderStoryboardShots === 'function') _reorderStoryboardShots(idx, idx - 1); };
+      acts.append(upBtn);
+    }
+    if (idx < shots.length - 1) {
+      const dnBtn = tx('button', '', 'sbIconMini');
+      dnBtn.type = 'button';
+      dnBtn.title = L('下移一镜', 'Move shot later');
+      dnBtn.append(svgIcon('chevronRight', 12));
+      dnBtn.onclick = () => { if (typeof _reorderStoryboardShots === 'function') _reorderStoryboardShots(idx, idx + 1); };
+      acts.append(dnBtn);
+    }
+  }
+  const durPill = tx('button', `${shot.seconds}s`, 'sbDurQuickPill');
+  durPill.type = 'button';
+  durPill.title = L('点击快速切换镜长（5s / 10s / 15s）', 'Click to cycle shot duration (5s / 10s / 15s)');
+  durPill.onclick = async () => {
+    const opts = shot.gen_mode === 'first_last' ? [5, 10] : [5, 10, 15];
+    const next = opts[(opts.indexOf(Number(shot.seconds)) + 1) % opts.length];
+    shot.seconds = next;
+    await _persistStoryboard();
+    _renderStoryboardDrawer(true);
+  };
+  acts.append(durPill);
   const imgBtn = tx('button', '', 'sbIconMini');
   imgBtn.type = 'button';
   imgBtn.title = L('生成首帧静帧', 'Generate start keyframe');
@@ -519,8 +560,36 @@ function _renderShotCard(shot, idx) {
   card.append(frameRow);
 
   card.append(tx('div', `${shot.shot_size} · ${shot.angle} · ${shot.lens} · ${shot.camera_move} · ${shot.lighting} · ${shot.seconds}s`, 'sbHudLine'));
-  if (shot.motion_prompt) card.append(tx('p', shot.motion_prompt, 'sbActionCopy'));
+  const actionP = tx('p', shot.motion_prompt || L('点击此处直接填写本镜动作与运镜描述…', 'Click to edit shot action & motion inline…'), 'sbActionCopy isInlineEditable');
+  actionP.title = L('点击直接行内编辑动作与运镜描述', 'Click to edit action prompt inline');
+  actionP.onclick = () => {
+    const ta = document.createElement('textarea');
+    ta.className = 'sbInlineTextarea';
+    ta.rows = 2;
+    ta.value = shot.motion_prompt || '';
+    const commitInline = async () => {
+      const next = ta.value.trim();
+      if (next !== (shot.motion_prompt || '')) {
+        shot.motion_prompt = next;
+        await _persistStoryboard();
+      }
+      _renderStoryboardDrawer(true);
+    };
+    ta.onblur = commitInline;
+    ta.onkeydown = e => {
+      if (e.key === 'Escape') { _renderStoryboardDrawer(true); }
+      else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); commitInline(); }
+    };
+    actionP.replaceWith(ta);
+    ta.focus();
+  };
+  card.append(actionP);
   if (shot.audio?.vo) card.append(tx('p', `VO: ${shot.audio.vo}`, 'sbVoLine'));
+
+  if (typeof _renderSbSafetyBox === 'function') {
+    const sbox = _renderSbSafetyBox(shot);
+    if (sbox) card.append(sbox);
+  }
 
   if (expOpen) {
     const edit = tx('div', '', 'sbEditWrap');
@@ -815,6 +884,16 @@ function _renderStoryboardDrawer(force = false) {
   if (sbState.animOpen && sb?.shots?.length && typeof _renderAnimaticPanel === 'function') {
     body.append(_renderAnimaticPanel());
   }
+  if (sb?.shots?.length && typeof _renderSbTimelineRail === 'function') {
+    const railWrap = tx('div', '', 'sbTimelineRailWrap');
+    const railHead = tx('div', '', 'sbTimelineRailHead');
+    railHead.append(
+      tx('span', L('比例时间轴（拖拽调镜序 · 点击定位）', 'Proportional Timeline (Drag to reorder · Click to jump)'), 'micro'),
+      tx('span', `${sb.total_seconds || 0}s`, 'sbRailTotal')
+    );
+    railWrap.append(railHead, _renderSbTimelineRail(sb.shots, { anim: false }));
+    body.append(railWrap);
+  }
   if (sb?.director_statement) body.append(tx('p', sb.director_statement, 'sbStatement'));
   if (sb?.shots?.length) {
     sb.shots.forEach((sh, i) => body.append(_renderShotCard(sh, i)));
@@ -873,7 +952,7 @@ function refreshStoryboardDrawerIfOpen() {
 
 document.addEventListener('keydown', e => {
   if (!sbState.open && !sbState.bibleOpen) return;
-  if (!$('preview')?.hidden || !$('stitchModal')?.hidden || !$('refineModal')?.hidden) return;
+  if (($('preview') && !$('preview').hidden) || ($('stitchModal') && !$('stitchModal').hidden) || ($('refineModal') && !$('refineModal').hidden)) return;
   if (e.key === 'Escape') {
     _closeStoryboardAll();
     return;

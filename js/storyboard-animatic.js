@@ -70,6 +70,113 @@ function _scheduleAnimNext() {
   }, ms);
 }
 
+function _shotReadinessState(sh) {
+  if (!sh) return 'idle';
+  const vj = sh.video_job_id ? findJobById(sh.video_job_id) : null;
+  if (vj) {
+    if (vj.state === 'done' && vj.media_ready) return 'video';
+    if (vj.state === 'failed' || vj.state === 'cancelled') return 'fail';
+    if (isActiveState(vj.state)) return 'busy';
+  }
+  const af = _activeFrame(sh, 'first');
+  const fj = af?.job_id ? findJobById(af.job_id) : null;
+  if (fj) {
+    if (fj.state === 'done' && fj.media_ready) return 'frame';
+    if (fj.state === 'failed' || fj.state === 'cancelled') return 'fail';
+    if (isActiveState(fj.state)) return 'busy';
+  }
+  return 'idle';
+}
+
+let _sbDragShotIdx = -1;
+
+async function _reorderStoryboardShots(fromIdx, toIdx) {
+  const shots = sbState.sb?.shots || [];
+  if (fromIdx < 0 || toIdx < 0 || fromIdx >= shots.length || toIdx >= shots.length || fromIdx === toIdx) return;
+  const [moved] = shots.splice(fromIdx, 1);
+  shots.splice(toIdx, 0, moved);
+  if (sbState.animOpen) sbState.animIdx = toIdx;
+  if (typeof _renderStoryboardDrawer === 'function') _renderStoryboardDrawer(true);
+  try {
+    await _persistStoryboard(shots);
+    if (typeof showFloatToast === 'function') showFloatToast(L('分镜顺序已更新并保存', 'Shot order updated and saved'), 2200);
+  } catch (e) {
+    showFormMsg(formatUserError(e, '保存分镜顺序失败', 'Could not save shot order'), 3800);
+  }
+}
+
+function _renderSbTimelineRail(shots, opts = {}) {
+  const isAnim = Boolean(opts.anim);
+  const rail = tx('div', '', isAnim ? 'sbAnimSegments isProportional' : 'sbTimelineRail');
+  rail.setAttribute('aria-label', L('按时长比例排列的分镜时间轴（可拖拽调序）', 'Duration-proportional storyboard timeline (drag to reorder)'));
+  const totalSec = shots.reduce((acc, s) => acc + Math.max(1, Number(s.seconds) || 4), 0) || 1;
+  shots.forEach((s, idx) => {
+    const sec = Math.max(1, Number(s.seconds) || 4);
+    const readiness = _shotReadinessState(s);
+    const blk = tx(
+      'button',
+      '',
+      (isAnim ? 'sbAnimSeg isPropSeg' : 'sbRailBlock') +
+      (isAnim ? (idx < sbState.animIdx ? ' isPast' : idx === sbState.animIdx ? ' isCur' : '') : '') +
+      ' isReady-' + readiness
+    );
+    blk.type = 'button';
+    blk.style.flexGrow = String(sec);
+    blk.style.flexBasis = `${Math.max(8, Math.round((sec / totalSec) * 100))}%`;
+    blk.draggable = shots.length > 1;
+    blk.title = L(`${s.id} · ${sec}s（点击定位，拖拽调整镜序）`, `${s.id} · ${sec}s (click to jump, drag to reorder)`);
+    if (isAnim) {
+      blk.append(tx('span', `${s.id} ${sec}s`, 'sbAnimSegLbl'));
+    } else {
+      blk.append(
+        tx('i', '', 'sbRailDot is-' + readiness),
+        tx('strong', s.id, 'sbRailCode'),
+        tx('span', `${sec}s`, 'sbRailDur')
+      );
+    }
+    blk.onclick = () => {
+      if (isAnim) {
+        _stopAnimatic();
+        sbState.animIdx = idx;
+        _patchAnimaticInPlace();
+      } else {
+        const card = $('sbOverlay')?.querySelector(`.sbShotCard[data-shot-id="${s.id}"]`);
+        if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    };
+    blk.addEventListener('dragstart', e => {
+      _sbDragShotIdx = idx;
+      blk.classList.add('isDragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        try { e.dataTransfer.setData('text/plain', String(idx)); } catch {}
+      }
+    });
+    blk.addEventListener('dragend', () => {
+      _sbDragShotIdx = -1;
+      blk.classList.remove('isDragging');
+      for (const el of rail.querySelectorAll('.isDropTarget')) el.classList.remove('isDropTarget');
+    });
+    blk.addEventListener('dragover', e => {
+      if (_sbDragShotIdx < 0 || _sbDragShotIdx === idx) return;
+      e.preventDefault();
+      blk.classList.add('isDropTarget');
+    });
+    blk.addEventListener('dragleave', () => blk.classList.remove('isDropTarget'));
+    blk.addEventListener('drop', e => {
+      if (_sbDragShotIdx < 0 || _sbDragShotIdx === idx) return;
+      e.preventDefault();
+      e.stopPropagation();
+      blk.classList.remove('isDropTarget');
+      const from = _sbDragShotIdx;
+      _sbDragShotIdx = -1;
+      _reorderStoryboardShots(from, idx);
+    });
+    rail.append(blk);
+  });
+  return rail;
+}
+
 function _renderAnimaticPanel() {
   const shots = sbState.sb?.shots || [];
   const cur = shots[sbState.animIdx] || shots[0];
@@ -152,19 +259,7 @@ function _renderAnimaticPanel() {
     _patchAnimaticInPlace();
   };
 
-  const segs = tx('div', '', 'sbAnimSegments');
-  shots.forEach((s, idx) => {
-    const b = tx('button', '', 'sbAnimSeg' + (idx < sbState.animIdx ? ' isPast' : idx === sbState.animIdx ? ' isCur' : ''));
-    b.type = 'button';
-    b.title = `${s.id} (${s.seconds}s)`;
-    b.onclick = () => {
-      _stopAnimatic();
-      sbState.animIdx = idx;
-      _patchAnimaticInPlace();
-    };
-    segs.append(b);
-  });
-
+  const segs = _renderSbTimelineRail(shots, { anim: true });
   const elapsed = shots.slice(0, sbState.animIdx).reduce((a, b) => a + (Number(b.seconds) || 0), 0);
   const total = shots.reduce((a, b) => a + (Number(b.seconds) || 0), 0);
   ctrl.append(playBtn, segs, tx('span', `${elapsed}s / ${total}s`, 'sbAnimTime'));
@@ -314,4 +409,76 @@ async function _openBibleModalImpl() {
     try { await autoExtractTopicBible(topic, true); }
     finally { sbState.bibleBusy = false; _renderBibleModal(); }
   }
+}
+
+async function _openSbSafetyPreview(shot, targetRole, failedJob) {
+  if (!shot) return;
+  const orig = targetRole === 'last'
+    ? (shot.end_keyframe_prompt || shot.compiled_end_image_prompt || '')
+    : targetRole === 'first'
+      ? (shot.keyframe_prompt || shot.compiled_image_prompt || shot.motion_prompt || '')
+      : (shot.motion_prompt || shot.compiled_video_prompt || '');
+  sbState.safetyDraft = { shotId: shot.id, role: targetRole, orig, rewritten: orig, diagnosis: '', summary: '', loading: true };
+  if (typeof _renderStoryboardDrawer === 'function') _renderStoryboardDrawer(true);
+  try {
+    const blockKind = typeof classifySafetyBlock === 'function' ? (classifySafetyBlock(failedJob?.message) || 'output') : 'output';
+    const rw = await api('inspire/safe-rewrite', {
+      kind: targetRole === 'video' ? 'video' : 'image',
+      prompt: orig,
+      reason: failedJob?.message || '',
+      block_kind: blockKind,
+      attempt: 1,
+      lang
+    });
+    if (sbState.safetyDraft?.shotId === shot.id) {
+      sbState.safetyDraft.rewritten = String(rw?.prompt || orig).trim();
+      sbState.safetyDraft.diagnosis = String(rw?.diagnosis || '').trim();
+      sbState.safetyDraft.summary = String(rw?.summary || '').trim();
+      sbState.safetyDraft.loading = false;
+      if (typeof _renderStoryboardDrawer === 'function') _renderStoryboardDrawer(true);
+    }
+  } catch (e) {
+    if (sbState.safetyDraft?.shotId === shot.id) {
+      sbState.safetyDraft.loading = false;
+      sbState.safetyDraft.diagnosis = formatUserError(e, '自动改写暂不可用，请直接手动微调下方提示词后提交。', 'Auto-rewrite unavailable; edit the prompt below directly.');
+      if (typeof _renderStoryboardDrawer === 'function') _renderStoryboardDrawer(true);
+    }
+  }
+}
+
+function _renderSbSafetyBox(shot) {
+  const sd = sbState.safetyDraft;
+  if (!sd || sd.shotId !== shot.id) return null;
+  const sbox = tx('div', '', 'sbSafeRewriteBox');
+  sbox.append(tx('strong', L('内容安全改写预览（提交前可微调）', 'Safety Rewrite Preview (Editable Before Submit)'), 'sbSafeTitle'));
+  if (sd.diagnosis) sbox.append(tx('p', L(`反思：${sd.diagnosis}`, `Diagnosis: ${sd.diagnosis}`), 'sbSafeMeta'));
+  if (sd.summary) sbox.append(tx('p', L(`改写要点：${sd.summary}`, `Rewrite: ${sd.summary}`), 'sbSafeMeta'));
+  const sta = document.createElement('textarea');
+  sta.className = 'sbInlineTextarea';
+  sta.rows = 3;
+  sta.disabled = Boolean(sd.loading);
+  sta.value = sd.loading ? L('正在反思拦截原因并生成安全改写建议…', 'Generating safe rewrite preview…') : sd.rewritten;
+  sta.oninput = () => { sd.rewritten = sta.value; };
+  const sacts = tx('div', '', 'sbSafeActs');
+  const cBtn = tx('button', L('取消', 'Cancel'), 'sbChip');
+  cBtn.type = 'button';
+  cBtn.onclick = () => { sbState.safetyDraft = null; _renderStoryboardDrawer(true); };
+  const okBtn = tx('button', L('应用并重新提交', 'Apply & Resubmit'), 'sbChip isPrimary');
+  okBtn.type = 'button';
+  okBtn.disabled = Boolean(sd.loading);
+  okBtn.onclick = async () => {
+    const val = sta.value.trim();
+    if (!val) return;
+    if (sd.role === 'last') shot.end_keyframe_prompt = val;
+    else if (sd.role === 'first') shot.keyframe_prompt = val;
+    else shot.motion_prompt = val;
+    sbState.safetyDraft = null;
+    await _persistStoryboard();
+    if (sd.role === 'video') await _generateShotVideo(shot);
+    else await _generateShotFrame(shot, sd.role);
+    _renderStoryboardDrawer(true);
+  };
+  sacts.append(cBtn, okBtn);
+  sbox.append(sta, sacts);
+  return sbox;
 }

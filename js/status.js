@@ -220,6 +220,7 @@ function cleanUserStatus(raw, opts = {}) {
   const hasEngPhrase = /\b[A-Za-z]{3,}\s+[A-Za-z]{3,}\b/.test(s);
   if (lang !== 'en') {
     if (!s || hasTechNoise || hasEngPhrase || (engWords >= 3 && cjkCount < 4) || (engWords >= 2 && cjkCount === 0)) {
+      if (opts.active) return '';
       return withSuffix(
         '服务暂时异常，请稍后重试。',
         httpCode ? `Service error (${httpCode}). Please retry.` : 'Request failed. Please retry.',
@@ -230,6 +231,7 @@ function cleanUserStatus(raw, opts = {}) {
     return suffixZh ? s.replace(/[。！？]+$/, '') + suffixZh : s;
   }
   if (!s || hasTechNoise || cjkCount > 0) {
+    if (opts.active) return '';
     return withSuffix(
       '服务暂时异常，请稍后重试。',
       'Service is temporarily unavailable. Please try again.',
@@ -240,23 +242,157 @@ function cleanUserStatus(raw, opts = {}) {
   return suffixEn ? s.replace(/[.!?]+$/, '') + suffixEn : s;
 }
 
+function fmtCountdown(untilSec) {
+  const nowSec = Math.floor(Date.now() / 1000) + (typeof serverClockOffset === 'number' ? serverClockOffset : 0);
+  const rem = Math.max(0, Math.round(Number(untilSec || 0) - nowSec));
+  if (!rem) return '';
+  if (rem < 60) return L(`${rem} 秒`, `${rem}s`);
+  const m = Math.floor(rem / 60);
+  const s = rem % 60;
+  if (m < 60) return s ? L(`${m} 分 ${s} 秒`, `${m}m ${s}s`) : L(`${m} 分钟`, `${m}m`);
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm ? L(`${h} 小时 ${rm} 分`, `${h}h ${rm}m`) : L(`${h} 小时`, `${h}h`);
+}
+
+function formatActiveStage(j) {
+  if (!j) return '';
+  const tel = j.telemetry;
+  if (!tel || !tel.stage_code) return '';
+  const isImg = j.kind === 'image' || j.precision === 'image-bf16';
+  const code = tel.stage_code;
+  const pipe = tel.pipeline || '';
+  if (code === 'planning') {
+    if (pipe === 'refine') return L('AI 正在策划精修方案…', 'Planning refinement…');
+    const n = j.shots?.length || 0;
+    if (isImg) return L('正在扩写构图、光线与画面细节…', 'Expanding composition, lighting, and details…');
+    return n
+      ? L(`正在编排分镜（已写出 ${n} 段）…`, `Planning storyboard (${n} shots drafted)…`)
+      : L('已收到创意，导演正在编排分镜…', 'Brief received, directing storyboard…');
+  }
+  if (code === 'cooling') {
+    const cd = fmtCountdown(tel.cooling_until);
+    return cd
+      ? L(`通道冷却排队中（预计剩余 ${cd}）`, `Channel cooling down (~${cd} left)`)
+      : L('通道冷却排队中…', 'Channel cooling down…');
+  }
+  if (code === 'gpu_wake') {
+    const pos = j.queue_position ? L(`第 ${j.queue_position} 位 · `, `#${j.queue_position} · `) : '';
+    return pos + (pipe === 'refine'
+      ? L('正在唤醒云端精修 GPU…', 'Waking cloud refinement GPU…')
+      : L('正在唤醒云端 GPU 并加载模型…', 'Waking cloud GPU & loading weights…'));
+  }
+  if (code === 'queued') {
+    const pos = j.queue_position ? L(`第 ${j.queue_position} 位 · `, `#${j.queue_position} in queue · `) : '';
+    return pos + (pipe === 'refine' ? L('精修排队中…', 'Queued for refinement…') : L('排队生成中…', 'Queued for rendering…'));
+  }
+  if (code === 'rendering') {
+    if (j.browser_handoff && String(j.message || '').includes('只查原作品')) {
+      return L('正在核对原作品，不会重复生成', 'Verifying original result without resubmitting');
+    }
+    if (j.recovering) return L('任务回报中断，正在检查并自动恢复…', 'Heartbeat paused, checking and recovering…');
+    if (pipe === 'refine') return L('正在进行无损画质精修…', 'Refining & upscaling media…');
+    if (tel.shot_cur && tel.shot_total && !isImg) {
+      return L(`第 ${tel.shot_cur}/${tel.shot_total} 镜渲染中…`, `Rendering shot ${tel.shot_cur}/${tel.shot_total}…`);
+    }
+    return isImg ? L('正在生成图片…', 'Rendering image…') : L('正在渲染视频…', 'Rendering video…');
+  }
+  if (code === 'stitching') return L('正在合成成片与音画…', 'Compositing final video & audio…');
+  if (code === 'saving') return isImg ? L('图片已生成，正在保存…', 'Image rendered, saving…') : L('作品已生成，正在回传同步…', 'Rendered, uploading media…');
+  return '';
+}
+
 function formatUserError(err, fbZh = '操作未完成，请重试。', fbEn = 'Action failed. Please try again.') {
   const raw = typeof err === 'string' ? err : (err?.message || err?.name || '');
   return cleanUserStatus(raw) || L(fbZh, fbEn);
 }
 
 let lastWorkerState = null;
+let activeTelPop = null;
+
+function closeTelemetryPopover() {
+  if (!activeTelPop) return;
+  const { el, cleanup } = activeTelPop;
+  activeTelPop = null;
+  if (typeof cleanup === 'function') cleanup();
+  if (el && el.parentNode) el.remove();
+}
+
+function toggleTelemetryPopover(anchor) {
+  if (!anchor) return;
+  if (activeTelPop) {
+    closeTelemetryPopover();
+    return;
+  }
+  const w = lastWorkerState || {};
+  const pop = tx('div', '', 'fmPopoverMenu fmTelPop');
+  pop.setAttribute('role', 'dialog');
+  pop.setAttribute('aria-label', L('实时通道状态', 'Live Pipeline Telemetry'));
+  const head = tx('div', '', 'fmTelHead');
+  head.append(tx('strong', L('实时通道状态', 'Pipeline Status')));
+  const coolCd = flowInfo?.cooling_until ? fmtCountdown(flowInfo.cooling_until) : '';
+  const onlineAccts = Array.isArray(flowInfo?.accounts) ? flowInfo.accounts.filter(a => a && a.online) : [];
+  const rows = [];
+  if (coolCd) {
+    rows.push([L('Flow 通道', 'Flow Engine'), L(`冷却中 · 约 ${coolCd}`, `Cooling · ~${coolCd}`), 'warn']);
+  } else if (flowInfo?.online) {
+    const cr = Number.isFinite(flowInfo?.credits) ? ` · ${flowInfo.credits.toLocaleString('en-US')} cr` : '';
+    rows.push([L('Flow 通道', 'Flow Engine'), L(`在线${onlineAccts.length > 1 ? ' ×' + onlineAccts.length : ''}${cr}`, `Online${onlineAccts.length > 1 ? ' ×' + onlineAccts.length : ''}${cr}`), 'ok']);
+  } else {
+    rows.push([L('Flow 通道', 'Flow Engine'), flowInfo?.video_api ? L('备用 API 在线', 'Backup API Ready') : L('离线', 'Offline'), flowInfo?.video_api ? 'ok' : 'muted']);
+  }
+  const gpuN = Number(w.online_count) || 0;
+  const gpuLoad = Number(w.loading_count) || 0;
+  const gpuReq = Number(w.requesting_count) || 0;
+  const gpuTxt = gpuN > 0
+    ? L(`在线 ${gpuN} 卡 · 渲染 ${Number(w.running_jobs) || 0} / 排队 ${Number(w.queued_jobs) || 0}`, `${gpuN} online · ${Number(w.running_jobs) || 0} run / ${Number(w.queued_jobs) || 0} queue`)
+    : (gpuLoad > 0 ? L('模型加载中', 'Loading weights') : gpuReq > 0 ? L('正在启动实例', 'Starting GPU') : L('按需唤醒', 'On-demand'));
+  rows.push(['H3 GPU', gpuTxt, gpuN > 0 ? 'ok' : (gpuLoad || gpuReq ? 'warn' : 'muted')]);
+  const activeLocal = (typeof jobs !== 'undefined' && Array.isArray(jobs))
+    ? jobs.filter(x => x && ['planning', 'queued', 'running'].includes(x.state)).length : 0;
+  rows.push([L('活跃任务', 'Active Jobs'), activeLocal ? L(`${activeLocal} 个进行中`, `${activeLocal} running`) : L('空闲', 'Idle'), activeLocal ? 'ok' : 'muted']);
+  const pkgOn = Boolean(window.FeimuStore?.get('packagerEnabled'));
+  if (pkgOn) rows.push([L('云端精包装', 'Cloud Packager'), L('已启用', 'Enabled'), 'ok']);
+
+  pop.append(head);
+  for (const [k, v, tone] of rows) {
+    const row = tx('div', '', 'fmTelRow');
+    row.append(tx('span', k, 'fmTelKey'), tx('b', v, 'fmTelVal is-' + tone));
+    pop.append(row);
+  }
+  document.body.append(pop);
+  const r = anchor.getBoundingClientRect();
+  const pw = Math.max(230, pop.offsetWidth || 240);
+  pop.style.left = Math.max(12, Math.min(window.innerWidth - pw - 12, r.right - pw)) + 'px';
+  pop.style.top = (r.bottom + 8) + 'px';
+
+  const onClick = e => {
+    if (pop.contains(e.target) || anchor.contains(e.target)) return;
+    closeTelemetryPopover();
+  };
+  const onKey = e => { if (e.key === 'Escape') closeTelemetryPopover(); };
+  setTimeout(() => {
+    document.addEventListener('click', onClick, true);
+    document.addEventListener('keydown', onKey, true);
+  }, 0);
+  activeTelPop = {
+    el: pop,
+    cleanup: () => {
+      document.removeEventListener('click', onClick, true);
+      document.removeEventListener('keydown', onKey, true);
+    }
+  };
+}
 
 function paintWorkerStatus(w) {
   lastWorkerState = w;
   const n = Number(w?.online_count) || 0;
-  const run = Number(w?.running_jobs) || 0;
-  const q = Number(w?.queued_jobs) || 0;
   const loading = Number(w?.loading_count) || 0;
   const requesting = Number(w?.requesting_count) || 0;
   const limit = Boolean(w?.runtime_limit);
   const on = Boolean(w?.online || n > 0);
-  const flowOn = Boolean(flowInfo?.online || flowInfo?.video_api || flowInfo?.image_gemini || flowInfo?.image_openai);
+  const coolCd = flowInfo?.cooling_until ? fmtCountdown(flowInfo.cooling_until) : '';
+  const flowOn = Boolean((flowInfo?.online && !coolCd) || flowInfo?.video_api || flowInfo?.image_gemini || flowInfo?.image_openai);
 
   const credits = Number.isFinite(flowInfo?.credits) ? flowInfo.credits : null;
   const fmtCredits = credits !== null ? credits.toLocaleString('en-US') : '';
@@ -267,18 +403,32 @@ function paintWorkerStatus(w) {
     const acctDetail = onlineAccts.length > 1
       ? ' [' + onlineAccts.map(a => `${a.name}: ${Number.isFinite(a.credits) ? a.credits.toLocaleString('en-US') : '?'}`).join(' / ') + ']'
       : '';
-    gpuPill.title = credits !== null
-      ? L(
-          `Google ${flowLabel} 剩余 ${fmtCredits} Credits${acctDetail}（10 秒约 30 积分 / 15 秒约 60 积分）`,
-          `Google ${flowLabel}: ${fmtCredits} Credits left${acctDetail} (~30 credits / 10s, ~60 credits / 15s)`
-        )
-      : '';
+    gpuPill.title = coolCd
+      ? L(`Flow 通道冷却中（剩余 ${coolCd}），点击查看通道详情`, `Flow cooling down (${coolCd} left), click for telemetry`)
+      : credits !== null
+        ? L(
+            `Google ${flowLabel} 剩余 ${fmtCredits} Credits${acctDetail}（点击查看实时通道状态）`,
+            `Google ${flowLabel}: ${fmtCredits} Credits left${acctDetail} (click for live telemetry)`
+          )
+        : L('点击查看实时通道状态', 'Click for live pipeline status');
+    if (!gpuPill.dataset.telBound) {
+      gpuPill.dataset.telBound = '1';
+      gpuPill.style.cursor = 'pointer';
+      gpuPill.tabIndex = 0;
+      gpuPill.setAttribute('role', 'button');
+      gpuPill.addEventListener('click', e => { e.stopPropagation(); toggleTelemetryPopover(gpuPill); });
+      gpuPill.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleTelemetryPopover(gpuPill); }
+      });
+    }
   }
 
-  $('gpuDot').dataset.online = (on || flowOn) ? '1' : '0';
-  if (on || flowInfo?.online || flowInfo?.video_api || flowInfo?.image_gemini || flowInfo?.image_openai) {
+  $('gpuDot').dataset.online = coolCd ? 'cool' : ((on || flowOn) ? '1' : '0');
+  if (coolCd) {
+    const shortCd = fmtCountdown(flowInfo.cooling_until).replace(/\s*\d+\s*秒$/, '').replace(/\s*\d+s$/, '') || coolCd;
+    $('gpu').textContent = L(`冷却 ${shortCd}`, `Cool ${shortCd}`);
+  } else if (on || flowOn) {
     $('gpu').textContent = '';
-    if (gpuPill && !gpuPill.title) gpuPill.title = L('服务在线就绪', 'Studio ready');
   } else if (loading > 0) {
     $('gpu').textContent = L('准备中', 'Warming');
   } else if (requesting > 0) {
@@ -292,7 +442,7 @@ function paintWorkerStatus(w) {
   const tag = $('workerSeen');
   if (tag) {
     tag.dataset.online = (on || flowOn) ? '1' : '0';
-    tag.textContent = (on || flowOn) ? '' : $('gpu').textContent;
+    tag.textContent = (on || flowOn) && !coolCd ? '' : $('gpu').textContent;
   }
 }
 

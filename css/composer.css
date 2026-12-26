@@ -425,20 +425,133 @@ html[data-theme="light"] .stageBox textarea {
 }
 .refThumbs {
   display: inline-flex;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
   align-items: center;
 }
-.refThumb {
-  padding: 0;
+.refCard {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  border-radius: 10px;
   border: 1px solid var(--line-strong);
-  border-radius: 8px;
   background: var(--bg);
-  cursor: pointer;
-  line-height: 0;
-  overflow: hidden;
+  overflow: visible;
+  transition: transform .12s ease, border-color .12s ease, opacity .12s ease;
 }
-.refThumb img { width: 36px; height: 36px; object-fit: cover; display: block; }
+.refCard.isPrimary {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-soft);
+}
+.refCard.isDragging { opacity: .45; transform: scale(.94); }
+.refCard.isDropTarget { border-color: var(--accent); transform: translateY(-2px); }
+.refCardBtn {
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  overflow: hidden;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.refCardBtn img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.refSlotBadge {
+  position: absolute;
+  left: 3px;
+  bottom: 3px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(15, 19, 15, 0.78);
+  color: #f4f5ef;
+  font: 600 9px/1.2 var(--mono);
+  pointer-events: none;
+}
+.refSlotBadge.isPrimary { background: var(--accent); color: #ffffff; }
+.refCardDel {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--ink);
+  font: 600 12px/1 var(--sans);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .2);
+}
+.refCardDel:hover { background: #dc2626; border-color: #dc2626; color: #fff; }
+.refCropPop { width: 252px; padding: 10px; display: grid; gap: 8px; }
+.refCropHead { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; }
+.refCropStage {
+  position: relative;
+  width: 100%;
+  height: 138px;
+  border-radius: 9px;
+  overflow: hidden;
+  background: #101410;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.refCropStage img { width: 100%; height: 100%; object-fit: cover; opacity: .52; }
+.refCropFrame {
+  position: absolute;
+  max-width: 88%;
+  max-height: 88%;
+  height: 82%;
+  border: 1.5px solid #d4f08c;
+  border-radius: 6px;
+  box-shadow: 0 0 0 999px rgba(10, 14, 10, .35);
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  padding: 3px 5px;
+}
+.refCropTag { font: 600 10px var(--mono); color: #d4f08c; text-shadow: 0 1px 2px rgba(0, 0, 0, .7); }
+.refCropActs { display: flex; gap: 6px; flex-wrap: wrap; }
+.refCropActs .actBtn { height: 28px; padding: 0 9px; font-size: 11.5px; }
+.refCropDel:hover { color: #dc2626; border-color: #dc2626; }
+.boardEditBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.shotDurPill {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font: 600 11px var(--mono);
+  cursor: pointer;
+}
+.shotDurPill:hover { border-color: var(--accent); color: var(--accent); }
+.shotInlineInput {
+  width: 100%;
+  margin-top: 4px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font: 13px/1.5 var(--sans);
+  resize: vertical;
+}
+html[data-theme="light"] .shotInlineInput { background: #ffffff; }
 .countBadge {
   font: 11.5px var(--mono);
   color: var(--muted);

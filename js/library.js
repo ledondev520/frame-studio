@@ -3,6 +3,10 @@
 // ---------- Bottom Works Library (formatters & pager split to pager.js in clean86) ----------
 
 function conciseQueueMsg(j) {
+  if (typeof formatActiveStage === 'function') {
+    const structured = formatActiveStage(j);
+    if (structured && j.renderer !== 'h3') return structured;
+  }
   if (j.renderer === 'flow') {
     return L('排队生成中…', 'Queued…');
   }
@@ -25,6 +29,10 @@ function conciseQueueMsg(j) {
 }
 
 function conciseRunStage(j) {
+  if (typeof formatActiveStage === 'function') {
+    const structured = formatActiveStage(j);
+    if (structured) return structured;
+  }
   const s = String(j.message || '').trim();
   if (j.browser_handoff && s.includes('只查原作品')) return L('正在核对原作品，不会重复生成', 'Checking the original without resubmitting');
   if (j.recovering) return L('任务回报中断，正在检查并自动恢复…', 'Heartbeat paused, checking and recovering…');
@@ -39,7 +47,7 @@ function conciseRunStage(j) {
   if (s.includes('领取任务')) return L('GPU 已接单，即将开始…', 'GPU accepted, starting…');
   if (s.includes('拼接视频')) return L('正在合成音画与配乐…', 'Compositing audio and video…');
   if (s.includes('独立分镜')) return L('等待并行分镜汇总…', 'Collecting parallel shots…');
-  return cleanUserStatus(s) || L('正在生成…', 'Rendering…');
+  return cleanUserStatus(s, { active: true }) || L('正在生成…', 'Rendering…');
 }
 
 function preparationDetail(list, container) {
@@ -261,14 +269,34 @@ function inferAspectFromJob(j) {
   return 'landscape';
 }
 
+const SAFETY_STORE_KEY = 'feimu-safety-memo-v1';
 const safetyRetryMemo = new Map();
 const safetyJobNote = new Map();
+(() => {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(SAFETY_STORE_KEY) : '';
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    for (const [k, v] of (parsed?.memo || []).slice(-60)) safetyRetryMemo.set(k, v);
+    for (const [k, v] of (parsed?.note || []).slice(-60)) safetyJobNote.set(k, v);
+  } catch {}
+})();
+function persistSafetyStore() {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const payload = {
+      memo: [...safetyRetryMemo.entries()].slice(-60),
+      note: [...safetyJobNote.entries()].slice(-60)
+    };
+    localStorage.setItem(SAFETY_STORE_KEY, JSON.stringify(payload));
+  } catch {}
+}
 
-async function rerunJob(j) {
+async function rerunJob(j, opts = {}) {
   if (rerunningJobs.has(j.id)) return;
-  const k = jobKind(j), isImage = k === 'image', brief = (j.brief || j.prompt || '').trim();
+  const k = jobKind(j), isImage = k === 'image', brief = String(opts.promptOverride || j.brief || j.prompt || '').trim();
   if (!brief) return;
-  const blockKind = (isFailedState(j.state) && typeof classifySafetyBlock === 'function') ? classifySafetyBlock(j.message) : '';
+  const blockKind = (!opts.promptOverride && isFailedState(j.state) && typeof classifySafetyBlock === 'function') ? classifySafetyBlock(j.message) : '';
   rerunningJobs.add(j.id);
   renderJobs();
   try {
@@ -289,15 +317,16 @@ async function rerunJob(j) {
       dropMedia = Boolean(rw?.drop_media || (blockKind === 'output' && (hasFrame || attempt >= 2)));
     }
     const jobAsp = inferAspectFromJob(j), keepRefs = Boolean(blockKind === 'prompt' && !dropMedia && shotRefs.length);
+    const useEngine = opts.engineOverride || 'auto';
     const makeBody = withRefs => ({
-      prompt: submitPrompt, kind: isImage ? 'image' : 'video', engine: 'auto', precision: modelMode,
+      prompt: submitPrompt, kind: isImage ? 'image' : 'video', engine: useEngine, precision: modelMode,
       aspect: isImage ? jobAsp : (jobAsp === 'square' ? 'auto' : jobAsp),
       ...(isImage ? {} : { quality: ['hd_fast', 'hd', 'fast'].includes(j.quality) ? j.quality : videoQuality }),
       ...(withRefs ? { refs: shotRefs } : {}),
       seconds: isImage ? 0 : snapDuration(j.seconds), parent: isImage ? '' : (j.parent || ''), request_id: crypto.randomUUID()
     });
     let r;
-    const retryOriginal = j.retry_flow_image && !blockKind;
+    const retryOriginal = j.retry_flow_image && !blockKind && !opts.engineOverride && !opts.promptOverride;
     try {
       r = retryOriginal
         ? await api('create/flow', { retry_image: j.id, engine: 'flow', strict_flow: true, request_id: crypto.randomUUID() })
@@ -316,6 +345,7 @@ async function rerunJob(j) {
         if (typeof lruSet === 'function') lruSet(safetyJobNote, r.job.id, noteVal, 200);
         else safetyJobNote.set(r.job.id, noteVal);
       }
+      persistSafetyStore();
       const msg = [diagnosis ? L(`反思：${diagnosis}`, `Cause: ${diagnosis}`) : '', summary ? L(`改写：${summary}`, `Fix: ${summary}`) : ''].filter(Boolean).join(' → ') || L('已按安全策略改写提示词并重新提交。', 'Prompt safely rewritten and resubmitted.');
       if (typeof showFloatToast === 'function') showFloatToast(msg, 6200);
       showJobsMsg(msg, 6500);

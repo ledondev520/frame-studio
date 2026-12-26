@@ -422,11 +422,15 @@ def sync_active_once(db, keys, data=None):
         with db() as c:
             for lid, sdrive, resp in results:
                 _apply_remote_update(c, lid, sdrive, resp)
+                vrow = c.execute('SELECT visitor FROM pack_jobs WHERE id=?', (lid,)).fetchone()
+                db_runtime.mark_write_hint('pack_update', lid, (vrow['visitor'] if vrow and vrow['visitor'] else '__owner__'))
             for lid in stale_dispatch:
                 c.execute(
                     "UPDATE pack_jobs SET state='failed',stage='failed',stage_label='后台调度超时',error='云端调度超时，请重试',updated=? WHERE id=? AND remote_id IS NULL",
                     (now_ts, lid),
                 )
+                vrow = c.execute('SELECT visitor FROM pack_jobs WHERE id=?', (lid,)).fetchone()
+                db_runtime.mark_write_hint('pack_update', lid, (vrow['visitor'] if vrow and vrow['visitor'] else '__owner__'))
     return True
 
 
@@ -512,6 +516,8 @@ def _dispatch_job_async(local_id, db, data, keys, watch_token_fn, origin, prefix
                 "UPDATE pack_jobs SET remote_id=?, state='queued', stage='queued', stage_label='已提交云端，等待渲染启动', progress=8, updated=? WHERE id=?",
                 (res['id'], t, local_id),
             )
+            vrow = c.execute('SELECT visitor FROM pack_jobs WHERE id=?', (local_id,)).fetchone()
+            db_runtime.mark_write_hint('pack_update', local_id, (vrow['visitor'] if vrow and vrow['visitor'] else '__owner__'))
         SYNC_WAKE.set()
     except Exception as exc:
         print(f'packager dispatch failed id={local_id}: {type(exc).__name__}: {str(exc)[:240]}', flush=True)
@@ -521,6 +527,8 @@ def _dispatch_job_async(local_id, db, data, keys, watch_token_fn, origin, prefix
                 "UPDATE pack_jobs SET state='failed', stage='failed', stage_label='提交云端失败', error=?, updated=? WHERE id=?",
                 (_human_error(exc) or '云端精包装启动失败，请稍后重试', t, local_id),
             )
+            vrow = c.execute('SELECT visitor FROM pack_jobs WHERE id=?', (local_id,)).fetchone()
+            db_runtime.mark_write_hint('pack_update', local_id, (vrow['visitor'] if vrow and vrow['visitor'] else '__owner__'))
 
 
 def _proxy_video(h, remote_pack_id, local_id, keys, download, fail):
@@ -801,6 +809,7 @@ def handle_http(h, p, qs, db, data, keys, fail, throttle, valid_origin, valid_wa
                 ),
             )
             row = c.execute('SELECT * FROM pack_jobs WHERE id=?', (local_id,)).fetchone()
+            db_runtime.mark_write_hint('pack_update', local_id, visitor or '__owner__')
 
         # Instant async handoff: zero wait on GCS upload or Cloud Run cold start
         brief = _build_brief(src_dict, extra_dicts, d.get('angle_context'))

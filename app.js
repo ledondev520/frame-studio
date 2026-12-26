@@ -538,10 +538,16 @@ function startEventStream() {
     };
     es.onopen = markHealthy;
     es.addEventListener('ready', markHealthy);
-    es.addEventListener('state', () => {
+    es.addEventListener('state', ev => {
       if (sseSource !== es) return;
       sseConnected = true;
       sseBackoffMs = 1500;
+      let payload = null;
+      try { payload = ev?.data ? JSON.parse(ev.data) : null; } catch {}
+      if (payload?.reason === 'pack_update') {
+        if (window.FeimuStore) window.FeimuStore.emit('packager:update', payload);
+        return;
+      }
       triggerSseRefresh();
     });
     es.onerror = () => {
@@ -747,11 +753,11 @@ window.addEventListener('load', () => {
     const conn = navigator.connection;
     if (conn && (conn.saveData || /^(?:slow-2g|2g)$/.test(conn.effectiveType || ''))) return;
     const urls = [
-      'css/refine.css?v=clean89',
-      'js/modals-lazy.js?v=clean89',
-      'js/packager-lazy.js?v=clean89',
-      'css/sheet.css?v=clean89',
-      'js/explore-sheet.js?v=clean89'
+      'css/refine.css?v=clean90',
+      'js/modals-lazy.js?v=clean90',
+      'js/packager-lazy.js?v=clean90',
+      'css/sheet.css?v=clean90',
+      'js/explore-sheet.js?v=clean90'
     ];
     urls.forEach((u, idx) => {
       setTimeout(() => {

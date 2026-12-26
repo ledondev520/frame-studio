@@ -8,6 +8,7 @@ let previewBlobUrl = '';
 let previewLoadGen = 0;
 
 function clearPreview() {
+  if (typeof clearPreviewTools === 'function') clearPreviewTools();
   previewLoadGen++;
   clearTimeout(previewStripTimer);
   previewStripTimer = 0;
@@ -437,6 +438,7 @@ function renderPreview(j, forceReload = false) {
       $('retryPreview').hidden = false;
     };
     frame.replaceChildren(img);
+    if (typeof mountPreviewInteractiveTools === 'function') mountPreviewInteractiveTools(j, img);
 
     const swapDecoded = async nextUrl => {
       const hi = new Image();
@@ -571,6 +573,7 @@ function renderPreview(j, forceReload = false) {
 
     if (stripWrap) frame.replaceChildren(v, stripWrap);
     else frame.replaceChildren(v);
+    if (typeof mountPreviewInteractiveTools === 'function') mountPreviewInteractiveTools(j, v);
     stopPlaybackCheck = checkPlayback(v, j);
     $('previewStatus').textContent = streaming ? L('流式起播中…', 'Streaming…') : readyText;
     playPreview(v, L('点画面即可播放', 'Tap video to play'));

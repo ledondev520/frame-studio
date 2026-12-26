@@ -4,6 +4,7 @@
 let _pkgStatusCache = null;
 let _pkgStatusPromise = null;
 let _pkgPollTimer = 0;
+let _pkgUnsubSse = null;
 let _pkgSubmitting = false;
 
 const PKG_STYLE_SWATCHES = {
@@ -17,6 +18,10 @@ function stopPackagerPoll() {
   if (_pkgPollTimer) {
     clearTimeout(_pkgPollTimer);
     _pkgPollTimer = 0;
+  }
+  if (typeof _pkgUnsubSse === 'function') {
+    _pkgUnsubSse();
+    _pkgUnsubSse = null;
   }
 }
 
@@ -168,27 +173,44 @@ function renderPackagerPanel(container, j, statusObj) {
   left.append(trackerWrap);
 
   let currentItems = [];
-  const pollActive = () => {
-    stopPackagerPoll();
+  const syncActivePack = async () => {
     if (!isRefineOpen() || refineSourceId !== j.id) return;
     const active = currentItems.find(x => x.status === 'queued' || x.status === 'running');
     if (!active) return;
-    _pkgPollTimer = setTimeout(async () => {
-      if (!isRefineOpen() || refineSourceId !== j.id) return;
-      try {
-        const r = await api('packager/job/' + encodeURIComponent(active.id));
-        if (r?.job) {
-          const idx = currentItems.findIndex(x => x.id === r.job.id);
-          if (idx >= 0) currentItems[idx] = r.job;
-          renderPackagerTracker(trackerWrap, currentItems, j);
-          if (r.job.status === 'done' && typeof showFloatToast === 'function') {
-            showFloatToast(L('云端精包装成片已就绪', 'Packaged master video is ready'), 4200);
-          }
+    try {
+      const r = await api('packager/job/' + encodeURIComponent(active.id));
+      if (r?.job) {
+        const idx = currentItems.findIndex(x => x.id === r.job.id);
+        if (idx >= 0) currentItems[idx] = r.job;
+        renderPackagerTracker(trackerWrap, currentItems, j);
+        if (r.job.status === 'done' && typeof showFloatToast === 'function') {
+          showFloatToast(L('云端精包装成片已就绪', 'Packaged master video is ready'), 4200);
         }
-      } catch {}
-      pollActive();
-    }, 3000);
+      }
+    } catch {}
   };
+  const pollActive = () => {
+    if (_pkgPollTimer) {
+      clearTimeout(_pkgPollTimer);
+      _pkgPollTimer = 0;
+    }
+    if (!isRefineOpen() || refineSourceId !== j.id) return;
+    const active = currentItems.find(x => x.status === 'queued' || x.status === 'running');
+    if (!active) return;
+    const sseOk = typeof isSseHealthy === 'function' && isSseHealthy();
+    _pkgPollTimer = setTimeout(async () => {
+      await syncActivePack();
+      pollActive();
+    }, sseOk ? 18000 : 3500);
+  };
+  if (window.FeimuStore?.on) {
+    _pkgUnsubSse = window.FeimuStore.on('packager:update', ev => {
+      if (!isRefineOpen() || refineSourceId !== j.id) return;
+      if (!ev?.job_id || currentItems.some(x => x.id === ev.job_id)) {
+        syncActivePack().then(pollActive);
+      }
+    });
+  }
 
   api('packager/list?source_job_id=' + encodeURIComponent(j.id)).then(r => {
     if (!isRefineOpen() || refineSourceId !== j.id) return;

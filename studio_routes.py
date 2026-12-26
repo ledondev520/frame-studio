@@ -775,10 +775,22 @@ def handle_ref_from_job(h, d, cookie_attr, srv):
     if (row_d.get('precision') or '') == 'image-bf16':
         out = refs_mod.copy_file(src, srv.DATA, srv.fail, keep=keep_refs)
     else:
+        raw_sec = d.get('at_sec')
+        at_sec = None
+        if raw_sec is not None and raw_sec != '':
+            try:
+                v = float(raw_sec)
+                if 0.0 <= v <= 600.0:
+                    at_sec = v
+            except (TypeError, ValueError):
+                at_sec = None
         try:
-            png_bytes, thumb_data = media_mod.extract_last_frame(src)
+            png_bytes, thumb_data = (
+                media_mod.extract_frame_at(src, at_sec=at_sec)
+                if at_sec is not None else media_mod.extract_last_frame(src)
+            )
         except Exception:
-            srv.fail(422, '提取视频尾帧失败，请重试')
+            srv.fail(422, '提取视频画面帧失败，请重试')
         out = refs_mod.save_bytes(png_bytes, srv.DATA, srv.fail, keep=keep_refs)
         if thumb_data:
             out['thumb_data'] = thumb_data

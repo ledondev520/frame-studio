@@ -122,6 +122,7 @@ async function reqJson(path, body) {
 }
 
 function showLogin(msg = '') {
+  stopAdminSse();
   $('dashView').hidden = true;
   $('loginView').hidden = false;
   $('loginErr').textContent = msg;
@@ -131,6 +132,184 @@ function showLogin(msg = '') {
 function showDash() {
   $('loginView').hidden = true;
   $('dashView').hidden = false;
+}
+
+// ---------- Live Pipeline Ops Panel (/api/admin/live + SSE /api/events) ----------
+let adminSse = null;
+let adminLiveTimer = 0;
+let adminSseDebounce = 0;
+
+function fmtRemSec(untilSec, nowSec) {
+  const rem = Math.max(0, Math.round(Number(untilSec || 0) - Number(nowSec || Date.now() / 1000)));
+  if (!rem) return '';
+  if (rem < 60) return `${rem}s`;
+  const m = Math.floor(rem / 60);
+  if (m < 60) return `${m}m`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+function setLiveBadge(text, tone = 'muted') {
+  const el = $('liveSseBadge');
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'liveBadge is-' + tone;
+}
+
+function renderAdminLive(data) {
+  const grid = $('liveOpsGrid');
+  const qWrap = $('liveQueueWrap');
+  if (!grid || !data) return;
+  const nowSec = Number(data.now || Math.floor(Date.now() / 1000));
+  const cnt = data.counts || {};
+  const activeTotal = (cnt.planning || 0) + (cnt.queued || 0) + (cnt.running || 0);
+  const flow = data.flow || {};
+  const accts = Array.isArray(flow.accounts) ? flow.accounts : [];
+  const coolRem = flow.cooling_until ? fmtRemSec(flow.cooling_until, nowSec) : '';
+  const w = data.worker || {};
+  const holds = Array.isArray(data.handoff_holds) ? data.handoff_holds : [];
+  const packs = Array.isArray(data.pack_jobs) ? data.pack_jobs : [];
+  const activePacks = packs.filter(p => p.status === 'queued' || p.status === 'running');
+
+  const cards = [
+    {
+      label: '活跃任务队列',
+      val: activeTotal ? `${activeTotal} 个进行中` : '当前空闲',
+      tone: activeTotal ? 'ok' : 'muted',
+      sub: `编排 ${cnt.planning || 0} · 排队 ${cnt.queued || 0} · 渲染 ${cnt.running || 0} · 24h 失败 ${cnt.failed_24h || 0}`
+    },
+    {
+      label: 'Flow 通道与冷却',
+      val: coolRem ? `冷却中（约 ${coolRem}）` : (flow.online ? `在线（${accts.filter(a => a.online).length || 1} 账号）` : '离线 / 备用 API'),
+      tone: coolRem ? 'warn' : (flow.online ? 'ok' : 'muted'),
+      sub: coolRem
+        ? (flow.cooldown_reason || '通道冷却等待自动恢复')
+        : (Number.isFinite(flow.credits) ? `余 ${fmtNum(flow.credits)} 积分 · 视频 API ${flow.video_api ? '在线' : '关'}` : `视频 API ${flow.video_api ? '在线' : '关'}`)
+    },
+    {
+      label: 'H3 GPU 集群与热机',
+      val: (w.online_count || 0) > 0 ? `${w.online_count} 卡在线` : ((w.loading_count || 0) > 0 ? '模型加载中' : ((w.requesting_count || 0) > 0 ? '实例启动中' : '按需待唤醒')),
+      tone: (w.online_count || 0) > 0 ? 'ok' : ((w.loading_count || w.requesting_count) ? 'warn' : 'muted'),
+      sub: `运行 ${w.running_jobs || 0} · 排队 ${w.queued_jobs || 0}${w.runtime_limit ? ' · 触达卡限' : ''}${Array.isArray(w.preparation) && w.preparation.length ? ` · 准备中 ${w.preparation.length}` : ''}`
+    },
+    {
+      label: '防重锁定 / 云端精包装',
+      val: holds.length ? `${holds.length} 单防重锁` : (activePacks.length ? `${activePacks.length} 单精包装中` : '全部正常'),
+      tone: holds.length ? 'warn' : (activePacks.length ? 'ok' : 'muted'),
+      sub: `精包装服务：${data.packager_enabled ? '已启用' : '未启用'} · 24h 记录 ${packs.length}`
+    }
+  ];
+
+  grid.replaceChildren(...cards.map(c => {
+    const el = tx('div', '', 'liveOpsCard');
+    el.append(
+      tx('span', c.label, 'kpiLabel'),
+      tx('strong', c.val, 'liveOpsVal is-' + c.tone),
+      tx('span', c.sub, 'kpiSub')
+    );
+    return el;
+  }));
+
+  if ($('liveUpdatedAt')) {
+    $('liveUpdatedAt').textContent = `更新于 ${fmtTime(nowSec).slice(6)}`;
+  }
+
+  if (!qWrap) return;
+  const rows = [];
+  for (const j of (data.active_jobs || []).slice(0, 8)) {
+    const tel = j.telemetry || {};
+    const stageTxt = tel.stage_code ? `${tel.pipeline || j.renderer}/${tel.stage_code}` : j.state;
+    const row = tx('div', '', 'liveJobRow');
+    row.append(
+      tx('span', j.kind === 'image' ? '图' : '视', 'badge' + (j.kind === 'video' ? ' isUser' : '')),
+      tx('span', j.brief || j.id.slice(0, 8), 'liveJobTitle'),
+      tx('span', `${stageTxt}${j.progress > 0 ? ' ' + j.progress + '%' : ''}${j.recovering ? ' · 恢复中' : ''}`, 'liveJobMeta')
+    );
+    rows.push(row);
+  }
+  for (const h of holds.slice(0, 4)) {
+    const row = tx('div', '', 'liveJobRow isWarn');
+    row.append(
+      tx('span', '锁', 'badge'),
+      tx('span', `防重核对 · ${h.job_id.slice(0, 10)} (${h.profile || 'flow'})`, 'liveJobTitle'),
+      tx('span', `约 ${fmtRemSec(h.unlock_at, nowSec) || '即将'} 解锁`, 'liveJobMeta')
+    );
+    rows.push(row);
+  }
+  for (const p of activePacks.slice(0, 4)) {
+    const row = tx('div', '', 'liveJobRow');
+    row.append(
+      tx('span', '精装', 'badge isUser'),
+      tx('span', p.title || p.id, 'liveJobTitle'),
+      tx('span', `${p.stage_label || p.stage} · ${p.progress || 0}%`, 'liveJobMeta')
+    );
+    rows.push(row);
+  }
+  qWrap.hidden = !rows.length;
+  qWrap.replaceChildren(...rows);
+}
+
+async function loadAdminLive() {
+  try {
+    const data = await reqJson('admin/live');
+    renderAdminLive(data);
+  } catch (e) {
+    if (e.status === 401 || e.status === 403) {
+      showLogin('登录状态已过期，请重新登录。');
+    }
+  }
+}
+
+function stopAdminSse() {
+  clearTimeout(adminLiveTimer);
+  adminLiveTimer = 0;
+  clearTimeout(adminSseDebounce);
+  adminSseDebounce = 0;
+  if (adminSse) {
+    try { adminSse.close(); } catch {}
+    adminSse = null;
+  }
+}
+
+function startAdminSse() {
+  stopAdminSse();
+  if (document.hidden || $('dashView')?.hidden) return;
+  const scheduleFallback = () => {
+    clearTimeout(adminLiveTimer);
+    adminLiveTimer = setTimeout(() => {
+      if (!document.hidden && !$('dashView')?.hidden) loadAdminLive().finally(scheduleFallback);
+    }, adminSse && adminSse.readyState === 1 ? 30000 : 12000);
+  };
+  if (typeof EventSource === 'function') {
+    try {
+      const es = new EventSource(BASE + 'api/events', { withCredentials: true });
+      adminSse = es;
+      const onReady = () => {
+        if (adminSse !== es) return;
+        setLiveBadge('实时 SSE', 'ok');
+        scheduleFallback();
+      };
+      es.onopen = onReady;
+      es.addEventListener('ready', onReady);
+      es.addEventListener('state', () => {
+        if (adminSse !== es || document.hidden) return;
+        setLiveBadge('实时 SSE', 'ok');
+        clearTimeout(adminSseDebounce);
+        adminSseDebounce = setTimeout(() => { loadAdminLive(); }, 260);
+      });
+      es.onerror = () => {
+        if (adminSse !== es) return;
+        setLiveBadge('自动轮询', 'warn');
+        try { es.close(); } catch {}
+        adminSse = null;
+        scheduleFallback();
+      };
+    } catch {
+      setLiveBadge('自动轮询', 'warn');
+    }
+  } else {
+    setLiveBadge('自动轮询', 'warn');
+  }
+  scheduleFallback();
 }
 
 function queryStr() {
@@ -447,7 +626,8 @@ $('loginForm').onsubmit = async e => {
     $('loginPass').value = '';
     showDash();
     syncFilterUI();
-    await loadUsage();
+    await Promise.all([loadUsage(), loadAdminLive()]);
+    startAdminSse();
   } catch (err) {
     $('loginErr').textContent = cleanAdminError(err, '登录失败，请检查账号密码后重试');
   } finally {
@@ -479,7 +659,7 @@ $('clearActorBtn').onclick = () => {
   loadUsage();
 };
 
-$('refreshBtn').onclick = () => loadUsage();
+$('refreshBtn').onclick = () => { loadUsage(); loadAdminLive(); };
 
 $('exportCsvBtn').onclick = () => {
   location.href = BASE + 'api/admin/usage.csv?' + queryStr();
@@ -528,8 +708,17 @@ syncAdminThemeBtns();
     await reqJson('admin/me');
     showDash();
     syncFilterUI();
-    await loadUsage();
+    await Promise.all([loadUsage(), loadAdminLive()]);
+    startAdminSse();
   } catch {
     showLogin('');
   }
 })();
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopAdminSse();
+  else if (!$('dashView')?.hidden) {
+    loadAdminLive();
+    startAdminSse();
+  }
+});

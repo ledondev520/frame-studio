@@ -158,6 +158,19 @@ html[data-theme="light"] .refineModeTab.isActive {
   border-top: 1px solid var(--line);
 }
 .pkgHistLabel { font-size: 11px; font-weight: 600; color: var(--muted); }
+.refineVisualStage {
+  border-radius: 11px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: #101410;
+}
+.refineVisualStage .pvSplitWrap { max-height: 200px; border-radius: 0; }
+.refineStageImg {
+  width: 100%;
+  max-height: 185px;
+  object-fit: cover;
+  display: block;
+}
 .pkgHistRow {
   display: flex;
   align-items: center;

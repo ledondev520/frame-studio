@@ -900,6 +900,9 @@ def _diff(a, b):
 def extract_last_frame(mp4_path):
     return media_stitch.extract_last_frame(sys.modules[__name__], mp4_path)
 
+def extract_frame_at(mp4_path, at_sec=None):
+    return media_stitch.extract_frame_at(sys.modules[__name__], mp4_path, at_sec=at_sec)
+
 def stitch_lossless(clips, dest, crossfade=False):
     return media_stitch.stitch_lossless(sys.modules[__name__], clips, dest, crossfade=crossfade)
 

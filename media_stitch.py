@@ -246,6 +246,39 @@ def _thumb_jpeg_pil(png_bytes, max_edge=240):
         return b''
 
 
+def extract_frame_at(media_mod, mp4_path, at_sec=None):
+    """Extract a specific timestamp frame (or final frame when at_sec is None) as PNG bytes plus 240px JPEG data URL."""
+    if at_sec is None:
+        return extract_last_frame(media_mod, mp4_path)
+    ts = max(0.0, float(at_sec))
+    png_bytes = b''
+    with media_mod.FFMPEG_SLOTS:
+        r = media_mod.subprocess.run(
+            ['ffmpeg', '-nostdin', '-v', 'error', '-ss', f'{ts:.3f}', '-i', str(mp4_path),
+             '-update', '1', '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'png', 'pipe:1'],
+            capture_output=True, timeout=20,
+        )
+        if r.returncode == 0 and len(r.stdout) > 100 and r.stdout.startswith(b'\x89PNG\r\n\x1a\n'):
+            png_bytes = r.stdout
+    if not png_bytes:
+        return extract_last_frame(media_mod, mp4_path)
+    thumb_b64 = ''
+    jpg_bytes = _thumb_jpeg_pil(png_bytes, 240)
+    if not jpg_bytes:
+        with media_mod.FFMPEG_SLOTS:
+            tr = media_mod.subprocess.run(
+                ['ffmpeg', '-nostdin', '-v', 'error', '-f', 'png_pipe', '-i', 'pipe:0',
+                 '-vf', "scale='min(iw,240)':'min(ih,240)':force_original_aspect_ratio=decrease",
+                 '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '5', 'pipe:1'],
+                input=png_bytes, capture_output=True, timeout=15,
+            )
+            if tr.returncode == 0 and len(tr.stdout) > 100:
+                jpg_bytes = tr.stdout
+    if jpg_bytes:
+        thumb_b64 = 'data:image/jpeg;base64,' + base64.b64encode(jpg_bytes).decode('ascii')
+    return png_bytes, thumb_b64
+
+
 def extract_last_frame(media_mod, mp4_path):
     """Extract the final frame of an MP4 as full-resolution PNG bytes plus a compact 240px JPEG data URL."""
     png_bytes = b''

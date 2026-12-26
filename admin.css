@@ -132,6 +132,64 @@ a { color: inherit; text-decoration: none; }
 .loginFoot { text-align: center; font-size: 12.5px; color: var(--muted); }
 .loginFoot a:hover { color: var(--accent); text-decoration: underline; }
 
+.liveOpsPanel { display: flex; flex-direction: column; gap: 10px; }
+.liveHeadLeft { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.liveBadge {
+  font: 600 11px var(--mono);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.liveBadge.is-ok { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.liveBadge.is-warn { color: var(--warn); border-color: var(--warn); }
+.liveOpsGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.liveOpsCard {
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.liveOpsVal { font-size: 14.5px; font-weight: 650; color: var(--ink); }
+.liveOpsVal.is-ok { color: var(--accent); }
+.liveOpsVal.is-warn { color: var(--warn); }
+.liveOpsVal.is-muted { color: var(--muted); }
+.liveQueueWrap {
+  display: grid;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.liveJobRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  min-width: 0;
+}
+.liveJobRow.isWarn { border-color: var(--warn); }
+.liveJobTitle { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.liveJobMeta { font: 11.5px var(--mono); color: var(--muted); white-space: nowrap; }
+@media (max-width: 900px) {
+  .liveOpsGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 520px) {
+  .liveOpsGrid { grid-template-columns: minmax(0, 1fr); }
+}
+
 .shell {
   max-width: 1280px;
   margin: 0 auto;

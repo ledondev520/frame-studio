@@ -228,7 +228,17 @@ html:not([data-theme="light"]) .brandLogoNight { animation: sproutPop .24s var(-
   flex-shrink: 0;
 }
 .pulse[data-online="1"] { background: #a8e06c; }
+.pulse[data-online="cool"] { background: #f59e0b; }
 html[data-theme="light"] .pulse[data-online="1"] { background: #2d7a36; }
+html[data-theme="light"] .pulse[data-online="cool"] { background: #b45309; }
+.fmTelPop { width: 256px; padding: 10px 12px; display: grid; gap: 6px; }
+.fmTelHead { font-size: 12px; color: var(--muted); padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+.fmTelRow { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; }
+.fmTelKey { color: var(--muted); }
+.fmTelVal { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+.fmTelVal.is-ok { color: var(--accent); }
+.fmTelVal.is-warn { color: #d97706; }
+.fmTelVal.is-muted { color: var(--muted); }
 
 .topToggleBtn { min-height: 32px; padding: 0 10px; }
 .themeToggleBtn {

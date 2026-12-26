@@ -98,19 +98,25 @@ def effective_flow_seen(db_seen, data_dir):
 
 def flow_state(c, srv, public=False):
     r = c.execute('SELECT * FROM flow_status WHERE id=1').fetchone()
+    now_t = srv.now()
     eff_seen = effective_flow_seen(r['seen'], srv.DATA) if r else 0
-    alive = bool(r and srv.now() - eff_seen < 120)
+    alive = bool(r and now_t - eff_seen < 120)
     cols = set(r.keys()) if r else set()
-    accts = []
-    if not public and r and 'accounts' in cols and r['accounts']:
+    raw_accts = []
+    if r and 'accounts' in cols and r['accounts']:
         try:
             parsed = json.loads(r['accounts'])
             if isinstance(parsed, list):
-                accts = parsed
+                raw_accts = parsed
         except Exception:
             pass
-    pages = flow_pages.status(srv.DATA, srv.now())
-    return {
+    accts = [] if public else raw_accts
+    pages = flow_pages.status(srv.DATA, now_t)
+    cooling_until, cooldown_reason = 0, ''
+    if alive and pages != {} and raw_accts:
+        import pipeline_telemetry
+        cooling_until, cooldown_reason = pipeline_telemetry.flow_cooldown_summary(raw_accts, now_t)
+    out = {
         'online': bool(alive and r['auth'] and pages != {}),
         'video_api': bool(alive and r['video_api']),
         'image_gemini': bool(alive and ('image_gemini' in cols and r['image_gemini'])),
@@ -121,6 +127,10 @@ def flow_state(c, srv, public=False):
         'video': r['model'] if r else None,
         'image': r['image_model'] if r else None,
     }
+    if cooling_until > now_t:
+        out['cooling_until'] = cooling_until
+        out['cooldown_reason'] = cooldown_reason
+    return out
 
 
 def flow_health(srv):

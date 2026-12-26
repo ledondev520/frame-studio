@@ -6,10 +6,10 @@
   <meta name="theme-color" content="#f4f5ef" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#111311" media="(prefers-color-scheme: dark)">
   <title>飞幕 · 管理员后台</title>
-  <link rel="icon" type="image/png" href="logo.png?v=clean89">
-  <script src="theme.js?v=clean89"></script>
-  <link rel="stylesheet" href="admin.css?v=clean89">
-  <script src="admin.js?v=clean89" defer></script>
+  <link rel="icon" type="image/png" href="logo.png?v=clean90">
+  <script src="theme.js?v=clean90"></script>
+  <link rel="stylesheet" href="admin.css?v=clean90">
+  <script src="admin.js?v=clean90" defer></script>
 </head>
 <body>
   <section id="loginView" class="loginWrap" hidden>
@@ -77,6 +77,18 @@
     </section>
 
     <p id="dashMsg" class="statusMsg" role="status"></p>
+
+    <section class="panel liveOpsPanel" id="liveOpsPanel" aria-label="实时管线观测">
+      <div class="panelHead">
+        <div class="liveHeadLeft">
+          <h2>实时管线与队列观测</h2>
+          <span id="liveSseBadge" class="liveBadge">连接中…</span>
+        </div>
+        <span class="muted" id="liveUpdatedAt">实时状态同步</span>
+      </div>
+      <div id="liveOpsGrid" class="liveOpsGrid"></div>
+      <div id="liveQueueWrap" class="liveQueueWrap" hidden></div>
+    </section>
 
     <section class="kpiGrid" id="kpiGrid" aria-label="核心费用指标"></section>
 

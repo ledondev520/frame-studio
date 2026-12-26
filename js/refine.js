@@ -14,7 +14,7 @@ function ensureRefineCss() {
     const lk = document.createElement('link');
     lk.id = 'refineLazyCss';
     lk.rel = 'stylesheet';
-    lk.href = 'css/refine.css?v=clean89';
+    lk.href = 'css/refine.css?v=clean90';
     lk.onload = () => resolve();
     lk.onerror = () => { _refineCssPromise = null; resolve(); };
     document.head.append(lk);
@@ -30,7 +30,7 @@ function loadModalsLazy() {
   _modalsLazyPromise = Promise.all([
     typeof _openRefineModalImpl === 'function' ? Promise.resolve() : new Promise((resolve, reject) => {
       const s = document.createElement('script');
-      s.src = 'js/modals-lazy.js?v=clean89';
+      s.src = 'js/modals-lazy.js?v=clean90';
       s.async = true;
       s.onload = () => resolve();
       s.onerror = () => reject(new Error('Failed to load modals chunk'));
@@ -38,7 +38,7 @@ function loadModalsLazy() {
     }),
     typeof renderPackagerPanel === 'function' ? Promise.resolve() : new Promise((resolve, reject) => {
       const sp = document.createElement('script');
-      sp.src = 'js/packager-lazy.js?v=clean89';
+      sp.src = 'js/packager-lazy.js?v=clean90';
       sp.async = true;
       sp.onload = () => resolve();
       sp.onerror = () => reject(new Error('Failed to load packager chunk'));
@@ -145,11 +145,11 @@ function closeRefineModal() {
   refineDirCtx = null;
 }
 
-async function openRefineModal(sourceJob, dirCtx = null, initialTab = '') {
+async function openRefineModal(sourceJob, dirCtx = null, initialTab = '', initialNote = '') {
   if (!sourceJob || sourceJob.state !== 'done' || !sourceJob.media_ready) return;
   try {
     await loadModalsLazy();
-    if (typeof _openRefineModalImpl === 'function') _openRefineModalImpl(sourceJob, dirCtx, initialTab);
+    if (typeof _openRefineModalImpl === 'function') _openRefineModalImpl(sourceJob, dirCtx, initialTab, initialNote);
   } catch {
     showJobsMsg(L('精修模块加载失败，请重试', 'Could not load refine module. Please retry.'));
   }

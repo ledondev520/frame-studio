@@ -34,14 +34,20 @@ function ensureRefineModal() {
 }
 
 let refineActiveTab = 'upscale';
+let refinePresetNote = '';
 
-function _openRefineModalImpl(sourceJob, dirCtx = null, initialTab = '') {
+function _openRefineModalImpl(sourceJob, dirCtx = null, initialTab = '', initialNote = '') {
   if (!sourceJob || sourceJob.state !== 'done' || !sourceJob.media_ready) return;
   const modal = ensureRefineModal();
   refineSourceId = sourceJob.id;
   refineDirCtx = dirCtx || findDirForRefineJob(sourceJob.id);
   const isImg = jobKind(sourceJob) === 'image';
-  refineActiveTab = (!isImg && initialTab === 'packager') ? 'packager' : 'upscale';
+  refinePresetNote = String(initialNote || '').trim();
+  refineActiveTab = (!isImg && initialTab === 'packager')
+    ? 'packager'
+    : initialTab === 'remaster'
+      ? 'remaster'
+      : 'upscale';
   modal.hidden = false;
   renderRefineModal(sourceJob);
   modal.focus();
@@ -102,8 +108,11 @@ function renderRefineModal(j) {
     return;
   }
 
+  if (typeof buildRefineVisualStage === 'function') {
+    body.append(buildRefineVisualStage(j));
+  }
   const srcBar = tx('div', '', 'refineSrcBar');
-  if (j.media_ready) {
+  if (j.media_ready && typeof buildRefineVisualStage !== 'function') {
     const im = document.createElement('img');
     im.src = thumbUrl(j, 'sm');
     im.alt = '';
@@ -186,6 +195,7 @@ function renderRefineModal(j) {
   const noteInput = document.createElement('textarea');
   noteInput.rows = 2;
   noteInput.maxLength = 600;
+  if (refinePresetNote) noteInput.value = refinePresetNote;
   noteInput.placeholder = L('可选：精修要求（如五官更贴近参考图、胶片暗部质感）', 'Optional: refinement note (likeness, film contrast)');
   noteWrap.append(noteInput);
   form.append(noteWrap);

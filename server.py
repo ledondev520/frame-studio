@@ -10,7 +10,7 @@ if __name__ == '__main__':
 import bg_workers, checkpoints, db_runtime, db_schema, decision_qa, director, fleet, gcs_store
 import http_transport, image_director, image_routing, media, model_cache, openai_tools, packager, preparation
 import refine, refs, sampling, shot_relay, shot_tasks, sse_hub, static_assets, storyboard, stream_opt
-import flow_pages, flow_retry, guest_video, media_returns, strict_flow, studio_query, studio_routes, usage_ledger
+import flow_pages, flow_retry, guest_video, media_returns, pipeline_telemetry, strict_flow, studio_query, studio_routes, usage_ledger
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get('STUDIO_DATA', '/var/lib/h3-studio'))
@@ -164,84 +164,10 @@ def _public_shots(raw_shots, is_image, slim=False):
     return out, was_slim
 
 def jobrow(r, internal=False, c=None, slim=False, fleet_ctx=None, now_ts=None):
-    t = now() if now_ts is None else now_ts
-    rkeys = r.keys()
-    x = {k: r[k] for k in ('id', 'prompt', 'seconds', 'state', 'progress', 'message', 'created', 'updated', 'gpu')}
-    x['precision'] = r['precision'] or 'quantized'
-    x['kind'] = 'image' if x['precision'] == 'image-bf16' else 'video'
-    x['aspect'] = r['aspect'] or 'landscape'
-    raw_shots = json.loads(r['shots'])
-    x['audio_mode'] = r['audio_mode'] or 'original'
-    x['quality'] = r['quality'] or 'standard'
-    x['result_url'] = r['result'] or ''
-    x['parent'] = r['parent'] or ''
-    x['brief'] = r['brief'] or r['prompt']
-    if internal:
-        x['shots'] = raw_shots
-    else:
-        x['shots'], was_slim = _public_shots(raw_shots, x['kind'] == 'image', slim=slim)
-        if was_slim: x['shots_slim'] = True
-        if slim and x['prompt'] == x['brief']: x.pop('prompt', None)
-    x['media_ready'] = media.ready(DATA, r, KEYS) if r['state'] == 'done' else False
-    x['media_ver'] = (r['media_sha'] or '')[:12] if x['media_ready'] else ''
-    x['preview_status'] = (media.preview_status(DATA, r, KEYS) if x['kind'] != 'image' else None) if x['media_ready'] else None
-    x['total_seconds'] = (r['total_seconds'] if 'total_seconds' in rkeys else None) or r['seconds']
-    x['append_source'] = bool(x['parent'] and x['total_seconds'] > x['seconds'])
-    x['route'] = r['route']
-    x['model'] = r['director_model']
-    x['renderer'] = r['renderer'] if r['renderer'] in ('flow', 'refine_gpu') else ('flow' if x['kind'] == 'image' else 'h3')
-    x['engine'] = (r['engine'] if 'engine' in rkeys else None) or 'auto'
-    if r['state'] == 'running' and 'wid' in rkeys and r['wid'] == 'flow:ego':
-        x['browser_handoff'] = True
-    x['note'] = r['note'] or ''
-    x['frame'] = bool(r['frame'])
-    x['refs'] = len(json.loads(r['refs'] or '[]')) if r['refs'] else 0
-    if x['refs'] and flow_retry.can_retry_image(r):
-        x['retry_flow_image'] = True
-        if c is not None and (until := flow_retry.image_hold(c, r['id'], t)):
-            x['retry_blocked_until'] = until
-            x['message'] = flow_retry.PENDING
-        elif c is not None and flow_retry.active_image(c, r):
-            x['retry_in_progress'] = True
-            x['message'] = flow_retry.ACTIVE
-    x['qa'] = decision_qa.parse_qa(r['qa_json']) if 'qa_json' in rkeys else None
-    x['can_upscale'] = refine.source_can_upscale(r)
-    x['refine_mode'] = 'upscale' if x['quality'] in ('refine_upscale', 'refine_2k', 'refine_4k') else ('remaster' if x['quality'] == 'refine_pro' else '')
-    x['refine_res'] = '4k' if x['quality'] == 'refine_4k' else ('2k' if x['quality'] == 'refine_2k' else '')
-    if not internal and x['kind'] == 'image' and x['state'] == 'done' and x['gpu']:
-        x['note'] = re.split(r'(?m)^Flow 不可用（', x['note'], maxsplit=1)[0].rstrip()
-    x['credits'] = sum(director.flow_credits(sh.get('seconds') or 0) for sh in raw_shots if isinstance(sh, dict)) if x['renderer'] == 'flow' and x['kind'] == 'video' and x['engine'] != 'api' else 0
-    if not internal:
-        x['watch_token'] = watch_token(r['id'])
-        x['download_name'] = media.download_name(r)
-    if not internal and c is not None and x['renderer'] == 'h3':
-        if r['state'] in ('planning', 'queued', 'running'):
-            dev = r['wid'].partition('/')[0] if r['state'] == 'running' and r['wid'] else None
-            if fleet_ctx is not None and dev is None:
-                x['preparation'] = [p for p in fleet_ctx['prep'] if p['mode'] == x['precision']]
-            else:
-                x['preparation'] = preparation.visible(c, t, x['precision'], dev)
-        x['recovering'] = (r['state'] == 'queued' and (r['tries'] or 0) > 0) or (r['state'] == 'running' and t - (r['updated'] or t) > fleet.FRESH)
-        if r['state'] == 'running':
-            x['sampling'] = sampling.visible(c, r, t)
-            if x['recovering']: x['message'] = '任务回报中断，正在检查 GPU；确认失联后自动重新调度'
-    if internal:
-        x['checkpoint_spec'] = checkpoints.spec(r)
-        x['shots'] = [{**shot, 'prompt': shot.get('h3_prompt') or shot['prompt']} for shot in x['shots']]
-        x['lease_token'] = r['lease']
-        if r['route'] in director.ROUTES: x['prompt'] += '。镜头指导：' + director.ROUTES[r['route']]
-    if c is not None and r['state'] == 'queued' and x['renderer'] == 'h3':
-        pos = fleet_ctx['positions'].get(r['id'], 1) if fleet_ctx is not None else fleet.queue_position(c, r, t)
-        x['queue_position'] = pos
-        x['message'] = fleet.wait_message(c, r['precision'] or 'quantized', t, r, pos=pos, ctx=fleet_ctx) or x['message']
-        if x.get('recovering'): x['message'] = 'GPU 断线，自动恢复中 · ' + x['message']
-    return x
+    return pipeline_telemetry.build_jobrow(sys.modules[__name__], r, internal=internal, c=c, slim=slim, fleet_ctx=fleet_ctx, now_ts=now_ts)
 
 def worker_status(wr, c=None, fleet_ctx=None, now_ts=None):
-    t = now() if now_ts is None else now_ts
-    out = {'online': bool(wr and t - wr['seen'] < 100), 'gpu': wr['gpu'] if wr else None, 'seen': wr['seen'] if wr else None}
-    if c is not None: out.update(fleet.cluster_summary(c, t, ctx=fleet_ctx))
-    return out
+    return pipeline_telemetry.build_worker_status(sys.modules[__name__], wr, c=c, fleet_ctx=fleet_ctx, now_ts=now_ts)
 
 def load_topics(c, visitor):
     if visitor is None:
@@ -666,10 +592,12 @@ class Handler(BaseHTTPRequestHandler):
             return studio_routes.handle_stitch(self, d, cookie_attr, sys.modules[__name__])
         if p == '/api/refs/from-job' and self.command == 'POST':
             return studio_routes.handle_ref_from_job(self, d, cookie_attr, sys.modules[__name__])
-        if p in ('/api/admin/me', '/api/admin/usage', '/api/admin/usage.csv') and self.command == 'GET':
+        if p in ('/api/admin/me', '/api/admin/live', '/api/admin/usage', '/api/admin/usage.csv') and self.command == 'GET':
             with ro_db() as c:
                 self.session(c)
                 if p == '/api/admin/me': return self.send(200, {'ok': True, 'role': 'owner'})
+                if p == '/api/admin/live':
+                    return self.send(200, pipeline_telemetry.build_admin_live(c, sys.modules[__name__]))
                 raw_days = (qs.get('days') or ['7'])[0]
                 days = int(raw_days) if raw_days.isdigit() else 7
                 day_q = s((qs.get('day') or [''])[0], 20) or None

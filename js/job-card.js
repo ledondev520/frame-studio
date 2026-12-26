@@ -29,6 +29,7 @@ window.FeimuStore = window.FeimuStore || (() => {
 // ---------- 4-Stage Multi-Modal Progress Stepper ----------
 function jobStageIndex(j) {
   if (!j) return 0;
+  if (Number.isInteger(j.telemetry?.stage_index)) return j.telemetry.stage_index;
   if (j.state === 'planning') return 0;
   if (j.state === 'queued') return 1;
   if (j.state === 'running') return 2;
@@ -57,40 +58,63 @@ function buildJobStepper(j) {
 // ---------- Structured Failure Classification & Recovery Box ----------
 function classifyFailureCard(j) {
   const raw = String(j?.message || '');
+  const tel = j?.telemetry || {};
   const nowSec = Date.now() / 1000 + (typeof serverClockOffset === 'number' ? serverClockOffset : 0);
+  const blockedUntil = Number(tel.retry_blocked_until || j?.retry_blocked_until || 0);
+  const coolingUntil = Number(tel.cooling_until || flowInfo?.cooling_until || 0);
   const blocked = Boolean(
-    (j?.retry_blocked_until && j.retry_blocked_until > nowSec) ||
+    tel.retry_class === 'unconfirmed' ||
+    (blockedUntil && blockedUntil > nowSec) ||
     /上次生成结果还未确认|同一素材已有未确认|结果待核对|网页接管未完成.*(?:no-match|uncertain)/i.test(raw)
   );
   if (blocked) {
+    const cd = (blockedUntil > nowSec && typeof fmtCountdown === 'function') ? fmtCountdown(blockedUntil) : '';
     return {
       code: 'unconfirmed',
       tone: 'warn',
       blocked: true,
-      badge: L('防重核对中', 'Duplicate Guard'),
-      hint: L('原单结果待核实，暂暂停重试以避免重复扣费；确认无成品后将自动解锁。', 'Original result is pending verification; retry is paused to prevent double-charging.'),
-      cta: L('原单核对中', 'Verifying')
+      badge: cd ? L(`防重核对中 · ${cd}`, `Duplicate Guard · ${cd}`) : L('防重核对中', 'Duplicate Guard'),
+      hint: cd
+        ? L(`原单结果待核实，预计约 ${cd} 后自动解锁，避免重复扣费。`, `Original result pending verification; unlocks in ~${cd} to avoid double-charging.`)
+        : L('原单结果待核实，暂暂停重试以避免重复扣费；确认无成品后将自动解锁。', 'Original result is pending verification; retry is paused to prevent double-charging.'),
+      cta: L('原单核对中', 'Verifying'),
+      fallbackEngine: ''
     };
   }
-  const safetyKind = typeof classifySafetyBlock === 'function' ? classifySafetyBlock(raw) : '';
+  const safetyKind = tel.retry_class === 'safety_prompt'
+    ? 'prompt'
+    : tel.retry_class === 'safety_output'
+      ? 'output'
+      : (typeof classifySafetyBlock === 'function' ? classifySafetyBlock(raw) : '');
   if (safetyKind) {
+    const guestVideoNoRewrite = typeof role !== 'undefined' && role === 'guest' && jobKind(j) === 'video';
     return {
       code: 'safety',
       tone: 'danger',
       blocked: false,
+      guestEditOnly: guestVideoNoRewrite,
       badge: L('内容安全拦截', 'Safety Filter'),
-      hint: L('点击下方按钮将自动反思拦截原因、改写敏感描述并重新提交（不重复扣费）。', 'Click below to auto-reflect on the policy trigger, rewrite the prompt, and resubmit.'),
-      cta: L('AI 反思改写重试', 'Reflect & Retry')
+      hint: guestVideoNoRewrite
+        ? L('请点「修改创意」调整敏感画面或人物近景描述后再提交。', 'Click "Edit Brief" to adjust sensitive scene terms and submit again.')
+        : L('点击下方按钮将自动反思拦截原因、改写敏感描述并重新提交（不重复扣费）。', 'Click below to auto-reflect on the policy trigger, rewrite the prompt, and resubmit.'),
+      cta: guestVideoNoRewrite ? L('修改创意重试', 'Edit & Retry') : L('AI 反思改写重试', 'Reflect & Retry'),
+      fallbackEngine: ''
     };
   }
-  if (/繁忙|额度|排队|队列|429|limit|busy|quota|rate/i.test(raw)) {
+  if (tel.retry_class === 'cooldown' || tel.retry_class === 'quota' || /繁忙|额度|排队|队列|429|limit|busy|quota|rate|冷却/i.test(raw)) {
+    const cd = (coolingUntil > nowSec && typeof fmtCountdown === 'function') ? fmtCountdown(coolingUntil) : '';
+    const fb = tel.fallback_engine || ((!j.frame && !j.refs && jobKind(j) === 'video' && j.renderer === 'flow') ? 'h3' : '');
     return {
-      code: 'quota',
+      code: cd ? 'cooldown' : 'quota',
       tone: 'warn',
       blocked: false,
-      badge: L('通道繁忙', 'Capacity Wait'),
-      hint: L('当前云端通道繁忙或限流，可直接重新提交或稍候再试。', 'Cloud capacity is temporarily busy. Retry directly or try again shortly.'),
-      cta: L('重新提交', 'Retry Now')
+      badge: cd ? L(`通道冷却中 · ${cd}`, `Cooling · ${cd}`) : L('通道繁忙', 'Capacity Wait'),
+      hint: cd
+        ? L(`当前主通道处于冷却期（剩余约 ${cd}），${fb === 'h3' ? '可一键改用 H3 GPU 生成，或等待冷却结束。' : fb === 'api' ? '可一键改用备用视频 API 生成。' : '建议稍后再试。'}`,
+            `Primary channel cooling (~${cd} left). ${fb === 'h3' ? 'Switch to H3 GPU in one click or wait.' : fb === 'api' ? 'Switch to backup API in one click.' : 'Please retry shortly.'}`)
+        : L('当前云端通道繁忙或限流，可直接重新提交或切换可用通道。', 'Cloud capacity is temporarily busy. Retry directly or switch engine.'),
+      cta: L('重新提交', 'Retry Now'),
+      fallbackEngine: fb
     };
   }
   return {
@@ -99,7 +123,8 @@ function classifyFailureCard(j) {
     blocked: false,
     badge: L('渲染中断', 'Render Interrupted'),
     hint: L('可一键用新提示词重试，或点「修改创意」微调后再提交。', 'Retry with a fresh prompt or tweak your brief first.'),
-    cta: L('重新生成', 'Retry')
+    cta: L('重新生成', 'Retry'),
+    fallbackEngine: ''
   };
 }
 
@@ -375,16 +400,33 @@ function buildJobCard(j, cardIdx = 99) {
   if (failed) {
     const busy = rerunningJobs.has(j.id);
     const fInfo = classifyFailureCard(j);
-    const rb = iconBtn('refresh', busy ? L('处理中…', 'Working…') : fInfo.cta, 'actBtn actPrimary' + (busy ? ' isSpin' : ''), 14);
-    rb.type = 'button';
-    rb.disabled = Boolean(busy || fInfo.blocked || j.retry_in_progress);
-    rb.onclick = () => rerunJob(j);
-    actions.append(rb);
+    if (fInfo.guestEditOnly) {
+      const editPrimary = tx('button', fInfo.cta, 'actBtn actPrimary');
+      editPrimary.type = 'button';
+      editPrimary.onclick = () => fillComposerFromJob(j);
+      actions.append(editPrimary);
+    } else {
+      const rb = iconBtn('refresh', busy ? L('处理中…', 'Working…') : fInfo.cta, 'actBtn actPrimary' + (busy ? ' isSpin' : ''), 14);
+      rb.type = 'button';
+      rb.disabled = Boolean(busy || fInfo.blocked || j.retry_in_progress);
+      rb.onclick = () => rerunJob(j);
+      actions.append(rb);
 
-    const editBtn = tx('button', L('修改创意', 'Edit Brief'), 'actBtn');
-    editBtn.type = 'button';
-    editBtn.onclick = () => fillComposerFromJob(j);
-    actions.append(editBtn);
+      if (fInfo.fallbackEngine) {
+        const fbLabel = fInfo.fallbackEngine === 'h3' ? L('改用 H3 GPU', 'Use H3 GPU') : L('改用备用 API', 'Use Backup API');
+        const fbBtn = tx('button', fbLabel, 'actBtn');
+        fbBtn.type = 'button';
+        fbBtn.disabled = busy;
+        fbBtn.onclick = () => rerunJob(j, { engineOverride: fInfo.fallbackEngine });
+        actions.append(fbBtn);
+        overflowItems.unshift({ label: L('修改创意后再提交', 'Edit Brief First'), icon: 'edit', onSelect: () => fillComposerFromJob(j) });
+      } else {
+        const editBtn = tx('button', L('修改创意', 'Edit Brief'), 'actBtn');
+        editBtn.type = 'button';
+        editBtn.onclick = () => fillComposerFromJob(j);
+        actions.append(editBtn);
+      }
+    }
   }
 
   if (j.shots?.length) {

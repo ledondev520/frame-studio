@@ -213,6 +213,7 @@ function setStudioMode(nextMode, persist = true) {
     studioMode = normalized;
     const pitchBoxText = t.pitchDraft !== undefined ? t.pitchDraft : (t.brief || '');
     $('prompt').value = studioMode === 'direct' ? (t.directPrompt || '') : pitchBoxText;
+    if (persist && typeof window !== 'undefined' && window.scrollY > 80) window.scrollTo(0, 0);
   } else {
     studioMode = normalized;
   }
@@ -350,35 +351,7 @@ function paintMode() {
   paintStarterChips();
 }
 
-function paintRefs() {
-  const box = $('refThumbs');
-  const list = currentTopic().refs || [];
-  box.replaceChildren(...list.map((r, i) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'refThumb';
-    b.title = L('点击移除这张素材图', 'Click to remove this reference image');
-    if (r.thumb) {
-      const im = document.createElement('img');
-      im.src = r.thumb;
-      im.alt = L('素材图 ', 'Reference ') + (i + 1);
-      b.append(im);
-    } else {
-      const span = tx('span', L(`图${i + 1}`, `#${i + 1}`), 'micro');
-      span.style.padding = '12px 10px';
-      span.style.display = 'inline-block';
-      b.append(span);
-    }
-    b.onclick = () => {
-      currentTopic().refs.splice(i, 1);
-      paintRefs();
-      paintMode();
-      renderTopicTray();
-      changed();
-    };
-    return b;
-  }));
-}
+// paintRefs() moved to js/ref-dock.js (clean90: safe corner-delete, drag-reorder & live aspect framing preview)
 
 function canvasHasTransparency(img) {
   try {
@@ -719,7 +692,11 @@ function renderShots(j = boardJob) {
     toggle.textContent = collapsed ? (isImage ? L('展开描述', 'Expand') : L(`展开 ${view.length} 镜`, `Show ${view.length} ${view.length === 1 ? 'shot' : 'shots'}`)) : L('收起', 'Collapse');
   }
 
-  renderShotRows(c, view, isImage, writing);
+  if (!writing && !isImage && typeof renderEditableShotRows === 'function') {
+    renderEditableShotRows(c, view, cur, isImage, writing);
+  } else {
+    renderShotRows(c, view, isImage, writing);
+  }
 }
 
 let activeWatchLoop = false;
