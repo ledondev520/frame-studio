@@ -121,6 +121,25 @@ class Returns(unittest.TestCase):
         ret.update(row['id'],'ready',path=str(path))
         return ret.due_files()[0]
 
+    def test_api_image_receipt_and_original_thread(self):
+        row=dict(self.sample(),engine='image-api')
+        self.assertEqual(row['thread'],'original:thread')
+        info=dict(id=row['job'],state='done',kind='image',engine='image-api',
+                  media_ready=True,media_ver=row['sha'][:12])
+        cli=SimpleNamespace(_transport_json=lambda *a,**k:{'job':info},
+            _download_media=lambda j,t,p,kind:p.write_bytes(Path(row['path']).read_bytes()))
+        for provider,model in (('openai','gpt-image-2.6-sunburst'),('gemini','gemini-nano-banana-3')):
+            event=dict(provider=provider,model=model,image_count=1)
+            info.update(actual_provider=provider,generation_usage=[event])
+            ret.materialize(cli,row)
+            for invalid in ([],[event,event],[dict(event,provider='flow')],[dict(event,image_count=2)]):
+                info['generation_usage']=invalid
+                with self.assertRaises(ValueError):
+                    ret.materialize(cli,row)
+        info['generation_usage']=[dict(event,model='gemini-nano-banana-2.1')]
+        with self.assertRaises(ValueError):
+            ret.materialize(cli,row)
+
     def test_unknown_delivery_reconciles_without_resend(self):
         row=self.sample()
         state={'thread':{'threadId':row['thread']},'messages':[]}

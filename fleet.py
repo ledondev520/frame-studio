@@ -8,6 +8,10 @@ FRESH=100
 # Flow renders on the VPS (video: owner's Flow worker, images: always): none of it is GPU demand.
 GPU="coalesce(renderer,'h3')='h3' AND coalesce(precision,'quantized')!='image-bf16'"
 def requeue_expired(c,t):
+    # A provider may already have accepted the image. A lease expiry is not a refusal.
+    c.execute("""UPDATE jobs SET state='failed', message='图片接口中断，请核原单，勿重复创建',
+                 lease=NULL,deadline=NULL,wid=NULL,updated=?
+                 WHERE state='running' AND deadline<? AND engine IN ('image-api','banana3','openai')""",(t,t))
     # The browser may already have submitted. Losing the worker never authorizes replay.
     c.execute("""UPDATE jobs SET state='failed', message='网页接管中断，请核对原任务，勿重复生成',
                  lease=NULL,deadline=NULL,wid=NULL,updated=?

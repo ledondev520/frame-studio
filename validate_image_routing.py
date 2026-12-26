@@ -109,6 +109,7 @@ def check_image_routing(api, health, fw, server, vdir, ref_id, modes, seen):
             assert fw.claim(flow_only=True)['id'] == ref['id']
             with server.db() as c:
                 c.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (ref['id'],))
+        check_api_images(api, health, fw, server, ref_id, modes, seen, body, jid)
     print('PASS text-only Vertex, reference Flow, project allowlists, receipts and no paid fallback')
 
 
@@ -160,3 +161,85 @@ def check_vertex_limits(api, fw, server, body, seen, project):
             post.assert_called_once()
         assert row(jid)['state']=='failed' and not fw.claim(api_only=True)
     print('PASS Vertex 429 same-job bounded retries, no early claims, duplicate receipts or ambiguous replay')
+
+
+def check_api_images(api, health, fw, server, ref_id, modes, seen, old_body, old_id):
+    import image_routing
+
+    def create(label, **options):
+        body = dict(old_body, request_id='api-picture-'+label, **options)
+        job = json.loads(api('create', body))['job']
+        assert job['engine'] == ('banana3' if options.get('engine')=='gemini' else 'image-api')
+        assert json.loads(api('create', body))['job']['id'] == job['id']
+        assert not fw.claim(flow_only=True)
+        assert not fw.claim(flow_only=True, wid='flow:browser', lane=2)
+        return job['id']
+
+    def work(jid, provider):
+        seen.clear()
+        claim = fw.claim(api_only=True, allow_overflow=False)
+        assert claim and claim['id']==jid
+        with patch.object(fw, 'render') as browser, patch.object(server.decision_qa, 'schedule_job') as qa:
+            fw.work(claim)
+            browser.assert_not_called()
+            qa.assert_not_called()
+        result = json.loads(api('creation/'+jid))['job']
+        if not provider:
+            assert result['state']=='failed' and not result['generation_usage'], result
+            return
+        assert result['state']=='done' and result['actual_provider']==provider, result
+        assert len(result['generation_usage']) == 1 and result['media_ready']
+        event = result['generation_usage'][0]
+        assert event['model'] == (imgapi.OPENAI_MODEL if provider=='openai' else image_routing.MODEL)
+        assert event['image_count']==1 and not event['flow_credits']
+
+    flag = server.DATA/'image-api-only'
+    flag.touch(exist_ok=False)
+    try:
+        fw.beat(force_db=True)
+        assert health()['image_api_only'] and health()['image_api'] and health()['banana3']
+        assert not health()['text_image_vertex_only']
+        assert json.loads(api('create',old_body))['job']['id']==old_id
+        api('create/flow',dict(old_body, request_id='api-member-locked', refs=[ref_id],
+                               engine='flow',strict_flow=True),status=409)
+        api('create',dict(old_body,request_id='api-member-locked', refs=[ref_id],engine='flow'),status=409)
+        for n,aspect in enumerate(('1:1','4:3','3:4','16:9','9:16')):
+            work(create('text-'+str(n),aspect=aspect), 'openai')
+            assert len(seen)==1 and seen[0][0].endswith('/images/generations')
+            body = json.loads(seen[0][2])
+            w,h=map(int,body['size'].split('x'))
+            a,b=map(int,aspect.split(':'))
+            assert w*b==h*a and w%16==h%16==0 and body['n']==1
+        work(create('refs',refs=[ref_id]*7,aspect='9:16'), 'openai')
+        assert len(seen)==1 and seen[0][0].endswith('/images/edits')
+        assert seen[0][2].count(b'name="image[]"')==7 and b'864x1536' in seen[0][2]
+        with patch.dict(modes,openai='quota'):
+            work(create('backup',refs=[ref_id],aspect='3:4'), 'gemini')
+            assert all('/images/edits' in s[0] for s in seen[:-1]) and len(seen)>1
+            assert seen[-1][0].endswith('/models/gemini-nano-banana-3:generateContent')
+            content=json.loads(seen[-1][2])
+            assert content['generationConfig']['imageConfig']['aspectRatio']=='3:4'
+            assert len(content['contents'][0]['parts'])==2
+        work(create('explicit',engine='gemini'), 'gemini')
+        assert len(seen)==1
+        for m in ('empty','error','400','redirect'):
+            with patch.dict(modes,openai=m):
+                work(create('reject-'+m),None)
+                assert len(seen)==1 and '/images/generations' in seen[0][0]
+        with patch.object(imgapi,'openai_keys',return_value=[]):
+            work(create('nokey'), 'gemini')
+            assert len(seen)==1
+            with patch.object(imgapi,'gemini_keys',return_value=[]):
+                fw.beat(force_db=True)
+                assert not health()['image_api']
+                api('create',dict(old_body, request_id='api-missing-keys'),status=503)
+        fw.beat(force_db=True)
+        jid=create('lease')
+        job=fw.claim(api_only=True)
+        assert job['id']==jid
+        with server.db() as c:
+            server.fleet.requeue_expired(c,job['deadline']+1)
+        assert json.loads(api('creation/'+jid))['job']['state']=='failed' and not fw.claim(api_only=True)
+        print('PASS image API only, five aspect ratios, edits, Banana 3 fallback, no Flow claim or duplicate')
+    finally:
+        flag.unlink()

@@ -18,6 +18,7 @@ import db_runtime
 import db_schema
 import director
 import fleet
+import image_routing
 import media
 import preparation
 import sampling
@@ -492,7 +493,8 @@ def handle_refine(h, d, cookie_attr, srv):
         fs = srv.flow_state(c)
         if mode == 'remaster' and src['precision'] == 'image-bf16':
             # Confirm the pinned route before doing any metered planning.
-            srv.pick_renderer(c, 'image', visitor, None, 'flow')
+            image_engine = image_routing.AUTO if image_routing.enabled(srv.DATA) else 'flow'
+            srv.pick_renderer(c, 'image', visitor, None, image_engine)
     if not media_mod.ready(srv.DATA, src, srv.KEYS):
         srv.fail(409, '源作品尚未就绪，请稍后再试')
 
@@ -532,13 +534,19 @@ def handle_refine(h, d, cookie_attr, srv):
                     src_ref_id = refs_mod.save_bytes(src_png.read_bytes(), srv.DATA, srv.fail)['id']
                 except Exception:
                     src_ref_id = ''
+            if image_engine == image_routing.AUTO and not src_ref_id:
+                srv.fail(409, '精修原图未就绪，未提交生成。')
         shots, summary, usage = refine.build_remaster_plan(src, note, srv.DATA, srv.KEYS, srv.fail)
         qual = 'refine_pro'
         if is_img:
-            eng = 'flow'
-            shots[0]['model'] = strict_flow.IMAGE_MODEL
-            ref_list = ([*keep_refs, src_ref_id] if src_ref_id else keep_refs)[:4]
-            msg = f'等待 {strict_flow.IMAGE_NAME} 精修'
+            eng = image_engine
+            if eng == 'flow':
+                shots[0]['model'] = strict_flow.IMAGE_MODEL
+                msg = f'等待 {strict_flow.IMAGE_NAME} 精修'
+            else:
+                shots[0].pop('model', None)
+                msg = '等待图片接口精修'
+            ref_list = [*keep_refs[:3], src_ref_id] if src_ref_id else keep_refs[:4]
             sec, tot = 0, 0
         else:
             eng = 'auto'

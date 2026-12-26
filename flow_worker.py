@@ -17,7 +17,7 @@ from pathlib import Path
 if __name__ == '__main__':
     sys.modules.setdefault('flow_worker', sys.modules[__name__])
 import checkpoints, db_runtime, director, flow_api_runner, flow_cli, flow_pacing, flow_parallel, imgapi, media, refine, refs, server, usage_ledger, videoapi
-import flow_dispatch, flow_handoff, strict_flow
+import flow_dispatch, flow_handoff, image_routing, strict_flow
 
 _venv = Path('/opt/h3-studio/flow-venv/bin/gflow')
 BIN = os.environ.get('H3_FLOW_BIN') or (str(_venv) if _venv.is_file() else 'gflow')   # deploy/install-flow.sh puts it in the venv
@@ -119,7 +119,8 @@ def _write_heartbeat_file(data_dir, t):
         hb = Path(data_dir) / HEARTBEAT_FILE
         tmp = Path(data_dir) / f'{HEARTBEAT_FILE}.{os.getpid()}.{threading.get_ident()}.tmp'
         payload = json.dumps({'seen': int(t), 'pid': os.getpid(), 'strict_flow': True,
-                              'vertex_images': imgapi.has_vertex_image()}, separators=(',', ':')).encode('utf-8')
+                              'image_api': bool(imgapi.openai_keys() or imgapi.gemini_keys()),
+                              'banana3': bool(imgapi.gemini_keys()), 'vertex_images': imgapi.has_vertex_image()}, separators=(',', ':')).encode('utf-8')
         try:
             tmp.write_bytes(payload)
         except FileNotFoundError:
@@ -363,6 +364,10 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
         parts = []
         if allow_image:
             img_engs = [e for e, ok in (('vertex', has_v_img), ('gemini', has_v_img or has_gem), ('openai', has_oai)) if ok]
+            if has_oai or has_gem:
+                parts.append("(precision='image-bf16' AND engine='image-api')")
+            if has_gem:
+                parts.append("(precision='image-bf16' AND engine='banana3')")
             if (FLOW_VIDEO_ONLY or (allow_overflow and OVERFLOW_IMAGE)) and has_img_api:
                 img_engs.append('auto')
             if img_engs:
@@ -423,7 +428,9 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
                 c.execute(TO_GPU + 'WHERE id=?', (n + '，已自动回退 H3 GPU', n + '，已自动回退 H3 GPU', t, r['id']))
             return None
         vid_api_name = videoapi.VERTEX_NAME if has_v_vid else videoapi.NAME
-        if api_only and eng == 'auto':
+        if eng in image_routing.ENGINES:
+            gpu_label = image_routing.LABELS[eng]
+        elif api_only and eng == 'auto':
             img_asp = RATIOS.get(((r['aspect'] if 'aspect' in r.keys() else '') or '').strip().lower(), '')
             prefer_vertex_img = bool(img_asp) and img_asp not in imgapi.OPENAI_SIZE
             img_lbl = (imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini'] if has_gem else imgapi.NAMES['openai']) if prefer_vertex_img else (imgapi.NAMES['openai'] if has_oai else imgapi.NAMES['vertex'] if has_v_img else imgapi.NAMES['gemini'])
@@ -516,6 +523,8 @@ def work(job, profile=None, home=None, force_api=False, overflow_reason='', slot
             release(job, 'failed', 'Gemini API 提交后服务重启，请核对结果')
         elif video:
             fall_back(job, 'Flow 服务重启')
+        elif eng in image_routing.PINNED:
+            release(job, 'failed', '图片接口中断，请核原单，勿重复创建')
         elif job['precision'] == 'image-bf16':
             release(job, 'queued', 'Flow 服务重启，稍后自动重试')
         else:

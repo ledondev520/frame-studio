@@ -181,6 +181,14 @@ def materialize(cli, row):
         raise ValueError('receipt mismatch')
     if row['engine']=='flow':
         cli._flow_receipt(info,jid,completed=True)
+    elif row['engine'] in ('image-api','banana3','openai'):
+        events=info.get('generation_usage') or []
+        allowed={'image-api':('openai','gemini'),'banana3':('gemini',),'openai':('openai',)}
+        if (kind!='image' or len(events)!=1 or info.get('actual_provider') not in allowed[row['engine']]
+                or not events[0].get('model')
+                or events[0].get('provider')!=info['actual_provider'] or events[0].get('image_count')!=1
+                or (info['actual_provider']=='gemini' and events[0].get('model')!='gemini-nano-banana-3')):
+            raise ValueError('image API receipt mismatch')
     with database() as db:
         local=db.execute('SELECT path FROM local_files WHERE job=?',(jid,)).fetchone()
     directory=OUTPUT/marker(jid)

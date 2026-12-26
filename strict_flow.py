@@ -23,7 +23,7 @@ def available(data, now, capability='strict_flow'):
 def receipt(c, row):
     """Read only the generation ledger, never infer a provider from renderer, GPU or a credit quote."""
     requested = row['engine'] or 'auto'
-    if requested not in ('flow', 'vertex'):
+    if requested not in ('flow', 'vertex', 'image-api', 'banana3', 'openai'):
         return {}
     image = row['precision'] == 'image-bf16'
     action = 'render_image' if image else 'render_video'
@@ -38,8 +38,11 @@ def receipt(c, row):
                       'duration_sec': seconds, 'image_count': count, 'flow_credits': credits,
                       'cost_usd_estimated': cost})
     actual = 'mixed' if len(providers) > 1 else next(iter(providers), 'unknown')
-    if requested == 'vertex':
-        if not image or (row['state'] == 'done' and len(usage) != 1):
+    if requested != 'flow':
+        allowed = {'image-api': {'openai', 'gemini'}, 'banana3': {'gemini'}}.get(requested, {requested})
+        if (not image or actual not in allowed or (row['state'] == 'done' and len(usage) != 1)
+                or (requested in ('image-api', 'banana3') and actual == 'gemini'
+                    and usage[0]['model'] != 'gemini-nano-banana-3')):
             actual = 'unknown'
         return {'requested_engine': requested, 'actual_provider': actual, 'generation_usage': usage}
     locked = (row['renderer'] == 'flow' and row['strict_flow'] == 1

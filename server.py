@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 if __name__ == '__main__':
     sys.modules.setdefault('server', sys.modules[__name__])
 import bg_workers, checkpoints, db_runtime, db_schema, decision_qa, director, fleet, gcs_store
-import http_transport, image_director, media, model_cache, openai_tools, packager, preparation
+import http_transport, image_director, image_routing, media, model_cache, openai_tools, packager, preparation
 import refine, refs, sampling, shot_relay, shot_tasks, sse_hub, static_assets, storyboard, stream_opt
 import flow_pages, flow_retry, media_returns, strict_flow, studio_query, studio_routes, usage_ledger
 
@@ -79,7 +79,7 @@ def setup():
     db_runtime.invalidate_path(_db_path())
 
 VIDEO_ENGINES = ('auto', 'flow', 'api', 'h3')
-IMAGE_ENGINES = ('auto', 'flow', 'vertex', 'gemini', 'openai')
+IMAGE_ENGINES = ('auto', 'flow', 'vertex', 'gemini', 'openai', *image_routing.ENGINES)
 FLOW_IMAGE_ASPECTS = ('1:1', '4:3', '3:4', '16:9', '9:16')
 FLOW_VIDEO_ASPECTS = ('16:9', '9:16')
 
@@ -121,6 +121,9 @@ def pick_renderer(c, kind, visitor, parent, engine='auto'):
         if engine not in IMAGE_ENGINES: fail(400, '无效的图片生成引擎')
         if engine == 'flow':
             if not fs['online']: fail(503, 'Google Flow 当前未在线或未登录，可改选「自动」、Gemini API 或 OpenAI。')
+        elif engine in image_routing.ENGINES:
+            if not image_routing.ready(DATA, now(), engine):
+                fail(503, '图片接口尚未就绪，未占用视频工位。')
         elif engine == 'vertex':
             if not strict_flow.available(DATA, now(), 'vertex_images'):
                 fail(503, 'Vertex AI 生图通道暂停或尚未就绪，未提交生成。')
@@ -513,7 +516,7 @@ class Handler(BaseHTTPRequestHandler):
                                    'flow_pages': None if pages is None else len(pages),
                                    'strict_flow': health == 'ok' and strict_flow.available(DATA, now()),
                                    'vertex_images': strict_flow.available(DATA, now(), 'vertex_images'),
-                                   'text_image_vertex_only': os.environ.get('H3_TEXT_IMAGE_VERTEX_ONLY') == '1',
+                                   **image_routing.health(DATA, now()),
                                    'gcs': gcs_store.enabled(KEYS), 'packager': packager.enabled(KEYS)})
         if p == '/api/state' and self.command == 'GET':
             return studio_query.handle_state(self, qs, cookie_attr, sys.modules[__name__])
@@ -840,15 +843,8 @@ class Handler(BaseHTTPRequestHandler):
         r = c.execute('SELECT * FROM jobs WHERE request=?', (req,)).fetchone()
         if r and visitor and r['visitor'] != visitor: fail(409, '请求编号不可用。')
         rl = [v for x in d['refs'][:9] if (v := s(x, 32))] if isinstance(d.get('refs'), list) else []
-        if kind == 'image' and os.environ.get('H3_TEXT_IMAGE_VERTEX_ONLY') == '1':
-            # Resolve new defaults before persisting. Never bill a membership-only
-            # request elsewhere, or change the route of a previously accepted job.
-            if engine == 'auto' and (not r or r['engine'] != 'auto'):
-                engine = 'flow' if rl else 'vertex'
-            if not r and not rl and engine != 'vertex':
-                fail(409, '纯文字生图只使用 Vertex AI，请选自动或 Vertex。未创建任务。')
-        if kind == 'image' and engine == 'vertex' and rl:
-            fail(400, '此 Vertex AI 入口仅接受纯文字生图，带参考图请选自动或 Flow。')
+        if kind == 'image':
+            engine = image_routing.resolve(DATA, engine, rl, r, fail)
         if r and ((r['precision'] or 'quantized') != mode or (r['engine'] or 'auto') != engine or r['brief'] != brief or r['seconds'] != sec or r['parent'] != parent or (aspect != 'auto' and r['aspect'] != aspect) or (raw_am is not None and (r['audio_mode'] or 'auto') != raw_am) or (explicit_q is not None and r['state'] == 'planning' and r['quality'] != explicit_q)):
             fail(409, '同一请求编号的内容不同')
         if not r:
@@ -861,7 +857,7 @@ class Handler(BaseHTTPRequestHandler):
             if frame or rl:
                 if parent: fail(400, '续拍暂不支持参考图')
                 if frame and (kind == 'image' or rl): fail(400, '首帧图只用于视频，且不能与参考图同时使用')
-                if len(rl) > (7 if (kind == 'video' or engine == 'flow') else 4) or not all(_ref_allowed(c, x, visitor) for x in [frame, *rl] if x): fail(400, '参考图无效或已过期，请重新上传')
+                if len(rl) > (7 if (kind == 'video' or engine in ('flow', *image_routing.PINNED)) else 4) or not all(_ref_allowed(c, x, visitor) for x in [frame, *rl] if x): fail(400, '参考图无效或已过期，请重新上传')
             has_shot_refs = bool(custom_shots and any(sh.get('frame') or sh.get('end_frame') or sh.get('refs') for sh in custom_shots))
             has_end_frame = bool(custom_shots and any(sh.get('end_frame') for sh in custom_shots))
             if kind == 'video' and engine == 'api' and has_end_frame: fail(400, '首尾帧桥接需要 Google Flow 服务，请改选「自动」或 Flow。')
@@ -890,9 +886,9 @@ class Handler(BaseHTTPRequestHandler):
             # Explicit Flow bypasses metered planning. Preserve supplied shots, frame and references.
             if engine == 'flow' and kind == 'video' and not custom_shots:
                 custom_shots = [{'prompt': brief, 'seconds': n} for n in director.flow_split(sec)]
-            if kind == 'image' and (rl or d.get('direct') is True or engine in ('flow', 'vertex')):
+            if kind == 'image' and (rl or d.get('direct') is True or engine in ('flow', 'vertex', *image_routing.PINNED)):
                 eff_asp = aspect if aspect in (*image_director.SIZES, *FLOW_IMAGE_ASPECTS) else ('portrait' if re.search(r'9:16|3:4|竖屏|竖图|竖版|抖音|小红书|portrait', brief, re.I) else ('square' if re.search(r'1:1|方图|方形|square', brief, re.I) else 'landscape'))
-                msg_v = '等待 ' + ({'vertex': 'Vertex AI', 'gemini': 'Gemini API', 'openai': 'OpenAI', 'flow': 'Flow'}.get(engine, 'OpenAI' if fs['image_openai'] else 'Gemini API' if fs['image_gemini'] else 'Flow')) + ' 生成'
+                msg_v = '等待 ' + ({**image_routing.LABELS, 'vertex': 'Vertex AI', 'gemini': 'Gemini API', 'openai': 'OpenAI', 'flow': 'Flow'}.get(engine, 'OpenAI' if fs['image_openai'] else 'Gemini API' if fs['image_gemini'] else 'Flow')) + ' 生成'
                 img_shot = {'prompt': brief, 'h3_prompt': brief, 'seconds': 0}
                 if engine == 'flow':
                     img_shot['model'] = strict_flow.IMAGE_MODEL

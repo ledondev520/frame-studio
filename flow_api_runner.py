@@ -12,6 +12,7 @@ import checkpoints
 import director
 import flow_cli
 import imgapi
+import image_routing
 import media
 import refine
 import refs
@@ -98,8 +99,8 @@ def api_shots(c, jid, spec):
 
 
 def _record_usage(job, **kw):
+    cols = job.keys() if hasattr(job, 'keys') else ()
     try:
-        cols = job.keys() if hasattr(job, 'keys') else ()
         with server.db() as c:
             usage_ledger.record(
                 c,
@@ -110,7 +111,8 @@ def _record_usage(job, **kw):
                 **kw,
             )
     except Exception:
-        pass
+        if 'engine' in cols and job['engine'] in image_routing.PINNED:
+            raise flow_cli.ClipDeliveryError('生图回执未能保存，请核原单，勿重复创建') from None
 
 
 def render_clip(job, ix, spec, shot, out, aspect, frame=None, profile=None, home=None, force_api=False, overflow_reason=''):
@@ -269,7 +271,7 @@ def finish(job, tmp, sha, image=False, note='', by='Google Flow', name=None):
             pass
         media.signal_preview_wake(server.DATA)
     # Automatic QA would make a separate metered call. User-initiated QA stays independent.
-    if _fw().job_engine(job) in ('flow', 'vertex'):
+    if _fw().job_engine(job) in ('flow', 'vertex', *image_routing.PINNED):
         return
     try:
         server.decision_qa.schedule_job(server.db, server.ro_db, server.DATA, job['id'])
@@ -368,7 +370,22 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
     qual = (job['quality'] if 'quality' in job.keys() else '') or ''
     by, name, note = 'Google Flow', None, ''
     imgapi.pop_last_sha()  # clear any stale TLS digest before rendering
-    if qual in ('refine_upscale', 'refine_pro'):
+    pre_sha = None
+    if eng in image_routing.PINNED and qual != 'refine_upscale':
+        fw.beat(job, 25, '正在通过图片接口生成')
+        start = time.monotonic()
+        try:
+            usage, pre_sha = image_routing.render(eng, prompt, aspect, files, out, qual == 'refine_pro')
+        except imgapi.Failed as exc:
+            raise flow_cli.ClipDeliveryError(str(exc)[:260]) from exc
+        except Exception as exc:
+            raise flow_cli.ClipDeliveryError('图片结果未确认，请核原单，勿重复创建') from exc
+        _note_api_ok('image')
+        _record_usage(job, action='render_image', elapsed_ms=int((time.monotonic() - start) * 1000), **usage)
+        by = name = imgapi.NAMES['openai'] if usage['provider'] == 'openai' else image_routing.LABELS[image_routing.BANANA]
+        if eng == 'openai' and usage.get('key_label'):
+            name += ' · ' + usage['key_label']
+    elif qual in ('refine_upscale', 'refine_pro'):
         by, name, note, u_meta = refine.run_image_refine(
             job, qual, shot, prompt, aspect, files, out, scratch, eng, force_api, fw.signed_in(),
             fw.render, fw.image_args, fw.run, fw.beat, fw.discover_slots, profile or fw.PROFILE, home or fw.HOME,
@@ -376,8 +393,8 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
         if u_meta:
             _note_api_ok('image')
             _record_usage(job, action='render_image', **u_meta)
-    elif eng in ('vertex', 'gemini', 'openai') or force_api:
-        providers = (eng,) if eng in ('vertex', 'gemini', 'openai') else _auto_image_providers(eng, aspect)
+    elif eng in ('vertex', 'gemini') or force_api:
+        providers = (eng,) if eng in ('vertex', 'gemini') else _auto_image_providers(eng, aspect)
         msg = overflow_reason or f'正在通过 {imgapi.NAMES.get(eng, imgapi.NAMES[providers[0]])} 生成图片'
         fw.beat(job, 25, msg)
         try:
@@ -444,7 +461,7 @@ def process_image(job, scratch, profile=None, home=None, force_api=False, overfl
                     raise flow_cli.ClipError(f'Flow 失败（{why[:100]}）；{f}'[:340], requeue=True, pre_charge=True, auth_lost=False, retry_after=delay)
                 raise flow_cli.ClipError(f'Flow 失败（{why[:100]}）；{f}'[:340])
             by, note = name, '；'.join([f'Flow 不可用（{why[:140]}），已自动改用 {name}（同一提示词与参考图）', *trail])
-    pre_sha = imgapi.pop_last_sha()
+    pre_sha = pre_sha or imgapi.pop_last_sha()
     fw.beat(job, 92, '图片已生成，正在保存')
     tmp = server.DATA / 'media' / ('put-flow-' + job['id'] + '.part')
     try:

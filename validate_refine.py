@@ -236,6 +236,35 @@ def run():
                     raise AssertionError("a failed Flow image must not switch providers")
                 api_pro.assert_not_called()
 
+            # The API-only policy pins new remasters before planning. Original images
+            # are retained as edit inputs and the browser worker cannot claim them.
+            (root / "image-api-only").touch()
+            with patch.object(refine, "build_remaster_plan", return_value=(
+                    [dict(prompt="redraw", seconds=0, model="nano-pro")], "test", None)), \
+                    patch.object(server.strict_flow, "available", return_value=True):
+                code, raw = req(port, "POST", "/api/refine", redraw, hdr_a)
+            assert code == 200, (code,raw)
+            new = json.loads(raw)["job"]
+            assert new["engine"] == "image-api" and "model" not in new["shots"][0] and new["refs"]
+            with server.db() as c:
+                c.execute("UPDATE jobs SET state='cancelled' WHERE state='queued' AND id!=?", (new["id"],))
+            with patch.object(imgapi, "openai_keys", return_value=[("test", "local")]):
+                assert not fw.claim(flow_only=True)
+                claimed = fw.claim(api_only=True)
+                assert claimed and claimed["id"] == new["id"]
+                def reply(*args, **kwargs):
+                    assert kwargs["quality"] == "high" and args[3]
+                    imgapi._set_usage(dict(provider='openai',model=imgapi.OPENAI_MODEL,image_count=1))
+                    return sample_png
+                with patch.object(imgapi, "openai_once", side_effect=reply) as generate, \
+                        patch.object(fw, "render") as browser, patch.object(imgapi, "gemini_keys", return_value=[]):
+                    fw.work(claimed)
+                    generate.assert_called_once()
+                    browser.assert_not_called()
+                with server.ro_db() as c:
+                    assert c.execute("SELECT state FROM jobs WHERE id=?", (new["id"],)).fetchone()[0] == "done"
+            (root / "image-api-only").unlink()
+
             # 5. Real ffmpeg tests: Grab video last frame (/api/refs/from-job) + Lossless multi-clip stitch (/api/stitch)
             mp4_a = root / "clip_a.mp4"
             mp4_b = root / "clip_b.mp4"

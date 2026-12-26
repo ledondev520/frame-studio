@@ -25,7 +25,9 @@ flowchart LR
   UI["零构建前端"] --> API["server.py + SQLite WAL"]
   API --> DIR["Vertex AI 创意发散\n(gemini-4-neon)"]
   API --> FLOW["Google Flow 轻缓池\n(8/h · 180s 间隔 · 40m 冷却)"]
-  FLOW -- "冷却自动溢出" --> CLOUD["20 并发 API 池\n(Vertex 双项目 -> Gemini -> OpenAI)"]
+  FLOW -- "自动视频溢出" --> CLOUD["视频接口池"]
+  API -- "图片专用模式" --> IMAGE["OpenAI → Gemini Nano Banana 3"]
+  IMAGE --> MEDIA
   API --> COLAB["Colab A100/H100 GPU\n(H3 BF16 + 2K/4K 精修)"]
   FLOW & CLOUD & COLAB --> MEDIA["FFmpeg 拼片 + AVIF/WebP"] --> UI
 ```
@@ -43,7 +45,11 @@ flowchart LR
 
 ## 按素材选择生成渠道
 
-在网页服务和生成服务同时配置 `H3_TEXT_IMAGE_VERTEX_ONLY=1` 后，新图片请求使用 `engine=auto` 即可按素材分流。纯文字只走 Vertex AI，带参考图走会员 Flow。视频沿用 Flow 优先的自动策略。需要锁定纯文字生图时可传 `engine=vertex`。若旧客户端把文生图锁定到 Flow，服务会在创建前拒绝请求，避免未经授权的计费。已创建任务保留原渠道。
+在网页服务和生成服务都升级后，检查 `/api/health` 的 `image_api` 和 `banana3`，确认生图接口和备选通道已配置。两者只检查工位配置，不保证额度。需要将 Flow A、B 留给视频时，在共享数据目录 `STUDIO_DATA` 创建空文件 `image-api-only`，再检查 `image_api_only` 已为真。移走该标记可恢复旧的自动分流。切换只影响新单，已创建任务和相同请求的回读保留原通道。
+
+- 网页和各会话的文生图、带参考图生图和图片精修重绘在独立接口队列执行。发图用 `ultra-media image` 或 `feimu-flow image` 默认的 `--engine auto`，视频使用 `--engine flow`。新客户端可指定 `image-api` 请求该策略，服务未升级时拒收。会员专用生图和旧会员单的原路重试不自动转付费。无损超分仍用原有 GPU 路径。
+- 图片优先用 OpenAI GPT Image 2.6 Sunburst。未配置或明确因凭据、模型访问或额度无法接单时，用 Gemini API 的 `gemini-nano-banana-3`。两家均不可用时保留失败记录。超时、服务端错误、内容拒绝、空结果、保存失败或回执不明均不跨通道重投。只需一张图，参考图按原序传入。自动生图不使用 Vertex AI，也不回落到浏览器。模型访问权与付费余额需分开核对。
+- 旧模式的 `H3_TEXT_IMAGE_VERTEX_ONLY=1` 在没有上述标记时生效，纯文字使用 Vertex AI，参考图使用会员 Flow。单独指定 `vertex` 的纯文字任务仍按原约定处理。
 
 `H3_VERTEX_PROJECTS` 可限定允许使用的 Vertex 项目，`H3_GEMINI_SLOTS` 可限定允许使用的 Gemini 通道（`primary`、`key2` 等）。值用逗号分隔，未设置时沿用原配置，空值停用相应服务。两项均须在网页服务和生成服务同步设置。切换前先确认项目的实际结算归属和赠金。用 `/api/health` 查看分流开关与工位可用状态，用原任务的 `actual_provider` 与 `generation_usage` 确认实际生成渠道。
 
@@ -87,7 +93,7 @@ flowchart LR
 
 新版监听器首次联机后启用双向心跳。服务端每 15 秒询问状态，空闲连接没有应答会释放工位锁，50 秒未更新的空闲工位不再参与分配。健康接口的 `flow_pages` 显示可用和正在处理任务的页面总数，未启用页面检查时为 `null`。两页都不可用时，专用 Flow 通道显示离线。未领取且未授权的单遇到缺页留在原队列，允许另一可用工位领取。已领取后的人工协助仍走同一单。升级先发布服务端，再在两个本机工位空闲时分别加载新客户端。
 
-Flow 图片固定使用 Nano Banana 3，视频使用 Omni 1.2 Flash。新建 Flow 图片、手动重试和图片精修重绘均在入队前固定图片型号，旧客户端传来的型号和旧环境变量不能覆盖。工位收到型号不符的未授权旧单时停止，不重提已结束的订单。单独的 Vertex 纯文字生图和无损超分不走这条生成路径。
+Flow 视频使用 Omni 1.2 Flash。仅在仍允许会员生图的旧模式下，Flow 图片固定使用 Nano Banana 3。新建 Flow 图片、手动重试和图片精修重绘均在入队前固定图片型号，旧客户端传来的型号和旧环境变量不能覆盖。工位收到型号不符的未授权旧单时停止，不重提已结束的订单。单独的 Vertex 纯文字生图和无损超分不走这条生成路径。
 
 生成前记录历史媒体及本单上传的参考图，交回时只认出现的唯一新作品，核对原件编号、提示、型号和规格。成功后原标签停留在同一项目，异常按[专岗说明](deploy/flow-browser.md)处理。
 
