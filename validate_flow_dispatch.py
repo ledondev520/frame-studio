@@ -583,6 +583,36 @@ class TwoWorkers(unittest.TestCase):
         with self.assertRaises(ValueError):
             bridge.update(b)
 
+    def test_owner_probe_waits_for_its_page_without_blocking_normal_work(self):
+        for lane in (1,2):
+            flow_pages.publish(server.DATA,lane,'ready')
+        with server.db() as c:
+            c.execute("UPDATE jobs SET precision='quantized',seconds=3,archived=1,request=? WHERE id=?",
+                      ('feimu-probe-B-'+'a'*32,self.initial))
+            c.execute("UPDATE flow_status SET accounts=?", (json.dumps([
+                dict(name=PROFILE,online=True,credits=30)]),))
+        self.assertIsNone(self.take(1))
+        self.assertIsNone(fw.claim(flow_only=True,wid='flow:'+PROFILE))
+        flow_pages.publish(server.DATA,2,'offline')
+        self.assertIsNone(self.take(2))
+        self.add('b')
+        with server.db() as c:
+            c.execute("UPDATE jobs SET precision='quantized',seconds=3,archived=1 WHERE id=?",('b'*32,))
+        self.assertEqual(self.take(1)['id'],'b'*32)
+        with server.db() as c:
+            c.execute("UPDATE jobs SET state='done' WHERE id=?",('b'*32,))
+        flow_pages.publish(server.DATA,2,'ready')
+        job=self.take(2)
+        self.assertEqual((job['id'],job['ego_lane'],job['tries']),(self.initial,2,1))
+
+    def test_public_and_regular_jobs_cannot_pin_a_probe(self):
+        job=dict(visitor=None,archived=1,strict_flow=1,engine='flow',precision='quantized',
+                 request='feimu-probe-A-'+'1'*32)
+        self.assertEqual(dispatch.probe_lane(job),1)
+        for change in [dict(visitor='guest'),dict(archived=0),dict(strict_flow=0),dict(engine='auto'),
+                       dict(precision='image-bf16'),dict(request='feimu-probe-B-typo'),dict(request=None)]:
+            self.assertIsNone(dispatch.probe_lane({**job,**change}))
+
     def test_video_waits_for_first_balance_after_restart(self):
         with server.db() as c:
             c.execute("UPDATE jobs SET precision='quantized',seconds=5 WHERE id=?", (self.initial,))

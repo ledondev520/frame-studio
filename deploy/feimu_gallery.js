@@ -20,8 +20,14 @@ function galleryState() {
     const busy = 'flow-pending-tile,'+
         '[role=dialog],[role=alertdialog],input[type=password],button[aria-label*="停止生成"],'+
         'button[aria-label*="停止回答"],flow-stop-icon-button,'+
-        'button[aria-label="停止"],flow-question-card,flow-tile-error:not(flow-grid-tile-container[role="group"] flow-tile-error)';
-    const cards = [...document.querySelectorAll('flow-image-tile,flow-video-tile')].map(el=>{
+        'button[aria-label="停止"],flow-question-card,'+
+        'flow-tile-error:not(flow-grid-tile-container[role="group"] flow-tile-error),'+
+        'flow-error-tile:not(flow-grid-tile-container[role="group"] flow-error-tile)';
+    // A failed render can keep its video wrapper. It is an error record,
+    // never a player. Keep unknown, mixed and pending tiles subject to checks.
+    const failedOnly = el => el.querySelector('flow-error-tile,flow-tile-error') &&
+        el.closest('flow-grid-tile-container[role="group"]') && !el.querySelector('img,video,flow-pending-tile');
+    const cards = [...document.querySelectorAll('flow-image-tile,flow-video-tile')].filter(el=>!failedOnly(el)).map(el=>{
         const video = el.matches('flow-video-tile');
         const img = el.querySelector(video?'img.thumbnail':'img[data-media-id]');
         let id = img?.getAttribute('data-media-id') || el.getAttribute('data-media-id') ||
@@ -121,7 +127,7 @@ function renderSignal({tile,num,video,thumb,player,known,baseline,accountSelecto
     for (const el of visible(grid)) {
         const text=(el.innerText || '').trim();
         const failed=/^warning\s+失败\s+/.test(text);
-        if (!failed && !el.querySelector('flow-tile-error')) continue;
+        if (!failed && !el.querySelector('flow-error-tile,flow-tile-error')) continue;
         if (el.querySelector('flow-pending-tile')) {
             issue ??= 'page-held';
             continue;
@@ -176,7 +182,10 @@ function renderSignal({tile,num,video,thumb,player,known,baseline,accountSelecto
             if (video && baseline?.length && id.startsWith('thumb:')) {
                 // A changed URL between unchanged neighbours can happen before
                 // the progress tile even mounts. Don't consume the wait on it.
-                const tiles=[...document.querySelectorAll('flow-image-tile,flow-video-tile')];
+                // Use the same media positions as galleryState. New failures
+                // have already returned 'notice' before this comparison.
+                const tiles=[...document.querySelectorAll('flow-image-tile,flow-video-tile')].filter(el=>
+                    !historical.has(el.closest(grid)) || el.querySelector('img,video,flow-pending-tile'));
                 const index=tiles.indexOf(img.closest('flow-video-tile'));
                 if (tiles.length<=baseline.length && baseline[index]?.startsWith('thumb:') &&
                     tiles.some((node,i)=>{

@@ -47,7 +47,7 @@ function signal(cards,pending=false) {
     const nodes=cards.map(c=>{
         const img={src:c.src,complete:true,naturalWidth:480,getAttribute:()=>c.video?null:c.id,
             closest:s=>s==='flow-video-tile'?node:null};
-        const node={img,getAttribute:()=>null,querySelector:()=>c.video?null:img};
+        const node={img,getAttribute:()=>null,closest:()=>null,querySelector:()=>c.video?null:img};
         return node;
     });
     global.document={querySelectorAll:s=>{
@@ -61,6 +61,72 @@ function signal(cards,pending=false) {
 assert.equal(signal(current.slice(1)),false);
 assert.equal(signal(current,true),false);
 assert.equal(signal(current),'ready');
+
+// On lane B the first of 18 media elements was a failed video wrapper.
+// It has retry controls but no thumbnail, player or media ID.
+{
+    const grid='flow-grid-tile-container[role="group"]';
+    const visible={getClientRects:()=>[{}],getAttribute:()=>null,closest:()=>null,querySelector:()=>null};
+    let pending=false, grouped=true, failure=true, mixed=false;
+    const error={...visible,innerText:'warning\n失败\n我们发现了一些异常活动。'};
+    const find=s=>s==='flow-pending-tile' ? (pending?visible:null) :
+        s.includes('flow-error-tile') && failure ? error : null;
+    const group={...visible,innerText:error.innerText,querySelector:find};
+    const wrapper={...visible,matches:s=>s==='flow-video-tile',querySelectorAll:()=>[],
+        closest:s=>s===grid && grouped?group:null,
+        querySelector:s=>s==='img,video,flow-pending-tile' ? (mixed||pending?visible:null) : find(s)};
+    const media=old.slice(0,17).map((id,i)=>{
+        const video=id.startsWith('thumb:');
+        const img={...visible,complete:true,naturalWidth:512,src:tile(id).src,
+            closest:s=>s==='flow-video-tile'?el:null,
+            getAttribute:s=>!video && s==='data-media-id'?id:null};
+        const el={...visible,img,matches:s=>video && s==='flow-video-tile',
+            querySelector:s=>s===(video?'img.thumbnail':'img[data-media-id]') || s==='img,video,flow-pending-tile'?img:null};
+        return el;
+    });
+    const cards=[wrapper,...media];
+    const groups=[group];
+    global.document={querySelectorAll:s=>{
+        if(s===EDITOR)return [{...visible,innerText:''}];
+        if(s==='button.filter-segment[aria-pressed="true"]')return [{...visible,innerText:'所有媒体'}];
+        if(s==='flow-image-tile,flow-video-tile')return cards;
+        if(s===grid)return groups;
+        if(s===VIDEO_THUMB)return cards.filter(el=>el.matches('flow-video-tile') && el.img).map(el=>el.img);
+        if(s.includes('flow-pending-tile') && pending)return [visible];
+        return [];
+    }};
+    const before=renderSignal({accountSelector:ACCOUNT});
+    assert.equal(before.failures.length,1);
+    assert.equal(before.issue,null);
+    const base=checkIdle(galleryState());
+    assert.deepEqual(base,old.slice(0,17));
+    const render={known:base,baseline:base,previousFailures:before.failures,video:true,thumb:VIDEO_THUMB};
+    media[0].img.src=tile('thumb:changed01').src;
+    assert.equal(renderSignal(render),false); // Old preview rotated in place.
+    groups.push({...group});
+    assert.equal(renderSignal({...render,accountSelector:ACCOUNT}).issue,'restricted');
+    assert.equal(renderSignal(render),'notice');
+    groups.pop();
+    pending=true;
+    assert.throws(()=>checkIdle(galleryState()),e=>e.flowReason==='page-held');
+    pending=false;
+    mixed=true;
+    assert.throws(()=>checkIdle(galleryState()));
+    mixed=false;
+    grouped=false;
+    assert.throws(()=>checkIdle(galleryState()));
+    grouped=true;
+    failure=false;
+    assert.throws(()=>checkIdle(galleryState())); // Unknown players still require IDs.
+    failure=true;
+    media[0].img.src=tile(old[0]).src;
+    const next={...media[0],img:{...media[0].img,src:tile('thumb:newclip01').src}};
+    next.img.closest=s=>s==='flow-video-tile'?next:null;
+    next.querySelector=s=>s==='img.thumbnail'?next.img:null;
+    cards.unshift(next);
+    assert.equal(renderSignal(render),'ready');
+    assert.equal(additions(galleryState().cards,base,1,true)[0].id,'thumb:newclip01');
+}
 
 // Drive the real submit/collect/download control flow against a local page double.
 const project='project-B', url=FLOW+'/project/'+project;

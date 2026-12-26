@@ -417,7 +417,10 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
     with server.db() as c:
         order = "COALESCE(archived,0) ASC," + ("CASE WHEN shots LIKE '%\"end_frame\"%' THEN 0 ELSE 1 END,COALESCE(precision,'quantized')='image-bf16' ASC,COALESCE(queue_at,created),id" if (flow_only and FLOW_VIDEO_ONLY) else "precision='image-bf16' DESC,COALESCE(queue_at,created),id")
         rows = c.execute("SELECT * FROM jobs" + ready + " ORDER BY " + order + " LIMIT 16", (t,)).fetchall()
-        r = next((cand for cand in rows if not (api_only and cand['precision'] != 'image-bf16' and not _video_refs_ok_for_api(cand))), None)
+        # A private editor check must not be consumed by another lane, or
+        # prevent it from picking up the next ordinary request.
+        r = next((cand for cand in rows if flow_dispatch.probe_lane(cand) in (None,lane)
+                  and not (api_only and cand['precision'] != 'image-bf16' and not _video_refs_ok_for_api(cand))), None)
         if not r:
             return None
         if lane:

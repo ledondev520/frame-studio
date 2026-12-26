@@ -7,6 +7,7 @@ same BEGIN IMMEDIATE transaction as the ticket state change.
 import json
 import os
 import random
+import re
 
 import flow_retry
 import flow_pages
@@ -40,6 +41,16 @@ def live_checks():
     return flow_pages.directory(server.DATA).exists()
 
 
+def probe_lane(job):
+    """Only a private owner video check can name a specific resident editor."""
+    if (job['visitor'] is None and job['archived'] and job['strict_flow'] and
+            job['engine']=='flow' and job['precision']=='quantized'):
+        match = re.fullmatch(r'feimu-probe-([AB])-[0-9a-f]{32}', job['request'] or '')
+        if match:
+            return 1 if match[1]=='A' else 2
+    return None
+
+
 def _balance(c, profile):
     row = c.execute('SELECT accounts FROM flow_status WHERE id=1').fetchone()
     return next((a.get('credits') for a in json.loads(row[0] or '[]')
@@ -60,7 +71,7 @@ def admit(c, job, wid, lane, pacer, now):
         return None
     resident = paired(profile) and compatible(job)
     pages = flow_pages.status(server.DATA, now) if resident else None
-    if guest_video.pinned(job) and (not resident or pages is None):
+    if (guest_video.pinned(job) or probe_lane(job)) and (not resident or pages is None):
         return None
     hold = c.execute('SELECT until_ts,review FROM flow_holds WHERE profile=?', (profile,)).fetchone()
     if hold and (hold['until_ts'] > now or (pages is None and hold['review'] and (live or lane == 2))):
