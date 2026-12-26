@@ -461,6 +461,8 @@ def work(job, profile=None, home=None, force_api=False, overflow_reason='', slot
         print(f'flow job done id={job["id"][:8]} kind={kind} slot={profile or ("api" if force_api else PROFILE)} dur={time.monotonic() - t_job:.1f}s', flush=True)
         if slot is not None and not force_api:
             db_runtime.notify_wake(server.DATA, 'flow')
+    except flow_cli.ReviewPending:
+        release(job, 'queued', 'Flow 账号待复查，已保留原单，尚未提交。冷却结束后先核对页面。')
     except flow_cli.Unclaimed:
         # Scratch files have been removed. A late webhook cannot claim the
         # withdrawn ticket. Requeue under the original lease only.

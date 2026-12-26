@@ -192,6 +192,91 @@ class TwoWorkers(unittest.TestCase):
             self.assertEqual(json.loads(request),dict(action='listen',lane=2,page_check=1))
             self.assertEqual(responses,[b'OK',b'OK',b'SKIP',b'OFF',b'OK'])
 
+    def check_once(self, result):
+        relay.hold(PROFILE,-2)
+        fw.PACER.waf_cooldown_sec=1200
+        self.assertIsNone(self.take(2))
+        job=self.take(1)
+        clock=[100.0]
+        def review(ticket):
+            if result=='timeout':
+                clock[0]+=241
+                return True
+            packet,files=bridge.claim(operator=True)
+            self.assertEqual((packet['mode'],packet['reason'],packet['lane'],files),('check','recheck',1,[]))
+            self.assertNotIn('prompt',packet)
+            with self.assertRaises(ValueError):
+                bridge.update(dict(ticket=ticket,action='arm',account=PROFILE,quote=0,confirm=0))
+            self.assertEqual(bridge.update(dict(action='stop',ticket=ticket,reason=result)),'STOPPED')
+            if result in ('restricted','auth'):
+                with server.ro_db() as c:
+                    until=c.execute('SELECT until_ts FROM flow_holds WHERE review=1').fetchone()[0]
+                    self.assertGreaterEqual(until,server.now()+1200)
+            return True
+        with patch.object(relay,'signal',side_effect=review) as wake, patch.object(fw,'run') as driver, \
+                patch.object(relay.time,'monotonic',side_effect=lambda:clock[0]), \
+                patch.object(fw._stopping,'wait',return_value=False):
+            fw.work(job,profile=PROFILE,home=str(self.fixture.root))
+        driver.assert_not_called()
+        self.assertEqual(wake.call_count,1)
+        return job
+
+    def test_failed_review_keeps_all_thirteen_pending_until_positive_check(self):
+        for letter in 'bcdefghijklm':
+            self.add(letter)
+        before=server.now()
+        job=self.check_once('restricted')
+        with server.ro_db() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM jobs WHERE state='queued' AND tries=0 AND lease IS NULL").fetchone()[0],13)
+            self.assertEqual(c.execute("SELECT count(*) FROM flow_handoffs WHERE armed_at IS NOT NULL").fetchone()[0],0)
+            until,review=c.execute('SELECT until_ts,review FROM flow_holds').fetchone()
+            self.assertEqual(review,1)
+            self.assertGreaterEqual(until,before+1200)
+        for lane in (1,2):
+            self.assertIsNone(self.take(lane))
+        with server.db() as c:
+            c.execute('UPDATE flow_holds SET until_ts=0')
+        self.assertIsNone(self.take(2))
+        same=self.take(1)
+        self.assertEqual((same['id'],same['tries']),(job['id'],1))
+        def approve(ticket):
+            packet,_=bridge.claim(operator=True)
+            self.assertEqual(packet['mode'],'check')
+            self.assertEqual(bridge.update(dict(ticket=ticket,action='checked',account=PROFILE,ready=True)),'CHECKED')
+            return True
+        with patch.object(relay,'signal',side_effect=approve),patch.object(fw._stopping,'wait',return_value=False):
+            relay.guard(fw,same,self.fixture.args,self.fixture.out,PROFILE,self.fixture.root,server.now())
+        self.assertFalse(relay.needs_check(PROFILE))
+        self.assertEqual(bridge.update(self.ticket(same,'first')),'CLICK_ONCE')
+
+    def test_unconfirmed_review_preserves_queue_and_expires_claim(self):
+        for reason in ('uncertain','auth','unavailable','timeout'):
+            with server.db() as c:
+                c.execute('DELETE FROM flow_holds')
+            job=self.check_once(reason)
+            with server.ro_db() as c:
+                self.assertEqual(tuple(c.execute('SELECT state,tries FROM jobs').fetchone()),('queued',0))
+                self.assertGreater(c.execute('SELECT until_ts FROM flow_holds WHERE review=1').fetchone()[0],server.now()+1100)
+                ticket=c.execute('SELECT id FROM flow_handoffs WHERE lease=?',(job['lease'],)).fetchone()[0]
+            with self.assertRaises(ValueError):
+                bridge.update(dict(ticket=ticket,action='checked',account=PROFILE,ready=True))
+
+    def test_previous_click_never_requeued_after_check(self):
+        with server.db() as c:
+            c.execute("""INSERT INTO flow_handoffs(id,job,lease,profile,mode,state,reason,created,expires,payload,armed_at)
+                      VALUES('old',?,'earlier',?,'submit','stopped','parallel',1,2,'{}',1)""",(self.initial,PROFILE))
+        self.check_once('uncertain')
+        with server.ro_db() as c:
+            self.assertEqual(c.execute('SELECT state FROM jobs').fetchone()[0],'failed')
+
+    def test_previous_shot_is_not_a_fresh_order(self):
+        with server.db() as c:
+            c.execute("INSERT INTO shot_checkpoints VALUES(?,0,'spec','sha',123,1)",(self.initial,))
+        self.check_once('restricted')
+        with server.ro_db() as c:
+            self.assertEqual(c.execute('SELECT state FROM jobs').fetchone()[0],'failed')
+            self.assertEqual(c.execute('SELECT count(*) FROM shot_checkpoints').fetchone()[0],1)
+
     def test_decline_releases_same_order_to_healthy_lane(self):
         flow_pages.publish(server.DATA,1,'ready')
         job=self.take(1)

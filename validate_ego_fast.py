@@ -532,12 +532,12 @@ const page={
     snapshot:async()=>{},waitForSelector:async()=>{},
     waitForFunction:async(fn,url)=>{global.location=new URL(page.href);assert(fn(url))},
     evaluate:async(fn,arg)=>{
-        if(arg===ACCOUNT)return {accounts:['('+user+'@gmail.com)'],notices:'',blocked:false};
+        if(arg?.accountSelector===ACCOUNT)return {accounts:['('+user+'@gmail.com)'],failures:['old']};
         if(fn===plainEditor) return plain;
         if(fn.name==='galleryState') {
             const pending=loading>0;
             if (pending) loading--;
-            return {cards,empty,busy:busy || !!adjust || pending,loading:pending,adjust,chip:''};
+            return {cards,empty,busy:busy || !!adjust || pending,loading:pending,adjust,chip:'',origin:101};
         }
         if(adjust==='scroll' && String(fn).includes('scrollTop')) {
             const el={scrollTop:53,getClientRects:()=>[{}]};
@@ -610,6 +610,16 @@ async function round(phase,lane=1,confirmed) {
     assert.deepEqual(fs.readdirSync(folder),[]);
     const t={reason:'parallel',mode:'submit',account:'example',lane:1,ticket:'a'.repeat(32),
         kind:'image',method:'i2i',model:'nano3',aspect:'1:1',inputs:[{}],prompt:'demo',expires:Date.now()/1000+600};
+    save('task.json',{mode:'check',reason:'recheck',account:t.account,lane:1,expires:t.expires});
+    assert.equal((await round('review')).error,'page-held');
+    plain=true;
+    const evidence=await round('review');
+    assert(evidence.ready && evidence.historyCount===1 && /^[a-f0-9]{64}$/.test(evidence.stamp));
+    empty=false;assert.equal((await round('review')).error,'page-held');empty=true;
+    user='wrong';assert.equal((await round('review')).error,'auth');user='example';
+    busy=true;assert.equal((await round('review')).error,'page-held');busy=false;
+    cards[0].id=null;assert.equal((await round('keepalive')).error,'no-match');cards[0].id='image111';
+    plain=false;
     for(const model of ['nano-pro','nano2.1','nano2','nano2-lite','omni-1.2-flash']) {
         save('task.json',{...t,model});
         assert.equal((await round('prepare')).error,'model');
@@ -733,6 +743,25 @@ async function round(phase,lane=1,confirmed) {
         self.assertEqual((result['status'],result['stage']),('REVIEW_ONLY','render-error'))
         self.assertEqual(self.steps,['prepare','arm','submit'])
 
+    def test_bound_review_requires_fresh_page_evidence(self):
+        self.task.update(mode='check',reason='recheck',lane=1)
+        (self.folder/'task.json').write_text(json.dumps(self.task))
+        req=dict(action='checked',ticket=self.task['ticket'],account='example',ready=True)
+        with patch.object(ego,'browser',return_value={'ready':True,'historyCount':1,'stamp':'a'*64}) as read, \
+                patch.object(ego,'request') as submit:
+            result=ego.fast(self.claim)
+            self.assertEqual((result['status'],result['historyCount'],result['space']),('MANUAL',1,'feimu-flow-A'))
+            ego.verify_bound_action(self.folder,self.task,req)
+            read.return_value={'ready':True,'historyCount':1,'stamp':'b'*64}
+            with self.assertRaises(ValueError):
+                ego.verify_bound_action(self.folder,self.task,req)
+            for state in ('restricted','auth','page-held','no-match'):
+                read.return_value={'error':state}
+                with self.assertRaises(ValueError):
+                    ego.verify_bound_action(self.folder,self.task,req)
+            self.assertEqual([c.args[1] for c in read.call_args_list],['review']*7)
+            submit.assert_not_called()
+
     def test_read_only(self):
         for mode in ('recover','check'):
             self.task['mode']=mode
@@ -802,6 +831,45 @@ async function round(phase,lane=1,confirmed) {
     def test_page_checks(self):
         code = browser_code()+r"""
 const assert = require('node:assert/strict');
+const scan=()=>renderSignal({accountSelector:ACCOUNT});
+const visible={getClientRects:()=>[{}],closest:()=>null,querySelector:()=>null};
+const refund='warning\n失败\n我们发现了一些异常活动。\n我们将退还本次生成的费用。退款可能需要几分钟才会到账。';
+const old={...visible,innerText:refund,getAttribute:()=> 'old video'};
+const grid='flow-grid-tile-container[role="group"]';
+let tiles=[old],alerts=[],challenge=[];
+global.document={body:{innerText:refund},querySelectorAll:s=>s===grid?tiles:
+    s.includes('[role=alert]')?alerts:s.includes('recaptcha')?challenge:[]};
+const before=scan();
+assert.equal(before.issue,null);
+assert.equal(before.failures.length,1);
+const render={known:[],video:false,previousFailures:before.failures};
+assert.equal(renderSignal(render),false);
+const read=global.document.querySelectorAll;
+const tailImage={...visible,complete:true,naturalWidth:512,getAttribute:()=> 'old-tail-row'};
+global.document.querySelectorAll=s=>s==='flow-pending-tile'?[visible]:
+    s==='flow-image-tile img[data-media-id]'?[tailImage]:read(s);
+assert.equal(renderSignal(render),false);
+alerts=[{...visible,innerText:'操作频繁'}];assert.equal(renderSignal(render),'notice');
+alerts=[];global.document.querySelectorAll=read;
+const nested={...visible,innerText:refund,closest:s=>s===grid?old:null};
+alerts=[nested];assert.equal(scan().issue,null);
+alerts=[{...nested,innerText:refund+' 验证身份'}];assert.equal(scan().issue,'auth');
+alerts=[{...nested,innerText:refund+' 操作频繁'}];assert.equal(scan().issue,'restricted');
+alerts=[{...visible,innerText:'异常活动',closest:s=>s.includes('contenteditable')?visible:null}];
+assert.equal(scan().issue,null);
+alerts=[{...visible,innerText:'操作频繁'}];
+assert.equal(scan().issue,'restricted');
+assert.equal(renderSignal(render),'notice');
+alerts=[{...visible,innerText:'验证身份'}];
+assert.equal(scan().issue,'auth');
+alerts=[];challenge=[visible];assert.equal(scan().issue,'auth');
+challenge=[{getClientRects:()=>[]}];assert.equal(scan().issue,null);
+tiles=[old,{...old,getAttribute:()=> 'new request'}];
+assert.equal(renderSignal(render),'notice');
+assert.equal(renderSignal({...render,accountSelector:ACCOUNT}).issue,'restricted');
+tiles=[old,old];assert(scan().issue);
+tiles=[{...old,getAttribute:()=>null}];assert(scan().issue);
+tiles=[{...old,innerText:'warning\n失败\n异常活动'}];assert(scan().issue);
 const t = {method:'i2i',model:'nano3',cap:0,aspect:'16:9',kind:'image',prompt:'story',inputs:[{}]};
 assert.equal(imageRatioOption('16:9'),'loc=css:button[role="menuitemradio"]:has-text("16:9")');
 assert.throws(()=>imageRatioOption('4:3"'));

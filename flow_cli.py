@@ -27,6 +27,10 @@ class Unclaimed(LeaseLost):
     """The pending web ticket was atomically withdrawn before any operator got it."""
 
 
+class ReviewPending(LeaseLost):
+    """No generation attempted. The shared account still requires a read-only review."""
+
+
 class ClipError(Exception):
     def __init__(self, msg, requeue=False, pre_charge=False, auth_lost=False, retry_after=0, profile=None, home=None, failover=False):
         super().__init__(msg)

@@ -84,14 +84,14 @@ def cleanup():
         if time.time()-folder.stat().st_mtime<86400:
             continue
         for path in folder.iterdir():
-            if re.fullmatch(r'(task\.json|prompt\.txt|input-\d+\.(jpg|jpeg|png|webp)|ready\.json|page\.json|result-source\.json|resume-project\.json)',path.name):
+            if re.fullmatch(r'(task\.json|prompt\.txt|input-\d+\.(jpg|jpeg|png|webp)|ready\.json|page\.json|result-source\.json|resume-project\.json|review\.sha256)',path.name):
                 path.unlink(missing_ok=True)
 
 
 def browser(folder, phase, expires, *, warm_lane=None, confirmed_project=None):
     # Only a fixed program and private local paths cross the JS boundary. The
     # prompt, assets and operator profile are read as data inside the round.
-    budget = min({'prepare':180, 'submit':600, 'close':35, 'warm':40, 'park-empty':25, 'keepalive':15}[phase],
+    budget = min({'prepare':180, 'submit':600, 'close':35, 'warm':40, 'review':35, 'park-empty':25, 'keepalive':15}[phase],
                  int(expires-time.time()))
     if budget < 1:
         raise ValueError('expired')
@@ -124,6 +124,11 @@ def page_space(task):
 
 def verify_bound_action(folder, task, req):
     """Manual actions must stay on the assigned project, even during assistance."""
+    if req['action']=='checked' and task.get('reason')=='recheck' and 'lane' in task:
+        if (req.get('account')!=task.get('account') or req.get('ticket')!=task.get('ticket')
+                or review_page(folder,task,confirm=True).get('ready') is not True):
+            raise ValueError('Review not confirmed on the assigned page. Leave the order pending.')
+        return
     if req['action']=='arm' and task.get('kind')=='image' and task.get('model')!=IMAGE_MODEL:
         raise ValueError('Unexpected Flow image model. Do not submit.')
     if task.get('reason') != 'parallel' or req['action'] not in ('arm','finish','confirm-empty'):
@@ -267,6 +272,33 @@ def supported(t):
                 (t['method']=='i2v' and roles in (['initial-frame'],['initial-frame','end-frame']))))
 
 
+def review_page(folder, task, *, confirm=False):
+    """Evidence for the operator, never a permission to submit or clear a hold."""
+    lane=task.get('lane')
+    if (task.get('mode')!='check' or task.get('reason')!='recheck' or task.get('ticket')!=folder.name
+            or type(lane) is not int or lane not in (1,2) or task['expires']<=time.time()):
+        return {'error':'unavailable'}
+    try:
+        result=browser(folder,'review',task['expires'])
+        if result.get('error') in ('restricted','auth','page-held','page-missing','no-match'):
+            return {'error':result['error']}
+        count=result.get('historyCount')
+        stamp=result.get('stamp','')
+        if (result.get('ready') is True and type(count) is int and count>=0
+                and isinstance(stamp,str) and re.fullmatch('[a-f0-9]{64}',stamp)):
+            marker=folder/'review.sha256'
+            if confirm:
+                if marker.read_text()!=stamp:
+                    return {'error':'page-held'}
+            else:
+                with marker.open('x') as f:
+                    f.write(stamp)
+            return {'ready':True,'historyCount':count}
+    except (OSError,ValueError,AttributeError,subprocess.SubprocessError):
+        pass
+    return {'error':'unavailable'}
+
+
 def fast(claim):
     if not claim:
         return 'EMPTY'
@@ -277,6 +309,14 @@ def fast(claim):
     journal = folder/'fast.jsonl'
     if journal.exists():
         return dict(claim, status='REVIEW_ONLY', stage='already-started')
+    if t['mode']=='check' and t['reason']=='recheck' and 'lane' in t:
+        review=review_page(folder,t)
+        if not review.get('ready'):
+            reason=review['error']
+            return dict(claim,status='STOP_ONLY',stage=reason,
+                        stop=reason if reason in ('auth','restricted','unavailable') else 'uncertain')
+        return dict(claim,status='MANUAL',stage='check',space='feimu-flow-'+'AB'[t['lane']-1],
+                    historyCount=review['historyCount'])
     if t['mode']=='submit' and t.get('kind')=='image' and t.get('model')!=IMAGE_MODEL:
         return dict(claim, status='STOP_ONLY', stage='model')
     if not supported(t):

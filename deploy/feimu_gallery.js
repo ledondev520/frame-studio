@@ -20,7 +20,7 @@ function galleryState() {
     const busy = 'flow-pending-tile,'+
         '[role=dialog],[role=alertdialog],input[type=password],button[aria-label*="停止生成"],'+
         'button[aria-label*="停止回答"],flow-stop-icon-button,'+
-        'button[aria-label="停止"],flow-question-card,flow-tile-error';
+        'button[aria-label="停止"],flow-question-card,flow-tile-error:not(flow-grid-tile-container[role="group"] flow-tile-error)';
     const cards = [...document.querySelectorAll('flow-image-tile,flow-video-tile')].map(el=>{
         const video = el.matches('flow-video-tile');
         const img = el.querySelector(video?'img.thumbnail':'img[data-media-id]');
@@ -77,13 +77,51 @@ function pageCheck(view,history,names) {
         uploads:cards.filter(c=>names.includes(c.upload)).length};
 }
 
-// Runs in the page. A visible Flow error can request a review, never confirm
-// a failed generation, authorize a retry or act on text from the prompt.
-function renderSignal({tile,num,video,thumb,player,known}) {
-    const alerts = [...document.querySelectorAll('[role=alert], [role=alertdialog], [role=dialog], [role=status], mat-snack-bar-container')];
-    if (alerts.some(el => el.getClientRects().length &&
-        /异常活动|无法生成|验证身份|操作频繁|点数不足|生成失败|出了点问题[，,]\s*请重试|unusual activity|try again later/i.test(el.innerText))) return 'notice';
+// One self-contained page function for both preflight and render waits. A
+// completed refund tile can coexist with a live banner. Only exclude the
+// exact tiles present before the click, never a new failure or a challenge.
+function renderSignal({tile,num,video,thumb,player,known,accountSelector,previousFailures}) {
+    const visible=s=>[...document.querySelectorAll(s)].filter(el=>el.getClientRects().length);
+    const grid='flow-grid-tile-container[role="group"]';
+    const failures=[], historical=new Set();
+    let issue=null;
+    for (const el of visible(grid)) {
+        const text=(el.innerText || '').trim();
+        const failed=/^warning\s+失败\s+/.test(text);
+        if (!failed && !el.querySelector('flow-tile-error')) continue;
+        const key=el.getAttribute('data-tile-id') || el.getAttribute('aria-label')?.trim();
+        if (!failed || !key || failures.includes(key) || !/我们发现了一些异常活动/.test(text) ||
+            !/我们将退还本次生成的费用/.test(text) || el.querySelector('flow-pending-tile')) {
+            issue='page-held';
+            continue;
+        }
+        failures.push(key);
+        historical.add(el);
+    }
+    const alerts=visible('[role=alert], [role=alertdialog], [role=dialog], [role=status], mat-snack-bar-container, flow-banner, [role=banner]');
+    const messages=alerts.filter(el=>!el.closest('[contenteditable=true],flow-expandable-prompt,.prompt-text'));
+    const text=messages.map(el=>{
+        const card=el.closest(grid);
+        if (historical.has(card) && !el.closest('[role=dialog],[role=alertdialog],mat-snack-bar-container,flow-banner')) {
+            // Suppress only the past refusal. A second, active warning still counts.
+            return el.innerText.replace('我们发现了一些异常活动','');
+        }
+        return el.innerText;
+    }).join(' ');
+    if ((previousFailures && failures.some(k=>!previousFailures.includes(k))) ||
+        /异常活动|暂时无法|操作频繁|限制使用|点数不足|unusual activity|rate limit|try again later/i.test(text))
+        issue='restricted';
+    if (visible('iframe[src*="recaptcha"][title*="challenge"],input[type=password]').length ||
+        /验证身份|重新登录|人机验证|verify you are human|sign in again/i.test(text)) issue='auth';
+    if (accountSelector) {
+        const accounts=[...document.querySelectorAll(accountSelector)].map(a=>a.getAttribute('aria-label') || '');
+        return {accounts,issue,failures};
+    }
+    if (issue || /无法生成|生成失败|出了点问题[，,]\s*请重试/.test(text)) return 'notice';
     if (known) {
+        // Virtual scrolling can expose an unseen old row while the new
+        // request is still a placeholder. Keep the original render deadline.
+        if (visible('flow-pending-tile').length) return false;
         const nodes = document.querySelectorAll(video ? thumb : 'flow-image-tile img[data-media-id]');
         for (const img of nodes) {
             let id = img.getAttribute('data-media-id') || img.closest('flow-video-tile')?.getAttribute('data-media-id') ||

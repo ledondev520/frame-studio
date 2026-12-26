@@ -80,7 +80,7 @@ def fingerprint(args):
 
 
 def guard(fw, job, args, out, profile, home, started):
-    from flow_cli import ClipDeliveryError
+    from flow_cli import ClipDeliveryError, ReviewPending
     key = fingerprint(args)
     with server.ro_db() as c:
         # Already queued duplicates must not run just because the original was reconciled.
@@ -90,7 +90,13 @@ def guard(fw, job, args, out, profile, home, started):
     if needs_check(profile):
         if fw.PACER.waf_remaining(profile) > 0:
             raise ClipDeliveryError('Flow 风控冷却尚未结束，未提交')
-        exchange(fw,job,args,out,profile,home,started,'check','recheck')
+        try:
+            exchange(fw,job,args,out,profile,home,started,'check','recheck')
+        except ClipDeliveryError:
+            # exchange closes the check ticket first. No late reply may authorize this lease.
+            if 'ego_lane' in job.keys() and flow_dispatch.defer_review(job,profile,fw.PACER.waf_cooldown_sec):
+                raise ReviewPending() from None
+            raise
 
 
 def latest_project(home, profile, prompt, started):
@@ -180,6 +186,7 @@ def exchange(fw, job, args, out, profile, home, started, mode, reason):
         packet = manifest(args, mode, profile, home, started)
         if mode == 'check' and 'ego_lane' in job.keys():
             packet['lane'] = job['ego_lane']
+            packet['dispatch'] = dict(cooldown=fw.PACER.waf_cooldown_sec)
         if reason == 'parallel':
             packet['dispatch'] = flow_dispatch.dispatch_policy(fw.PACER)
             packet['lane'] = job['ego_lane']

@@ -132,6 +132,33 @@ def reserve(c, row, packet, req, now):
 def mark_restriction(c, row, now):
     """Block the sibling immediately, before the worker's next two-second poll."""
     policy = json.loads(row['payload']).get('dispatch', {})
+    delay = policy.get('cooldown',0)
+    if row['mode']=='check' and row['reason']=='recheck':
+        delay = max(60, delay)
     c.execute("""INSERT INTO flow_holds(profile,until_ts,review) VALUES(?,?,1)
         ON CONFLICT(profile) DO UPDATE SET until_ts=MAX(until_ts,excluded.until_ts),review=1""",
-        (row['profile'],now+policy.get('cooldown',0)+1))
+        (row['profile'],now+delay+1))
+
+
+def defer_review(job, profile, cooldown):
+    """After withdrawal, only an untouched resident order can wait for another read-only check."""
+    if job.get('ego_lane') not in (1,2):
+        return False
+    with server.db() as c:
+        now = server.now()
+        # Never turn a late receipt, a cancellation or a changed lease into a new attempt.
+        if not c.execute("""SELECT 1 FROM jobs j JOIN flow_handoffs h ON h.job=j.id AND h.lease=j.lease
+                WHERE j.id=? AND j.lease=? AND j.state='running' AND j.wid='flow:ego' AND j.deadline>?
+                AND h.profile=? AND h.mode='check' AND h.reason='recheck' AND h.state IN ('stopped','expired')
+                AND h.armed_at IS NULL""",(job['id'],job['lease'],now,profile)).fetchone():
+            return False
+        # An absent operator or an uncertain page must not drain the queue either.
+        held = c.execute("""UPDATE flow_holds SET until_ts=MAX(until_ts,?)
+                            WHERE profile=? AND review=1""",(now+max(60,cooldown)+1,profile))
+        if not held.rowcount:
+            return False
+        return not c.execute("""SELECT 1 FROM flow_handoffs
+                WHERE job=:job AND (armed_at IS NOT NULL OR mode!='check' OR state NOT IN ('stopped','expired','checked'))
+            UNION ALL SELECT 1 FROM usage_events WHERE job_id=:job AND action IN ('render_video','render_image')
+            UNION ALL SELECT 1 FROM shot_checkpoints WHERE job=:job
+            UNION ALL SELECT 1 FROM video_api_attempts WHERE job=:job LIMIT 1""",{'job':job['id']}).fetchone()

@@ -292,7 +292,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     const t = warm ? {account:profile.account,expires:Date.now()/1000+40} : await read('task.json');
     // A stale ticket with no resident baseline cannot use the new submission path.
     const ready = phase === 'submit' || phase === 'close' ? await read('ready.json') : null;
-    const resident = warm || t.reason === 'parallel';
+    const resident = warm || t.reason === 'parallel' || phase==='review';
     const lane = resident ? (warm ? warmLane : t.lane) : null;
     ensure(!resident || lane === 1 || lane === 2, 'lane');
     const space = lane ? 'feimu-flow-'+(lane===1?'A':'B') : 'feimu-'+t.ticket.slice(0,12);
@@ -302,7 +302,8 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     const names=ready?.names || [];
     const inputs=lane && (phase==='prepare' || phase==='submit') ?
         (await import(base+'feimu_inputs.js')).default : null;
-    let pageStatus;
+    let pageStatus, previousFailures;
+    const signals=()=>page.evaluate(renderSignal,{accountSelector:ACCOUNT,previousFailures});
     const gallery = async () => {
         const view=await page.evaluate(galleryState);
         pageStatus=pageCheck(view,history,names);
@@ -331,14 +332,10 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         await assertPage();
         const url = new URL(await page.url());
         if (project) ensure(url.pathname === '/project/'+project, 'project');
-        const state = await page.evaluate(selector => ({
-            accounts:[...document.querySelectorAll(selector)].map(a => a.getAttribute('aria-label') || ''),
-            notices:[...document.querySelectorAll('[role=alert], [role=alertdialog], [role=dialog], [role=status], mat-snack-bar-container')]
-                .filter(el => el.getClientRects().length).map(el => el.innerText).join(' '),
-            blocked:!!document.querySelector('iframe[src*="recaptcha"][title*="challenge"]')
-        }), ACCOUNT);
-        ensure(!state.blocked && !/验证身份|重新登录|人机验证|verify you are human|sign in again/i.test(state.notices),'auth');
-        ensure(!/异常活动|暂时无法|操作频繁|限制使用|点数不足|unusual activity|rate limit|try again later/i.test(state.notices),'restricted');
+        const state=await signals();
+        ensure(!state.issue,state.issue);
+        // Keep labels in this round only. Do not log, persist or return old prompts.
+        previousFailures ??= state.failures;
         // The full-screen result viewer can hide the account menu. Only the
         // return trip after a confirmed delivery may leave this view.
         if (leavingDetail && !state.accounts.length) return;
@@ -718,7 +715,8 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         const video = t.kind==='video';
         const limit = Math.min(video ? 420000 : 180000,t.expires*1000-Date.now()-45000);
         ensure(limit>0,'expired');
-        const expected = {tile:TILE,num:t.inputs.length,video,thumb:VIDEO_THUMB,player:VIDEO_PLAYER,known:ready.known};
+        const expected = {tile:TILE,num:t.inputs.length,video,thumb:VIDEO_THUMB,player:VIDEO_PLAYER,
+            known:ready.known,previousFailures};
         await page.waitForFunction(renderSignal, expected, {timeout:limit});
         await page.snapshot();
         await guard(ready.project);
@@ -837,6 +835,21 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
     try {
         if (lane) bound=binding(profile,lane);
         else ensure(!profile.projects || phase==='close','page-held');
+        if (phase==='review') {
+            stage='review';
+            ensure(t.mode==='check' && t.reason==='recheck' && t.account===profile.account &&
+                profile.account && profile.profileId,'profile');
+            const worker=await read('../../worker-'+lane+'.json');
+            ensure(worker.lane===lane && worker.state==='ready','page-held');
+            const view=await residentPage();
+            await guard(bound.project);
+            ensure(await page.evaluate(plainEditor),'page-held');
+            ensure(view.origin>0,'page-held');
+            const {createHash}=await import('node:crypto');
+            const stamp=createHash('sha256').update(JSON.stringify(
+                [lane,bound.project,view.origin,previousFailures.slice().sort()])).digest('hex');
+            return send({ready:true,historyCount:previousFailures.length,stamp});
+        }
         if (phase==='keepalive') {
             // Only visit a verified existing page. Never open a space, move
             // focus, refresh the document, call Flow or enter the job path.
@@ -852,6 +865,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
             const state=await gallery();
             ensure(await page.evaluate(plainEditor),'page-held');
             ensure(!state.busy || (state.adjust && !state.loading && !state.blocked),'page-held');
+            if (!state.adjust) ids(state.cards);
             if (!state.empty) {
                 // Only preparation may actually clear an exact, unsubmitted draft.
                 const helper=(await import(base+'feimu_inputs.js')).default;
@@ -914,7 +928,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject) {
         if (page && !error.flowReason && phase!=='keepalive') {
             try {
                 if (new URL(await page.url()).origin!==FLOW) reason = 'auth';
-                else if (await page.evaluate(() => /异常活动|unusual activity|操作频繁|try again later/i.test(document.body.innerText))) reason = 'restricted';
+                else reason = (await signals()).issue || reason;
             } catch { /* lost tab or operator control */ }
         }
         if (lane && ['prepare','submit'].includes(phase) && ['no-match','page-held','input','thumbnail'].includes(reason)) {
