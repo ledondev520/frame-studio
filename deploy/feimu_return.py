@@ -17,6 +17,11 @@ import urllib.request
 import urllib.parse
 import uuid
 
+if __package__:
+    from . import feimu_quiet
+else:
+    import feimu_quiet
+
 HOME = Path.home()
 ROOT = HOME / '.local/share/feimu-returns'
 OUTPUT = HOME / 'Movies/飞幕回传'
@@ -47,6 +52,10 @@ def database():
             job TEXT PRIMARY KEY, token TEXT NOT NULL, sha TEXT NOT NULL, kind TEXT NOT NULL,
             aspect TEXT NOT NULL, engine TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'fetch',
             path TEXT, sent INTEGER, receipt TEXT, error TEXT, due INTEGER NOT NULL DEFAULT 0);
+          CREATE TABLE IF NOT EXISTS closed_returns(
+            thread TEXT PRIMARY KEY, jobs TEXT NOT NULL, archived INTEGER NOT NULL,
+            settled INTEGER NOT NULL, started INTEGER NOT NULL, run TEXT, msg TEXT,
+            deferred INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS local_files(job TEXT PRIMARY KEY,path TEXT,created INTEGER);
           CREATE TABLE IF NOT EXISTS requests(digest TEXT PRIMARY KEY, token TEXT NOT NULL);
           CREATE INDEX IF NOT EXISTS due_routes ON routes(due);
@@ -308,9 +317,13 @@ def reconcile(rows):
     return t,unsent
 
 
-def claim(group):
+def claim(group,*,restore=None):
     # Reserve the whole group before any side effect, including process termination.
     with database() as db:
+        if restore is not None:
+            db.execute("""INSERT INTO closed_returns(thread,jobs,archived,settled,started)
+                        VALUES(?,?,?,?,?)""",(restore['threadId'],json.dumps([r['job'] for r in group]),
+                        restore['archived'],restore['settled'],int(time.time())))
         for row in group:
             n=db.execute("""UPDATE files SET state='sending',sent=?,due=? WHERE job=? AND state=?""",
                          (int(time.time()),int(time.time())+60,row['job'],row['state'])).rowcount
@@ -319,6 +332,8 @@ def claim(group):
 
 
 def send_group(group):
+    if restoring(group[0]['thread']):
+        return
     t,ready=reconcile(group)
     if not ready:
         return
@@ -353,9 +368,16 @@ def batches(rows):
             yield group[i:i+8]
 
 
+def restoring(tid):
+    with database() as db:
+        return db.execute('SELECT 1 FROM closed_returns WHERE thread=?',(tid,)).fetchone() is not None
+
+
 def relay_one():
     # Only a local, fixed, authenticated record selects the thread and file.
     for group in batches(due_files("f.state='restore'")):
+        if restoring(group[0]['thread']):
+            continue
         t,items=reconcile(group)
         if not items:
             continue
@@ -399,10 +421,8 @@ def post_wake():
     return 'accepted'
 
 
-def wake_relay():
-    """Back off only the notification. The original files stay queued for the receiver."""
-    if not due_files("f.state='restore'",1):
-        return None
+def wake_relay(incident):
+    """Only a blocked delivery should open a conversation with the operator."""
     stamp=ROOT/'relay-status.json'
     now=int(time.time())
     try:
@@ -413,15 +433,24 @@ def wake_relay():
             previous={}
     except (FileNotFoundError,ValueError):
         previous={}
+    if not incident:
+        if previous.pop('incident',None):
+            stamp.with_suffix('.tmp').write_text(json.dumps(previous))
+            stamp.with_suffix('.tmp').replace(stamp)
+        return None
+    if not previous.get('incident'):
+        previous={}
+    if previous.get('result')=='accepted':
+        return None
     if previous.get('at',0)<=now<previous.get('next',0):
-        return None if previous['result']=='accepted' else previous['result']
+        return previous['result']
     try:
         result=post_wake()
     except Exception as exc:
         result='relay-'+type(exc).__name__
     failures=0 if result=='accepted' else previous.get('failures',0)+1
     delay=(300,60,120,240,300)[min(failures,4)]
-    record=dict(at=now,result=result,failures=failures,next=now+delay)
+    record=dict(at=now,result=result,failures=failures,next=now+delay,incident=incident)
     stamp.with_suffix('.tmp').write_text(json.dumps(record))
     stamp.with_suffix('.tmp').replace(stamp)
     return None if not failures else result
@@ -451,7 +480,12 @@ def sweep(cli):
                     db.execute("""UPDATE files SET due=?,error=? WHERE job=? AND state!='delivered'""",
                                (int(time.time())+90,type(e).__name__,r['job']))
             errors.append(type(e).__name__)
-    error=wake_relay()
+    issues=feimu_quiet.drain(sys.modules[__name__])
+    if due_files("""f.state IN ('uncertain','sending') AND f.sent<=strftime('%s','now')-300
+            AND NOT EXISTS(SELECT 1 FROM closed_returns c WHERE c.thread=r.thread)""",1,include_pending=True):
+        issues.append('receipt')
+    errors.extend(issues)
+    error=wake_relay(issues[0] if issues else None)
     if error:
         errors.append(error)
     return errors
@@ -462,7 +496,9 @@ def main():
     with database():
         pass
     with (ROOT/'lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # A manual receiver must distinguish a busy lock from an empty queue.
+        flags=fcntl.LOCK_NB if sys.argv[1:]==['run'] else 0
+        fcntl.flock(lock,fcntl.LOCK_EX | flags)
         if sys.argv[1:]==['relay-one']:
             print(json.dumps(relay_one(),ensure_ascii=False))
             return
@@ -470,10 +506,20 @@ def main():
             with database() as db:
                 for table in ('routes','files'):
                     print(table,dict(db.execute(f'SELECT state,count(*) FROM {table} GROUP BY state')))
+                print('pending receipts',db.execute('SELECT count(*) FROM closed_returns').fetchone()[0])
+            stamp=ROOT/'relay-status.json'
+            if stamp.exists():
+                issue=json.loads(stamp.read_text()).get('incident')
+                if issue in ('transfer','receipt'):
+                    print('attention',issue)
             return
         if sys.argv[1:]==['verify']:
             for group in batches(due_files("f.state IN ('sending','uncertain')",include_pending=True)):
                 reconcile(group)
+            with database() as db:
+                deferred=db.execute('SELECT * FROM closed_returns WHERE deferred=1').fetchall()
+            for entry in deferred:
+                feimu_quiet.finish(sys.modules[__name__],entry,confirm=True)
             return
         if sys.argv[1:]!=['run']:
             raise ValueError('expected run, relay-one, verify or status')

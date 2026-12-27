@@ -277,7 +277,9 @@ class Returns(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             installer.patched(stub.replace('return size','return False'))
 
-    def relay_fixture(self):
+    def relay_fixture(self,*,unavailable=True):
+        if unavailable:
+            self.enterContext(patch.object(ret.feimu_quiet,'call',side_effect=OSError('unavailable')))
         row=self.sample()
         ret.update(row['job'],'restore')
         hook=ret.ROOT/'relay'
@@ -285,7 +287,149 @@ class Returns(unittest.TestCase):
         hook.chmod(0o600)
         return row,SimpleNamespace(base_url=lambda:ret.HOST)
 
-    def test_archive_wake_is_identified_and_keeps_files_private(self):
+    def closed_fixture(self,*,archived=False,settled=True):
+        row,cli=self.relay_fixture(unavailable=False)
+        target=row['thread']
+        state=dict(threadId=target,activeRunId=None,latestRunId='prior',status='completed',
+                   pendingRequestCount=0,archived=archived,settled=settled)
+        items=[]
+        ops=[]
+        def fake(op,tid,**kw):
+            self.assertEqual(tid,target)
+            ops.append(op)
+            if op=='read':
+                return dict(thread=dict(state),items=list(items),recentRuns=[],hasMore=False)
+            if op=='send':
+                self.assertFalse(state['archived'])
+                self.assertEqual(kw['clientRequestId'],'feimu-return-'+ret.marker(row['job']).lower())
+                self.assertEqual(kw['message'],ret.note([row]))
+                items.append(dict(type='user_message',sourceThreadId=tid,runId='recv',messageId='msg',
+                                  text=kw['message'],status='completed'))
+                state.update(latestRunId='recv',settled=False)
+                return dict(threadId=tid,runId='recv',messageId='msg',delivery='started')
+            if op=='wait':
+                self.assertEqual(kw['runId'],'recv')
+                return dict(threadId=tid,runId='recv',timedOut=False,status='completed')
+            self.assertIn(op,('unarchive','settle','archive'))
+            if op=='settle':
+                state['settled']=True
+            else:
+                state['archived']=op=='archive'
+            return {}
+        self.enterContext(patch.object(ret.feimu_quiet,'call',side_effect=fake))
+        self.enterContext(patch.object(ret,'t3',side_effect=AssertionError('no alternate sender')))
+        alarm=self.enterContext(patch.object(ret,'post_wake',return_value='accepted'))
+        return row,cli,state,items,ops,alarm
+
+    def test_archived_quiet_restore_and_duplicate(self):
+        row,cli,state,items,ops,alarm=self.closed_fixture(archived=True)
+        self.assertFalse(ret.sweep(cli))
+        self.assertEqual(ops,['read','unarchive','read','send'])
+        self.assertFalse(ret.relay_one())
+        self.assertFalse(ret.sweep(cli))
+        self.assertEqual(ops[4:],['wait','read','settle','read','archive','read'])
+        self.assertTrue(state['settled'] and state['archived'])
+        ret.update(row['job'],'restore')
+        self.assertFalse(ret.sweep(cli))
+        self.assertEqual(ops.count('send'),1)
+        self.assertEqual(ops.count('unarchive'),1)
+        with ret.database() as db:
+            self.assertEqual(tuple(db.execute('SELECT state,receipt FROM files').fetchone()),('delivered','recv'))
+            self.assertIsNone(db.execute('SELECT * FROM closed_returns').fetchone())
+        alarm.assert_not_called()
+
+    def test_settled_quiet_timeout_then_finish(self):
+        row,cli,state,items,ops,alarm=self.closed_fixture()
+        self.assertFalse(ret.sweep(cli))
+        with patch.object(ret.feimu_quiet,'call',return_value=dict(
+                threadId=row['thread'],runId='recv',status='running',timedOut=True)):
+            self.assertFalse(ret.sweep(cli))
+        self.assertFalse(state['settled'])
+        self.assertFalse(ret.sweep(cli))
+        self.assertTrue(state['settled'])
+        self.assertFalse(state['archived'])
+        self.assertEqual(ops.count('send'),1)
+        self.assertNotIn('archive',ops)
+        alarm.assert_not_called()
+
+    def test_quiet_preserves_new_work_and_pending_input(self):
+        row,cli,state,items,ops,alarm=self.closed_fixture(archived=True)
+        state.update(pendingRequestCount=1)
+        self.assertFalse(ret.sweep(cli))
+        self.assertEqual(ops,['read'])
+        state.update(pendingRequestCount=0)
+        ret.update(row['job'],'restore')
+        self.assertFalse(ret.sweep(cli))
+        state.update(latestRunId='newer',activeRunId='newer',status='running')
+        self.assertFalse(ret.sweep(cli))
+        self.assertEqual(ops.count('send'),1)
+        self.assertFalse(state['settled'] or state['archived'])
+        alarm.assert_not_called()
+
+    def test_quiet_lost_send_receipt_only_reconciles(self):
+        row,cli,state,items,ops,alarm=self.closed_fixture(archived=True,settled=False)
+        fake=ret.feimu_quiet.call.side_effect
+        def lost(op,*args,**kw):
+            data=fake(op,*args,**kw)
+            if op=='send':
+                raise TimeoutError('do not send twice')
+            return data
+        with patch.object(ret.feimu_quiet,'call',side_effect=lost):
+            self.assertTrue(ret.sweep(cli))
+            self.assertFalse(ret.relay_one())
+            self.assertFalse(ret.sweep(cli))
+        self.assertTrue(state['archived'])
+        self.assertNotIn('settle',ops)
+        self.assertEqual(ops.count('send'),1)
+        self.assertFalse(ret.due_files(include_pending=True))
+
+    def test_quiet_wait_instruction_defers_until_explicit_verification(self):
+        row,cli,state,items,ops,alarm=self.closed_fixture()
+        self.assertFalse(ret.sweep(cli))
+        with patch.object(ret.feimu_quiet,'call',return_value=dict(
+                threadId=row['thread'],runId='recv',status='running',timedOut=True,
+                next='await completion')) as wait:
+            self.assertFalse(ret.sweep(cli))
+            self.assertEqual(ret.sweep(cli),['receipt'])
+            wait.assert_called_once()
+        with patch.object(ret.sys,'argv',['check','verify']),patch.object(ret,'t3',return_value=dict(
+                thread=state,messages=[dict(text=items[0]['text'],role='user',runId='recv')])):
+            ret.main()
+        self.assertTrue(state['settled'])
+        self.assertEqual(ops.count('send'),1)
+        alarm.assert_called_once()
+
+    def test_prior_marker_on_older_page_never_sent_again(self):
+        row,cli,state,items,ops,alarm=self.closed_fixture(archived=True)
+        item=dict(type='user_message',sourceThreadId=row['thread'],runId='old',messageId='msg',
+                  text=ret.note([row]),status='completed')
+        pages=[dict(thread=state,items=[],recentRuns=[],hasMore=True,earlierPosition=50),
+               dict(thread=state,items=[item],recentRuns=[],hasMore=False)]
+        with patch.object(ret.feimu_quiet,'call',side_effect=pages) as calls:
+            self.assertFalse(ret.sweep(cli))
+            self.assertEqual([c.args[0] for c in calls.call_args_list],['read','read'])
+        self.assertFalse(ret.due_files(include_pending=True))
+        alarm.assert_not_called()
+
+    def test_bad_target_and_unconfirmed_delivery_only_alert_once(self):
+        row,cli,state,items,ops,alarm=self.closed_fixture()
+        state['threadId']='unrelated'
+        for delta in (0,600):
+            with patch.object(ret.time,'time',return_value=int(time.time())+delta):
+                self.assertTrue(ret.sweep(cli))
+        alarm.assert_called_once()
+        self.assertNotIn('send',ops)
+        state['threadId']=row['thread']
+        self.assertFalse(ret.sweep(cli))
+        items.clear()
+        self.assertTrue(ret.sweep(cli))
+        self.assertTrue(ret.sweep(cli))
+        self.assertEqual(ops.count('send'),1)
+        self.assertFalse(ret.relay_one())
+        self.assertEqual(alarm.call_count,2)
+        self.assertNotIn('settle',ops)
+
+    def test_archive_exception_wake_is_identified_and_keeps_files_private(self):
         row,cli=self.relay_fixture()
         def accept(request,timeout):
             self.assertEqual(request.get_method(),'POST')
@@ -301,8 +445,8 @@ class Returns(unittest.TestCase):
         opener=Mock()
         opener.open.side_effect=accept
         with patch.object(ret.urllib.request,'build_opener',return_value=opener) as build:
-            self.assertEqual(ret.sweep(cli),[])
-            self.assertEqual(ret.sweep(cli),[])
+            self.assertEqual(ret.sweep(cli),['transfer'])
+            self.assertEqual(ret.sweep(cli),['transfer'])
             opener.open.assert_called_once()
             self.assertIsInstance(build.call_args.args[0],ret.NoRedirect)
         self.assertEqual(ret.due_files()[0]['state'],'restore')
@@ -319,12 +463,12 @@ class Returns(unittest.TestCase):
         opener.open.side_effect=[denied,ok]
         now=int(time.time())
         with patch.object(ret.urllib.request,'build_opener',return_value=opener),patch.object(ret.time,'time',return_value=now) as clock:
-            self.assertEqual(ret.sweep(cli),['relay-http-403-1010'])
-            self.assertEqual(ret.sweep(cli),['relay-http-403-1010'])
+            self.assertEqual(ret.sweep(cli),['transfer','relay-http-403-1010'])
+            self.assertEqual(ret.sweep(cli),['transfer','relay-http-403-1010'])
             self.assertEqual(opener.open.call_count,1)
             self.assertEqual(ret.due_files()[0]['state'],'restore')
             clock.return_value=now+61
-            self.assertEqual(ret.sweep(cli),[])
+            self.assertEqual(ret.sweep(cli),['transfer'])
             self.assertEqual(opener.open.call_count,2)
             ret.update(row['job'],'delivered',receipt='original-run')
             clock.return_value=now+601
@@ -341,7 +485,7 @@ class Returns(unittest.TestCase):
         reply.status=202
         opener.open.return_value=reply
         with patch.object(ret.urllib.request,'build_opener',return_value=opener):
-            self.assertEqual(ret.sweep(cli),['relay-unconfirmed'])
+            self.assertEqual(ret.sweep(cli),['transfer','relay-unconfirmed'])
         self.assertEqual(ret.due_files()[0]['state'],'restore')
         self.assertIsNone(ret.NoRedirect().redirect_request(None,None,302,None,None,'https://other.invalid'))
         self.assertNotIn('private',(ret.ROOT/'relay-status.json').read_text())
@@ -358,10 +502,10 @@ class Returns(unittest.TestCase):
         with patch.object(ret,'post_wake',side_effect=TimeoutError('private')) as post, \
                 patch.object(ret.time,'time',return_value=now) as clock:
             for count,delay in enumerate([60,120,240,300,300],1):
-                self.assertEqual(ret.sweep(cli),['relay-TimeoutError'])
+                self.assertEqual(ret.sweep(cli),['transfer','relay-TimeoutError'])
                 self.assertEqual(post.call_count,count)
                 self.assertEqual(json.loads(stamp.read_text()),dict(
-                    at=now,result='relay-TimeoutError',failures=count,next=now+delay))
+                    at=now,incident='transfer',result='relay-TimeoutError',failures=count,next=now+delay))
                 now+=delay
                 clock.return_value=now
         pending,=ret.due_files()

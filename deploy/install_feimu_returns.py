@@ -54,8 +54,11 @@ def install():
     root.mkdir(mode=0o700,parents=True,exist_ok=True)
     if root.is_symlink() or root.stat().st_mode & 0o077:
         raise ValueError('private ledger directory required')
-    src=Path(__file__).with_name('feimu_return.py').read_bytes()
-    compile(src,'feimu_return.py','exec')
+    files={KIT/name:Path(__file__).with_name(name).read_bytes()
+           for name in ('feimu_return_tools.js','feimu_quiet.py','feimu_return.py')}
+    for target,content in files.items():
+        if target.suffix=='.py':
+            compile(content,target.name,'exec')
     client=KIT/'feimu_flow.py'
     adapter=KIT/'feimu_return.py'
     patched_client=patched(client.read_text()).encode()
@@ -63,7 +66,7 @@ def install():
         raise RuntimeError('unexpected feimu-flow installation')
     backup=Path(tempfile.mkdtemp(prefix='before-',dir=root))
     dest=HOME/'Library/LaunchAgents'/f'{LABEL}.plist'
-    for f in (client,adapter,dest):
+    for f in (client,*files,dest):
         if f.exists():
             shutil.copy2(f,backup/f.name)
     spec=dict(Label=LABEL,ProgramArguments=[sys.executable,'-B',str(adapter),'run'],
@@ -75,7 +78,8 @@ def install():
         raise RuntimeError('different return agent already loaded')
     if dest.exists() and plistlib.loads(dest.read_bytes())!=spec:
         raise RuntimeError('different existing return agent')
-    atomic(adapter,src,0o600)
+    for target,content in files.items():
+        atomic(target,content,0o600)
     atomic(client,patched_client,client.stat().st_mode & 0o777)
     if not running:
         atomic(dest,plistlib.dumps(spec),0o600)
