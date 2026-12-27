@@ -213,6 +213,8 @@ def notify_gap(lane, page):
     # Local system notification only. No network, no order or account details.
     label='AB'[lane-1]
     notice='接单连接中断，正在重连' if page=='reconnecting' else '常驻页未就绪，暂缓接单'
+    if page in ('auth','restricted'):
+        notice='页面要求验证或提示限制，请核对原页。没有重试。'
     if page=='project':
         notice='画本切换待核对，已暂停该工位。请检查原单与当前页面，勿重试。'
     if page=='spaces':
@@ -506,6 +508,19 @@ def offer(lane, reader, writer, *, monitored=False):
     cleanup()
 
 
+def check_gap(lane, page, since):
+    # Allow automatic maintenance and a fresh editor check before alerting.
+    if page=='ok':
+        return None
+    now=time.monotonic()
+    if since is None:
+        since=now
+    if since!=float('inf') and (page in ('auth','restricted') or now-since>=120):
+        notify_gap(lane,page)
+        return float('inf')
+    return since
+
+
 def listen(lane):
     with subprocess.Popen(COMMAND,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as p:
         try:
@@ -514,6 +529,7 @@ def listen(lane):
             ready=False
             monitored=False
             previous=None
+            gap_since=None
             next_probe=0
             while True:
                 line=p.stdout.readline(80)
@@ -525,8 +541,7 @@ def listen(lane):
                         state=page_check(lane)
                         if state!=previous:
                             worker_state(lane,'ready' if state=='ok' else 'page-offline',page=state)
-                            if state!='ok' and previous in (None,'ok'):
-                                notify_gap(lane,state)
+                        gap_since=check_gap(lane,state,gap_since)
                         previous=state
                         next_probe=time.monotonic()+(300 if state=='ok' else 60)
                     p.stdin.write(b'OK\n' if previous=='ok' else b'OFF\n')
@@ -540,7 +555,7 @@ def listen(lane):
                     ready=False
                     rejected=offer(lane,p.stdout,p.stdin,monitored=monitored)
                     if rejected:
-                        notify_gap(lane,rejected)
+                        gap_since=check_gap(lane,rejected,gap_since)
                         previous=rejected
                         next_probe=time.monotonic()+60
                         ready=True

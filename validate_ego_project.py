@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -70,6 +71,34 @@ class Desk(unittest.TestCase):
 
     def write(self,name,obj):
         client.exclusive(self.local/name,json.dumps(obj).encode())
+
+
+class AlertWindow(unittest.TestCase):
+    def test_quiet_recovery_one_alert_per_interruption(self):
+        with patch.object(client,'notify_gap') as notify, patch.object(client.time,'monotonic') as clock:
+            clock.return_value=0
+            since=client.check_gap(1,'page-missing',None)
+            clock.return_value=65
+            since=client.check_gap(1,'page-missing',since)
+            self.assertIsNone(client.check_gap(1,'ok',since))
+            notify.assert_not_called()
+            since=client.check_gap(2,'page-held',None)
+            clock.return_value=186
+            since=client.check_gap(2,'page-held',since)
+            client.check_gap(2,'page-held',since)
+            notify.assert_called_once_with(2,'page-held')
+            client.check_gap(2,'auth',client.check_gap(2,'ok',since))
+            notify.assert_called_with(2,'auth')
+
+    def test_gap_report_only_known_reason(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(client,'BASE',Path(tmp)/'work'), \
+             patch.object(client,'request') as send:
+            client.worker_state(1,'page-offline',page='page-held')
+            client.report_gap(1)
+            send.assert_not_called()
+            with patch.object(client.time,'time',return_value=client.time.time()+90):
+                client.report_gap(1)
+            send.assert_called_once_with(dict(action='station-gap',lane=1,reason='page-held'))
 
 
 class Spaces(Desk):
