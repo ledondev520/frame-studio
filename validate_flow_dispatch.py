@@ -169,10 +169,17 @@ class TwoWorkers(unittest.TestCase):
         p.stdin.write(b'OFF\n')
 
     def test_mac_checks_on_connect_and_again_before_take(self):
+        # Associate elapsed time with each incoming message, not internal clock reads.
+        clock=[0]
+        class Timeline(io.BytesIO):
+            ticks=iter((1,2,3,4,70,71))
+            def readline(self,*args):
+                clock[0]=next(self.ticks)
+                return super().readline(*args)
         class Stream:
             def __enter__(self):
                 self.stdin=io.BytesIO()
-                self.stdout=io.BytesIO(b'PAGE?\nPAGE?\nOFFER\nPAGE?\nPAGE?\n')
+                self.stdout=Timeline(b'PAGE?\nPAGE?\nOFFER\nPAGE?\nPAGE?\n')
                 return self
             def __exit__(self,*args):
                 pass
@@ -182,7 +189,7 @@ class TwoWorkers(unittest.TestCase):
         with patch.object(client.subprocess,'Popen',return_value=stream), \
              patch.object(client,'page_check',side_effect=['ok','auth','ok']) as check, \
              patch.object(client,'notify_gap') as warn,patch.object(client,'worker_state') as state, \
-             patch.object(client.time,'monotonic',side_effect=[1,2,3,4,70,70]):
+             patch.object(client.time,'monotonic',side_effect=lambda:clock[0]):
             with self.assertRaises(ConnectionError):
                 client.listen(2)
             self.assertEqual(check.call_count,3)
