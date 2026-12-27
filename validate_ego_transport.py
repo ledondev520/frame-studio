@@ -31,6 +31,7 @@ class Transfer(unittest.TestCase):
         work=self.root/'work'
         work.mkdir(mode=0o700)
         self.enterContext(patch.object(client,'BASE',work))
+        self.enterContext(patch.object(client,'SCRIPT',desk.HERE/'deploy/feimu_flow.js'))
         (self.root/'profile.json').write_text('{}')
         self.enterContext(patch.object(client,'page_check',return_value='ok'))
         flow_pages.publish(self.root,1,'ready')
@@ -74,7 +75,9 @@ class Transfer(unittest.TestCase):
             packet=dict(ticket=str(ix)*32,inputs=[dict(name='input-0.png',size=8)],lane=1,
                         mode='submit',reason='parallel',expires=time.time()+900,confirm_inputs=True)
             stream=io.BytesIO(json.dumps(packet).encode()+b'\n'+data)
-            with patch.object(client,'fast') as process,self.assertRaises((ValueError,ConnectionError)):
+            with patch.object(client,'fast') as process,self.assertRaisesRegex(
+                    ConnectionError if ix else ValueError,
+                    'Input transfer not acknowledged' if ix else 'Truncated input'):
                 client.offer(1,stream,io.BytesIO(),monitored=True)
             process.assert_not_called()
 
