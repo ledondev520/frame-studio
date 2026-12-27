@@ -1,6 +1,7 @@
 """Private, single-command SSH transport. Never routed by the HTTP server."""
 import hashlib
 import fcntl
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -190,7 +191,65 @@ def validate(path, spec):
                     '-i',str(path),'-map','0:v:0','-f','null','-'], check=True,timeout=60,capture_output=True)
 
 
+@contextmanager
+def delivery_lock(ticket):
+    """Serialize the receipt check and original upload, including validation and commit."""
+    require(re.fullmatch('[0-9a-f]{32}',ticket))
+    # Bounded lock set. Collisions only defer the transfer, never share state.
+    with (server.DATA / ('.delivery-'+ticket[:2]+'.lock')).open('a') as f:
+        fcntl.flock(f,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def delivery_state(req):
+    """No authorization or lease extension. Check exactly one resident result."""
+    ticket, lane = req['ticket'], req['lane']
+    require(type(lane) is int and lane in (1,2))
+    require(re.fullmatch('[0-9a-f]{64}',req['digest']) and req.get('input_hash'))
+    try:
+        with delivery_lock(ticket), server.ro_db() as c:
+            row=c.execute("""SELECT h.*,j.state AS job_state FROM flow_handoffs h
+                JOIN jobs j ON j.id=h.job JOIN station_jobs s ON s.job=j.id AND s.lane=?
+                WHERE h.id=? AND h.profile=? AND h.input_hash=? AND h.armed_at IS NOT NULL
+                  AND h.mode='submit' AND h.reason='parallel'""",
+                (lane,ticket,req['account'],req['input_hash'])).fetchone()
+            if not row:
+                return 'REVIEW'
+            returned=(row['state']=='returned' and row['source']==req['source']
+                      and row['digest']==req['digest'])
+            if req.get('park') is True:
+                # Terminal receipts only. An unconfirmed file stays on the Mac.
+                expired=(row['state']=='expired' and row['job_state']=='failed'
+                         and not row['source'] and not row['digest']
+                         and row['result'] in ('resident','assist:RECEIPT_ONLY','operator:RECEIPT_ONLY'))
+                if (expired or returned) and row['job_state'] in ('done','failed'):
+                    return maintenance_state(c,row['profile'],lane,server.now())
+                return 'WAIT'
+            if returned:
+                return 'RETURNED'
+            if (row['state']!='armed' or row['result'] not in ('resident','assist:RECEIPT_ONLY')
+                    or row['source'] or row['digest'] or (server.DATA/'flow-inbox'/ticket).exists()):
+                return 'REVIEW'
+            now=server.now()
+            if not c.execute(LIVE+' AND h.id=?',(now+30,now+30,ticket)).fetchone():
+                return 'REVIEW'
+            packet=json.loads(row['payload'])
+            if (packet.get('lane')!=lane or packet.get('project')!=req.get('project')
+                    or not req.get('project') or req['source']==req['project']
+                    or c.execute("""SELECT 1 FROM flow_handoffs WHERE digest=?
+                        OR (profile=? AND source=?)""",(req['digest'],row['profile'],req['source'])).fetchone()):
+                return 'REVIEW'
+            return 'UPLOAD'
+    except BlockingIOError:
+        return 'WAIT'
+
+
 def receive(req, src):
+    with delivery_lock(req['ticket']):
+        return receive_locked(req,src)
+
+
+def receive_locked(req, src):
     ticket, size, source = req['ticket'], req['size'], req['source']
     require(re.fullmatch('[0-9a-f]{32}', ticket) and type(size) is int and 0<size<=LIMIT)
     require(re.fullmatch(r'[a-zA-Z0-9_-]{8,160}',source), 'expected Flow project or asset id')
@@ -334,7 +393,7 @@ def page_report(lane):
     return True
 
 
-def listen(lane, monitored=False):
+def listen(lane, monitored=False, confirm_inputs=False):
     """One private SSH stream per lane. A local datagram is only a hint to re-check SQLite."""
     require(type(lane) is int and lane in (1,2))
     name = 'flow-ego-'+str(lane)
@@ -343,13 +402,30 @@ def listen(lane, monitored=False):
     with (server.DATA/('.'+name+'.lock')).open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            listen_locked(lane,monitored,path,release)
+            listen_locked(lane,monitored,path,release,confirm_inputs)
         finally:
             if monitored:
                 flow_pages.publish(server.DATA,lane,'offline')
 
 
-def listen_locked(lane, monitored, path, release):
+def send_inputs(packet, files):
+    """The Mac cannot begin browser work before the complete input transfer is acknowledged."""
+    accepted=False
+    try:
+        send_packet(dict(packet,confirm_inputs=True),files)
+        if select.select([sys.stdin.buffer],[],[],90)[0]:
+            accepted=sys.stdin.buffer.readline(16)==b'RECEIVED\n'
+        return accepted
+    finally:
+        if not accepted:
+            with server.db() as c:
+                c.execute("""UPDATE flow_handoffs SET state='expired',result='input-lost'
+                          WHERE id=? AND state='claimed' AND result='resident'
+                          AND armed_at IS NULL AND quote IS NULL AND digest IS NULL AND source IS NULL""",
+                          (packet['ticket'],))
+
+
+def listen_locked(lane, monitored, path, release, confirm_inputs=False):
     with db_runtime.WakeChannel(path) as channel:
         while Path(__file__).resolve()==release:
             if monitored:
@@ -388,7 +464,12 @@ def listen_locked(lane, monitored, path, release):
             try:
                 if monitored:
                     flow_pages.publish(server.DATA,lane,'busy')
-                send_packet(packet,files)
+                if monitored and confirm_inputs and files:
+                    if not send_inputs(packet,files):
+                        return
+                    print('START',flush=True)
+                else:
+                    send_packet(packet,files)
                 if select.select([sys.stdin.buffer],[],[],max(1,packet['expires']-server.now()))[0]:
                     outcome = sys.stdin.buffer.readline(40).decode('ascii').strip()
             finally:
@@ -403,7 +484,9 @@ def main():
     req = json.loads(sys.stdin.buffer.readline(4096))
     action, inputs = req['action'], []
     if action=='listen':
-        return listen(req.get('lane'),req.get('page_check')==1)
+        return listen(req.get('lane'),req.get('page_check')==1,req.get('confirm_inputs') is True)
+    if action=='delivery-state':
+        return send_packet(delivery_state(req),[])
     if action=='claim':
         answer, inputs = claim(operator=req.get('operator') is True)
     elif action=='station-gap':

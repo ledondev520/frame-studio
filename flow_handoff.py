@@ -245,6 +245,16 @@ def exchange(fw, job, args, out, profile, home, started, mode, reason):
                 raise ClipDeliveryError('网页接管未完成，请核对原任务，勿重复创建（' + r['result'] + '）')
             if monitored and r['state']=='expired' and r['result']=='page-offline' and r['armed_at'] is None:
                 raise Unclaimed()
+            if monitored and r['state']=='expired' and r['result']=='input-lost' and r['armed_at'] is None:
+                # Only an unfinished transfer before the browser start handshake.
+                # Never replay a prior shot or loop on a broken reference.
+                with server.ro_db() as c:
+                    blocked=c.execute("""SELECT 1 FROM flow_handoffs WHERE job=? AND id!=?
+                        AND (armed_at IS NOT NULL OR result='input-lost' OR mode='recover') LIMIT 1""",
+                        (job['id'],ticket)).fetchone()
+                if not blocked:
+                    raise Unclaimed()
+                raise ClipDeliveryError('参考素材传输中断，已保留原单，请核对进度。')
             if reason=='parallel' and r['state']=='pending' and now-start >= (65 if monitored else 240):
                 with server.db() as c:
                     # An operator can win this race. Only an untouched ticket

@@ -62,7 +62,7 @@ class TwoWorkers(unittest.TestCase):
         self.add('b')
         return self.ticket(self.take(1),'first',**kw), self.ticket(self.take(2),'second',**kw)
 
-    def start_listener(self, lane, monitored=False):
+    def start_listener(self, lane, monitored=False, confirm_inputs=False):
         # Real private bridge and IPC stream, with a temporary database and no SSH.
         p=subprocess.Popen([sys.executable,'-B',bridge.__file__],stdin=subprocess.PIPE,
                            stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0,
@@ -72,7 +72,7 @@ class TwoWorkers(unittest.TestCase):
                 p.kill()
             p.communicate(timeout=5)
         self.addCleanup(close)
-        p.stdin.write(json.dumps(dict(action='listen',lane=lane,page_check=int(monitored))).encode()+b'\n')
+        p.stdin.write(json.dumps(dict(action='listen',lane=lane,page_check=int(monitored),confirm_inputs=confirm_inputs)).encode()+b'\n')
         self.expect(p,b'PAGE?' if monitored else b'READY')
         return p
 
@@ -185,6 +185,8 @@ class TwoWorkers(unittest.TestCase):
                 pass
             def poll(self):
                 return 0
+            def kill(self):
+                raise AssertionError('fresh heartbeat timed out')
         stream=Stream()
         with patch.object(client.subprocess,'Popen',return_value=stream), \
              patch.object(client,'page_check',side_effect=['ok','auth','ok']) as check, \
@@ -196,7 +198,7 @@ class TwoWorkers(unittest.TestCase):
             warn.assert_called_once_with(2,'auth')
             state.assert_called_with(2,'ready',page='ok')
             request,*responses=stream.stdin.getvalue().splitlines()
-            self.assertEqual(json.loads(request),dict(action='listen',lane=2,page_check=1))
+            self.assertEqual(json.loads(request),dict(action='listen',lane=2,page_check=1,confirm_inputs=True))
             self.assertEqual(responses,[b'OK',b'OK',b'SKIP',b'OFF',b'OK'])
 
     def test_live_editors_skip_historical_review_for_all_thirteen(self):

@@ -9,10 +9,14 @@ import os
 from pathlib import Path
 import plistlib
 import re
-import shutil
 import subprocess
 import sys
 import time
+
+if __package__:
+    from . import feimu_transport as transport
+else:
+    import feimu_transport as transport
 
 BASE = Path.home()/'.local/share/feimu-ego/work'
 SCRIPT = BASE.parent/'feimu_flow.js'
@@ -31,49 +35,11 @@ def home(ticket):
 
 
 def unpack(stream):
-    line = stream.readline(128*1024)
-    if not line:
-        raise ValueError('No confirmation. Do not click or submit again.')
-    packet = json.loads(line)
-    if not packet or not isinstance(packet,dict):
-        return packet
-    folder = home(packet['ticket'])
-    folder.mkdir(mode=0o700)
-    for item in packet.get('inputs',[]):
-        if not re.fullmatch(r'input-\d+\.(jpg|jpeg|png|webp)',item['name']):
-            raise ValueError('Invalid reference')
-        remaining = int(item['size'])
-        if not 0<remaining<=32*1024**2:
-            raise ValueError('Invalid reference size')
-        with (folder/item['name']).open('xb') as f:
-            while remaining:
-                block = stream.read(min(remaining,1024**2))
-                if not block:
-                    raise ValueError('Truncated input')
-                f.write(block)
-                remaining -= len(block)
-    (folder/'task.json').write_text(json.dumps(packet,ensure_ascii=False,indent=2))
-    if 'prompt' in packet:
-        (folder/'prompt.txt').write_text(packet['prompt'])
-    return {'ticket':packet['ticket'],'mode':packet['mode'],'reason':packet['reason'],
-            'folder':str(folder),'expires':packet['expires']}
+    return transport.unpack(stream,home)
 
 
 def request(req, source=None):
-    with subprocess.Popen(COMMAND,stdin=subprocess.PIPE,stdout=subprocess.PIPE) as p:
-        try:
-            p.stdin.write(json.dumps(req).encode()+b'\n')
-            if source:
-                with source.open('rb') as f:
-                    shutil.copyfileobj(f,p.stdin)
-            p.stdin.close()
-            answer = unpack(p.stdout)
-            if p.wait(timeout=30):
-                raise ValueError('Unconfirmed operation. Do not click again.')
-            return answer
-        finally:
-            if p.poll() is None:
-                p.kill()
+    return transport.request(COMMAND,home,req,source)
 
 
 def cleanup():
@@ -84,7 +50,7 @@ def cleanup():
         if time.time()-folder.stat().st_mtime<86400:
             continue
         for path in folder.iterdir():
-            if re.fullmatch(r'(task\.json|prompt\.txt|input-\d+\.(jpg|jpeg|png|webp)|ready\.json|page\.json|result-source\.json|resume-project\.json|review\.sha256)',path.name):
+            if re.fullmatch(r'(task\.json|prompt\.txt|input-\d+\.(jpg|jpeg|png|webp)|ready\.json|page\.json|result-source\.json|download\.json|resume-project\.json|review\.sha256)',path.name):
                 path.unlink(missing_ok=True)
 
 
@@ -92,13 +58,16 @@ def browser(folder, phase, expires, *, warm_lane=None, confirmed_project=None, c
     # Only a fixed program and private local paths cross the JS boundary. The
     # prompt, assets and operator profile are read as data inside the round.
     budget = min({'prepare':180, 'submit':600, 'close':35, 'warm':40, 'review':35,
-                  'park-empty':25, 'keepalive':15, 'project':105, 'clear-text':20, 'spaces':105}[phase],
+                  'park-empty':25, 'keepalive':15, 'project':105, 'clear-text':20, 'spaces':105, 'park-result':30}[phase],
                  int(expires-time.time()))
     if budget < 1:
         raise ValueError('expired')
     marker = 'FEIMU_'+os.urandom(12).hex()+' '
     args = json.dumps([str(folder), phase, marker, warm_lane, confirmed_project, closed_ticket])
-    if phase=='spaces':
+    if phase=='park-result':
+        code=SCRIPT.read_text()+'\n'+SCRIPT.with_name('feimu_park.js').read_text()
+        code+='\nawait parkResult(...'+json.dumps([str(folder),marker,warm_lane])+');\n'
+    elif phase=='spaces':
         code=SCRIPT.read_text()+'\n'+SCRIPT.with_name('feimu_spaces.js').read_text()
         code+='\nawait restoreSpaces(...'+json.dumps([str(folder.parent),marker,restart])+');\n'
     elif phase=='project':
@@ -412,7 +381,7 @@ def execute_claim(claim,t,stage):
         record(stage)
         req = dict(base,action='finish',matched=True,source=result['source'],project=result['project'],
                    size=path.stat().st_size,digest=digest)
-        if request(req,path)!='RETURNED':
+        if transport.deliver(t,req,path,request,record)!='RETURNED':
             return handoff(status,stage)
     except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
         return handoff(status,stage)
@@ -467,7 +436,7 @@ def worker_state(lane, state, **extra):
     os.replace(tmp,dest)
 
 
-def offer(lane, reader, writer, *, monitored=False):
+def offer(lane, reader, writer, *, monitored=False, connection=None):
     """The resident operator accepts one server-assigned job, never an arbitrary webhook payload."""
     wake = time.time()
     if monitored:
@@ -485,16 +454,22 @@ def offer(lane, reader, writer, *, monitored=False):
     worker_state(lane,'offered')
     writer.write(b'TAKE\n')
     writer.flush()
-    claim = unpack(reader)
-    if not claim:
-        return
-    if not isinstance(claim,dict):
-        raise ValueError('Invalid offer')
-    folder = home(claim['ticket'])
-    task = json.loads((folder/'task.json').read_text())
-    if (task.get('lane')!=lane or task.get('reason')!='parallel' or task.get('mode')!='submit'
-            or task['ticket']!=folder.name):
-        raise ValueError('Mismatched standby lane')
+    with transport.deadline(connection,120):
+        claim = unpack(reader)
+        if not claim:
+            return
+        if not isinstance(claim,dict):
+            raise ValueError('Invalid offer')
+        folder = home(claim['ticket'])
+        task = json.loads((folder/'task.json').read_text())
+        if (task.get('lane')!=lane or task.get('reason')!='parallel' or task.get('mode')!='submit'
+                or task['ticket']!=folder.name):
+            raise ValueError('Mismatched standby lane')
+        if task.get('confirm_inputs') is True:
+            writer.write(b'RECEIVED\n')
+            writer.flush()
+            if reader.readline(16)!=b'START\n':
+                raise ConnectionError('Input transfer not acknowledged')
     started = time.time()
     (folder/'worker.json').write_text(json.dumps(dict(lane=lane,wake=wake,ready=started)))
     worker_state(lane,'working',wake=wake)
@@ -524,7 +499,7 @@ def check_gap(lane, page, since):
 def listen(lane):
     with subprocess.Popen(COMMAND,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as p:
         try:
-            p.stdin.write(json.dumps(dict(action='listen',lane=lane,page_check=1)).encode()+b'\n')
+            p.stdin.write(json.dumps(dict(action='listen',lane=lane,page_check=1,confirm_inputs=True)).encode()+b'\n')
             p.stdin.flush()
             ready=False
             monitored=False
@@ -532,7 +507,8 @@ def listen(lane):
             gap_since=None
             next_probe=0
             while True:
-                line=p.stdout.readline(80)
+                with transport.deadline(p,75):
+                    line=p.stdout.readline(80)
                 if line==b'PAGE?\n':
                     monitored=True
                     if previous is None or time.monotonic()>=next_probe:
@@ -553,7 +529,7 @@ def listen(lane):
                     ready=True
                 elif ready and line==b'OFFER\n':
                     ready=False
-                    rejected=offer(lane,p.stdout,p.stdin,monitored=monitored)
+                    rejected=offer(lane,p.stdout,p.stdin,monitored=monitored,connection=p)
                     if rejected:
                         gap_since=check_gap(lane,rejected,gap_since)
                         previous=rejected
@@ -822,7 +798,8 @@ def maintain_projects():
                 continue
             if not pending.exists():
                 try:
-                    clear_stale_text(lane)
+                    if not transport.recover_page(sys.modules[__name__],lane):
+                        clear_stale_text(lane)
                 except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
                     # A lost reply cannot repeat the click. Normal page checks
                     # determine readiness, including after a transport error.
