@@ -307,6 +307,22 @@ def maintenance_state(c,profile,lane,now):
     return 'WAIT'
 
 
+def restart_state(req):
+    """Read-only guard for reopening both original galleries after an Ego restart."""
+    now, since, profile = server.now(), req['since'], req['account']
+    require(type(since) is int and isinstance(profile,str) and profile)
+    if not 0 <= now-since <= 1800:
+        return 'WAIT'
+    with server.ro_db() as c:
+        if c.execute("""SELECT 1 FROM jobs WHERE renderer='flow' AND state='running'
+                    UNION ALL SELECT 1 FROM flow_handoffs WHERE profile=? AND state!='returned'
+                      AND (created>=? OR armed_at>=?) LIMIT 1""",(profile,since,since)).fetchone():
+            return 'WAIT'
+        if all(maintenance_state(c,profile,n,now)=='IDLE' for n in (1,2)):
+            return 'IDLE'
+    return 'WAIT'
+
+
 def page_report(lane):
     print('PAGE?',flush=True)
     if not select.select([sys.stdin.buffer],[],[],30)[0]:
@@ -394,6 +410,8 @@ def main():
         answer = project_state(req)
     elif action=='draft-state':
         answer = draft_state(req)
+    elif action=='restart-state':
+        answer = restart_state(req)
     elif action=='pending':
         with server.ro_db() as c:
             answer = bool(pending(c))

@@ -88,17 +88,20 @@ def cleanup():
                 path.unlink(missing_ok=True)
 
 
-def browser(folder, phase, expires, *, warm_lane=None, confirmed_project=None, closed_ticket=None):
+def browser(folder, phase, expires, *, warm_lane=None, confirmed_project=None, closed_ticket=None, restart=None):
     # Only a fixed program and private local paths cross the JS boundary. The
     # prompt, assets and operator profile are read as data inside the round.
     budget = min({'prepare':180, 'submit':600, 'close':35, 'warm':40, 'review':35,
-                  'park-empty':25, 'keepalive':15, 'project':105, 'clear-text':20}[phase],
+                  'park-empty':25, 'keepalive':15, 'project':105, 'clear-text':20, 'spaces':105}[phase],
                  int(expires-time.time()))
     if budget < 1:
         raise ValueError('expired')
     marker = 'FEIMU_'+os.urandom(12).hex()+' '
     args = json.dumps([str(folder), phase, marker, warm_lane, confirmed_project, closed_ticket])
-    if phase=='project':
+    if phase=='spaces':
+        code=SCRIPT.read_text()+'\n'+SCRIPT.with_name('feimu_spaces.js').read_text()
+        code+='\nawait restoreSpaces(...'+json.dumps([str(folder.parent),marker,restart])+');\n'
+    elif phase=='project':
         code=SCRIPT.read_text()+'\n'+SCRIPT.with_name('feimu_project.js').read_text()
         code+='\nawait changeProject(...'+json.dumps([str(folder),marker,warm_lane])+');\n'
     else:
@@ -212,6 +215,9 @@ def notify_gap(lane, page):
     notice='接单连接中断，正在重连' if page=='reconnecting' else '常驻页未就绪，暂缓接单'
     if page=='project':
         notice='画本切换待核对，已暂停该工位。请检查原单与当前页面，勿重试。'
+    if page=='spaces':
+        label='A、B'
+        notice='浏览器重启后未能确认两个原画本，已停止自动恢复。请检查常驻页面。'
     try:
         subprocess.run(['/usr/bin/osascript','-e',
             f'display notification "{notice}" with title "飞幕 Flow 工位 {label}"'],
@@ -229,8 +235,11 @@ def keepalive():
             return
         skip = browser_available()
         event = {'at':time.time()}
+        session=browser_session() if not skip and (BASE.parent/'spaces.enabled').is_file() else None
         for lane, key in enumerate('AB', 1):
             event[key] = {'state':skip} if skip else keepalive_lane(lane)
+        if session and all(event[k]['state']=='ok' for k in 'AB') and browser_session()==session:
+            event['session']=session
         dest = BASE.parent/'keepalive.json'
         try:
             history = json.loads(dest.read_text())
@@ -686,6 +695,84 @@ def clear_stale_text(lane):
         print('AB'[lane-1],'text-cleared')
 
 
+def browser_session():
+    """A process change must be independently observable. Never start a closed browser."""
+    try:
+        pid=subprocess.check_output(['/usr/bin/pgrep','-x','-u',str(os.getuid()),'ego lite'],
+                                    text=True,timeout=3,stderr=subprocess.DEVNULL).strip()
+        if not pid.isdecimal():
+            return None
+        info=subprocess.check_output(['/bin/ps','-p',pid,'-o','lstart=,comm='],text=True,timeout=3,
+                                     stderr=subprocess.DEVNULL,env=dict(os.environ,LC_ALL='C')).strip()
+        if info[24:].strip()!='/Applications/ego lite.app/Contents/MacOS/ego lite':
+            return None
+        started=int(time.mktime(time.strptime(info[:24],'%a %b %d %H:%M:%S %Y')))
+        src=BASE.parent/'profile.json'
+        private_json(src)
+        return dict(pid=int(pid),started=started,binding=hashlib.sha256(src.read_bytes()).hexdigest())
+    except (OSError,ValueError,subprocess.SubprocessError):
+        return None
+
+
+def restore_spaces():
+    """Only a recent restart can explain this specific two-lane loss. Never repair arbitrary missing tabs."""
+    root=BASE.parent
+    if not (root/'spaces.enabled').is_file():
+        return
+
+    def missing():
+        workers=[]
+        for n in (1,2):
+            if any((root/f'project-{n}.{suffix}').exists() for suffix in ('pending','review')):
+                return None
+            w=private_json(root/f'worker-{n}.json')
+            if w['lane']!=n or w['state']!='page-offline' or w.get('page')!='page-missing':
+                return None
+            workers.append(w)
+        return workers
+
+    workers=missing()
+    if not workers:
+        return
+    current=browser_session()
+    if not current:
+        return
+    started=current['started']
+    if not 15<=time.time()-started<=900 or not all(0<=w['at']-started<=390 for w in workers):
+        return
+    once=root/f'spaces-{started}.once'
+    if once.exists():
+        return
+    history=private_json(root/'keepalive.json')
+    good=next((h for h in reversed(history) if h['at']<started),None)
+    if not good or started-good['at']>KEEPALIVE_SECONDS+90:
+        return
+    prev=good.get('session',{})
+    if (prev.get('binding')!=current['binding'] or prev['pid']==current['pid']
+            or not prev['started']<=good['at'] or good['A']['spaceId']==good['B']['spaceId']
+            or any(good[k]['state']!='ok' or not 0<good[k]['timeOrigin']<started*1000 for k in 'AB')
+            or any(h[k]['state']!='page-missing' for h in history if h['at']>=started for k in 'AB')):
+        return
+    profile=private_json(root/'profile.json')
+    if (not profile.get('profileId') or not profile.get('account')
+            or any(profile['projects'][n]['label']!='p1' for n in ('1','2'))):
+        return
+    if request(dict(action='restart-state',account=profile['account'],since=int(good['at'])))!='IDLE':
+        return
+    if browser_available() or missing()!=workers or browser_session()!=current:
+        return
+    # A timeout or a lost reply must never create a second pair of spaces.
+    exclusive(once,json.dumps(current).encode())
+    try:
+        result=browser(BASE,'spaces',time.time()+110,restart=current)
+        if result.get('ready') is not True:
+            raise ValueError('Space recovery not confirmed')
+    except (OSError,ValueError,TypeError,AttributeError,subprocess.SubprocessError):
+        notify_gap(1,'spaces')
+        raise
+    print('Resident spaces restored')
+
+
 def maintain_projects():
     root=BASE.parent
     # The listeners see the pending flag even across an installation update.
@@ -695,6 +782,11 @@ def maintain_projects():
             fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
+        try:
+            restore_spaces()
+        except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
+            # Page readiness is always published by the independent listeners.
+            print('Space recovery pending verification')
         for lane in (1,2):
             pending=root/f'project-{lane}.pending'
             review=root/f'project-{lane}.review'

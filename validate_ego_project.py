@@ -72,6 +72,109 @@ class Desk(unittest.TestCase):
         client.exclusive(self.local/name,json.dumps(obj).encode())
 
 
+class Spaces(Desk):
+    simulator='validate_ego_spaces.js'
+
+    def setUp(self):
+        super().setUp()
+        self.profile['projects']['2']['label']='p1'
+        (self.local/'profile.json').write_text(json.dumps(self.profile))
+        self.request.side_effect=bridge.restart_state
+        (self.local/'spaces.enabled').touch(mode=0o600)
+        self.now=int(time.time())
+        self.session=dict(pid=123,started=self.now-90,
+                          binding=client.hashlib.sha256((self.local/'profile.json').read_bytes()).hexdigest())
+        self.enterContext(patch.object(client,'browser_session',return_value=self.session))
+        self.previous=dict(pid=100,started=self.now-1800,binding=self.session['binding'])
+        self.history=[dict(at=self.now-165,session=self.previous,
+                           A=dict(state='ok',spaceId=4,timeOrigin=1),B=dict(state='ok',spaceId=5,timeOrigin=2))]
+        self.write('keepalive.json',self.history)
+        for n in (1,2):
+            flow_pages.publish(server.DATA,n,'offline')
+            (self.local/f'worker-{n}.json').write_text(json.dumps(dict(
+                lane=n,state='page-offline',page='page-missing',at=self.now-35)))
+
+    def actions(self):
+        path=self.local/'actions'
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_reopen_only_the_bound_projects_once(self):
+        client.maintain_projects()
+        client.maintain_projects()
+        self.assertEqual(self.actions(),['space1','original1','space2','original2'])
+        self.assertEqual(self.script_calls,1)
+        self.assertEqual(client.private_json(self.local/'profile.json'),self.profile)
+        with server.ro_db() as c:
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM flow_handoffs').fetchone()[0],0)
+            self.assertEqual(c.execute("SELECT state FROM jobs").fetchone()[0],'queued')
+        for n in (1,2):
+            self.assertEqual(client.private_json(self.local/f'worker-{n}.json')['state'],'page-offline')
+
+    def test_previous_session_requires_two_valid_probes(self):
+        with patch.object(client,'keepalive_lane',side_effect=[dict(state='ok'),dict(state='busy')]):
+            client.keepalive()
+        self.assertNotIn('session',client.private_json(self.local/'keepalive.json')[-1])
+        with patch.object(client,'keepalive_lane',side_effect=[self.history[0]['A'],self.history[0]['B']]):
+            client.keepalive()
+        self.assertEqual(client.private_json(self.local/'keepalive.json')[-1]['session'],self.session)
+        client.maintain_projects()
+        self.assertEqual(self.script_calls,0)
+
+    def test_no_restart_no_prior_proof_and_changed_profile(self):
+        for old in (self.session,dict(self.previous,binding='other'),None):
+            self.history[0]['session']=old or {}
+            (self.local/'keepalive.json').write_text(json.dumps(self.history))
+            client.maintain_projects()
+        self.request.assert_not_called()
+        self.assertEqual(self.script_calls,0)
+
+    def test_no_recovery_for_held_single_or_manual_shutdown(self):
+        self.history.append(dict(at=self.now-60,A=dict(state='browser-closed'),B=dict(state='browser-closed')))
+        (self.local/'keepalive.json').write_text(json.dumps(self.history))
+        client.maintain_projects()
+        (self.local/'keepalive.json').write_text(json.dumps(self.history[:1]))
+        with patch.object(client,'browser_session',return_value=None):
+            client.maintain_projects()
+        for state in ['page-held','auth','restricted','ok']:
+            (self.local/'worker-2.json').write_text(json.dumps(dict(
+                lane=2,state='page-offline',page=state,at=self.now-10)))
+            client.maintain_projects()
+        self.request.assert_not_called()
+        self.assertEqual(self.script_calls,0)
+
+    def test_server_conflicts_never_open_spaces(self):
+        flow_pages.publish(server.DATA,1,'ready')
+        client.maintain_projects()
+        flow_pages.publish(server.DATA,1,'offline')
+        self.status(cooling_until=self.now+3600)
+        client.maintain_projects()
+        self.status()
+        with server.db() as c:
+            c.execute('INSERT INTO flow_holds VALUES(?,?,?)',(PROFILE,0,1))
+        client.maintain_projects()
+        with server.db() as c:
+            c.execute('DELETE FROM flow_holds')
+            c.execute("UPDATE jobs SET state='running'")
+        client.maintain_projects()
+        self.assertEqual(self.script_calls,0)
+        self.assertEqual(self.request.call_count,4)
+
+    def test_lost_reply_or_conflict_no_navigation(self):
+        for mode in ('existing','lost','takeover','profile','user','unexpected','moved',
+                     'verify','account','draft','busy','agent','changed'):
+            with self.subTest(mode=mode):
+                self.mode=mode
+                self.session['started']+=1
+                (self.local/'actions').unlink(missing_ok=True)
+                with self.assertRaises(ValueError):
+                    client.restore_spaces()
+                client.restore_spaces()
+                expected=[] if mode=='existing' else ['space1']
+                if mode not in ('existing','lost','takeover','profile','user','unexpected'):
+                    expected.append('original1')
+                self.assertEqual(self.actions(),expected)
+
+
 class TextDraft(Desk):
     simulator='validate_ego_draft.js'
 
