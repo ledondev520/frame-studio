@@ -617,6 +617,8 @@ def start_all(srv):
     threading.Thread(target=media.run_gcs_sync, args=(srv.DATA, srv.db, srv.KEYS), daemon=True).start()
     if packager.enabled(srv.KEYS):
         threading.Thread(target=packager.run_sync_loop, args=(srv.db, srv.KEYS), daemon=True).start()
+    import studio_films
+    threading.Thread(target=studio_films.run, args=(srv,), name='film-production', daemon=True).start()
     threading.Thread(target=run_slugger, args=(srv,), daemon=True).start()
     threading.Thread(target=run_sweeper, args=(srv,), daemon=True).start()
     threading.Thread(target=run_maintenance, args=(srv,), daemon=True).start()

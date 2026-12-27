@@ -7,32 +7,33 @@
   <meta name="theme-color" content="#111311" media="(prefers-color-scheme: dark)">
   <meta name="description" content="飞幕 · 商业创意发散与影像生成工作台">
   <title>飞幕</title>
-  <link rel="icon" type="image/png" href="logo.png?v=clean90">
-  <link rel="apple-touch-icon" href="logo.png?v=clean90">
-  <link rel="manifest" href="manifest.json?v=clean90">
-  <script src="theme.js?v=clean90"></script>
-  <link rel="stylesheet" href="css/base.css?v=clean90">
-  <link rel="stylesheet" href="css/controls.css?v=clean90">
-  <link rel="stylesheet" href="css/composer.css?v=clean90">
-  <link rel="stylesheet" href="css/explore.css?v=clean90">
-  <link rel="stylesheet" href="css/library.css?v=clean90">
-  <link rel="stylesheet" href="css/overlays.css?v=clean90">
-  <script src="js/core.js?v=clean90" defer></script>
-  <script src="js/ui-chrome.js?v=clean90" defer></script>
-  <script src="js/status.js?v=clean90" defer></script>
-  <script src="js/composer.js?v=clean90" defer></script>
-  <script src="js/ref-dock.js?v=clean90" defer></script>
-  <script src="js/explore-render.js?v=clean90" defer></script>
-  <script src="js/explore-stream.js?v=clean90" defer></script>
-  <script src="js/explore-tree.js?v=clean90" defer></script>
-  <script src="js/export.js?v=clean90" defer></script>
-  <script src="js/refine.js?v=clean90" defer></script>
-  <script src="js/pager.js?v=clean90" defer></script>
-  <script src="js/job-card.js?v=clean90" defer></script>
-  <script src="js/library.js?v=clean90" defer></script>
-  <script src="js/preview.js?v=clean90" defer></script>
-  <script src="js/preview-compare.js?v=clean90" defer></script>
-  <script src="app.js?v=clean90" defer></script>
+  <link rel="icon" type="image/png" href="logo.png?v=clean91">
+  <link rel="apple-touch-icon" href="logo.png?v=clean91">
+  <link rel="manifest" href="manifest.json?v=clean91">
+  <script src="theme.js?v=clean91"></script>
+  <link rel="stylesheet" href="css/base.css?v=clean91">
+  <link rel="stylesheet" href="css/controls.css?v=clean91">
+  <link rel="stylesheet" href="css/composer.css?v=clean91">
+  <link rel="stylesheet" href="css/explore.css?v=clean91">
+  <link rel="stylesheet" href="css/library.css?v=clean91">
+  <link rel="stylesheet" href="css/overlays.css?v=clean91">
+  <script src="js/core.js?v=clean91" defer></script>
+  <script src="js/ui-chrome.js?v=clean91" defer></script>
+  <script src="js/status.js?v=clean91" defer></script>
+  <script src="js/composer.js?v=clean91" defer></script>
+  <script src="js/ref-dock.js?v=clean91" defer></script>
+  <script src="js/explore-render.js?v=clean91" defer></script>
+  <script src="js/explore-stream.js?v=clean91" defer></script>
+  <script src="js/explore-tree.js?v=clean91" defer></script>
+  <script src="js/export.js?v=clean91" defer></script>
+  <script src="js/refine.js?v=clean91" defer></script>
+  <script src="js/pager.js?v=clean91" defer></script>
+  <script src="js/job-card.js?v=clean91" defer></script>
+  <script src="js/library.js?v=clean91" defer></script>
+  <script src="js/preview.js?v=clean91" defer></script>
+  <script src="js/preview-compare.js?v=clean91" defer></script>
+  <script src="js/production.js?v=clean91" defer></script>
+  <script src="app.js?v=clean91" defer></script>
 </head>
 <body>
   <header class="top">
@@ -42,7 +43,7 @@
       </button>
       <div class="brand">
         <span class="brandLogoWrap" aria-hidden="true">
-          <img class="brandLogo brandLogoNight" data-src="logo.png?v=clean90" loading="lazy" decoding="async" width="30" height="30" alt="">
+          <img class="brandLogo brandLogoNight" data-src="logo.png?v=clean91" loading="lazy" decoding="async" width="30" height="30" alt="">
           <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="30" height="30" fill="none">
             <defs>
               <radialGradient id="sproutSunGlow" cx="50%" cy="50%" r="50%">
@@ -121,7 +122,7 @@
     <div class="navDrawerHead">
       <div class="brand">
         <span class="drawerLogoWrap" aria-hidden="true">
-          <img class="brandLogo brandLogoNight" data-src="logo.png?v=clean90" loading="lazy" decoding="async" width="26" height="26" alt="">
+          <img class="brandLogo brandLogoNight" data-src="logo.png?v=clean91" loading="lazy" decoding="async" width="26" height="26" alt="">
           <svg class="brandLogo brandLogoDay" viewBox="0 0 120 120" width="26" height="26" fill="none"><use href="#sproutDayArt"/></svg>
         </span>
         <span id="drawerBrandTitle" class="drawerBrandName">飞幕</span>
@@ -293,9 +294,18 @@
             <button id="submit" disabled class="primary directSubmitBtn" hidden>生成视频</button>
           </div>
         </div>
+        <div id="visitPanel" class="visitPanel" hidden>
+          <span id="visitBudget"></span>
+          <form id="passForm" hidden>
+            <input id="passInput" required maxlength="64" placeholder="输入邀请码" aria-label="邀请码" autocomplete="off">
+            <button class="ghostBtn" type="submit">启用</button>
+          </form>
+          <span id="passMessage" role="status"></span>
+        </div>
         <p id="workMsg" class="msg" role="status"></p>
       </section>
 
+      <section id="filmShelf" aria-label="后台成片" hidden></section>
       <article id="boardCard" class="board liveBoard" data-empty="1" hidden>
         <div class="boardTitle">
           <h3 id="boardHeading">实时分镜</h3>

@@ -542,3 +542,26 @@ a { color: inherit; text-decoration: none; }
   .moreBtn { margin-top: 6px; padding: 5px 8px; font-size: 11.5px; }
   .pricingBox { padding: 8px 10px; font-size: 11.5px; }
 }
+
+#stationDeck {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.stationBox {min-width:0;border-radius:12px;background:var(--surface);border:1px solid var(--line);padding:14px 16px}
+.stationTitle,.guestPolicy summary {display:flex;align-items:center;justify-content:space-between;gap:8px}
+.stationText {font-size:13px;line-height:1.6;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:6px 0 3px}
+.guestPolicy summary {font-weight:600;font-size:14px;cursor:pointer;flex-wrap:wrap}
+.guestPolicy summary:before {content:"＋";font-family:var(--mono);color:var(--accent)}
+.guestPolicy[open] summary:before {content:"－"}
+#guestSpend {margin-left:auto;font-weight:400;font-size:12px}
+#guestPolicy {display:flex;flex-wrap:wrap;gap:12px 18px;align-items:center;margin:18px 0 10px}
+#guestPolicy label {display:flex;align-items:center;gap:8px;font-size:13px}
+#guestPolicy input[type=number],#guestPolicy button {height:36px;border-radius:9px;border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);padding:0 10px}
+#guestPolicy input[type=number] {width:96px}
+#guestPolicy input[type=checkbox] {accent-color:var(--accent);width:17px;height:17px}
+#guestPolicy .policyPrimary {background:var(--accent);color:var(--accent-ink);border-color:transparent}
+#policyMessage {font:600 14px var(--mono);user-select:text;overflow-wrap:anywhere}
+@media(max-width:760px),(hover:none) and (pointer:coarse) {
+  input,textarea,select,.datePick input#dayInput,#guestPolicy input {font-size:16px!important;touch-action:manipulation}
+  #stationDeck {grid-template-columns:1fr}
+  .stationBox {padding:10px 12px}
+  #guestPolicy label {width:100%;justify-content:space-between}
+  #guestPolicy label:has([type=checkbox]) {justify-content:flex-start}
+}

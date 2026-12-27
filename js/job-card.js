@@ -103,7 +103,7 @@ function classifyFailureCard(j) {
   }
   if (tel.retry_class === 'cooldown' || tel.retry_class === 'quota' || /繁忙|额度|排队|队列|429|limit|busy|quota|rate|冷却/i.test(raw)) {
     const cd = (coolingUntil > nowSec && typeof fmtCountdown === 'function') ? fmtCountdown(coolingUntil) : '';
-    const fb = tel.fallback_engine || ((!j.frame && !j.refs && jobKind(j) === 'video' && j.renderer === 'flow') ? 'h3' : '');
+    const fb = j.member_video || j.engine === 'flow' ? '' : tel.fallback_engine || ((!j.frame && !j.refs && jobKind(j) === 'video' && j.renderer === 'flow') ? 'h3' : '');
     return {
       code: cd ? 'cooldown' : 'quota',
       tone: 'warn',
@@ -112,7 +112,7 @@ function classifyFailureCard(j) {
       hint: cd
         ? L(`当前主通道处于冷却期（剩余约 ${cd}），${fb === 'h3' ? '可一键改用 H3 GPU 生成，或等待冷却结束。' : fb === 'api' ? '可一键改用备用视频 API 生成。' : '建议稍后再试。'}`,
             `Primary channel cooling (~${cd} left). ${fb === 'h3' ? 'Switch to H3 GPU in one click or wait.' : fb === 'api' ? 'Switch to backup API in one click.' : 'Please retry shortly.'}`)
-        : L('当前云端通道繁忙或限流，可直接重新提交或切换可用通道。', 'Cloud capacity is temporarily busy. Retry directly or switch engine.'),
+        : L('当前通道繁忙，请稍后再试。', 'Busy. Retry later.'),
       cta: L('重新提交', 'Retry Now'),
       fallbackEngine: fb
     };
@@ -122,8 +122,8 @@ function classifyFailureCard(j) {
     tone: 'danger',
     blocked: false,
     badge: L('渲染中断', 'Render Interrupted'),
-    hint: L('可一键用新提示词重试，或点「修改创意」微调后再提交。', 'Retry with a fresh prompt or tweak your brief first.'),
-    cta: L('重新生成', 'Retry'),
+    hint: L('保留原时长、分镜和素材，也可以先修改创意。', 'Keep the original timing and media or edit the brief.'),
+    cta: L('原样重试', 'Retry as submitted'),
     fallbackEngine: ''
   };
 }
@@ -305,10 +305,10 @@ function buildJobCard(j, cardIdx = 99) {
 
   const segs = (j.shots || []).map(x => x.seconds).filter(n => n > 0);
   if (j.renderer === 'flow' && flowInfo?.online && !/^(?:Gemini|Vertex)\s*AI?/.test(j.gpu || '') && !isImage && j.credits > 0 && (j.state === 'queued' || j.state === 'running')) {
-    const n10 = segs.filter(n => n <= 10).length;
+    const times = segs.join(' + ');
     card.append(tx('p', L(
-      `预计消耗约 ${j.credits} 积分 · ${segs.length} 段（${[n10 ? n10 + '×10 秒' : '', segs.length - n10 ? segs.length - n10 + '×15 秒' : ''].filter(Boolean).join(' + ')}）`,
-      `Est. ~${j.credits} credits · ${segs.length} ${segs.length === 1 ? 'clip' : 'clips'} (${[n10 ? n10 + '×10s' : '', segs.length - n10 ? segs.length - n10 + '×15s' : ''].filter(Boolean).join(' + ')})`
+      `预计消耗约 ${j.credits} 积分 · ${segs.length} 段（${times} 秒）`,
+      `Est. ~${j.credits} credits · ${segs.length} ${segs.length === 1 ? 'clip' : 'clips'} (${times}s)`
     ), 'statusLine'));
   }
   if (j.frame || j.refs) {
@@ -365,7 +365,7 @@ function buildJobCard(j, cardIdx = 99) {
     }
 
     const busy = rerunningJobs.has(j.id);
-    overflowItems.push({ label: L('重新生成（新提示词）', 'Rerun with Fresh Prompt'), icon: 'refresh', disabled: busy, onSelect: () => rerunJob(j) });
+    if (!j.refine_mode && j.quality !== 'stitch') overflowItems.push({ label: L('按原规格再生成', 'Render again with original settings'), icon: 'refresh', disabled: busy, onSelect: () => rerunJob(j) });
     if (isImage && j.media_ready) {
       overflowItems.push({ label: L('设为当前主题参考图', 'Use as Project Reference'), icon: 'image', onSelect: () => addRefFromJob(j) });
       if ((currentTopic().directions || []).length) {

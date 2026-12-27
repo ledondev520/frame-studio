@@ -692,7 +692,7 @@ function _sbDrawerStructSig() {
     lang, dir?.id || '', dir?.title || '', sb?.id || '', sb?.template || '', sb?.total_seconds || 0,
     _sbAspect(), sb?.include_vo ? 1 : 0, sb?.director_statement || '', sb?.lint?.issues?.length || 0,
     sbState.lintOpen ? 1 : 0, sbState.animOpen ? 1 : 0, sbState.loading ? 1 : 0, busyFlag,
-    sbState.loadError || '', pipeOn ? 1 : 0, canStitch, exp, shotsSig
+    sbState.loadError || '', pipeOn ? (sbState.pipe.joining ? 2 : 1) : 0, canStitch, exp, shotsSig
   ].join('|');
 }
 
@@ -806,11 +806,11 @@ function _renderStoryboardDrawer(force = false) {
   const pipeOn = Boolean(sbState.pipe?.active && sbState.pipe?.dirId === dir?.id);
   const vidBtn = tx('button', '', 'sbChip' + (pipeOn ? ' isActive' : ''));
   vidBtn.type = 'button';
-  vidBtn.disabled = !sb || sbState.loading || (!pipeOn && Boolean(sbState.busyMsg));
+  vidBtn.disabled = !sb || sbState.loading || (pipeOn ? sbState.pipe.joining : Boolean(sbState.busyMsg));
   vidBtn.title = pipeOn
     ? L('停止自动流水线（已提交任务不受影响）', 'Stop auto-pipeline')
-    : L('一键流水线：并发静帧 -> 逐镜就绪即开渲(2 Flow + API溢出) -> 自动无损拼片', 'One-click overlapped pipeline: keyframes -> videos -> auto-stitch');
-  vidBtn.append(svgIcon(pipeOn ? 'x' : 'film', 13), tx('span', pipeOn ? L('停止', 'Stop') : L('出成片', 'Render')));
+    : L('后台补齐关键帧、生成镜头并拼片，提交后可关页', 'Continue rendering and stitching after you close this page');
+  vidBtn.append(svgIcon(pipeOn ? 'x' : 'film', 13), tx('span', pipeOn ? (sbState.pipe.joining ? L('拼片中', 'Joining') : L('暂停', 'Pause')) : L('出成片', 'Render')));
   vidBtn.onclick = () => _runAutoProduce('videos');
 
   const otioBtn = tx('button', '', 'sbChip');
@@ -927,6 +927,7 @@ async function _openStoryboardDrawerImpl(dir, opts = {}) {
         sbState.sb = res.storyboard;
         sbState.loading = false;
         sbState.busyMsg = '';
+        if (typeof syncProduction === 'function') syncProduction(true);
         _renderStoryboardDrawer(true);
         return;
       }

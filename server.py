@@ -10,6 +10,7 @@ if __name__ == '__main__':
 import bg_workers, checkpoints, db_runtime, db_schema, decision_qa, director, fleet, gcs_store
 import http_transport, image_director, image_routing, media, model_cache, openai_tools, packager, preparation
 import refine, refs, sampling, shot_relay, shot_tasks, sse_hub, static_assets, storyboard, stream_opt
+import studio_orders, studio_films
 import flow_pages, flow_retry, guest_video, media_returns, pipeline_telemetry, strict_flow, studio_query, studio_routes, usage_ledger
 
 ROOT = Path(__file__).resolve().parent
@@ -207,6 +208,7 @@ def _active_refs(c):
                     for x in (item.get('refs') or []):
                         if isinstance(x, str): keep.add(x)
     keep.update(storyboard.active_refs(c))
+    keep.update(studio_films.active_refs(c))
     return keep
 
 def _bind_ref(c, rid, visitor):
@@ -518,6 +520,9 @@ class Handler(BaseHTTPRequestHandler):
         if p.startswith('/api/worker/'):
             return studio_routes.handle_worker(self, p, d, sys.modules[__name__])
         if self.command == 'POST' and not valid_origin(self.headers.get('Origin')) and not self.admin_bearer(): fail(403, '来源不匹配')
+        if (p == '/api/visitor-access' and self.command in ('GET','POST')) or (
+                p == '/api/admin/guest-policy' and self.command == 'POST'):
+            return studio_orders.settings_http(self, p, d, sys.modules[__name__])
         if p == '/api/return-status' and self.command == 'POST':
             return media_returns.status(self, d, sys.modules[__name__])
         if p in ('/api/create/flow', '/api/jobs/flow') and self.command == 'POST':
@@ -528,6 +533,8 @@ class Handler(BaseHTTPRequestHandler):
             return studio_routes.handle_director(self, d, sys.modules[__name__])
         if p in ('/api/inspire', '/api/inspire/prompts', '/api/inspire/safe-rewrite') and self.command == 'POST':
             return studio_routes.handle_inspire(self, p, d, sys.modules[__name__])
+        if p == '/api/films' and self.command in ('GET','POST'):
+            return studio_films.http(self, qs, d, sys.modules[__name__])
         if p.startswith('/api/storyboard'):
             return storyboard.handle_http(self, p, qs, d, cookie_attr, sys.modules[__name__])
 
@@ -575,6 +582,7 @@ class Handler(BaseHTTPRequestHandler):
                 cr_prev = media.preview_status(DATA, r, KEYS) if (cr_ready and r['precision'] != 'image-bf16') else None
                 evidence = strict_flow.receipt(c, r)
                 cr_sig = (r['state'], r['progress'], r['updated'], r['media_sha'], r['message'], r['note'], r['gpu'], cr_ready, cr_prev, len(r['shots'] or ''), r['qa_json'] if 'qa_json' in r.keys() else '')
+                if r['state']=='queued': cr_sig += (now()//10,)
                 if evidence: cr_sig += (evidence,)
                 cr_etag = 'j1-' + hashlib.sha256(pack_bytes(cr_sig)).hexdigest()[:16]
                 if req_cetag and req_cetag == cr_etag:
@@ -698,9 +706,9 @@ class Handler(BaseHTTPRequestHandler):
                 c.execute('INSERT INTO drafts VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated=excluded.updated', (pack(draft), now()))
                 out = {'ok': True}
             elif p == '/api/create' and self.command == 'POST':
-                out, wake_flow = self._handle_create(c, d, visitor)
+                out, wake_flow = studio_orders.submit(self,c,d,visitor,sys.modules[__name__])
             elif p == '/api/jobs' and self.command == 'POST':
-                out, wake_flow = self._handle_jobs_post(c, d, visitor)
+                out, wake_flow = studio_orders.submit(self,c,d,visitor,sys.modules[__name__],jobs=True)
             elif p == '/api/cancel' and self.command == 'POST':
                 cid = s(d.get('id'), 100)
                 if not c.execute("UPDATE jobs SET state='cancelled',message='已取消',updated=? WHERE id=? AND state='queued' AND (? IS NULL OR visitor=?)", (now(), cid, visitor, visitor)).rowcount:

@@ -463,6 +463,7 @@ def handle_refine(h, d, cookie_attr, srv):
     import media as media_mod
     import refine
     import refs as refs_mod
+    import studio_orders
 
     src_id = srv.s(d.get('source_job_id'), 100)
     src_tok = srv.s(d.get('source_watch_token'), 64)
@@ -488,6 +489,7 @@ def handle_refine(h, d, cookie_attr, srv):
             srv._throttle(c, 'public', req_ip, srv.MAX_IP_SUBMISSIONS, '本小时提交较多，请稍后再试。')
             if c.execute("SELECT COUNT(*) FROM jobs WHERE visitor=? AND state IN ('planning','queued','running')", (visitor,)).fetchone()[0] >= srv.MAX_VISITOR_PENDING:
                 srv.fail(429, f'已有 {srv.MAX_VISITOR_PENDING} 个任务等待或生成，请等任务完成后再提交。')
+        if mode == 'remaster': studio_orders.admit_guest(c, visitor, srv)
         src_row = c.execute('SELECT * FROM jobs WHERE id=?', (src_id,)).fetchone()
         if not src_row or (visitor is not None and not srv.valid_watch(src_id, src_tok) and src_row['visitor'] != visitor):
             srv.fail(404, '未找到该源作品')
@@ -597,6 +599,7 @@ def handle_refine(h, d, cookie_attr, srv):
             except Exception:
                 pass
         row = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+        if mode == 'remaster': studio_orders.reserve(c, row, srv)
         db_runtime.mark_write_hint('refine_created', jid, visitor or '__owner__')
         out = {'job': srv.jobrow(row, c=c), 'summary': summary}
     if renderer == 'flow':
@@ -628,7 +631,7 @@ def handle_refine_prewarm(h, d, srv):
     return h.send(200, {'ok': True, 'until': t + 240})
 
 
-def handle_stitch(h, d, cookie_attr, srv):
+def handle_stitch(h, d, cookie_attr, srv, *, film_id=None):
     """Losslessly stitch 2-12 completed videos into a single first-class master video job."""
     import hashlib
     import tempfile
@@ -735,6 +738,11 @@ def handle_stitch(h, d, cookie_attr, srv):
              srv.pack(shots), msg, t, t, 'stitch', 'story', aspect, 'refine_gpu', 'stitch', gpu_lbl, sha, msg, slug),
         )
         row = c.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+        if film_id and not c.execute(
+                "UPDATE film_runs SET state='done',master=?,updated=?,message='成片已入库' "
+                "WHERE id=? AND visitor IS ? AND state='joining' AND master IS NULL",
+                (jid,t,film_id,visitor)).rowcount:
+            srv.fail(409, '成片状态已变化')
         db_runtime.mark_write_hint('stitch_done', jid, visitor or '__owner__')
         out = {'job': srv.jobrow(row, c=c), 'stitch': info}
     media_mod.PREVIEW_WAKE.set()

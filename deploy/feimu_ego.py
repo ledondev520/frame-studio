@@ -773,6 +773,19 @@ def restore_spaces():
     print('Resident spaces restored')
 
 
+def report_gap(lane):
+    # Independent periodic task. Send only a closed set of page states, never page contents.
+    try:
+        state=private_json(BASE.parent/f'worker-{lane}.json')
+        if (state.get('lane')==lane and state.get('state')=='page-offline'
+                and state.get('at') and time.time()-state['at'] >= 65):
+            reason=state.get('page')
+            if reason in ('page-held','page-missing','restricted','auth','browser-closed','no-match','unavailable','busy'):
+                request(dict(action='station-gap',lane=lane,reason=reason))
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,subprocess.SubprocessError):
+        pass
+
+
 def maintain_projects():
     root=BASE.parent
     # The listeners see the pending flag even across an installation update.
@@ -890,7 +903,10 @@ def main():
     if req['action']=='install-projects':
         return install_worker(projects=True)
     if req['action']=='maintain-projects':
-        return maintain_projects()
+        maintain_projects()
+        for lane in (1,2):
+            report_gap(lane)
+        return
     if req['action']=='install-keepalive':
         return install_worker()
     if req['action']=='keepalive':

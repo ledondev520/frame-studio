@@ -17,6 +17,7 @@ import packager
 import preparation
 import refine
 import sampling
+import studio_stations
 
 _SHOT_PROGRESS_RE = re.compile(r'(?:正在)?生成第\s*(\d+)\s*\/\s*(\d+)\s*镜')
 _SAFETY_PROMPT_RE = re.compile(
@@ -148,7 +149,7 @@ def build_job_telemetry(x, raw_msg, now_ts, flow_cooling_until=0, flow_video_api
 
     retry_class = classify_retry_class(st, msg, blocked_until, cooling_until, now_ts)
     fallback_engine = ''
-    if retry_class in ('quota', 'cooldown') and x.get('kind') == 'video' and renderer == 'flow':
+    if not x.get('member_video') and retry_class in ('quota', 'cooldown') and x.get('kind') == 'video' and renderer == 'flow':
         if flow_video_api and x.get('engine') != 'api':
             fallback_engine = 'api'
         elif not x.get('frame') and not x.get('refs'):
@@ -268,6 +269,9 @@ def build_jobrow(srv, r, internal=False, c=None, slim=False, fleet_ctx=None, now
         if x.get('recovering'):
             x['message'] = 'GPU 断线，自动恢复中 · ' + x['message']
     if not internal:
+        if c is not None and x['state']=='queued' and x['renderer']=='flow' and x['kind']=='video':
+            x.update(studio_stations.estimate(c, srv.DATA, t, fleet_ctx).get(x['id'], {}))
+        x['member_video'] = bool(x['kind']=='video' and (x['engine']=='flow' or ('guest_flow' in rkeys and r['guest_flow'])))
         f_cool, f_vapi = _read_flow_hints(c, srv, t, fleet_ctx=fleet_ctx)
         x['telemetry'] = build_job_telemetry(x, x.get('message'), t, flow_cooling_until=f_cool, flow_video_api=f_vapi)
     return x
@@ -380,6 +384,7 @@ def build_admin_live(c, srv, now_ts=None):
         'ok': True,
         'now': t,
         'counts': counts,
+        **studio_stations.overview(c,srv,t),
         'active_jobs': active_jobs,
         'worker': worker,
         'flow': flow,

@@ -706,6 +706,9 @@ def test_flow_worker_sigterm_and_join_deadline():
             **os.environ,
             'STUDIO_DATA': str(root),
             'STUDIO_KEYS': str(root),
+            # This fixture must reach its fake Flow process, even on a configured developer host.
+            'H3_GEMINI_SLOTS': '', 'H3_VERTEX_PROJECTS': '',
+            'H3_FLOW_OVERFLOW_VIDEO': '0',
             'H3_FLOW_BIN': str(stub),
             'H3_FLOW_HOME': str(home_dir),
             'H3_FLOW_MAX_CREDITS_PER_CLIP': '50',

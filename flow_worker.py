@@ -17,6 +17,7 @@ from pathlib import Path
 if __name__ == '__main__':
     sys.modules.setdefault('flow_worker', sys.modules[__name__])
 import checkpoints, db_runtime, director, flow_api_runner, flow_cli, flow_pacing, flow_parallel, imgapi, media, refine, refs, server, usage_ledger, videoapi
+import studio_stations
 import flow_dispatch, flow_handoff, guest_video, image_routing, strict_flow
 
 _venv = Path('/opt/h3-studio/flow-venv/bin/gflow')
@@ -415,7 +416,10 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
         if not rc.execute("SELECT 1 FROM jobs" + ready + " LIMIT 1", (t,)).fetchone():
             return None
     with server.db() as c:
-        order = "COALESCE(archived,0) ASC," + ("CASE WHEN shots LIKE '%\"end_frame\"%' THEN 0 ELSE 1 END,COALESCE(precision,'quantized')='image-bf16' ASC,COALESCE(queue_at,created),id" if (flow_only and FLOW_VIDEO_ONLY) else "precision='image-bf16' DESC,COALESCE(queue_at,created),id")
+        order = (studio_stations.ORDER if flow_only and FLOW_VIDEO_ONLY else
+                 "COALESCE(archived,0) ASC,precision='image-bf16' DESC,COALESCE(queue_at,created),rowid")
+        if lane and flow_only:
+            order = studio_stations.priority(c) + order
         rows = c.execute("SELECT * FROM jobs" + ready + " ORDER BY " + order + " LIMIT 16", (t,)).fetchall()
         # A private editor check must not be consumed by another lane, or
         # prevent it from picking up the next ordinary request.
@@ -453,6 +457,7 @@ def claim(owner_images_only=False, wid=None, flow_only=False, api_only=False, al
             (f'{gpu_label} 已领取任务', worker_id, gpu_label, secrets.token_urlsafe(24), t + 900, t, r['id']),
         ).fetchone()
         if lane and worker_id == 'flow:ego' and claimed:
+            c.execute('INSERT OR REPLACE INTO station_jobs VALUES(?,?,?)', (claimed['id'],lane,t))
             return dict(claimed, ego_lane=lane)
         return claimed
 

@@ -322,7 +322,7 @@ def state_fingerprint(c, visitor, page_size, active_topic_id, srv, fleet_ctx=Non
                 (visitor,),
             ).fetchone()
         s_row = c.execute('SELECT COUNT(*), COALESCE(MAX(seen),0), COALESCE(SUM(done),0) FROM sampler_ticks').fetchone()
-        active_sig = (tuple(a_row), tuple(s_row))
+        active_sig = (tuple(a_row), tuple(s_row), (now_ts or srv.now())//10 if active_cnt else 0)
 
     dr_meta = tuple(c.execute('SELECT updated, length(data) FROM drafts WHERE id=1').fetchone() or (0, 0)) if visitor is None else (0, 0)
     if visitor is None:

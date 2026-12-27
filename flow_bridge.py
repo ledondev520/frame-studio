@@ -406,6 +406,11 @@ def main():
         return listen(req.get('lane'),req.get('page_check')==1)
     if action=='claim':
         answer, inputs = claim(operator=req.get('operator') is True)
+    elif action=='station-gap':
+        lane, reason = req.get('lane'), req.get('reason')
+        require(type(lane) is int and lane in (1,2) and reason in flow_pages.REASONS)
+        flow_pages.note_gap(server.DATA,lane,reason)
+        answer='RECORDED'
     elif action=='project-state':
         answer = project_state(req)
     elif action=='draft-state':

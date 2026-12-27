@@ -282,6 +282,13 @@ function formatActiveStage(j) {
       ? L('正在唤醒云端精修 GPU…', 'Waking cloud refinement GPU…')
       : L('正在唤醒云端 GPU 并加载模型…', 'Waking cloud GPU & loading weights…'));
   }
+  if (code === 'queued' && j.queue_position && j.queue_lanes != null) {
+    const n = Math.max(0, j.queue_position - 1);
+    const m = Math.ceil(Number(j.queue_wait_sec) / 60);
+    if (!j.queue_lanes) return L('工位正在恢复，已保留排队位置', 'Reconnecting. Your place is saved.');
+    return L(`前面 ${n} 单 · ${m ? '约 ' + m + ' 分钟后开始' : '工位即将接单'}`,
+      `${n} ahead · ${m ? 'about ' + m + ' min to start' : 'starting soon'}`);
+  }
   if (code === 'queued') {
     const pos = j.queue_position ? L(`第 ${j.queue_position} 位 · `, `#${j.queue_position} in queue · `) : '';
     return pos + (pipe === 'refine' ? L('精修排队中…', 'Queued for refinement…') : L('排队生成中…', 'Queued for rendering…'));

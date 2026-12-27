@@ -326,15 +326,10 @@ async function rerunJob(j, opts = {}) {
       seconds: isImage ? 0 : snapDuration(j.seconds), parent: isImage ? '' : (j.parent || ''), request_id: crypto.randomUUID()
     });
     let r;
-    const retryOriginal = j.retry_flow_image && !blockKind && !opts.engineOverride && !opts.promptOverride;
-    try {
-      r = retryOriginal
-        ? await api('create/flow', { retry_image: j.id, engine: 'flow', strict_flow: true, request_id: crypto.randomUUID() })
-        : await api('create', makeBody(keepRefs));
-    } catch (err) {
-      if (keepRefs && String(err?.message || '').includes('参考图无效或已过期')) r = await api('create', makeBody(false));
-      else throw err;
-    }
+    const exact = !blockKind && !opts.engineOverride && !opts.promptOverride;
+    r = exact ? await api('create', { retry_original: j.id, request_id: crypto.randomUUID() })
+      : await api('create', makeBody(keepRefs));
+    if (typeof syncProduction === 'function') syncProduction(true);
     if (blockKind) {
       const diagnosis = String(rw?.diagnosis || '').trim(), summary = String(rw?.summary || '').trim();
       const memoVal = [...prevAttempts, { prompt: brief, reason: j.message || '', diagnosis, summary }].slice(-4);
@@ -349,8 +344,9 @@ async function rerunJob(j, opts = {}) {
       const msg = [diagnosis ? L(`反思：${diagnosis}`, `Cause: ${diagnosis}`) : '', summary ? L(`改写：${summary}`, `Fix: ${summary}`) : ''].filter(Boolean).join(' → ') || L('已按安全策略改写提示词并重新提交。', 'Prompt safely rewritten and resubmitted.');
       if (typeof showFloatToast === 'function') showFloatToast(msg, 6200);
       showJobsMsg(msg, 6500);
-    } else if (retryOriginal) {
-      showJobsMsg(L('已按原提示词、参考图和画幅重新提交。', 'Retried with the original prompt, images and aspect ratio.'), 5000);
+    } else if (exact) {
+      showJobsMsg(r.linked ? L('已关联原任务，没有重复生成。','Linked to the existing job.')
+        : L('已按原分镜、时长和素材提交。','Submitted with original settings and media.'), 5000);
     } else {
       showJobsMsg(L('已用相同创意重新发起任务，正在生成全新提示词…', 'Rerunning with the same brief and a fresh prompt…'), 5000);
     }
@@ -507,7 +503,7 @@ function libraryDataSig(d, list) {
   const cntPart = jc
     ? `${jc.video?.all || 0}:${jc.video?.active || 0}:${jc.video?.done || 0}:${jc.video?.failed || 0}|${jc.image?.all || 0}:${jc.image?.active || 0}:${jc.image?.done || 0}:${jc.image?.failed || 0}`
     : '';
-  const jobPart = (list || []).map(j => `${j.id}:${j.state}:${j.updated || 0}:${j.media_ready ? 1 : 0}:${j.media_ver || ''}`).join(',');
+  const jobPart = (list || []).map(j => `${j.id}:${j.state}:${j.updated || 0}:${j.media_ready ? 1 : 0}:${j.media_ver || ''}:${j.queue_position || 0}:${j.queue_wait_sec ?? ''}:${j.queue_lanes ?? ''}`).join(',');
   return `${cntPart}|${Number(d?.archived_count) || 0}|${jobPart}`;
 }
 
@@ -534,6 +530,7 @@ async function refresh(first = false) {
     if (typeof saveStateSnapshot === 'function') saveStateSnapshot(d);
     const prev = role;
     showRole(d.role || 'guest');
+    if (typeof syncProduction === 'function') syncProduction(first || prev !== role);
     const owner = role === 'owner';
     jobTotals = d.job_totals || null;
     if (typeof serverPaged !== 'undefined') {

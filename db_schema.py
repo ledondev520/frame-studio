@@ -336,6 +336,8 @@ def setup_schema(c):
     usage_ledger.setup(c)
     packager.setup(c)
     storyboard.setup(c)
+    import studio_orders
+    studio_orders.setup(c)
     decision_qa.setup(c)
     cols = {r[1] for r in c.execute('PRAGMA table_info(jobs)')}
     if 'total_seconds' not in cols:

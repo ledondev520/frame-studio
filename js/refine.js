@@ -14,7 +14,7 @@ function ensureRefineCss() {
     const lk = document.createElement('link');
     lk.id = 'refineLazyCss';
     lk.rel = 'stylesheet';
-    lk.href = 'css/refine.css?v=clean90';
+    lk.href = 'css/refine.css?v=clean91';
     lk.onload = () => resolve();
     lk.onerror = () => { _refineCssPromise = null; resolve(); };
     document.head.append(lk);
@@ -30,7 +30,7 @@ function loadModalsLazy() {
   _modalsLazyPromise = Promise.all([
     typeof _openRefineModalImpl === 'function' ? Promise.resolve() : new Promise((resolve, reject) => {
       const s = document.createElement('script');
-      s.src = 'js/modals-lazy.js?v=clean90';
+      s.src = 'js/modals-lazy.js?v=clean91';
       s.async = true;
       s.onload = () => resolve();
       s.onerror = () => reject(new Error('Failed to load modals chunk'));
@@ -38,7 +38,7 @@ function loadModalsLazy() {
     }),
     typeof renderPackagerPanel === 'function' ? Promise.resolve() : new Promise((resolve, reject) => {
       const sp = document.createElement('script');
-      sp.src = 'js/packager-lazy.js?v=clean90';
+      sp.src = 'js/packager-lazy.js?v=clean91';
       sp.async = true;
       sp.onload = () => resolve();
       sp.onerror = () => reject(new Error('Failed to load packager chunk'));

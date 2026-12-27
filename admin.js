@@ -125,6 +125,8 @@ function showLogin(msg = '') {
   stopAdminSse();
   $('dashView').hidden = true;
   $('loginView').hidden = false;
+  if ($('policyMessage')) $('policyMessage').textContent='';
+  if ($('guestPolicy')) delete $('guestPolicy').dataset.dirty;
   $('loginErr').textContent = msg;
   $('loginUser').focus();
 }
@@ -160,6 +162,7 @@ function renderAdminLive(data) {
   const qWrap = $('liveQueueWrap');
   if (!grid || !data) return;
   const nowSec = Number(data.now || Math.floor(Date.now() / 1000));
+  renderStations(data);
   const cnt = data.counts || {};
   const activeTotal = (cnt.planning || 0) + (cnt.queued || 0) + (cnt.running || 0);
   const flow = data.flow || {};
@@ -172,27 +175,27 @@ function renderAdminLive(data) {
 
   const cards = [
     {
-      label: '活跃任务队列',
+      label: '任务',
       val: activeTotal ? `${activeTotal} 个进行中` : '当前空闲',
       tone: activeTotal ? 'ok' : 'muted',
       sub: `编排 ${cnt.planning || 0} · 排队 ${cnt.queued || 0} · 渲染 ${cnt.running || 0} · 24h 失败 ${cnt.failed_24h || 0}`
     },
     {
-      label: 'Flow 通道与冷却',
-      val: coolRem ? `冷却中（约 ${coolRem}）` : (flow.online ? `在线（${accts.filter(a => a.online).length || 1} 账号）` : '离线 / 备用 API'),
+      label: 'Flow 账号',
+      val: coolRem ? `冷却中（约 ${coolRem}）` : (flow.online ? `在线（${accts.filter(a => a.online).length || 1} 账号）` : '离线，会员任务等待恢复'),
       tone: coolRem ? 'warn' : (flow.online ? 'ok' : 'muted'),
       sub: coolRem
         ? (flow.cooldown_reason || '通道冷却等待自动恢复')
-        : (Number.isFinite(flow.credits) ? `余 ${fmtNum(flow.credits)} 积分 · 视频 API ${flow.video_api ? '在线' : '关'}` : `视频 API ${flow.video_api ? '在线' : '关'}`)
+        : [Number.isFinite(flow.credits) ? `余 ${fmtNum(flow.credits)} 积分` : '',data.last_in ? '上次接单 '+fmtTime(data.last_in) : '等待首单'].filter(Boolean).join(' · ')
     },
     {
-      label: 'H3 GPU 集群与热机',
+      label: 'GPU 集群',
       val: (w.online_count || 0) > 0 ? `${w.online_count} 卡在线` : ((w.loading_count || 0) > 0 ? '模型加载中' : ((w.requesting_count || 0) > 0 ? '实例启动中' : '按需待唤醒')),
       tone: (w.online_count || 0) > 0 ? 'ok' : ((w.loading_count || w.requesting_count) ? 'warn' : 'muted'),
       sub: `运行 ${w.running_jobs || 0} · 排队 ${w.queued_jobs || 0}${w.runtime_limit ? ' · 触达卡限' : ''}${Array.isArray(w.preparation) && w.preparation.length ? ` · 准备中 ${w.preparation.length}` : ''}`
     },
     {
-      label: '防重锁定 / 云端精包装',
+      label: '待核与包装',
       val: holds.length ? `${holds.length} 单防重锁` : (activePacks.length ? `${activePacks.length} 单精包装中` : '全部正常'),
       tone: holds.length ? 'warn' : (activePacks.length ? 'ok' : 'muted'),
       sub: `精包装服务：${data.packager_enabled ? '已启用' : '未启用'} · 24h 记录 ${packs.length}`
@@ -215,13 +218,15 @@ function renderAdminLive(data) {
 
   if (!qWrap) return;
   const rows = [];
-  for (const j of (data.active_jobs || []).slice(0, 8)) {
+  const occupied = new Set((data.stations || []).map(s=>s.job).filter(Boolean));
+  for (const j of (data.active_jobs || []).filter(j=>!occupied.has(j.id)).slice(0, 8)) {
     const tel = j.telemetry || {};
-    const stageTxt = tel.stage_code ? `${tel.pipeline || j.renderer}/${tel.stage_code}` : j.state;
+    const stageTxt = ({planning:'编排中',queued:'排队',cooling:'冷却中',rendering:'生成中',saving:'入库中',
+      stitching:'拼片中',gpu_wake:'准备中'})[tel.stage_code] || '处理中';
     const row = tx('div', '', 'liveJobRow');
     row.append(
       tx('span', j.kind === 'image' ? '图' : '视', 'badge' + (j.kind === 'video' ? ' isUser' : '')),
-      tx('span', j.brief || j.id.slice(0, 8), 'liveJobTitle'),
+      tx('span', j.brief || '制作中', 'liveJobTitle'),
       tx('span', `${stageTxt}${j.progress > 0 ? ' ' + j.progress + '%' : ''}${j.recovering ? ' · 恢复中' : ''}`, 'liveJobMeta')
     );
     rows.push(row);
@@ -277,7 +282,7 @@ function startAdminSse() {
     clearTimeout(adminLiveTimer);
     adminLiveTimer = setTimeout(() => {
       if (!document.hidden && !$('dashView')?.hidden) loadAdminLive().finally(scheduleFallback);
-    }, adminSse && adminSse.readyState === 1 ? 30000 : 12000);
+    }, 10000);
   };
   if (typeof EventSource === 'function') {
     try {
@@ -285,14 +290,14 @@ function startAdminSse() {
       adminSse = es;
       const onReady = () => {
         if (adminSse !== es) return;
-        setLiveBadge('实时 SSE', 'ok');
+        setLiveBadge('实时', 'ok');
         scheduleFallback();
       };
       es.onopen = onReady;
       es.addEventListener('ready', onReady);
       es.addEventListener('state', () => {
         if (adminSse !== es || document.hidden) return;
-        setLiveBadge('实时 SSE', 'ok');
+        setLiveBadge('实时', 'ok');
         clearTimeout(adminSseDebounce);
         adminSseDebounce = setTimeout(() => { loadAdminLive(); }, 260);
       });
@@ -722,3 +727,59 @@ document.addEventListener('visibilitychange', () => {
     startAdminSse();
   }
 });
+
+function renderStations(data) {
+  const deck=$('stationDeck');
+  if (!deck || !data.stations) return;
+  const reasons={'page-held':'页面有草稿或在途操作', 'page-missing':'常驻页丢失',
+    'browser-closed':'浏览器已关闭',auth:'等待登录验证',restricted:'平台提示限制',
+    'no-match':'画本未核实',unavailable:'页面检查未通过',busy:'页面使用中'};
+  deck.replaceChildren(...data.stations.map(s=>{
+    const row=tx('div','','stationBox');
+    const busy=s.state==='busy', offline=s.state==='offline';
+    const active=(data.active_jobs||[]).find(j=>j.id===s.job);
+    const title=tx('div','','stationTitle');
+    const text=offline?'暂停接单':busy?'制作中':'可接单';
+    title.append(tx('strong',s.label+' 工位'),tx('span',text,'liveBadge '+(offline?'is-warn':'is-ok')));
+    const detail=offline?(reasons[s.reason] || (s.age==null || s.age>=50?'连接中断，等待重连':'正在复查原页面')):
+      busy?(active?.brief || '正在核对交接'):'等待下一单';
+    const line=tx('div',detail,'stationText');
+    line.title=detail;
+    const last=s.success ? '上次完成 '+fmtTime(s.success) : '暂无成片记录';
+    const since=busy && s.since ? '已用 '+fmtDur(1000*Math.max(1,data.now-s.since)) :
+      s.age==null?'无连接记录':s.age+' 秒前更新';
+    row.append(title,line,tx('span',last+' · '+since,'kpiSub'));
+    return row;
+  }));
+  const cfg=data.policy;
+  if (!cfg) return;
+  $('guestSpend').textContent='今日已预留或使用 '+data.spent+' / '+cfg.shared+' 积分';
+  const form=$('guestPolicy');
+  if (!form.dataset.dirty) {
+    $('guestPersonal').value=cfg.personal;
+    $('guestShared').value=cfg.shared;
+    $('inviteOnly').checked=cfg.invite_only;
+    $('reserveInternal').checked=cfg.reserve;
+  }
+  form.oninput=()=>{ form.dataset.dirty='1'; };
+  const update=async (payload,btn)=>{
+    btn.disabled=true;
+    try {
+      const res=await reqJson('admin/guest-policy',payload);
+      if (!payload.issue) delete form.dataset.dirty;
+      $('policyMessage').textContent=payload.issue ? '一次性邀请码  '+res.code : '规则已保存，对新订单生效';
+      if (payload.issue) {
+        $('policyMessage').tabIndex=0;
+        $('policyMessage').focus();
+      }
+      await loadAdminLive();
+    } catch(err) { $('policyMessage').textContent=err.message; }
+    finally { btn.disabled=false; }
+  };
+  form.onsubmit=e=>{
+    e.preventDefault();
+    update({personal:$('guestPersonal').valueAsNumber, shared:$('guestShared').valueAsNumber,
+      invite_only:$('inviteOnly').checked,reserve:$('reserveInternal').checked},form.querySelector('[type=submit]'));
+  };
+  $('issueGuest').onclick=e=>update({issue:true},e.currentTarget);
+}

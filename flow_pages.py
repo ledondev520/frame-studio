@@ -7,6 +7,28 @@ def directory(data):
     return Path(data) / '.flow-pages'
 
 
+REASONS = ('page-held','page-missing','restricted','auth','browser-closed','no-match','unavailable','busy')
+
+
+def note_gap(data, lane, reason):
+    if lane not in (1,2) or reason not in REASONS:
+        raise ValueError('Invalid page reason')
+    folder = directory(data)
+    if (folder / str(lane)).read_text() == 'offline':
+        (folder / f'{lane}.reason').write_text(reason)
+
+
+def gap(data, lane, now):
+    try:
+        file = directory(data) / f'{lane}.reason'
+        reason = file.read_text()
+        if 0 <= now - int(file.stat().st_mtime) < 90 and reason in REASONS:
+            return reason
+    except OSError:
+        pass
+    return None
+
+
 def publish(data, lane, state):
     """Only the holder of this lane's bridge lock publishes. No page content crosses the link."""
     if lane not in (1, 2) or state not in ('ready', 'offline', 'busy'):
@@ -14,6 +36,8 @@ def publish(data, lane, state):
     folder = directory(data)
     folder.mkdir(mode=0o700, exist_ok=True)
     dest = folder / str(lane)
+    if state != 'offline' and (folder / f'{lane}.reason').exists():
+        (folder / f'{lane}.reason').unlink(missing_ok=True)
     if dest.exists() and dest.read_text() == state:
         os.utime(dest)
     else:

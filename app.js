@@ -375,7 +375,9 @@ $('submit').onclick = async () => {
     pages[workKind] = 1;
     boardManual = null;
     renderJobs();
-    showFormMsg(L('已提交生成。', 'Submitted for generation.'), 3500);
+    showFormMsg(r.linked ? L('已关联相同的在途任务，无需重复提交。','Linked to the existing job.')
+      : L('已提交生成。', 'Submitted for generation.'), 3500);
+    syncProduction(true);
     watchJob(r.job, true);
     refresh(false);
   } catch (e) {
@@ -753,11 +755,11 @@ window.addEventListener('load', () => {
     const conn = navigator.connection;
     if (conn && (conn.saveData || /^(?:slow-2g|2g)$/.test(conn.effectiveType || ''))) return;
     const urls = [
-      'css/refine.css?v=clean90',
-      'js/modals-lazy.js?v=clean90',
-      'js/packager-lazy.js?v=clean90',
-      'css/sheet.css?v=clean90',
-      'js/explore-sheet.js?v=clean90'
+      'css/refine.css?v=clean91',
+      'js/modals-lazy.js?v=clean91',
+      'js/packager-lazy.js?v=clean91',
+      'css/sheet.css?v=clean91',
+      'js/explore-sheet.js?v=clean91'
     ];
     urls.forEach((u, idx) => {
       setTimeout(() => {
