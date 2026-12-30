@@ -33,7 +33,7 @@ globalThis.document={querySelectorAll:s=>{
     if(s===clearSelector && !cleared) return [clearButton];
     if(s.startsWith('flow-agent-mode-switch')) return [{...item,getAttribute:()=>'false'}];
     if(s==='button.filter-segment[aria-pressed="true"]') return [{...item,getAttribute:()=>'所有媒体'}];
-    if(s.startsWith('img[alt="素材图片"]') && scenario==='attachment') return [item];
+    if(s.includes('flow-prompt-box img[alt="素材图片"]') && scenario==='attachment') return [item];
     if(s==='.frame-trigger img' && scenario==='frame') return [item];
     return [];
 }};
