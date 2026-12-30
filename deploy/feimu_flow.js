@@ -2,7 +2,7 @@
 // Never evaluate the prompt, interpolate it into selectors or press Enter.
 const FLOW = 'https://flow.google.com';
 const TILE = 'img[alt="显示用户图片的图块"]';
-const ASSET = 'img[alt="素材图片"],button[aria-label="素材"] img';
+const ASSET = 'flow-prompt-box img[alt="素材图片"],flow-prompt-box button[aria-label="素材"] img';
 const VIDEO_THUMB = 'flow-video-tile img.thumbnail[alt="生成的视频缩略图"]';
 const VIDEO_PLAYER = 'flow-video-tile video[aria-label="生成的视频"]:not([hidden])';
 const ACCOUNT = 'a[href*="SignOutOptions"]';

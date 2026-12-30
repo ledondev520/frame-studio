@@ -45,7 +45,7 @@ function galleryState() {
         return {id,video,generated,upload,src:img?.src || '',loaded,playerOnly};
     });
     const empty = editors.length===1 && !editors[0].innerText.trim() &&
-        !visible('.frame-trigger img,img[alt="素材图片"],button[aria-label="素材"] img,.ProseMirror [contenteditable=false]').length;
+        !visible('flow-prompt-box .frame-trigger img,flow-prompt-box img[alt="素材图片"],flow-prompt-box button[aria-label="素材"] img,.ProseMirror [contenteditable=false]').length;
     const filters=visible('button.filter-segment[aria-pressed="true"]');
     const top=visible('cdk-virtual-scroll-viewport,.cdk-virtual-scrollable.page-container')
         .every(el=>el.scrollTop<=1);
@@ -73,7 +73,7 @@ function galleryState() {
         !!editors[0].closest('flow-prompt-box')?.contains(clear[0]) &&
         !visible('.ProseMirror [contenteditable=false]').length;
     return {cards, empty, text:text?.trim() ? text : '', paragraphText, origin:performance.timeOrigin, clearable,
-        pendingTiles,blocked,all,top,assets:srcs('img[alt="素材图片"],button[aria-label="素材"] img'),
+        pendingTiles,blocked,all,top,assets:srcs('flow-prompt-box img[alt="素材图片"],flow-prompt-box button[aria-label="素材"] img'),
         frames:srcs('.frame-trigger img'), busy:blocked || loading || (!chat && (!all || !top)), adjust, loading,
         reason:blocked?'active':loading?'loading':(!chat && !all)?'filter':(!chat && !top)?'scroll':!empty?'editor':'',
         chip:visible('.direct-command-chip-label')[0]?.textContent.trim() || ''};
