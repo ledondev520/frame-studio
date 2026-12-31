@@ -9,9 +9,9 @@ const flags=readJson('project-'+testLane+'.pending');
 const localWork=sample+'/work/'+flags.ticket;
 const owner=readJson('profile.json'), label=owner.projects[testLane].label;
 const host='https://flow.google.com', originalURL=host+'/project/'+flags.project;
-let walkthrough=scenario==='walkthrough', projects=!walkthrough, created=false;
+let walkthrough=scenario==='walkthrough', projects=!walkthrough, created=false, reloaded=false, currentOrigin=145;
 globalThis.location=new URL(originalURL);
-globalThis.performance={timeOrigin:145};
+globalThis.performance={get timeOrigin(){return currentOrigin;}};
 const visible={getAttribute:()=>null,getClientRects:()=>[{}],closest:()=>null,querySelector:()=>null};
 const promptLabel=scenario==='other'?'unrelated':'a boat';
 const card={...visible,innerText:'warning\n失败\n我们发现了一些异常活动。请注意，修改页面的浏览器扩展程序可能会导致问题。\n我们将退还本次生成的费用。'};
@@ -37,10 +37,17 @@ const fakePage={
     waitForSelector:async()=>{},waitForFunction:async()=>{},
     evaluate:async(fn,arg)=>{
         if(fn.name==='galleryState') return {empty:scenario!=='draft',busy:scenario==='busy',top:true,all:true,
-            origin:scenario==='mismatch'?123:145,frames:[],assets:[],pendingTiles:0,
+            origin:scenario==='mismatch'?123:currentOrigin,frames:[],assets:[],pendingTiles:0,
             cards:!created?[{id:'oldmedia1'}]:scenario==='not-empty'?[{id:'othermedia'}]:[]};
         if(fn.name==='plainEditor') return !(created && scenario==='agent');
         return fn(arg);
+    },
+    goto:async targetUrl=>{
+        assert(created && !reloaded && targetUrl===host+'/project/newproject');
+        reloaded=true;
+        if(scenario==='reload-fail') throw Error('reload failed');
+        location=new URL(targetUrl);
+        if(scenario!=='stale-origin') currentOrigin=245;
     },
     click:async selector=>{
         if(selector==='button[aria-label="首页"]') {

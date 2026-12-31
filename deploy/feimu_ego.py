@@ -21,6 +21,7 @@ else:
 BASE = Path.home()/'.local/share/feimu-ego/work'
 SCRIPT = BASE.parent/'feimu_flow.js'
 KEEPALIVE_SECONDS = 600
+PROJECT_COOLDOWN_SECONDS = 300
 IDLE_STATES = ('ready','reconnecting','page-offline')
 IMAGE_MODEL = 'nano3'
 COMMAND = ['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','-o','ServerAliveInterval=15',
@@ -173,7 +174,23 @@ def browser_available():
         return 'unavailable'
 
 
+def cooldown_active(lane):
+    path=BASE.parent/f'project-{lane}.cooldown'
+    if not path.exists():
+        return False
+    try:
+        until=private_json(path).get('until',0)
+        if type(until) in (int,float) and math.isfinite(until) and until>time.time():
+            return True
+    except (OSError,ValueError,TypeError,AttributeError):
+        return True
+    path.unlink(missing_ok=True)
+    return False
+
+
 def page_check(lane):
+    if cooldown_active(lane):
+        return 'cooldown'
     skip=browser_available()
     return skip or keepalive_lane(lane)['state']
 
@@ -484,8 +501,8 @@ def offer(lane, reader, writer, *, monitored=False, connection=None):
 
 
 def check_gap(lane, page, since):
-    # Allow automatic maintenance and a fresh editor check before alerting.
-    if page=='ok':
+    # Allow automatic maintenance, planned post-rollover cooldown, and a fresh editor check before alerting.
+    if page in ('ok','cooldown'):
         return None
     now=time.monotonic()
     if since is None:
@@ -650,6 +667,10 @@ def project_check(lane, pending):
     if private_json(src)!=profile:
         return 'review'
     os.replace(pending,folder/'project.switched')
+    if PROJECT_COOLDOWN_SECONDS>0:
+        cool=folder/'project.cooldown'
+        exclusive(cool,json.dumps(dict(until=time.time()+PROJECT_COOLDOWN_SECONDS,project=project)).encode())
+        os.replace(cool,root/f'project-{lane}.cooldown')
     return 'switched'
 
 

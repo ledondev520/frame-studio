@@ -84,9 +84,8 @@ async function changeProject(folder, marker, lane) {
         await page.click(CREATE_PROJECT);
         const {project,chat}=await projectScreen(page);
         ensure(!Object.values(profile.projects).some(item=>item.project===project),'same-project');
-        step='verify';
         const path='/project/'+project;
-        if (chat) {
+        const leaveChat=async()=>{
             const link='a.library-nav-item[href="'+path+'"]';
             await page.waitForSelector(link,{timeout:12000});
             await control(path+'/chat/new',link);
@@ -94,14 +93,26 @@ async function changeProject(folder, marker, lane) {
                 document.querySelector(s).getAttribute('href'),link),'route');
             await page.click(link);
             await page.waitForFunction(p=>location.pathname===p,path,{timeout:12000});
-        }
+        };
+        step='verify';
+        if (chat) await leaveChat();
+        await page.waitForSelector(EDITOR,{timeout:15000});
+        await page.waitForSelector(ACCOUNT,{timeout:12000});
+        await ownership(path);
+        // SPA routing reuses the old document and its reCAPTCHA Enterprise session.
+        // Force one clean document load on the new empty project before reopening intake.
+        step='reload';
+        await page.goto(FLOW+path,{timeout:30000});
+        const reloaded=await projectScreen(page);
+        ensure(reloaded.project===project,'same-project');
+        if (reloaded.chat) await leaveChat();
         await page.waitForSelector(EDITOR,{timeout:15000});
         await page.waitForSelector(ACCOUNT,{timeout:12000});
         await page.waitForSelector('.empty-project-message .empty-project-text',{timeout:12000});
         await page.snapshot();
         const view=await page.evaluate(galleryState);
-        ensure(!checkIdle(view).length && view.top && view.all && !view.text && !view.assets.length &&
-            !view.frames.length && !view.pendingTiles && await page.evaluate(plainEditor) &&
+        ensure(view.origin>before.origin && !checkIdle(view).length && view.top && view.all && !view.text &&
+            !view.assets.length && !view.frames.length && !view.pendingTiles && await page.evaluate(plainEditor) &&
             !(await ownership(path)).failures.length,'not-empty');
         send({verified:true,project,label:entry.label});
     } catch {

@@ -404,6 +404,9 @@ class Project(Desk):
         self.assertFalse(self.pending.exists())
         self.assertTrue((folder/'create.once').is_file())
         self.assertTrue((folder/'project.switched').is_file())
+        cool=client.private_json(self.local/'project-2.cooldown')
+        self.assertEqual(cool['project'],'newproject')
+        self.assertGreater(cool['until'],time.time())
         self.notify.assert_not_called()
         with server.ro_db() as c:
             self.assertEqual(tuple(c.execute("SELECT state,result,COUNT(*) FROM flow_handoffs").fetchone()),
@@ -482,6 +485,23 @@ class Project(Desk):
         self.assertFalse((folder/'project.switched').exists())
         self.notify.assert_called_once()
 
+    def test_post_switch_cooldown_pauses_only_switched_lane_without_alerting(self):
+        self.incident()
+        client.maintain_projects()
+        with patch.object(client,'keepalive_lane',return_value={'state':'ok'}) as probe:
+            self.assertEqual(client.page_check(2),'cooldown')
+            probe.assert_not_called()
+            self.assertEqual(client.page_check(1),'ok')
+            probe.assert_called_once_with(1)
+        self.assertIsNone(client.check_gap(2,'cooldown',10.0))
+        self.notify.assert_not_called()
+        cool=self.local/'project-2.cooldown'
+        cool.write_text(json.dumps(dict(until=time.time()-1,project='newproject')))
+        with patch.object(client,'keepalive_lane',return_value={'state':'ok'}) as probe:
+            self.assertEqual(client.page_check(2),'ok')
+            probe.assert_called_once_with(2)
+        self.assertFalse(cool.exists())
+
     def review(self,calls):
         client.maintain_projects()
         client.maintain_projects()
@@ -496,13 +516,13 @@ def blocked(mode):
         folder=self.incident()
         self.mode=mode
         self.review(1)
-        if mode not in ('not-empty','same','agent'):
+        if mode not in ('not-empty','same','agent','stale-origin','reload-fail'):
             self.assertFalse((folder/'create.once').exists())
             self.assertFalse((folder/'left-original').exists())
     return test
 
 
-for case in ('draft','busy','account','owner','mismatch','auth','banner','old','other','same','agent','not-empty'):
+for case in ('draft','busy','account','owner','mismatch','auth','banner','old','other','same','agent','not-empty','stale-origin','reload-fail'):
     setattr(Project,'test_'+case,blocked(case))
 
 
