@@ -10,6 +10,7 @@ const localWork=sample+'/work/'+flags.ticket;
 const owner=readJson('profile.json'), label=owner.projects[testLane].label;
 const host='https://flow.google.com', originalURL=host+'/project/'+flags.project;
 let walkthrough=scenario==='walkthrough', projects=!walkthrough, created=false, reloaded=false, currentOrigin=145;
+let agentPanel=false, agentPressed=false;
 globalThis.location=new URL(originalURL);
 globalThis.performance={get timeOrigin(){return currentOrigin;}};
 const visible={getAttribute:()=>null,getClientRects:()=>[{}],closest:()=>null,querySelector:()=>null};
@@ -23,6 +24,9 @@ globalThis.document={querySelectorAll:s=>{
     if (s.includes('[role=alert]') && scenario==='banner') return [{...visible,innerText:'操作频繁'}];
     if (s.includes('recaptcha') && scenario==='auth') return [visible];
     if (location.href===originalURL && s==='button[aria-label="首页"]') return [visible];
+    if (reloaded && s==='flow-agent-panel button[aria-label="关闭"]' && agentPanel) return [visible];
+    if (reloaded && s==='flow-agent-mode-switch button.switch[aria-label="Flow 智能体"]' && !agentPanel && scenario==='agent-panel')
+        return [{...visible,getAttribute:k=>k==='aria-pressed'?(agentPressed?'true':'false'):null}];
     if (location.pathname!=='/') return [];
     if (s.includes('walkthrough-action-button') && walkthrough) return [{...visible,innerText:'Skip'}];
     if (s.includes('[role=dialog]') && walkthrough) return [{...visible,contains:()=>true}];
@@ -39,7 +43,7 @@ const fakePage={
         if(fn.name==='galleryState') return {empty:scenario!=='draft',busy:scenario==='busy',top:true,all:true,
             origin:scenario==='mismatch'?123:currentOrigin,frames:[],assets:[],pendingTiles:0,
             cards:!created?[{id:'oldmedia1'}]:scenario==='not-empty'?[{id:'othermedia'}]:[]};
-        if(fn.name==='plainEditor') return !(created && scenario==='agent');
+        if(fn.name==='plainEditor') return !(created && (scenario==='agent' || agentPanel || agentPressed));
         return fn(arg);
     },
     goto:async targetUrl=>{
@@ -48,6 +52,7 @@ const fakePage={
         if(scenario==='reload-fail') throw Error('reload failed');
         location=new URL(targetUrl);
         if(scenario!=='stale-origin') currentOrigin=245;
+        if(scenario==='agent-panel') { agentPanel=true; agentPressed=true; }
     },
     click:async selector=>{
         if(selector==='button[aria-label="首页"]') {
@@ -65,6 +70,12 @@ const fakePage={
             if(scenario==='lost') throw Error('missing click reply');
             location=new URL(scenario==='same'?originalURL:host+'/project/newproject');
             if (scenario==='edited') files.writeFileSync(sample+'/profile.json',JSON.stringify({...owner,updated:true}));
+        } else if(selector==='flow-agent-panel button[aria-label="关闭"]') {
+            assert(reloaded && agentPanel);
+            agentPanel=false;
+        } else if(selector==='flow-agent-mode-switch button.switch[aria-label="Flow 智能体"]') {
+            assert(reloaded && !agentPanel && agentPressed);
+            agentPressed=false;
         } else throw Error('unexpected action');
     }
 };

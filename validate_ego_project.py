@@ -502,6 +502,17 @@ class Project(Desk):
             probe.assert_called_once_with(2)
         self.assertFalse(cool.exists())
 
+    def test_reloaded_project_dismisses_agent_panel_and_switch(self):
+        folder=self.incident(1)
+        self.mode='agent-panel'
+        client.maintain_projects()
+        self.assertEqual(self.script_calls,1)
+        self.profile['projects']['1']['project']='newproject'
+        self.assertEqual(client.private_json(self.local/'profile.json'),self.profile)
+        self.assertFalse(self.pending.exists())
+        self.assertTrue((folder/'project.switched').is_file())
+        self.notify.assert_not_called()
+
     def review(self,calls):
         client.maintain_projects()
         client.maintain_projects()

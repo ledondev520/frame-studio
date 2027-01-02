@@ -106,9 +106,28 @@ async function changeProject(folder, marker, lane) {
         const reloaded=await projectScreen(page);
         ensure(reloaded.project===project,'same-project');
         if (reloaded.chat) await leaveChat();
-        await page.waitForSelector(EDITOR,{timeout:15000});
         await page.waitForSelector(ACCOUNT,{timeout:12000});
         await page.waitForSelector('.empty-project-message .empty-project-text',{timeout:12000});
+        const closeAgent='flow-agent-panel button[aria-label="关闭"]';
+        if (await page.evaluate(s=>[...document.querySelectorAll(s)].some(e=>e.getClientRects().length),closeAgent)) {
+            await control(path,closeAgent);
+            await page.click(closeAgent);
+            await page.waitForFunction(s=>![...document.querySelectorAll(s)].some(e=>e.getClientRects().length),
+                closeAgent,{timeout:5000});
+        }
+        const agentSwitch='flow-agent-mode-switch button.switch[aria-label="Flow 智能体"]';
+        if (await page.evaluate(s=>{
+            const nodes=[...document.querySelectorAll(s)].filter(e=>e.getClientRects().length);
+            return nodes.length===1 && nodes[0].getAttribute('aria-pressed')==='true';
+        },agentSwitch)) {
+            await control(path,agentSwitch);
+            await page.click(agentSwitch);
+            await page.waitForFunction(s=>{
+                const nodes=[...document.querySelectorAll(s)].filter(e=>e.getClientRects().length);
+                return nodes.length===1 && nodes[0].getAttribute('aria-pressed')==='false';
+            },agentSwitch,{timeout:5000});
+        }
+        await page.waitForSelector(EDITOR,{timeout:15000});
         await page.snapshot();
         const view=await page.evaluate(galleryState);
         ensure(view.origin>before.origin && !checkIdle(view).length && view.top && view.all && !view.text &&

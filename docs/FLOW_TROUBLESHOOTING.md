@@ -85,7 +85,7 @@ with server.ro_db() as c:
 2. **专岗核单停单**：固定浏览器专岗核实原画本确无在途与新成片后执行 `feimu-ego stop <ticket> restricted`，服务器记录 `flow_project_checks` 终态。
 3. **自动新建空画本 + 强制整页重载**：`deploy/feimu_ego.py` 的 `project_check()` 核实服务器 `IDLE`、本地工位 `page-offline(page-held)` 且配置未变后，调用 `deploy/feimu_project.js`：
    - 先写排他锁 `create.once` 防重复新建，在原标签页点首页 → 新建空画本（若落入 `/chat/new` 先点回项目媒体库）；
-   - **对新空画本 URL 执行一次 `page.goto` 整页重新加载**，丢弃旧 SPA 文档与劣化 reCAPTCHA Enterprise 会话，并硬校验 `view.origin > before.origin`、画廊为空、普通编辑器开启、无报错与账号一致；
+   - **对新空画本 URL 执行一次 `page.goto` 整页重新加载**，丢弃旧 SPA 文档与劣化 reCAPTCHA Enterprise 会话；若新版 Flow 重载后自动展开右侧 `flow-agent-panel` 或默认开启 `Flow 智能体`，则受控关闭右侧智能体面板并切回普通编辑器（`aria-pressed="false"`），再硬校验 `view.origin > before.origin`、画廊为空、普通编辑器开启、无报错与账号一致；
    - 原子写入新绑定到 `profile.json`，写入 `project-N.unproven`，把 `project-N.pending` 归档为 `work/<ticket>/project.switched`。
 4. **自动单工位 5 分钟冷却**：`project_check()` 原子写入 `project-N.cooldown`（默认 `PROJECT_COOLDOWN_SECONDS = 300`）。期间：
    - `page_check(lane)` 直接返回 `'cooldown'`，监听器向服务端报 `OFF` 不领单；
