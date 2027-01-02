@@ -58,8 +58,8 @@ def cleanup():
 def browser(folder, phase, expires, *, warm_lane=None, confirmed_project=None, closed_ticket=None, restart=None):
     # Only a fixed program and private local paths cross the JS boundary. The
     # prompt, assets and operator profile are read as data inside the round.
-    budget = min({'prepare':180, 'submit':600, 'close':35, 'warm':40, 'review':35,
-                  'park-empty':25, 'keepalive':15, 'project':105, 'clear-text':20, 'spaces':105, 'park-result':30}[phase],
+    budget = min({'prepare':240, 'submit':600, 'close':35, 'warm':40, 'review':35,
+                  'park-empty':25, 'keepalive':25, 'project':105, 'refresh':75, 'clear-text':20, 'spaces':105, 'park-result':30}[phase],
                  int(expires-time.time()))
     if budget < 1:
         raise ValueError('expired')
@@ -74,6 +74,9 @@ def browser(folder, phase, expires, *, warm_lane=None, confirmed_project=None, c
     elif phase=='project':
         code=SCRIPT.read_text()+'\n'+SCRIPT.with_name('feimu_project.js').read_text()
         code+='\nawait changeProject(...'+json.dumps([str(folder),marker,warm_lane])+');\n'
+    elif phase=='refresh':
+        code=SCRIPT.read_text()+'\n'+SCRIPT.with_name('feimu_refresh.js').read_text()
+        code+='\nawait refreshProject(...'+json.dumps([str(folder.parent),marker,warm_lane])+');\n'
     else:
         code = SCRIPT.read_text()+'\nawait runFlow(...'+args+');\n'
     proc = subprocess.run(['ego-browser','nodejs'], input=code, capture_output=True,
@@ -150,7 +153,7 @@ def keepalive_lane(lane):
         worker = json.loads((BASE.parent/f'worker-{lane}.json').read_text())
         if worker['lane'] != lane or worker['state'] not in IDLE_STATES:
             return {'state':'busy'}
-        result = browser(BASE, 'keepalive', time.time()+18, warm_lane=lane)
+        result = browser(BASE, 'keepalive', time.time()+28, warm_lane=lane)
         if result.get('error') in ('busy','page-held','page-missing','auth','restricted','no-match'):
             return {'state':result['error']}
         origin = result.get('timeOrigin')
@@ -167,9 +170,9 @@ def browser_available():
     # Do not cause Ego Lite to open if the user quit it.
     try:
         if subprocess.run(['/usr/bin/pgrep','-u',str(os.getuid()),'-x','ego lite'],
-                          timeout=4,capture_output=True).returncode:
+                          timeout=6,capture_output=True).returncode:
             return 'browser-closed'
-        subprocess.run(['ego-browser','skill'],check=True,timeout=5,capture_output=True)
+        subprocess.run(['ego-browser','skill'],check=True,timeout=12,capture_output=True)
     except (OSError,subprocess.SubprocessError):
         return 'unavailable'
 
@@ -189,7 +192,7 @@ def cooldown_active(lane):
 
 
 def page_check(lane):
-    if cooldown_active(lane):
+    if cooldown_active(lane) or transport.refresh_active(sys.modules[__name__],lane):
         return 'cooldown'
     skip=browser_available()
     return skip or keepalive_lane(lane)['state']
@@ -465,7 +468,7 @@ def offer(lane, reader, writer, *, monitored=False, connection=None):
             writer.flush()
             return state
     else:
-        subprocess.run(['ego-browser','skill'],check=True,timeout=4,capture_output=True)
+        subprocess.run(['ego-browser','skill'],check=True,timeout=12,capture_output=True)
     if not SCRIPT.is_file() or not (BASE.parent/'profile.json').is_file():
         raise ValueError('Missing browser configuration')
     worker_state(lane,'offered')
@@ -821,6 +824,8 @@ def maintain_projects():
                 try:
                     if not transport.recover_page(sys.modules[__name__],lane):
                         clear_stale_text(lane)
+                        if transport.maybe_refresh_page(sys.modules[__name__],lane) in ('scheduled','refreshed'):
+                            print('AB'[lane-1],'refresh')
                 except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
                     # A lost reply cannot repeat the click. Normal page checks
                     # determine readiness, including after a transport error.

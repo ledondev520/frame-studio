@@ -42,7 +42,11 @@ function checkedView(state, history, names, previous, frame) {
     const ids=added.map(c=>c.id);
     requireMatch(new Set(ids).size===names.length && current.slice(0,names.length).every(id=>ids.includes(id)),
         'upload-head');
-    requireMatch(!history.length || current.slice(names.length).some(id=>history.includes(id)), 'gallery-overlap');
+    const rest=state.cards.slice(names.length);
+    const renewedThumbs=history.length>0 && history.every(id=>id.startsWith('thumb:')) &&
+        rest.length===history.length &&
+        rest.every(c=>c.video && c.generated && c.loaded && c.id?.startsWith('thumb:'));
+    requireMatch(!history.length || rest.some(c=>history.includes(c.id)) || renewedThumbs, 'gallery-overlap');
     return {added,known:[...new Set([...current,...history])]};
 }
 

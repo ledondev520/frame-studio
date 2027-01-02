@@ -92,6 +92,11 @@ with server.ro_db() as c:
    - `check_gap()` 与 `report_gap()` 均不把计划内冷却当作故障弹窗或上报告警；
    - 冷却到期后 60 秒内自动删除 `project-N.cooldown`，复核新页通过即自动恢复 `ready`。
 5. **首单成功自动解除观察**：新画本首次成功交回（`finish` / `close`）自动删除 `project-N.unproven`。若首次成功前再次命中「异常活动」，`project_check()` 写 `project-N.review` 并保持 `project-N.pending` 停工等待人工核查，防止无限新建项目。
+6. **空闲两阶段整页保鲜与稳定性保护**：
+   - `deploy/feimu_transport.py` + `deploy/feimu_refresh.js`：当某工位无锁、无草稿且 `keepalive.json` 显示页面连续驻留超过 12 小时，先写临时 `project-N.refresh` 让对应监听器在心跳期静默进入 `cooldown` 不接单，确认 `page-offline(cooldown)` 后再整页重载同一画本（必要时自动关闭新版右侧智能体栏与开关），成功后清标记并节流 6 小时，防止长驻页 reCAPTCHA 会话退化。
+   - `deploy/feimu_flow.js`：素材绑定预览等待放宽至 90 秒（`prepare` 总预算 240 秒），适配 1.5–2.5 MB 竖屏图；下载保存增加 60 秒显式超时，避免下载流挂满 10 分钟。
+   - `deploy/feimu_inputs.js`：仅当历史列表全为临时 `thumb:` 视频卡片且卡片数量/状态完全吻合时，容忍 Flow 刷新签名缩略图 URL，避免单条旧视频误判 `gallery-overlap` 停单。
+   - `deploy/feimu_ego.py`：后台 `ego-browser skill` 与 `keepalive` 探活超时放宽至 12 秒 / 25 秒，降低低优先级后台 IO 下的误离线。
 
 ---
 

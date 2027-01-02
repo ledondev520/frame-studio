@@ -220,5 +220,89 @@ class Download(desk.Desk):
         self.assertFalse(self.script_calls)
 
 
+class IdleRefresh(desk.Desk):
+    simulator='validate_ego_refresh.js'
+
+    def setUp(self):
+        super().setUp()
+        self.now=time.time()
+        client.worker_state(1,'ready',page='ok')
+        client.worker_state(2,'ready',page='ok')
+
+    def write_keepalive(self, age_a=60, age_b=13*3600):
+        row=dict(at=self.now-30,
+                 A=dict(state='ok',spaceId=11,timeOrigin=(self.now-age_a)*1000),
+                 B=dict(state='ok',spaceId=12,timeOrigin=(self.now-age_b)*1000))
+        (self.local/'keepalive.json').write_text(json.dumps([row]))
+        os.chmod(self.local/'keepalive.json',0o600)
+
+    def test_two_phase_refresh_reloads_aged_idle_lane_and_throttles(self):
+        self.write_keepalive(age_a=3600, age_b=13*3600)
+        self.mode='agent-panel'
+        self.assertIsNone(transport.maybe_refresh_page(client,1))
+        self.assertEqual(transport.maybe_refresh_page(client,2),'scheduled')
+        self.assertEqual(self.script_calls,0)
+        with patch.object(client,'keepalive_lane',return_value={'state':'ok'}) as probe:
+            self.assertEqual(client.page_check(2),'cooldown')
+            probe.assert_not_called()
+            self.assertEqual(client.page_check(1),'ok')
+            probe.assert_called_once_with(1)
+        # Still waiting while worker-2 has not yet transitioned to page-offline/cooldown.
+        self.assertEqual(transport.maybe_refresh_page(client,2),'waiting')
+        self.assertEqual(self.script_calls,0)
+        client.worker_state(2,'page-offline',page='cooldown')
+        self.assertEqual(transport.maybe_refresh_page(client,2),'refreshed')
+        self.assertEqual(self.script_calls,1)
+        self.assertFalse((self.local/'project-2.refresh').exists())
+        self.assertTrue((self.local/'project-2.refreshed').is_file())
+        # Throttled within 6 hours even if keepalive still shows old origin.
+        client.worker_state(2,'ready',page='ok')
+        self.assertIsNone(transport.maybe_refresh_page(client,2))
+        self.assertEqual(self.script_calls,1)
+
+    def test_expired_or_blocked_refresh_cleans_up_without_lockout(self):
+        self.write_keepalive(age_a=15*3600, age_b=60)
+        self.assertEqual(transport.maybe_refresh_page(client,1),'scheduled')
+        marker=self.local/'project-1.refresh'
+        data=json.loads(marker.read_text())
+        data['until']=time.time()-1
+        marker.write_text(json.dumps(data))
+        self.assertFalse(transport.refresh_active(client,1))
+        self.assertFalse(marker.exists())
+        self.assertEqual(transport.maybe_refresh_page(client,1),'scheduled')
+        client.worker_state(1,'page-offline',page='cooldown')
+        self.mode='draft'
+        self.assertEqual(transport.maybe_refresh_page(client,1),'skipped')
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.script_calls,1)
+
+
+class InputOverlap(unittest.TestCase):
+    def test_renewed_thumb_only_video_history_allows_overlap_safely(self):
+        inputs_path=str((desk.HERE/'deploy/feimu_inputs.js').resolve())
+        code=r"""
+const assert=require('node:assert/strict');
+const io=require(process.argv[2]);
+const FLOW='https://flow.google.com';
+const name='input-17988590438260.png';
+const up={id:'upload001',src:FLOW+'/asb/upkey1=s256-rw',loaded:true,video:false,generated:false,upload:name};
+const vidNew={id:'thumb:rotated_sig_new',src:FLOW+'/asb/rotated_sig_new=s256-rw',loaded:true,video:true,generated:true,upload:''};
+const ok=io.checkedView({cards:[up,vidNew],assets:[up.src],frames:[up.src],busy:false},
+    ['thumb:rotated_sig_old'],[name],[],true);
+assert.equal(ok.added.length,1);
+assert.ok(ok.known.includes('thumb:rotated_sig_new') && ok.known.includes('thumb:rotated_sig_old'));
+// Reject when history had a durable ID with no overlap.
+assert.throws(()=>io.checkedView({cards:[up,vidNew],assets:[up.src],frames:[up.src],busy:false},
+    ['durable_id_1'],[name],[],true),/no-match/);
+// Reject when thumb-only history card count changed or non-video card appeared.
+assert.throws(()=>io.checkedView({cards:[up],assets:[up.src],frames:[up.src],busy:false},
+    ['thumb:rotated_sig_old'],[name],[],true),/no-match/);
+const imgOld={id:'thumb:fake_img',src:FLOW+'/asb/fake_img=s256-rw',loaded:true,video:false,generated:true,upload:''};
+assert.throws(()=>io.checkedView({cards:[up,imgOld],assets:[up.src],frames:[up.src],busy:false},
+    ['thumb:rotated_sig_old'],[name],[],true),/no-match/);
+"""
+        subprocess.run(['node','--input-type=commonjs','-',inputs_path],input=code,text=True,check=True)
+
+
 if __name__=='__main__':
     unittest.main()

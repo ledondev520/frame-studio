@@ -166,3 +166,99 @@ def recover_page(client, lane):
         if result.get('parked') is True:
             print('AB'[lane-1],'result-parked')
     return True
+
+
+PAGE_REFRESH_MAX_AGE_SECONDS = 12 * 3600
+PAGE_REFRESH_MIN_GAP_SECONDS = 6 * 3600
+PAGE_REFRESH_WINDOW_SECONDS = 300
+
+
+def refresh_active(client, lane):
+    path=client.BASE.parent/f'project-{lane}.refresh'
+    if not path.exists():
+        return False
+    try:
+        until=client.private_json(path).get('until',0)
+        if isinstance(until,(int,float)) and until>time.time():
+            return True
+    except (OSError,ValueError,TypeError,AttributeError):
+        pass
+    path.unlink(missing_ok=True)
+    return False
+
+
+def _write_private_json(path, data):
+    tmp=path.with_suffix(f'.{os.getpid()}.tmp')
+    with tmp.open('w') as f:
+        os.fchmod(f.fileno(),0o600)
+        json.dump(data,f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp,path)
+
+
+def maybe_refresh_page(client, lane):
+    """Two-phase idle full-document reload for long-lived resident Flow tabs."""
+    root=client.BASE.parent
+    read=client.private_json
+    marker=root/f'project-{lane}.refresh'
+    if any((root/name).exists() for name in (
+            f'project-{lane}.pending',f'project-{lane}.review',f'project-{lane}.cooldown',
+            f'project-{lane}.unproven',f'draft-{lane}.json')):
+        marker.unlink(missing_ok=True)
+        return None
+    if not (root/'projects.enabled').is_file() or not client.SCRIPT.with_name('feimu_refresh.js').is_file():
+        return None
+    worker_path=root/f'worker-{lane}.json'
+    if not worker_path.is_file():
+        return None
+    w=read(worker_path)
+    now=time.time()
+    stamp=root/f'project-{lane}.refreshed'
+    if marker.exists():
+        try:
+            req=read(marker)
+            if not isinstance(req.get('until'),(int,float)) or req['until']<=now:
+                marker.unlink(missing_ok=True)
+                return 'expired'
+        except (OSError,ValueError,TypeError,AttributeError):
+            marker.unlink(missing_ok=True)
+            return 'expired'
+        if w.get('lane')!=lane or w.get('state')!='page-offline' or w.get('page')!='cooldown':
+            return 'waiting'
+        if client.browser_available():
+            return 'waiting'
+        _write_private_json(stamp,dict(at=now,project=req.get('project')))
+        try:
+            res=client.browser(client.BASE,'refresh',now+75,warm_lane=lane)
+            return 'refreshed' if res.get('refreshed') is True else 'skipped'
+        finally:
+            marker.unlink(missing_ok=True)
+    if w.get('lane')!=lane or w.get('state')!='ready' or w.get('page')!='ok':
+        return None
+    if stamp.is_file():
+        try:
+            if now-read(stamp).get('at',0)<PAGE_REFRESH_MIN_GAP_SECONDS:
+                return None
+        except (OSError,ValueError,TypeError,AttributeError):
+            pass
+    ka_path=root/'keepalive.json'
+    if not ka_path.is_file():
+        return None
+    history=read(ka_path)
+    if not isinstance(history,list) or not history:
+        return None
+    latest=history[-1]
+    lane_ka=latest.get('AB'[lane-1],{}) if isinstance(latest,dict) else {}
+    origin=lane_ka.get('timeOrigin')
+    if (not isinstance(latest.get('at'),(int,float)) or now-latest['at']>2*client.KEEPALIVE_SECONDS
+            or lane_ka.get('state')!='ok' or not isinstance(origin,(int,float)) or origin<=0
+            or now-origin/1000<PAGE_REFRESH_MAX_AGE_SECONDS):
+        return None
+    if client.browser_available():
+        return None
+    profile=read(root/'profile.json')
+    entry=profile['projects'][str(lane)]
+    _write_private_json(marker,dict(project=entry['project'],origin=origin,
+                                    requested=now,until=now+PAGE_REFRESH_WINDOW_SECONDS))
+    return 'scheduled'

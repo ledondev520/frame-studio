@@ -607,7 +607,7 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject, closed
             return options.some(o => o.innerText.includes(name)) &&
                 !document.querySelector('[aria-label="正在加载预览"]') &&
                 !options.some(o => o.innerText.includes('正在上传'));
-        },name,{timeout:45000});
+        },name,{timeout:90000});
         if (lane) {
             await page.snapshot();
             const option=await page.evaluate(uploadOption,name);
@@ -821,7 +821,8 @@ async function runFlow(folder, phase, marker, warmLane, confirmedProject, closed
         const ext = dl.suggestedFilename().split('.').pop().toLowerCase().replace(/^jpeg$/,'jpg');
         ensure(video ? ext==='mp4' : ['jpg','png','webp'].includes(ext),'download');
         const file = 'result.'+ext;
-        await dl.saveAs(folder+'/'+file);
+        let saveTimer;
+        await Promise.race([dl.saveAs(folder+'/'+file),new Promise((_,rej)=>{saveTimer=setTimeout(()=>rej(Object.assign(new Error('download'),{flowReason:'download'})),60000);saveTimer.unref?.();})]).finally(()=>clearTimeout(saveTimer));
         valid();
         return {account:ready.account,matched:true,project,source:media,file,elapsed:Date.now()-before};
     }
